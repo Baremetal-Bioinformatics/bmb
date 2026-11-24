@@ -1,0 +1,382 @@
+# Apple Silicon / Metal: `nomics run` on an M4 Max (2026-10-25/26)
+
+24 h on an EC2 `mac-m4max.metal` (Apple M4 Max, 16 cores, 40-core GPU, 128 GiB,
+macOS **15.8**), branch `metal/phase-b`. Plan, log and caveats:
+`docs/strategy/metal-sprint.md`. Every run below is gated against the sarek 3.10.0
+reference run by `nomics dev digest` and the committed manifests: 41 normalized artifact
+digests (24 chunk FASTQs, 12 chunk BAMs, md.bam, metrics, recal table, recal.bam, VCF).
+No run failed a gate.
+
+## What runs on the GPU (Metal, `--features metal`)
+
+| Kernel | Port of | Exactness evidence |
+|---|---|---|
+| seed search (`mem_collect_intv`, two-pass 64/128 lists) | `seed.cu` | `seed_gate`: all 991,118 tier0 reads identical to the CPU (cap64, two-pass, k = 12 table, plain lists) |
+| mate rescue (`ksw_align2` wavefront) | `ksw.cu` | `ksw_bench`: 0 / 62,000 (exome) and 0 / 70,248 (wgs20) mismatches; synthetic windows up to 4 kb and reads up to 512 bp, all five kernel widths |
+| fused seed extension (left + right `ksw_extend2`, band retries) | `fused.cu` + `extend_v3.cuh` | `fused_bench`: 0 mismatches on the tier0 dump (200,888 jobs), the band-retry fixture and the 30× dump (5,434,925 jobs, 7.84 M calls) |
+| PairHMM | — | stays on the CPU: FP64, and Metal has no double |
+
+Host memory is read in place (`newBufferWithBytesNoCopy`). Long-lived buffers (the
+3.2 GB BWT, seed and engine buffers) are registered once (`nomics_gpu::GpuHostBuf`). The
+kit carries the kernels prebuilt (minimum macOS 15.0), because EC2's macOS images have no
+Metal compiler.
+
+## Tier1 exome (HG002 WES, 40.9 M pairs), FASTQ → VCF, 16 threads
+
+| Configuration | total | prep | align | markdup | BQSR | HC | peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| CPU arm | 693.2–706.6 s | 19.5–36.2 | 582 | 33 | 20.4 | 21 | 110 GB |
+| Metal seeds + rescue | 379.2–380.6 s | 19.7 | 285 | 33 | 20.3 | 21 | 111–115 GB |
+| + BWT registered, two-pass seeding | 372.0 s | 19.8 | 277 | 33 | 20.1 | 23 | 115 GB |
+| **+ fused extension, 6 GPU lanes (final)** | **320.0 / 333.0 s** | 29 / 43 | **216 / 215** | 33 | 20.3 | 21 | 125 GB |
+
+The final configuration is **2.1–2.2× the CPU arm (align 2.7×)**. Totals vary in prep,
+because at 122–127 GB peak the FASTQs fall out of the page cache. There is no swapping.
+
+GPU extension lanes (tiles in flight; fused, two-pass, align in s): 2: 314.4, 4: 250.1,
+5: 239.2, 6: 237.8 / 240.0, 7: 245.1, 8: 260.7. Metal has no queue priorities, so with
+2 lanes extension tiles queue behind seeding and fused extension costs more than it saves.
+The Metal default is 6.
+
+## 30× whole genome (HG002 SRR14724532, 350 M pairs), FASTQ → VCF, 16 threads
+
+Whole-genome mode turns on by itself. The x86 golden's scatter order and `@RG DS` are used,
+and the gate is `reference/wgs30-x86-r1.digest.tsv`.
+
+| Configuration (dense SA interval 4) | total | prep | align | markdup | BQSR | HC | peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| CPU arm | 10,421 s (2 h 54 m) | 487 | 8,903 | 283 | 212 | 1,010 | 90 GB |
+| **Metal, fused extension** | **4,973 s (1 h 23 m)** | 502 | 3,465 | 284 | 214 | 997 | 105 GB |
+| Metal, same, `NOMICS_TIMING=1` | 5,592 s | 444 | 4,072 | 284 | 215 | 1,009 | 105 GB |
+
+**Metal is 2.10× the CPU arm end to end (align 2.57×).** `NOMICS_TIMING=1` itself costs
+~15% of alignment at 30×, because its per-lookup counters contend across 16 threads, so
+profiles taken with it overstate CPU time.
+
+| Metal, fused, **dense SA interval 2** (15 GB; cache build ~1 min included) | 5,015 s | 502 | 3,444 | 284 | 216 | 997 | 108 GB |
+
+**Dense SA interval 2 does not shorten the Metal run** (align 3,444 vs 3,465 s), although
+it cuts chaining CPU (32% → 11.5% of samples). The Metal arm at 30× is therefore **not
+CPU-bound**: `sample` shows ~57% of thread time outside wait states. The timing log's
+"align busy" counts lanes waiting on GPU tiles as busy, so do not read it as CPU use.
+The limit is GPU throughput or how the batch pipeline overlaps CPU and GPU work.
+
+**The GPU is saturated:** `powermetrics` during a 30× Metal run shows GPU HW active
+residency 94–100% at its top clock (1,578 MHz), while a P-core cluster is 76–99% active.
+Summed kernel time agrees. Mate rescue is 799 M calls and 1,936 s, seeding 1,300 s, fused
+extension ~1,000–1,400 s, against a ~4,000 s timeline.
+
+Matched configuration, dense SA interval 2 (every run 41/41):
+
+| HG002 30×, dense SA 2 | total | prep | align | markdup | BQSR | HC | peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| CPU arm | 10,161 s (2 h 49 m) | 489 | 8,647 | 283 | 213 | 998 | 96 GB |
+| Metal, fused, 6 GPU lanes | 5,015 s | 502 | 3,444 | 284 | 216 | 997 | 108 GB |
+| **Metal, fused, 6 GPU + 2 CPU extension lanes** (`NOMICS_GPU_EXTEND_CPU_LANES=2`) | **4,707 s (1 h 18 m)** | 502 | **3,191** | 283 | 216 | 997 | 108 GB |
+| Metal, fused, 6 GPU lanes, a quarter of mate rescue on the CPU (`NOMICS_GPU_RESCUE_SHARE=0.75`) | 4,707 s | 500 | 3,190 | 283 | 216 | 997 | 108 GB |
+| **Metal, fused, 6 GPU + 2 CPU lanes and rescue share 0.75 (best)** | **4,592 s (1 h 17 m)** | 388 | **3,080** | 283 | 215 | 997 | 99 GB |
+
+**At matched configuration, Metal is 2.21× the CPU arm end to end (align 2.81×)** with
+both levers: `NOMICS_GPU_EXTEND=fused NOMICS_GPU_EXTEND_CPU_LANES=2
+NOMICS_GPU_RESCUE_SHARE=0.75` (4,592 vs 10,161 s). With
+the GPU saturated, CPU lanes that steal extension tiles add throughput at 30×, while on the
+GPU-light exome they did not. `NOMICS_GPU_RESCUE_SHARE` (`16dc7c7`) moves a fraction of mate
+rescue back to idle cores. A quarter of rescue on the CPU gives the same −7% align as the
+CPU extension lanes: both relieve the saturated GPU, and together they give another −3.5%.
+
+## Where the CPU goes at 30× (Metal arm, `sample`, interval 2)
+
+Share of non-waiting CPU samples during alignment: `chain2aln` / region patching 18%;
+BAM and chunk deflate 12%; chaining 11.5% (32% on tier1 at interval 4); allocator /
+memmove 9%; reference fetch 8%; `global2` (final CIGAR) 6%; pairing / rescue / MAPQ 6%.
+The deflate is mostly `write_chunk`'s zlib-exact chunk FASTQs, which exist only for the
+chunk gates (`--write-intermediates`), so production runs skip it.
+
+## Comparison points (other hardware and OS; not a speedup claim)
+
+- Spark (GB10, 20 Arm cores, Linux): tier1 298 s and 30× 4,003 s with fused extension.
+- sarek on the Spark: 30× 41,044 s.
+
+## Recommended Metal invocation
+
+`nomics run` built with `--features metal`, plus `NOMICS_GPU_SEED=1 NOMICS_GPU_EXTEND=fused`.
+For whole genomes, also `NOMICS_GPU_EXTEND_CPU_LANES=2 NOMICS_GPU_RESCUE_SHARE=0.75`
+(30×: 4,592 s, 41/41). Exomes keep the defaults: on the exome the GPU is not saturated, and
+the in-memory run peaks at ~125 GB on a 128 GB machine. Defaults stay conservative; the
+whole-genome knobs were measured on one machine and one sample.
+
+## Next levers (not started)
+
+- The GPU is the 30× bound. Mate rescue is its largest consumer (799 M calls), so a faster
+  rescue kernel (e.g. two problems per simdgroup) or an adaptive rescue share would pay
+  first.
+- `global2` (final CIGARs, 6% of 30× CPU) on the GPU needs a two-phase output path
+  (`reg2aln` → `gen_cigar2` runs per read at emission). Not worth it while the GPU is the
+  bound.
+- Exome memory: whole-genome (spill) mode would let the exome use dense SA 2 and drop the
+  ~125 GB peak. Not measured.
+
+## M4 Pro on macOS 27.3
+
+The local machine has 14 CPU cores, 20 GPU cores and 24 GiB of unified memory.
+Xcode 27.2 (27B52) compiled the Metal sources with compiler 32023.922.4,
+targeting Metal 3.1 and macOS 15.0. If the component is missing, install it with
+`xcodebuild -downloadComponent MetalToolchain`. The build detects the placeholder
+compiler and selects Xcode’s separate Metal toolchain when needed.
+
+### Reproduce the local FASTQ gate
+
+With the tier0 inputs and references under `~/omics`, run each arm with a fresh output directory.
+
+```sh
+scripts/mac_tier0.sh cpu /tmp/tier0-cpu
+scripts/mac_tier0.sh metal /tmp/tier0-metal
+```
+
+Both arms use 14 threads on this machine. The Metal arm runs two-pass seeding,
+mate rescue and fused extension. HaplotypeCaller uses the CPU’s FP64 PairHMM
+implementation. The harness enables stage intermediates and checks the committed
+sarek manifest. It leaves the contended per-lookup timing counters off unless
+`NOMICS_TIMING` is set. Use `NOMICS_DENSE_SA_INTERVAL=4` to compare the existing
+dense cache and `NOMICS_GPU_EXTEND=0` to measure Metal seeding and rescue alone.
+
+### FASTQ to VCF
+
+Three process launches per arm used the pinned Rust 1.99.1 release build.
+The order was CPU, Metal, Metal, CPU, CPU, Metal, with the same original BWA SA,
+reference, BED, known-sites cache and thread count. Wall time includes index
+loading, prep, alignment, markdup, BQSR and HaplotypeCaller. Build time and
+the subsequent digest pass are excluded. Peak RSS comes from macOS
+`/usr/bin/time -l` and is expressed in decimal GB.
+
+| Tier0, 495,559 HG002 pairs | Process wall (s) | Median alignment (s) | Peak RSS range (GB) | Reference gate |
+|---|---|---:|---:|---|
+| CPU | 12.56, 12.39, 12.58 | 7.18 | 8.76–8.97 | 41/41 each |
+| Metal | 10.48, 10.16, 10.54 | 4.72 | 10.15–10.30 | 41/41 each |
+
+Metal was **1.20× faster end to end** and **1.52× faster in alignment** at the
+medians. The golden includes all 1,047 VCF records. The Metal logs recorded
+successful GPU warm-up and no failed launches falling back to CPU.
+
+In the exploratory runs, interval 4 loaded a 13.7 GB index and interval 0
+loaded 5.6 GB. Fused Metal with interval 4 took 14.52 s. Loading the smaller
+index pays on this half-million-pair fixture. Denser sampling trades startup
+time and memory for faster individual SA lookups on larger inputs. An 8,192-read
+extension tile gave no improvement here over the existing 65,536-read setting.
+The earlier M4 Max whole-genome measurements used a different host and sample.
+
+### Calling a full exome from a recalibrated BAM
+
+For one BED group read from a BAM, on hosts with at most 32 GiB of memory or
+with `NOMICS_HC_PER_CONTIG=1` (`=0` turns it off), the caller collects and consumes
+one contig at a time in BAM dictionary order. The collector writes the header
+directly into the batch it hands to `RecordSet`. VCF downsampling and QD
+annotations share the Java RNG across contigs, including its cached Gaussian.
+In gVCF mode only downsampling draws from it. Deletion spans and reference
+blocks end at contig boundaries.
+
+| Input and mode | Caller wall (s), one run | Peak RSS (GB) | Reference gate |
+|---|---:|---:|---|
+| HG002 tier1 recal BAM → VCF | 30.83 | 6.64 | 42,358 records, normalized digest identical |
+| Same BAM → gVCF | 46.12 | 6.40 | 1,713,854 records and normalized header identical |
+| Generated gVCF → joint VCF | | | 42,362 records and normalized header identical |
+
+The single-group exome controls were stopped under swap pressure, so there is
+no completed before/after caller speed ratio. The full-exome measurement begins
+at the supplied recalibrated BAM. The initial end-to-end FASTQ qualification on this host
+covered tier0. The chromosome 20 qualification appears below. A separate HCC1395 tumour-normal chr21 smoke gate on the Metal
+build matched 38 Mutect2 records, header, stats, F1R2 and orientation priors.
+That caller uses the CPU on this host.
+
+### Mate rescue
+
+The Metal kernel specializes the recurrence when all 32 lanes own a full set of
+columns. It carries the score and leftmost tied column in one shuffle and shares
+the second-best endpoint search across the simdgroup. The original CUDA
+derivation in `ksw.cu` defines the merge and tie rules used by both backends.
+
+Five alternating release runs of the original and revised kernel used
+`ksw_bench <align2.bin> 14`, with 8,192 calls per batch and identical captured
+jobs. Times below are medians in milliseconds. GPU total includes packing and
+waiting. CPU times are from the revised binary’s CPU arm. The kernel experiment
+used the system Rust 1.100.0 compiler.
+
+| Capture | Calls | CPU, 14 threads | Original Metal kernel | Revised Metal kernel | Revised Metal total |
+|---|---:|---:|---:|---:|---:|
+| Exome | 62,000 | 166 | 149 | 96 | 112 |
+| Genome slice | 70,248 | 310 | 273 | 168 | 194 |
+
+All seven result fields matched on every call. The synthetic Metal tests also
+cover all five widths, 4 kb windows, band retries and scoring fallback. A trial
+that polled the stop condition every 16 wavefront steps yielded inconsistent
+gains and was discarded.
+
+### M4 Pro chromosome 20 qualification and index selection
+
+The input is the original HG002 30× chromosome 20 slice used for Sarek
+`wgs20-20261010-r1`. It contains 8,288,993 raw read pairs. The independent
+manifest in `reference/wgs20-20261010-r1.digest.tsv` was computed from that
+run's fastp task, the twelve BWA task BAMs and the published markdup, BQSR
+and HaplotypeCaller outputs. The qualification uses the run's scatter order,
+reference read-group path and the existing stage normalizers. Raw inputs on
+this Mac are in `~/omics/data/wgs_chr20`. Run from the repository root with
+the pinned Rust toolchain and Xcode Metal compiler:
+
+```sh
+export PATH="$HOME/omics/build/rust-1.99.1/bin:$PATH"
+scripts/mac_germline.sh wgs20 metal
+scripts/mac_germline.sh wgs20 cpu
+```
+
+On this 24 GiB Mac, seed dispatches of 16,384 reads use 96 MiB of scratch
+for the 64-entry list and 192 MiB for the 128-entry retry. The prior dispatch
+used 768 and 1,536 MiB, respectively. The first diagnostic with the prior
+scratch sizes, two batches and the larger extension and rescue buffers was
+stopped after its HostBuf counter reached 21.8 GB. The bounded diagnostic
+used three extension lanes, 8,192 reads per tile, 64 MiB rescue launches and
+one batch in flight. Its HostBuf counter settled at 8.38 GB. These are
+library allocation counters. Process peak RSS was 13.90 GB.
+
+With the original SA and diagnostic counters on, the full slice took 553.60 s
+and passed all 41 stage digests, including 125,153 VCF records. In 1,992
+fused tiles, CPU chaining accounted for 553.2 summed tile-seconds and the
+extension kernel for 113.3 summed tile-seconds. The seed kernel accumulated
+54.5 s and the mate-rescue kernel 63.7 s. These overlapping times cannot be
+added to obtain wall time. A two-chunk diagnostic found the seeder spent
+25.76 s waiting to hand work to the aligner and 0.62 s waiting for reads.
+
+The index experiment replayed prepared chunks 0001 and 0007 from the same
+run. Index loading preceded the timed alignment stage. Each arm's two mapped
+BAMs matched the independent normalized digests, including record order.
+The following measurements are one launch per configuration with diagnostic
+counters off.
+
+| Backend, 14 threads | SA interval | Index load (s) | Alignment (s) |
+|---|---:|---:|---:|
+| CPU | Original | 1.09 | 83.08 |
+| CPU | 4 | 4.97 | 68.57 |
+| Metal, one batch | Original | 1.08 | 64.43 |
+| Metal, one batch | 4 | 5.55 | 51.98 |
+| Metal, two batches, ten workers per batch | Original | 1.06 | 53.24 |
+| Metal, two batches, ten workers per batch | 4 | 4.12 | 72.21 |
+
+With the original SA, overlapping two batches reduced alignment time by 17%.
+With the 13.7 GB dense index, the same overlap increased alignment time by 39%.
+The WGS20 recipe selects interval 4 with one batch. The tier0 recipe retains
+the original SA.
+
+An initial pair of uninstrumented runs used the first caller candidate, interval 4, 14 threads and the same
+FASTQ, target BED, known-sites cache, scatter order and intermediate outputs.
+One launch per arm, Metal followed by CPU, gave the following measurements.
+Digests ran after the timed process.
+
+| WGS20 FASTQ to VCF | Process wall (s) | Align (s) | Peak RSS (GB) | Sarek gates |
+|---|---:|---:|---:|---|
+| Metal | 484.25 | 369.93 | 17.42 | 41/41 |
+| CPU | 525.50 | 402.70 | 15.62 | 41/41 |
+
+Metal saved 41.25 s end to end (1.09×) and 32.78 s in alignment (1.09×).
+The single whole-slice comparison measures this Mac and fixture. The
+two-chunk probe ran alignment alone against gzipped prep output, while the
+full workflow followed the growing prep files and wrote stage intermediates.
+
+### Exome caller component measurements
+
+The first PairHMM experiment shared the haplotype prefix/checkpoint plan across
+the chunks of an active region, sorted checkpoint consumers once and recycled
+row and checkpoint storage within a worker's read chunk. On the 3,000-record
+capture (639,220 pairs) its 14-thread median was 0.300 s versus 0.284 s at
+`87ae5f6`. All raw likelihood bits matched the portable implementation on
+every replay. The GATK likelihood fixture also matched the retained and
+disqualified read indices and per-haplotype likelihoods.
+
+Standalone gVCF calling now finalizes each region's reads once, looks up the
+per-quality reference-confidence terms and computes its three PLs on the
+stack. In single-BED BAM mode on the Mac, it encodes completed contigs into
+one continuous BGZF stream backed by an unlinked temporary file. After
+compression succeeds, it copies those bytes to the requested destination.
+The integrated joint-genotyping path still consumes its gVCF text.
+
+Three alternating process launches per arm used the full HG002 exome BAM,
+Agilent v7 BED, dbSNP and 14 threads on the same Mac. The first candidate
+combined the prefix plan and the gVCF changes. Times include reference and
+BAM loading, encoding and BGZF completion.
+
+| Mode | Baseline wall (s) | First candidate wall (s) | Baseline / candidate median (s) |
+|---|---|---|---|
+| VCF | 31.10, 31.32, 33.39 | 30.64, 31.84, 31.90 | 31.32 / 31.84 |
+| gVCF | 41.35, 41.02, 42.45 | 39.20, 39.52, 42.65 | 41.35 / 39.52 |
+
+The six VCFs matched each other byte-for-byte, as did the six gVCFs. The
+independent gates covered 42,358 VCF, 1,713,854 gVCF and 42,362 joint
+records. Peak gVCF RSS ranged from 5.13–9.02 GB before and 5.11–6.64 GB
+afterward. In a separate diagnostic, reference confidence on the workers
+accumulated 98.3 s. The ordered tail was busy for 7.4 s, including 3.8 s
+for reference confidence and block combining. Encoding and submitting output
+took 0.532 s and draining BGZF and publishing took 0.031 s.
+
+### Final FP64 caller on the M4 Pro
+
+The final PairHMM computes emissions for the haplotype bases present in an
+active region and updates its match, insertion and deletion rows in place.
+The NEON implementation handles two vectors per sweep. The portable path
+covers the same inputs and provides a bitwise comparison. The cache holds
+up to 16 distinct bases per region before using a row-local fallback.
+
+Five alternating launches per arm replayed the same 639,220 read/haplotype
+pairs on 14 threads. The prefix-trie median fell from 0.338136 s at
+`87ae5f6` to 0.242209 s (1.40×). Each likelihood matched the portable
+result bit for bit. The separate GATK engine likelihood oracle also passed.
+
+The final full-exome comparisons used the same BAM and inputs as the first
+experiment. Each row gives matched process timings against `87ae5f6` from
+three launches per version. All compressed outputs matched the baseline
+byte for byte.
+
+| Mode | Baseline wall (s) | Final wall (s) | Median before → after (s) | Speedup |
+|---|---|---|---|---:|
+| VCF | 38.45, 35.37, 34.48 | 34.35, 31.06, 30.89 | 35.37 → 31.06 | 1.14× |
+| gVCF | 47.49, 45.87, 45.71 | 42.79, 40.08, 40.51 | 45.87 → 40.51 | 1.13× |
+
+The final direct VCF matched the independent normalized digest for 42,358
+records. The gVCF and joint VCF gates matched their independent references
+at all 1,713,854 and 42,362 records respectively, including the headers
+after the documented command-line normalization. Across these three launches,
+peak gVCF RSS was 4.64–4.95 GB at baseline and 5.01–5.28 GB with the final
+caller. Streaming bounds the standalone writer's retained output. Peak
+process RSS on this exome increased slightly.
+
+The tier0 integrated `nomics run --emit-gvcf` path also completed from FASTQ.
+Its 251,885 gVCF records matched the independent GATK fixture. Its 1,047
+joint records matched standalone genotyping of that fixture. The separate
+full-exome joint comparison above uses the independent Sarek joint VCF.
+
+### Final chromosome 20 workflow
+
+Four launches of the final code used the same 14-thread recipes in CPU, Metal,
+Metal, CPU order. Wall time includes index loading and stage outputs. All
+four matched the 41 independent Sarek digests and produced 125,153 variants.
+
+| Backend | Wall (s) | Alignment (s) | HaplotypeCaller (s) | Peak RSS (GB) |
+|---|---:|---:|---:|---:|
+| CPU | 559.00, 546.67 | 440.15, 436.83 | 87.47, 86.30 | 15.58, 15.90 |
+| Metal | 608.15, 446.14 | 491.35, 344.94 | 94.07, 79.21 | 16.87, 17.76 |
+
+The first final-code comparison took 559.00 s on CPU and 608.15 s on Metal. The reverse-order pair favored Metal. The winning backend changed between paired runs. Metal remains an explicit choice for this fixture. A repeatable end-to-end advantage on this host is still open.
+
+**These timings are not a speedup claim.** The Mac was in interactive use
+while they ran, and the run order moved wall time more than the backend did.
+Until an alternating A/B on an idle Mac with several runs per arm exists,
+the M4 Pro chromosome 20 result is exactness only (41/41 on both arms).
+
+### Spark check of the shared caller changes (2026-11-19)
+
+The caller, collector and PairHMM changes also run on the Spark. On a CUDA
+release build of this branch, tier1 FASTQ to VCF passed 41/41 against a
+manifest digested from the sarek tier1 run (279.4 s; `main` 84e2d58 took
+280.0 s back to back), and wgs20 passed 41/41 against
+`reference/wgs20-20261010-r1.digest.tsv` (182.2 s). That manifest, recomputed
+from the sarek run directory, was byte-identical to the committed file.
+Standalone tier1 HaplotypeCaller with the per-contig path forced on wrote VCF
+and gVCF byte-identical to the whole-group path (42,358 and 1,713,854 records)
+at about the same wall time, with peak RSS 7.3 GB instead of 20.4 GB.

@@ -1,0 +1,25 @@
+# nomics hardware profile: Apple Silicon Workstation (>48 GiB unified memory, Metal).
+# Tab-separated: key, then values. Verified against bench/metal.md (M4 Max 128 GiB).
+format	nomics-profile/1
+id	apple-metal-workstation
+title	Apple Silicon Workstation (Metal, 64+ GiB)
+backend	metal
+match_arch	aarch64
+min_memory_gib	49
+max_memory_gib	0
+status	experimental
+# Recommended runtime environment variables (tuned for 30x WGS hybrid CPU/GPU balance).
+env	NOMICS_GPU_SEED	1
+env	NOMICS_GPU_EXTEND	fused
+env	NOMICS_GPU_EXTEND_LANES	6
+env	NOMICS_GPU_EXTEND_CPU_LANES	2
+env	NOMICS_GPU_RESCUE_SHARE	0.75
+# Recommended `nomics run` flags.
+flag	--dense-sa-interval	2
+# Workload fit guidance.
+fit	quick	recommended	Synthetic mini-gate (<10 s)
+fit	tier0	recommended	Chr20 exome slice (<10 s, 41/41 PASS)
+fit	exome	recommended	Full HG002 exome (5m20s on 128 GiB M4 Max, 18/18 PASS)
+fit	wgs20	recommended	Full 30x chr20 slice (41/41 PASS)
+fit	wgs30	recommended	Full 30x WGS (1h16m32s, 99 GB RSS on 128 GiB M4 Max, 41/41 PASS)
+evidence	bench/metal.md

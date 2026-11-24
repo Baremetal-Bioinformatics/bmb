@@ -1,0 +1,89 @@
+{
+  "schema": "nomics-board/1",
+  "benchmarks": [
+    {
+      "file": "2026-11-24-apple-m4-pro-24g-metal-quick.json",
+      "schema": "nomics-evidence/1",
+      "created_at": "2026-11-24T23:16:48Z",
+      "tier": "quick-synthetic-v1",
+      "pairs": 3200,
+      "cpu": "Apple M4 Pro",
+      "arch": "aarch64",
+      "cores": 14,
+      "memory_gib": 24,
+      "gpu": "Apple M4 Pro",
+      "gpu_backend": "metal",
+      "os": "macOS 27.3 (26C5047e)",
+      "profile_id": "apple-metal-compact",
+      "wall_s": 0.133,
+      "peak_rss_gb": 0.206,
+      "energy_wh": null,
+      "avg_watts": null,
+      "energy_source": null,
+      "stages_s": {
+        "prep": 0.002,
+        "align": 0.061,
+        "markdup": 0.002,
+        "bqsr": 0.02,
+        "haplotypecaller": 0.019
+      },
+      "artifacts_pass": 41,
+      "artifacts_total": 41,
+      "nomics_version": "0.1.0",
+      "nomics_commit": "b4d48b11c4eb4606b4a0be15cc0ba0746838fd64",
+      "build_profile": "release",
+      "report_sha256": "2690c6988cbc95928a141d5c028b503680b600ef7606fce71c70916393e645b0"
+    },
+    {
+      "file": "2026-11-24-apple-m4-pro-24g-metal-tier0.json",
+      "schema": "nomics-evidence/1",
+      "created_at": "2026-11-24T23:16:48Z",
+      "tier": "tier0-wes-20261008-r1",
+      "pairs": null,
+      "cpu": "Apple M4 Pro",
+      "arch": "aarch64",
+      "cores": 14,
+      "memory_gib": 24,
+      "gpu": "Apple M4 Pro",
+      "gpu_backend": "metal",
+      "os": "macOS 27.3 (26C5047e)",
+      "profile_id": "apple-metal-compact",
+      "wall_s": 49.783,
+      "peak_rss_gb": 6.998,
+      "energy_wh": null,
+      "avg_watts": null,
+      "energy_source": null,
+      "stages_s": {
+        "prep": 0.58,
+        "align": 5.03,
+        "markdup": 38.449,
+        "bqsr": 0.363,
+        "haplotypecaller": 3.308
+      },
+      "artifacts_pass": 41,
+      "artifacts_total": 41,
+      "nomics_version": "0.1.0",
+      "nomics_commit": "b4d48b11c4eb4606b4a0be15cc0ba0746838fd64",
+      "build_profile": "release",
+      "report_sha256": "cefabaf1a982fc336d1d045e1e50e8ce948e4830fa2e6e3ad3d8469b4b7ec464"
+    }
+  ],
+  "probes": [
+    {
+      "file": "2026-11-24-apple-m4-pro-24g-metal-doctor.json",
+      "schema": "nomics-doctor/1",
+      "created_at": "2026-11-24T23:16:48Z",
+      "cpu": "Apple M4 Pro",
+      "arch": "aarch64",
+      "cores": 14,
+      "memory_gib": 24,
+      "gpu": "Apple M4 Pro",
+      "gpu_backend": "metal",
+      "os": "macOS 27.3 (26C5047e)",
+      "profile_id": "apple-metal-compact",
+      "cpu_sum_gib_s": 29.885,
+      "gpu_sum_gib_s": 145.416,
+      "report_sha256": "7a8ccf9c7f81003d008cef24f2ce0cdfbf9ad0cb2905ef5dac0597353dc8d62e"
+    }
+  ]
+}

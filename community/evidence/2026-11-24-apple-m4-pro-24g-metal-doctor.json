@@ -1,0 +1,91 @@
+{
+  "schema": "nomics-doctor/1",
+  "created_at": "2026-11-24T23:16:48Z",
+  "nomics": {
+    "version": "0.1.0",
+    "commit": "b4d48b11c4eb4606b4a0be15cc0ba0746838fd64",
+    "build_profile": "release",
+    "features": [
+      "metal",
+      "mimalloc"
+    ]
+  },
+  "host": {
+    "arch": "aarch64",
+    "cpu": "Apple M4 Pro",
+    "cores": 14,
+    "p_cores": 10,
+    "e_cores": 4,
+    "memory_gib": 24,
+    "gpu": "Apple M4 Pro",
+    "gpu_backend": "metal",
+    "gpu_cores": 20,
+    "gpu_working_set_gib": 17,
+    "gpu_max_buffer_gib": 13,
+    "gpu_pageable_memory": "true",
+    "os": "macOS 27.3 (26C5047e)",
+    "kernel": "Darwin 27.3.0"
+  },
+  "checks": {
+    "quality_sum_selfcheck": {
+      "status": "PASS",
+      "cases": 300
+    },
+    "micro_bench": {
+      "mib": 256,
+      "cpu_sum_gib_s": 29.885,
+      "huge_page_mib": null,
+      "gpu_sum_gib_s": 145.416,
+      "gpu_kernel_ms": 1.719,
+      "gpu_error": null
+    }
+  },
+  "profile": {
+    "id": "apple-metal-compact",
+    "title": "Apple Silicon Compact (Metal, <=48 GiB)",
+    "backend": "metal",
+    "status": "experimental",
+    "sha256": "1544f5c031b26fee82ad4f080c0ae49597374066afd3fcc285c235850a0b6014",
+    "evidence": "bench/metal.md",
+    "env": {
+      "NOMICS_GPU_SEED": "1",
+      "NOMICS_GPU_EXTEND": "fused",
+      "NOMICS_GPU_EXTEND_LANES": "3",
+      "NOMICS_GPU_EXTEND_READS": "8192",
+      "NOMICS_HC_PER_CONTIG": "1"
+    },
+    "flags": {
+      "--dense-sa-interval": "0",
+      "--spill-prep": "true"
+    },
+    "fit": [
+      {
+        "tier": "quick",
+        "rating": "recommended",
+        "note": "Synthetic mini-gate (<15 s, <1 GiB RAM)"
+      },
+      {
+        "tier": "tier0",
+        "rating": "recommended",
+        "note": "Chr20 exome slice (~10.2 s, ~10.3 GB RSS on 24 GiB M4 Pro, 41/41 PASS)"
+      },
+      {
+        "tier": "exome",
+        "rating": "fits",
+        "note": "Use --spill-prep and per-contig HC to stay under 16 GiB RAM"
+      },
+      {
+        "tier": "wgs20",
+        "rating": "fits",
+        "note": "Full 30x chr20 slice (~9m13s, 13.9 GB RSS on 24 GiB M4 Pro, 41/41 PASS)"
+      },
+      {
+        "tier": "wgs30",
+        "rating": "tight",
+        "note": "64+ GiB unified memory recommended for full 30x WGS speed"
+      }
+    ]
+  },
+  "hint": null,
+  "report_sha256": "7a8ccf9c7f81003d008cef24f2ce0cdfbf9ad0cb2905ef5dac0597353dc8d62e"
+}

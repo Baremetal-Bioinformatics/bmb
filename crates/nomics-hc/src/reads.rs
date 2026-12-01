@@ -55,7 +55,7 @@ impl Intervals {
             .map(|(i, (n, _))| (n.as_slice(), i))
             .collect();
         let mut raw: Vec<Vec<Interval>> = vec![Vec::new(); contigs.len()];
-        for line in std::fs::read_to_string(path)?.lines() {
+        for (n, line) in std::fs::read_to_string(path)?.lines().enumerate() {
             let f: Vec<&str> = line.split('\t').collect();
             if f.len() < 3
                 || line.starts_with('#')
@@ -64,21 +64,41 @@ impl Intervals {
             {
                 continue;
             }
-            let c = *index.get(f[0].as_bytes()).ok_or_else(|| {
+            let bad = |msg: String| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("BED contig {} not in BAM header", f[0]),
+                    format!("{}:{}: {msg}: {line}", path.display(), n + 1),
                 )
-            })?;
+            };
+            let c = *index
+                .get(f[0].as_bytes())
+                .ok_or_else(|| bad(format!("BED contig {} not in BAM header", f[0])))?;
             let parse = |s: &str| {
                 s.trim()
                     .parse::<i64>()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                    .map_err(|e| bad(format!("bad BED coordinate {s:?} ({e})")))
             };
-            raw[c].push(Interval {
-                start: parse(f[1])? + 1,
-                end: parse(f[2])?,
-            });
+            let (start, end) = (parse(f[1])? + 1, parse(f[2])?);
+            // GATK turns each record into a GenomeLoc and validates it on the
+            // reference (`GenomeLocParser.validateGenomeLoc`): a stop before the
+            // start (an empty or reversed BED record), a negative coordinate, or
+            // one past the contig end is a user error before any output.
+            let len = contigs[c].1;
+            if end < start {
+                return Err(bad(format!(
+                    "the stop position {end} is less than start {start} in contig {}",
+                    f[0]
+                )));
+            }
+            if start < 1 {
+                return Err(bad(format!("the start position {start} is less than 1")));
+            }
+            if end > len {
+                return Err(bad(format!(
+                    "the genome loc coordinates {start}-{end} exceed the contig size ({len})"
+                )));
+            }
+            raw[c].push(Interval { start, end });
         }
         let unpadded: Vec<Vec<Interval>> = raw.into_iter().map(merge).collect();
         let padded = unpadded
@@ -460,4 +480,44 @@ pub fn read_stream(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(name: &str, bed: &str) -> io::Result<Intervals> {
+        let path = std::env::temp_dir().join(format!("nomics-hc-bed-{}-{name}.bed", std::process::id()));
+        std::fs::write(&path, bed).unwrap();
+        let out = Intervals::from_bed(&path, &[(b"chr1".to_vec(), 1000), (b"chr2".to_vec(), 500)]);
+        std::fs::remove_file(&path).unwrap();
+        out
+    }
+
+    fn refused(name: &str, bed: &str, needle: &str) {
+        let e = load(name, bed).err().unwrap_or_else(|| panic!("{name}: accepted"));
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{name}");
+        let msg = e.to_string();
+        assert!(msg.contains(needle), "{name}: {msg}");
+        assert!(msg.contains(":2: "), "{name}: line number missing: {msg}");
+    }
+
+    #[test]
+    fn well_formed_records_load_and_pad_within_the_contig() {
+        let iv = load("ok", "# header\nchr1\t0\t10\nchr1\t5\t20\nchr2\t450\t500\n").unwrap();
+        assert_eq!(iv.unpadded[0], vec![Interval { start: 1, end: 20 }]);
+        assert_eq!(iv.padded[0], vec![Interval { start: 1, end: 120 }]);
+        assert_eq!(iv.padded[1], vec![Interval { start: 351, end: 500 }]);
+    }
+
+    #[test]
+    fn reversed_empty_negative_and_past_contig_records_are_refused() {
+        refused("reversed", "chr1\t0\t10\nchr1\t100\t99\n", "stop position 99 is less than start 101 in contig chr1");
+        refused("empty", "chr1\t0\t10\nchr1\t100\t100\n", "stop position 100 is less than start 101");
+        refused("negative", "chr1\t0\t10\nchr1\t-5\t10\n", "start position -4 is less than 1");
+        refused("past-end", "chr1\t0\t10\nchr2\t499\t501\n", "coordinates 500-501 exceed the contig size (500)");
+        refused("start-past-end", "chr1\t0\t10\nchr2\t600\t700\n", "exceed the contig size (500)");
+        refused("unknown", "chr1\t0\t10\nchr9\t0\t10\n", "BED contig chr9 not in BAM header");
+        refused("garbage", "chr1\t0\t10\nchr1\tx\t10\n", "bad BED coordinate");
+    }
 }

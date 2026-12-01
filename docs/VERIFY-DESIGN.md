@@ -274,7 +274,7 @@ file is listed individually in `verify.json`.)
 
 New: `crates/nomics/src/verify/` (mod, slice, descriptor, runner, gate, report),
 `crates/nomics/descriptors/`, `docs/VERIFY.md`, tests under `crates/nomics/tests/`. Changed:
-`crates/nomics/src/main.rs` (one `Verify` subcommand), `README.md` ("Check it yourself").
+`crates/nomics/src/main.rs` (one `Verify` subcommand), `README.md` ("Check it on your own reads").
 Small refactor: move the manifest read/compare helpers out of `main.rs` into
 `nomics-gate` so verify and `dev digest-compare` share them. Not touched: `reference/`,
 `docs/GATES.md`, `docs/REFERENCE-VARIABILITY.md`, `scripts/` (the sample-diversity work).

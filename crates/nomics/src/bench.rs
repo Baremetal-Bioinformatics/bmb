@@ -1,6 +1,6 @@
 //! `nomics bench`: run a standardized workload with a hardware profile, verify
 //! exactness against a digest manifest, and emit a SHA-256-sealed
-//! `nomics-evidence/1` JSON report + Markdown summary card.
+//! `nomics-evidence/2` JSON report + Markdown summary card.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,20 +14,20 @@ use nomics_gate::ArtifactDigest;
 
 use crate::doctor::{self, HardwareProfile};
 use crate::energy::{EnergyOutcome, EnergyReport, EnergySampler};
+use crate::evidence;
 use crate::quick_fixture;
 use crate::verify::{
     self,
-    descriptor::Descriptor,
+    descriptor::{Descriptor, SAREK_GERMLINE},
     gate::{self, ArtifactResult, Roots, Status},
     host,
     report::{self, Json, Verdict},
 };
 
-pub const EVIDENCE_SCHEMA: &str = "nomics-evidence/1";
+pub const EVIDENCE_SCHEMA: &str = "nomics-evidence/2";
 
 /// Embedded canonical manifest for `quick-synthetic-v1`, populated once generated.
 const QUICK_MANIFEST: &str = include_str!("../../../reference/quick-synthetic-v1.digest.tsv");
-const SAREK_DESCRIPTOR: &str = include_str!("../descriptors/sarek-3.10.0-germline.tsv");
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Tier {
@@ -45,7 +45,7 @@ pub struct BenchArgs {
     /// Hardware profile id, `.tsv` path, or `auto` (default: auto-detect).
     #[arg(long, default_value = "auto")]
     pub profile: String,
-    /// Write the sealed `nomics-evidence/1` JSON report to this path.
+    /// Write the sealed `nomics-evidence/2` JSON report to this path.
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// Working directory for the run (defaults to a fresh directory under temp_dir).
@@ -61,6 +61,12 @@ pub struct BenchArgs {
     /// and record Watt-hours + average/peak watts in the sealed evidence report.
     #[arg(long)]
     pub energy: bool,
+    /// Attach external wall-meter energy in Watt-hours for the timed run.
+    #[arg(long, value_parser = parse_wall_meter_wh, allow_hyphen_values = true)]
+    pub wall_meter_wh: Option<f64>,
+    /// Add a note about the external wall-meter measurement.
+    #[arg(long, requires = "wall_meter_wh")]
+    pub wall_meter_note: Option<String>,
     /// With `--tier manifest`: digest manifest `.tsv` to verify against.
     #[arg(long)]
     pub manifest: Option<PathBuf>,
@@ -91,6 +97,19 @@ pub struct BenchArgs {
     /// Maintainer utility: write freshly computed digests to this path instead of gating.
     #[arg(long, hide = true)]
     pub write_manifest: Option<PathBuf>,
+}
+
+fn parse_wall_meter_wh(value: &str) -> Result<f64, &'static str> {
+    match value.parse::<f64>() {
+        Ok(wh) if wh.is_finite() && wh > 0.0 => Ok(wh),
+        _ => Err("expected a positive finite number of Watt-hours"),
+    }
+}
+
+struct WallMeterReading<'a> {
+    wh: f64,
+    avg_watts: f64,
+    note: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -261,9 +280,59 @@ fn format_manifest_tsv(digests: &BTreeMap<String, ArtifactDigest>) -> String {
     s
 }
 
+fn energy_evidence(
+    telemetry: Option<&EnergyReport>,
+    wall_meter: Option<&WallMeterReading<'_>>,
+) -> (Option<&'static str>, Json) {
+    let telemetry = telemetry.and_then(|e| e.source_class().map(|class| (class, e)));
+    if let Some(wall) = wall_meter {
+        let mut fields = vec![
+            ("source", Json::str("external wall meter")),
+            ("attached", Json::str("user")),
+            ("wh", Json::PreciseNum(wall.wh)),
+            ("avg_watts", Json::PreciseNum(wall.avg_watts)),
+        ];
+        if let Some(note) = wall.note {
+            fields.push(("note", Json::str(note)));
+        }
+        if let Some((class, reading)) = telemetry {
+            let mut secondary = telemetry_fields(reading);
+            secondary.push(("energy_source_class", Json::str(class)));
+            fields.push(("telemetry", Json::obj(secondary)));
+        }
+        (Some("wall-meter"), Json::obj(fields))
+    } else if let Some((class, reading)) = telemetry {
+        (Some(class), Json::obj(telemetry_fields(reading)))
+    } else {
+        (None, Json::Null)
+    }
+}
+
+fn telemetry_fields(e: &EnergyReport) -> Vec<(&'static str, Json)> {
+    let mut fields = vec![
+        ("source", Json::str(&e.source)),
+        ("wh", Json::Num(e.wh)),
+        ("avg_watts", Json::Num(e.avg_watts)),
+        ("peak_watts", e.peak_watts.map_or(Json::Null, Json::Num)),
+        ("samples", Json::Int(e.samples as i64)),
+    ];
+    for (key, value) in [
+        ("gpu_wh", e.gpu_wh),
+        ("gpu_avg_watts", e.gpu_avg_watts),
+        ("gpu_peak_watts", e.gpu_peak_watts),
+        ("cpu_rapl_wh", e.cpu_rapl_wh),
+    ] {
+        if let Some(v) = value {
+            fields.push((key, Json::Num(v)));
+        }
+    }
+    fields
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_evidence_json(
     now: u64,
+    descriptor: &Descriptor,
     host: &host::Host,
     profile: &HardwareProfile,
     tier_name: &str,
@@ -273,6 +342,7 @@ fn build_evidence_json(
     wall_s: f64,
     peak_rss_gb: Option<f64>,
     energy: Option<&EnergyReport>,
+    wall_meter: Option<&WallMeterReading<'_>>,
     stages: &[StageTiming],
     artifacts: &[ArtifactResult],
     verdict: Verdict,
@@ -305,8 +375,12 @@ fn build_evidence_json(
             .collect(),
     );
 
-    let report = Json::obj(vec![
-        ("schema", Json::str(EVIDENCE_SCHEMA)),
+    let (energy_source_class, energy_json) = energy_evidence(energy, wall_meter);
+    let mut fields = vec![("schema", Json::str(EVIDENCE_SCHEMA))];
+    fields.extend(evidence::identity_fields(
+        descriptor, host, Some(tier_name), Some(manifest_sha256), energy_source_class,
+    ));
+    fields.extend([
         ("verdict", Json::str(verdict.name())),
         ("verdict_reason", Json::str(reason)),
         ("created_at", Json::str(report::utc(now))),
@@ -394,34 +468,7 @@ fn build_evidence_json(
             Json::obj(vec![
                 ("wall_s", Json::Num(wall_s)),
                 ("peak_rss_gb", peak_rss_gb.map_or(Json::Null, Json::Num)),
-                (
-                    "energy",
-                    match energy {
-                        Some(e) => {
-                            let mut fields = vec![
-                                ("source", Json::str(&e.source)),
-                                ("wh", Json::Num(e.wh)),
-                                ("avg_watts", Json::Num(e.avg_watts)),
-                                ("peak_watts", e.peak_watts.map_or(Json::Null, Json::Num)),
-                                ("samples", Json::Int(e.samples as i64)),
-                            ];
-                            if let Some(v) = e.gpu_wh {
-                                fields.push(("gpu_wh", Json::Num(v)));
-                            }
-                            if let Some(v) = e.gpu_avg_watts {
-                                fields.push(("gpu_avg_watts", Json::Num(v)));
-                            }
-                            if let Some(v) = e.gpu_peak_watts {
-                                fields.push(("gpu_peak_watts", Json::Num(v)));
-                            }
-                            if let Some(v) = e.cpu_rapl_wh {
-                                fields.push(("cpu_rapl_wh", Json::Num(v)));
-                            }
-                            Json::obj(fields)
-                        }
-                        None => Json::Null,
-                    },
-                ),
+                ("energy", energy_json),
                 ("stages_s", stages_json),
             ]),
         ),
@@ -432,7 +479,7 @@ fn build_evidence_json(
         ),
         ("report_sha256", Json::str("")),
     ]);
-    report::seal(report)
+    report::seal(Json::obj(fields))
 }
 
 pub fn run(args: &BenchArgs) -> ExitCode {
@@ -444,7 +491,7 @@ pub fn run(args: &BenchArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let descriptor = match Descriptor::parse(SAREK_DESCRIPTOR) {
+    let descriptor = match Descriptor::parse(SAREK_GERMLINE) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("bench: internal descriptor error: {e}");
@@ -678,9 +725,12 @@ pub fn run(args: &BenchArgs) -> ExitCode {
         }
     };
     let measured_wall_s = started.elapsed().as_secs_f64();
-    let energy_outcome = sampler.map(EnergySampler::finish);
-    let energy_report = match &energy_outcome {
-        Some(EnergyOutcome::Measured(rep)) => Some(rep.clone()),
+    let energy_report = match sampler.map(EnergySampler::finish) {
+        Some(EnergyOutcome::Measured(rep)) if rep.source_class().is_some() => Some(rep),
+        Some(EnergyOutcome::Measured(rep)) => {
+            eprintln!("bench: energy telemetry skipped: unclassified source {}", rep.source);
+            None
+        }
         Some(EnergyOutcome::Unavailable(why)) => {
             eprintln!("bench: energy telemetry skipped: {why}");
             None
@@ -744,9 +794,20 @@ pub fn run(args: &BenchArgs) -> ExitCode {
     let (stages, reported_total_s, peak_rss_gb) = parse_stages_tsv(&run_dir.join("stages.tsv"))
         .unwrap_or_else(|_| (Vec::new(), None, None));
     let wall_s = reported_total_s.unwrap_or(measured_wall_s);
+    let wall_meter = if let Some(wh) = args.wall_meter_wh {
+        let avg_watts = wh * (3600.0 / wall_s);
+        if !avg_watts.is_finite() {
+            eprintln!("bench: cannot derive finite average watts from --wall-meter-wh and wall_s");
+            return ExitCode::FAILURE;
+        }
+        Some(WallMeterReading { wh, avg_watts, note: args.wall_meter_note.as_deref() })
+    } else {
+        None
+    };
 
     let (json_text, seal_hash) = build_evidence_json(
         now,
+        &descriptor,
         &host,
         &profile,
         &tier_name,
@@ -756,6 +817,7 @@ pub fn run(args: &BenchArgs) -> ExitCode {
         wall_s,
         peak_rss_gb,
         energy_report.as_ref(),
+        wall_meter.as_ref(),
         &stages,
         &artifacts,
         verdict,
@@ -785,7 +847,9 @@ pub fn run(args: &BenchArgs) -> ExitCode {
         wall_s,
         peak_rss_gb.map_or_else(String::new, |r| format!("  (peak RSS {:.2} GB)", r))
     );
-    if let Some(e) = &energy_report {
+    if let Some(wall) = &wall_meter {
+        println!("  Energy:   {} Wh (avg {:.1} W, wall-meter, user attached)", wall.wh, wall.avg_watts);
+    } else if let Some(e) = &energy_report {
         let peak_note = match (e.peak_watts, e.gpu_peak_watts) {
             (Some(p), _) => format!(", peak {p:.1} W"),
             (None, Some(gp)) => format!(", GPU peak {gp:.1} W"),
@@ -813,4 +877,56 @@ pub fn run(args: &BenchArgs) -> ExitCode {
     }
 
     ExitCode::from(verdict.exit_code())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Two synthetic readings in the `powermetrics --samplers cpu_power,gpu_power`
+    // "Combined Power" line format that the sampler parses.
+    const POWERMETRICS: &str = include_str!("../tests/fixtures/powermetrics-apple-silicon.txt");
+
+    #[test]
+    fn powermetrics_capture_records_soc_telemetry_in_evidence() {
+        let energy = crate::energy::powermetrics_report(&[], POWERMETRICS).unwrap();
+        assert_eq!(energy.samples, 2);
+        assert_eq!(energy.peak_watts, Some(0.812));
+        assert!(energy.wh > 0.0);
+
+        let descriptor = Descriptor::parse(SAREK_GERMLINE).unwrap();
+        let host = host::probe();
+        let profile = doctor::resolve_profile("auto", &host).unwrap();
+        let (json, _) = build_evidence_json(
+            0, &descriptor, &host, &profile, "quick-synthetic-v1", None,
+            "quick-synthetic-v1.digest.tsv", &verify::sha256_hex(QUICK_MANIFEST.as_bytes()),
+            0.5, None, Some(&energy), None, &[], &[], Verdict::Pass, "test",
+        );
+        assert!(json.contains("\n  \"energy_source_class\": \"soc-telemetry\","));
+        assert!(json.contains("\n    \"energy\": {\n      \"source\": \"macos:powermetrics\","));
+    }
+
+    #[test]
+    fn wall_meter_keeps_powermetrics_as_secondary_telemetry() {
+        let energy = crate::energy::powermetrics_report(&[], POWERMETRICS).unwrap();
+        let wall = WallMeterReading { wh: 0.001, avg_watts: 7.2, note: None };
+        let (class, json) = energy_evidence(Some(&energy), Some(&wall));
+        let mut secondary = telemetry_fields(&energy);
+        secondary.push(("energy_source_class", Json::str("soc-telemetry")));
+        assert_eq!(class, Some("wall-meter"));
+        assert_eq!(json, Json::obj(vec![
+            ("source", Json::str("external wall meter")),
+            ("attached", Json::str("user")),
+            ("wh", Json::PreciseNum(0.001)),
+            ("avg_watts", Json::PreciseNum(7.2)),
+            ("telemetry", Json::obj(secondary)),
+        ]));
+    }
+
+    #[test]
+    fn unknown_source_is_omitted_from_evidence() {
+        let energy = crate::energy::integrate_samples(&[(1.0, 2.0)], "unknown").unwrap();
+        assert_eq!(energy.source_class(), None);
+        assert_eq!(energy_evidence(Some(&energy), None), (None, Json::Null));
+    }
 }

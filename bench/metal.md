@@ -362,12 +362,20 @@ four matched the 41 independent Sarek digests and produced 125,153 variants.
 | CPU | 559.00, 546.67 | 440.15, 436.83 | 87.47, 86.30 | 15.58, 15.90 |
 | Metal | 608.15, 446.14 | 491.35, 344.94 | 94.07, 79.21 | 16.87, 17.76 |
 
-The first final-code comparison took 559.00 s on CPU and 608.15 s on Metal. The reverse-order pair favored Metal. The winning backend changed between paired runs. Metal remains an explicit choice for this fixture. A repeatable end-to-end advantage on this host is still open.
+The first final-code comparison took 559.00 s on CPU and 608.15 s on Metal. The reverse-order pair favored Metal. The winning backend changed between paired runs. Metal remains an explicit choice for this fixture. The Mac was in interactive use during these four launches, and the run order moved wall time more than the backend did, so they are not a timing comparison. The idle campaign below supersedes them.
 
-**These timings are not a speedup claim.** The Mac was in interactive use
-while they ran, and the run order moved wall time more than the backend did.
-Until an alternating A/B on an idle Mac with several runs per arm exists,
-the M4 Pro chromosome 20 result is exactness only (41/41 on both arms).
+A subsequent 6-run idle alternating A/B on `1fb177f` (2026-11-24, 14 threads, dense SA interval 4, prebuilt binaries, `caffeinate -dims`, no interactive use) passed all 41 Sarek digests on every run (`125,153` variants each). Values are in launch order (`cpu, metal, metal, cpu, cpu, metal`). Process wall and peak RSS come from `/usr/bin/time -l`:
+
+| Backend | Launches | Process wall (s) | Median wall (s) | Alignment (s) | Median align (s) | HaplotypeCaller (s) | Peak RSS (GB) | Reference gate |
+|---|---|---|---:|---|---:|---|---:|---|
+| CPU | 1, 4, 5 | 513.83, 528.58, 567.74 | **528.58** | 410.42, 416.19, 456.82 | **416.19** | 81.81, 87.73, 90.76 | 15.4–15.7 | 41/41 each |
+| Metal | 2, 3, 6 | 544.22, 519.43, 650.59 | **544.22** | 436.11, 410.30, 540.91 | **436.11** | 84.58, 85.57, 87.25 | 16.7–17.5 | 41/41 each |
+
+At the medians (`528.58 s` CPU vs `544.22 s` Metal; `stages.tsv` `TOTAL` medians `528.23 s` vs `543.83 s`), Metal shows no end-to-end speedup over CPU on the 24 GiB M4 Pro `wgs20` fixture under the memory-bounded recipe (`NOMICS_BATCH_INFLIGHT=1`, 3 extension lanes, 8,192 reads/tile, 64 MiB rescue). Three runs per arm cannot resolve a difference this small. The arms overlap (`514–568 s` CPU, `519–651 s` Metal), wall time rose across the campaign (launches 5 and 6 were the slowest), and Metal held the last slot. The finding is that no Metal advantage is resolvable here, not that Metal is slower.
+
+Each Metal log recorded GPU warm-up and no `GPU FALLBACK` line, so the Metal arm ran on the GPU throughout. It used about a third of the CPU arm's processor time (`1,952–2,003` against `5,723–6,033` user + system seconds), so under this one-batch recipe it leaves cores idle and does not finish sooner.
+
+The campaign measured the `wgs20` recipe, which selects dense SA interval 4. The `apple-metal-compact` profile recommends the original SA (interval 0), which has no repeat measurement on this fixture. Metal stays exact (`41/41`) on `wgs20`; on this host, its repeatable end-to-end win is on `tier0` (`1.20×` at the medians, `12.56 → 10.48 s`).
 
 ### Spark check of the shared caller changes (2026-11-19)
 

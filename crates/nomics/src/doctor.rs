@@ -1,6 +1,6 @@
 //! `nomics doctor`: probe host hardware, check binary exactness, select a
 //! declarative `nomics-profile/1` hardware profile, and emit a human-readable
-//! Hardware Fit Card or a SHA-256-sealed `nomics-doctor/1` JSON report.
+//! Hardware Fit Card or a SHA-256-sealed `nomics-doctor/2` JSON report.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -9,13 +9,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use clap::Args;
 use nomics_mem::HostBuf;
 
+use crate::evidence;
 use crate::verify::{
     self,
+    descriptor::{Descriptor, SAREK_GERMLINE},
     host::{self, Host},
     report::{self, Json},
 };
 
-pub const DOCTOR_SCHEMA: &str = "nomics-doctor/1";
+pub const DOCTOR_SCHEMA: &str = "nomics-doctor/2";
 pub const PROFILE_FORMAT: &str = "nomics-profile/1";
 
 const BUILTIN_PROFILE_TEXTS: &[(&str, &str)] = &[
@@ -43,7 +45,7 @@ const BUILTIN_PROFILE_TEXTS: &[(&str, &str)] = &[
 
 #[derive(Args)]
 pub struct DoctorArgs {
-    /// Emit a deterministic, SHA-256-sealed JSON report (`nomics-doctor/1`).
+    /// Emit a deterministic, SHA-256-sealed JSON report (`nomics-doctor/2`).
     #[arg(long)]
     pub json: bool,
     /// List all built-in hardware profiles and exit.
@@ -460,8 +462,10 @@ pub fn run(args: &DoctorArgs) -> ExitCode {
         .map(Json::str)
         .collect();
 
-        let report = Json::obj(vec![
-            ("schema", Json::str(DOCTOR_SCHEMA)),
+        let descriptor = Descriptor::parse(SAREK_GERMLINE).expect("the shipped descriptor parses");
+        let mut fields = vec![("schema", Json::str(DOCTOR_SCHEMA))];
+        fields.extend(evidence::identity_fields(&descriptor, &host, None, None, None));
+        fields.extend([
             ("created_at", Json::str(report::utc(now))),
             (
                 "nomics",
@@ -614,7 +618,7 @@ pub fn run(args: &DoctorArgs) -> ExitCode {
             ("hint", Json::opt_str(hint.as_deref())),
             ("report_sha256", Json::str("")),
         ]);
-        let (text, _hash) = report::seal(report);
+        let (text, _hash) = report::seal(Json::obj(fields));
         print!("{text}");
         return if exactness_ok {
             ExitCode::SUCCESS

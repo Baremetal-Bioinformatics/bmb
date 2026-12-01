@@ -89,7 +89,7 @@ memory fragmentation that costs more than a kernel rewrite saves:
 | sarek tumour-normal (`nomics somatic chain`, individual tools; experimental `nomics run --samplesheet`) | BAM chain **exact** on two pairs (16 comparisons each). FASTQ to filtered VCF: gated on one pair and one run (HCC1395), where both samples are identical to sarek at every preprocessing boundary and the 16 chain comparisons pass. The tumour is aligned with BWA's mismatch penalty 3, as sarek does. With the default archive order the orientation-priors table can differ from sarek's in its last digits; the filtered VCF does not. Serial normal then tumour preprocessing; BAM output; no pair resume. See [design and limitations](docs/spec/somatic-run-design.md). |
 | DGX Spark (GB10, CUDA) | **Primary platform**; all numbers above |
 | Apple Silicon (Metal) | Experimental: exact (41/41 at 30×), 1 h 17 min on an M4 Max |
-| AMD GPUs (HIP/ROCm, RDNA) | Experimental: exact (41/41, exome) on a Radeon 890M iGPU; speed not yet measured with repeat runs ([docs/HIP.md](docs/HIP.md)) |
+| AMD GPUs (HIP/ROCm, RDNA) | Experimental: exact (41/41, exome) on a Radeon 890M iGPU; 1.08× over the CPU-only build at the medians of three runs per arm ([docs/HIP.md](docs/HIP.md)) |
 | x86-64, CPU only | Exact at 30× (4 h 46 min, [docs/research/x86-lane-r1](docs/research/x86-lane-r1/)); no GPU path |
 | nf-core/rnaseq: Salmon, featureCounts | Experimental: exact on test samples, not yet faster than the reference |
 | nf-core/scrnaseq: STARsolo counting | Experimental: exact counting from an oracle BAM; no aligner yet |

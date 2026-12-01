@@ -14,7 +14,9 @@
 //! Linux, `wh` and `avg_watts` reflect the combined total over the same elapsed
 //! window, `peak_watts` is omitted (since RAPL has no instantaneous peak), and
 //! the per-sensor breakdown (`gpu_wh`, `gpu_avg_watts`, `gpu_peak_watts`,
-//! `cpu_rapl_wh`) is reported explicitly.
+//! `cpu_rapl_wh`) is reported explicitly. `package-telemetry` covers these
+//! combined readings because they include package energy and only cover the
+//! listed sensors.
 
 #[cfg(not(target_os = "macos"))]
 use std::fs;
@@ -49,6 +51,17 @@ pub struct EnergyReport {
     pub gpu_avg_watts: Option<f64>,
     pub gpu_peak_watts: Option<f64>,
     pub cpu_rapl_wh: Option<f64>,
+}
+
+impl EnergyReport {
+    pub fn source_class(&self) -> Option<&'static str> {
+        Some(match self.source.as_str() {
+            "macos:powermetrics" => "soc-telemetry",
+            "linux:rapl" | "linux:nvidia-smi+rapl" | "linux:amdgpu-hwmon+rapl" => "package-telemetry",
+            "linux:nvidia-smi" | "linux:amdgpu-hwmon" => "gpu-only",
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -209,6 +222,19 @@ pub fn parse_powermetrics_watts(text: &str) -> Vec<f64> {
     out
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub fn powermetrics_report(samples: &[(f64, f64)], raw: &str) -> Option<EnergyReport> {
+    const SOURCE: &str = "macos:powermetrics";
+    integrate_samples(samples, SOURCE).or_else(|| {
+        let fallback: Vec<(f64, f64)> = parse_powermetrics_watts(raw)
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| ((i + 1) as f64 * 0.25, w))
+            .collect();
+        integrate_samples(&fallback, SOURCE)
+    })
+}
+
 /// Parse `nvidia-smi --query-gpu=power.draw --format=csv,noheader,nounits` output.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn parse_nvidia_smi_watts(text: &str) -> Option<f64> {
@@ -236,8 +262,11 @@ pub fn parse_hwmon_uw(text: &str) -> Option<f64> {
 #[cfg(target_os = "macos")]
 fn run_sampler(stop: Arc<AtomicBool>) -> EnergyOutcome {
     let spawn_pm = || -> Result<Child, String> {
+        // Ask sudo whether *powermetrics* may run without a password. Probing
+        // `sudo -n true` would reject a sudoers rule scoped to powermetrics,
+        // which is exactly what the hint below recommends.
         let can_sudo = Command::new("sudo")
-            .args(["-n", "true"])
+            .args(["-n", "-l", "powermetrics"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -256,6 +285,11 @@ fn run_sampler(stop: Arc<AtomicBool>) -> EnergyOutcome {
                 "cpu_power,gpu_power",
                 "-i",
                 "250",
+                // Line-buffer: piped output is otherwise block-buffered and the
+                // SIGKILL below discards it, so short runs saw no samples. It also
+                // lets the orphaned root powermetrics hit SIGPIPE within one interval.
+                "-b",
+                "1",
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -307,16 +341,7 @@ fn run_sampler(stop: Arc<AtomicBool>) -> EnergyOutcome {
     let _ = child.wait();
 
     let (samples, raw) = reader.join().unwrap_or_default();
-    if let Some(rep) = integrate_samples(&samples, "macos:powermetrics") {
-        return EnergyOutcome::Measured(rep);
-    }
-    let parsed = parse_powermetrics_watts(&raw);
-    let fallback: Vec<(f64, f64)> = parsed
-        .into_iter()
-        .enumerate()
-        .map(|(i, w)| ((i + 1) as f64 * 0.25, w))
-        .collect();
-    match integrate_samples(&fallback, "macos:powermetrics") {
+    match powermetrics_report(&samples, &raw) {
         Some(rep) => EnergyOutcome::Measured(rep),
         None => EnergyOutcome::Unavailable("powermetrics produced no power samples".to_owned()),
     }
@@ -433,6 +458,35 @@ fn run_sampler(stop: Arc<AtomicBool>) -> EnergyOutcome {
 mod tests {
     use super::*;
 
+    fn report(source: &str) -> EnergyReport {
+        EnergyReport {
+            source: source.to_owned(),
+            wh: 1.0,
+            avg_watts: 1.0,
+            peak_watts: None,
+            samples: 1,
+            gpu_wh: None,
+            gpu_avg_watts: None,
+            gpu_peak_watts: None,
+            cpu_rapl_wh: None,
+        }
+    }
+
+    #[test]
+    fn classifies_every_sampler_source() {
+        for (source, class) in [
+            ("macos:powermetrics", "soc-telemetry"),
+            ("linux:rapl", "package-telemetry"),
+            ("linux:nvidia-smi+rapl", "package-telemetry"),
+            ("linux:amdgpu-hwmon+rapl", "package-telemetry"),
+            ("linux:nvidia-smi", "gpu-only"),
+            ("linux:amdgpu-hwmon", "gpu-only"),
+        ] {
+            assert_eq!(report(source).source_class(), Some(class), "{source}");
+        }
+        assert_eq!(report("linux:new-sensor").source_class(), None);
+    }
+
     #[test]
     fn parses_powermetrics_combined_and_split() {
         let combined = "\
@@ -476,6 +530,7 @@ GPU Power: 11000 mW
                 .unwrap();
         let combined = combine_gpu_and_rapl(gpu, 0.5, 100.0);
         assert_eq!(combined.source, "linux:nvidia-smi+rapl");
+        assert_eq!(combined.source_class(), Some("package-telemetry"));
         assert!((combined.wh - 1.5).abs() < 1e-9);
         assert!((combined.avg_watts - 54.0).abs() < 1e-9);
         assert_eq!(combined.peak_watts, None);

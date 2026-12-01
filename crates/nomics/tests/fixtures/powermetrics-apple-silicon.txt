@@ -1,0 +1,2 @@
+Combined Power (CPU + GPU + ANE): 812 mW
+Combined Power (CPU + GPU + ANE): 790 mW

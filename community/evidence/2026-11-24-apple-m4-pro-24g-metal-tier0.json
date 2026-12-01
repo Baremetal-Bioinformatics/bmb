@@ -1,5 +1,16 @@
 {
-  "schema": "nomics-evidence/1",
+  "schema": "nomics-evidence/2",
+  "pipeline": "sarek-3.10.0-germline",
+  "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+  "reference_identity": "ab37b9432e3021801bfb83b7972bf7403224fac0cc1807b2fcfe64e36a80e5c0",
+  "tier": "tier0-wes-20261008-r1",
+  "hardware_class": {
+    "chip_model": "Apple M4 Pro",
+    "memory_tier_gib": 24,
+    "backend": "metal"
+  },
+  "energy_source_class": null,
+  "machine_fingerprint": "migrated-from-v1",
   "verdict": "PASS",
   "verdict_reason": "41/41 artifacts identical; 1,047 VCF records",
   "created_at": "2026-11-24T23:16:48Z",
@@ -685,5 +696,5 @@
       "first_difference": null
     }
   ],
-  "report_sha256": "cefabaf1a982fc336d1d045e1e50e8ce948e4830fa2e6e3ad3d8469b4b7ec464"
+  "report_sha256": "69bb625f808fc7c0123e443bff69e2010477a19812a63d43069b6eb59ed221d3"
 }

@@ -1,11 +1,11 @@
-# Community Hardware Profiles & Verified Evidence
+# Community Hardware Profiles & Gated Evidence
 
 `nomics` treats hardware configurations and benchmark claims the same way it treats pipeline
 outputs: **declarative, reproducible, and gated by exactness.**
 
-No unverified timing ever enters the hardware board. Every submitted result carries a
-tamper-evident SHA-256 seal (`report_sha256`, produced by `nomics` itself) linking the exact
-hardware probe, binary commit, active profile knobs, and a `PASS` gate verdict.
+Benchmark rows report a `PASS` exactness gate and self-reported timings. The
+`report_sha256` seal is the SHA-256 of the canonical JSON rendering with that
+field set to the empty string. The seal is tamper-evident, not proof of execution.
 
 ## What lives here
 
@@ -14,9 +14,56 @@ hardware probe, binary commit, active profile knobs, and a `PASS` gate verdict.
 | `crates/nomics/profiles/*.tsv` | `nomics-profile/1` | Built-in hardware tuning profiles selected automatically by `nomics doctor`, `nomics run --profile auto`, and `nomics bench` |
 | `crates/nomics/descriptors/*.tsv` | `nomics-descriptor/1` | Pinned reference pipeline definitions used by `nomics verify` and `nomics bench` |
 | `reference/quick-synthetic-v1.digest.tsv` | Digest manifest | Canonical 41-artifact gate for the zero-download `nomics bench --tier quick` synthetic mini-genome |
-| `community/evidence/*.json` | `nomics-doctor/1`, `nomics-verify/1`, `nomics-evidence/1` | Sealed community hardware probes, verification reports, and timed benchmark evidence |
-| `community/benchmarks.json` & `community/LEADERBOARD.md` | Generated board | Auto-generated from verified `community/evidence/*.json` files via `scripts/build_board.py` |
+| `community/evidence/*.json` | `nomics-doctor/2`, `nomics-evidence/2` | Sealed community hardware probes and timed benchmark evidence |
+| `community/benchmarks.json` & `community/LEADERBOARD.md` | Generated board | Built from accepted v2 records via `scripts/build_board.py`, with a top-level `pipeline` in the JSON |
 | `scripts/check_evidence.py` | Validator | Verifies SHA-256 seals, schema compliance, and `PASS` verdicts in CI and locally |
+| `scripts/migrate_evidence.py` | Migration | Upgrades sealed v1 bench and doctor records to v2 in place and recalculates the seal |
+
+## Evidence identity
+
+| Field | Meaning |
+|---|---|
+| `pipeline` | Descriptor ID, currently `sarek-3.10.0-germline` |
+| `descriptor_sha256` | SHA-256 of the embedded pipeline descriptor |
+| `reference_identity` | SHA-256 of the golden output digest manifest, or `null` for a hardware probe |
+| `tier` | Benchmark manifest stem, or `null` for a hardware probe |
+| `hardware_class` | `chip_model` (GPU model if present, otherwise CPU model), `memory_tier_gib` (probed whole GiB), and `backend` (`metal`, `cuda`, `hip`, or `none`) |
+| `profile.id`, `profile.sha256` | Selected profile ID and SHA-256 of its TSV |
+| `energy_source_class` | `wall-meter`, `soc-telemetry`, `package-telemetry`, `gpu-only`, or `null` without a measurement |
+| `machine_fingerprint` | Salted SHA-256 of a random per-install ID stored in `~/.config/nomics/machine-id`, or `unavailable` when it can be neither read nor created |
+
+The fingerprint reads no hardware identifier: it hashes 32 random bytes that
+nomics writes once per install, so it cannot be linked to a serial number or
+platform UUID. Evidence carries only the hash. Like every field it is
+self-reported; reproduction independence also requires a different GitHub
+account. The board requires
+v2 records. To upgrade an archived bench or doctor record, run
+`python3 scripts/migrate_evidence.py <file.json> [...]`. The migration retains
+the original measurements and artifact digests and uses `migrated-from-v1` for
+unknown fingerprints or hashes.
+
+## Energy measurements
+
+Compare energy only within the same `energy_source_class`. Use `wall-meter` as
+the headline class for energy consumption measured at the wall.
+
+| Class | Measurement |
+|---|---|
+| `wall-meter` | External meter reading supplied with `--wall-meter-wh` for the timed run |
+| `soc-telemetry` | macOS `powermetrics` SoC telemetry |
+| `package-telemetry` | Linux CPU package RAPL, optionally combined with GPU telemetry. The `+rapl` source and per-sensor fields identify the combined reading. Coverage is limited to the listed sensors. |
+| `gpu-only` | Linux NVIDIA `nvidia-smi` or AMD GPU `hwmon` power telemetry |
+
+Use `--energy` to sample telemetry. On macOS, run `sudo -v` from the same
+terminal first to authorize `powermetrics` sampling. Choose a run long enough
+to collect samples.
+
+To record a wall-meter reading, pass the measured Watt-hours with
+`--wall-meter-wh` and optionally describe the measurement with `--wall-meter-note`.
+Nomics marks the main energy block with `"attached": "user"` and derives average
+watts from the benchmark's `wall_s`. When `--energy` also collects telemetry,
+the report stores it separately under `metrics.energy.telemetry` with its own
+source and class.
 
 ## Quick start (zero external downloads, < 30 seconds)
 
@@ -44,7 +91,7 @@ target/release/nomics bench --tier quick --out community/evidence/my-machine-qui
 This generates a deterministic 32 KiB mini-genome + BWA index + 3,200 paired reads on the
 fly, runs the full `nomics run` pipeline (prep → BWA-MEM → MarkDuplicates → BQSR →
 HaplotypeCaller), gates all **41/41 stage artifacts** (including all 14 planted SNPs & indels),
-and writes a SHA-256-sealed `nomics-evidence/1` report.
+and writes a SHA-256-sealed `nomics-evidence/2` report.
 
 ### 3. Run real datasets with auto-selected hardware profiles
 ```bash

@@ -14,6 +14,8 @@ pub enum Json {
     Null,
     Int(i64),
     Num(f64),
+    /// A number that preserves the precision of the input rather than rounding to three decimals.
+    PreciseNum(f64),
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
@@ -55,7 +57,10 @@ impl Json {
             Json::Num(x) if x.is_finite() => {
                 let _ = write!(out, "{x:.3}");
             }
-            Json::Num(_) => out.push_str("null"),
+            Json::PreciseNum(x) if x.is_finite() => {
+                let _ = write!(out, "{x:e}");
+            }
+            Json::Num(_) | Json::PreciseNum(_) => out.push_str("null"),
             Json::Str(s) => escape(s, out),
             Json::Arr(items) if items.is_empty() => out.push_str("[]"),
             Json::Arr(items) => {

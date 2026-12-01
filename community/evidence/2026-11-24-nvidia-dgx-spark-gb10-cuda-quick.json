@@ -1,0 +1,702 @@
+{
+  "schema": "nomics-evidence/2",
+  "pipeline": "sarek-3.10.0-germline",
+  "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+  "reference_identity": "f250534b2f5619461766cba525d3cc67ecb72ac7b0f3d35357f93da4e7c03b66",
+  "tier": "quick-synthetic-v1",
+  "hardware_class": {
+    "chip_model": "NVIDIA GB10",
+    "memory_tier_gib": 121,
+    "backend": "cuda"
+  },
+  "energy_source_class": "gpu-only",
+  "machine_fingerprint": "migrated-from-v1",
+  "verdict": "PASS",
+  "verdict_reason": "41/41 artifacts identical; 14 VCF records",
+  "created_at": "2026-11-24T23:30:13Z",
+  "nomics": {
+    "version": "0.1.0",
+    "commit": "424e861aa86970b29da6312bde8d841005e852ab",
+    "build_profile": "release",
+    "features": [
+      "cuda",
+      "mimalloc"
+    ]
+  },
+  "host": {
+    "arch": "aarch64",
+    "cpu": "Cortex-X925",
+    "cores": 20,
+    "p_cores": null,
+    "e_cores": null,
+    "memory_gib": 121,
+    "gpu": "NVIDIA GB10",
+    "gpu_backend": "cuda",
+    "gpu_cores": 48,
+    "os": "Ubuntu 24.04.5 LTS",
+    "kernel": "7.0.0-1025-nvidia"
+  },
+  "profile": {
+    "id": "nvidia-spark-gb10",
+    "backend": "cuda",
+    "status": "verified",
+    "sha256": "513026595d399f2b4be912c82323ce1463b261d0ac312197eaf257d306989a4c",
+    "env": {
+      "NOMICS_GPU_SEED": "1",
+      "NOMICS_GPU_EXTEND": "fused"
+    },
+    "flags": {
+      "--dense-sa-interval": "2"
+    }
+  },
+  "workload": {
+    "tier": "quick-synthetic-v1",
+    "pairs": 3200,
+    "manifest": "quick-synthetic-v1.digest.tsv",
+    "manifest_sha256": "f250534b2f5619461766cba525d3cc67ecb72ac7b0f3d35357f93da4e7c03b66"
+  },
+  "metrics": {
+    "wall_s": 0.345,
+    "peak_rss_gb": 0.512,
+    "energy": {
+      "source": "linux:nvidia-smi",
+      "wh": 0.001,
+      "avg_watts": 8.085,
+      "peak_watts": 9.510,
+      "samples": 2
+    },
+    "stages_s": {
+      "prep": 0.004,
+      "align": 0.085,
+      "markdup": 0.002,
+      "bqsr": 0.017,
+      "haplotypecaller": 0.025
+    }
+  },
+  "summary": {
+    "artifacts": 41,
+    "pass": 41,
+    "fail": 0,
+    "missing": 0,
+    "empty": 0,
+    "unreadable": 0
+  },
+  "artifacts": [
+    {
+      "name": "chunk/0001.S1-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "d5e555882d23e5c79cc144fca1af1732779be202aeffe595bf0a7e6f539a145d",
+        "count": 384
+      },
+      "nomics": {
+        "sha256": "d5e555882d23e5c79cc144fca1af1732779be202aeffe595bf0a7e6f539a145d",
+        "count": 384
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0001.S1-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "ffb160050c5664a951881d782574a75b17ce80e9fe0fa7a0ac2637bb71fd2428",
+        "count": 384
+      },
+      "nomics": {
+        "sha256": "ffb160050c5664a951881d782574a75b17ce80e9fe0fa7a0ac2637bb71fd2428",
+        "count": 384
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0002.S1-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "0685331c96b8d330089ece8d0929eea9882355752502b305dc229d81d1f91aa1",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "0685331c96b8d330089ece8d0929eea9882355752502b305dc229d81d1f91aa1",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0002.S1-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "854bde715129dbbb0e07be3f40ee80eb6410ca65a2ab23d509447de74edcdcfa",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "854bde715129dbbb0e07be3f40ee80eb6410ca65a2ab23d509447de74edcdcfa",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0003.S1-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "07dddae6002671b02847d2c91cefc3def5212b2215e352a000595e16618044ce",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "07dddae6002671b02847d2c91cefc3def5212b2215e352a000595e16618044ce",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0003.S1-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "dcd2b6d9d5264d145aec5067258ffa5c0681c6348fe6dd81be880ab74df0d032",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "dcd2b6d9d5264d145aec5067258ffa5c0681c6348fe6dd81be880ab74df0d032",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0004.S1-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "142d2a7c3d6283401e00590d02a46b406e32c3ec943e752e0c49230aaa5a0fb0",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "142d2a7c3d6283401e00590d02a46b406e32c3ec943e752e0c49230aaa5a0fb0",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0004.S1-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "dcc93e1e291f5d0b822399c9cb94f1c85711743b5625782ea8b228ab0bde9122",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "dcc93e1e291f5d0b822399c9cb94f1c85711743b5625782ea8b228ab0bde9122",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0005.S1-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "b4534c77282ec0de30976579f415f504f0a4cf6683d0a998dfa73ecb8dd74f62",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "b4534c77282ec0de30976579f415f504f0a4cf6683d0a998dfa73ecb8dd74f62",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0005.S1-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "05455f04264b935fa7f23ed11f89cf333981e71df35fce8594737116a4acf457",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "05455f04264b935fa7f23ed11f89cf333981e71df35fce8594737116a4acf457",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0006.S1-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "220332ab64230ca0a682570721f7028f4b0a1eaf7bfd3c261af1108410f8bf25",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "220332ab64230ca0a682570721f7028f4b0a1eaf7bfd3c261af1108410f8bf25",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0006.S1-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "62ca2a4f275161e15dc219a19f5c9e924349a27377f4a2ca8b06df5c2adc8a0d",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "62ca2a4f275161e15dc219a19f5c9e924349a27377f4a2ca8b06df5c2adc8a0d",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0007.S1-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "3127af41e89542e9ba4c86837a0cac3125151c3d057f95b1ea017394bad01de3",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "3127af41e89542e9ba4c86837a0cac3125151c3d057f95b1ea017394bad01de3",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0007.S1-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "cf8d55e21aa30fd57addee04a1396765bc8d84a4435376adaaa334f7840c9951",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "cf8d55e21aa30fd57addee04a1396765bc8d84a4435376adaaa334f7840c9951",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0008.S1-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "9c4a70de8cadad5e3f693dc7cfe682bf1d2d15605656d9c22179e2dbd5da9c55",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "9c4a70de8cadad5e3f693dc7cfe682bf1d2d15605656d9c22179e2dbd5da9c55",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0008.S1-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "4a4f9a64feadaa89057671e1de77988d1e7e89c0ae26b530bf331317eeb578e4",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "4a4f9a64feadaa89057671e1de77988d1e7e89c0ae26b530bf331317eeb578e4",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0009.S1-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "061b717781148ff94d9b316f3fc5022123fd79771037c3ecf34bdcdaa29cc658",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "061b717781148ff94d9b316f3fc5022123fd79771037c3ecf34bdcdaa29cc658",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0009.S1-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "400c837395f423259fc65bc049d15644170eb7fd3334df5d688dda9352f9e016",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "400c837395f423259fc65bc049d15644170eb7fd3334df5d688dda9352f9e016",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0010.S1-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "e464c54c39c2dfeb63d16260ea437e46d65de202c6518d47b963c3b00ff6f5f4",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "e464c54c39c2dfeb63d16260ea437e46d65de202c6518d47b963c3b00ff6f5f4",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0010.S1-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "7456a27acaae524dd1bfe910c043501a31ea83d92c68d12ddc8a76401471bf5f",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "7456a27acaae524dd1bfe910c043501a31ea83d92c68d12ddc8a76401471bf5f",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0011.S1-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "77fb9d8d8488d2ed1efa0cf27e20b0263de40343e2050eca2596411155439558",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "77fb9d8d8488d2ed1efa0cf27e20b0263de40343e2050eca2596411155439558",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0011.S1-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "374aacd96565f5841e0bdb8fcd661cd636e4e8f88e9417789b837aa751ea94ec",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "374aacd96565f5841e0bdb8fcd661cd636e4e8f88e9417789b837aa751ea94ec",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0012.S1-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "da0019f4bbc79d98f9641e2180d8684fd455ef813743ea46a41923805dcbd531",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "da0019f4bbc79d98f9641e2180d8684fd455ef813743ea46a41923805dcbd531",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0012.S1-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "e3ddd559a1a04d4a759ffb250d0447804d9235a116adb6cb2e4ad8e85a75725b",
+        "count": 256
+      },
+      "nomics": {
+        "sha256": "e3ddd559a1a04d4a759ffb250d0447804d9235a116adb6cb2e4ad8e85a75725b",
+        "count": 256
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/S1.0001.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "d5e6ad1b2e30c14db731f3d29685c0fa2ef0fb238f9a4bcdcc6379c62f09853b",
+        "count": 768
+      },
+      "nomics": {
+        "sha256": "d5e6ad1b2e30c14db731f3d29685c0fa2ef0fb238f9a4bcdcc6379c62f09853b",
+        "count": 768
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/S1.0002.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "c10d3875d5591fd8565d2c96544eb8e636f125c7f5850a3c0fe5ac127507b106",
+        "count": 512
+      },
+      "nomics": {
+        "sha256": "c10d3875d5591fd8565d2c96544eb8e636f125c7f5850a3c0fe5ac127507b106",
+        "count": 512
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/S1.0003.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "0775443062a1c80db62ead643d31bf32d34c2f802d20735c51e7b4d4aa68f84e",
+        "count": 512
+      },
+      "nomics": {
+        "sha256": "0775443062a1c80db62ead643d31bf32d34c2f802d20735c51e7b4d4aa68f84e",
+        "count": 512
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/S1.0004.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "cfc764e106f9994d0c9f37d6f30ef664680be00a6e6c4e022cc42a5656ca290b",
+        "count": 512
+      },
+      "nomics": {
+        "sha256": "cfc764e106f9994d0c9f37d6f30ef664680be00a6e6c4e022cc42a5656ca290b",
+        "count": 512
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/S1.0005.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "3313b15336552a7bc647542de9c7fd7622d0814d5171d2ab3306e0276949cbb4",
+        "count": 512
+      },
+      "nomics": {
+        "sha256": "3313b15336552a7bc647542de9c7fd7622d0814d5171d2ab3306e0276949cbb4",
+        "count": 512
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/S1.0006.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "79e0509671f9fdc38aa22c147bae7eb45f3d351f2f0e7b1f68a57ea814dc465b",
+        "count": 512
+      },
+      "nomics": {
+        "sha256": "79e0509671f9fdc38aa22c147bae7eb45f3d351f2f0e7b1f68a57ea814dc465b",
+        "count": 512
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/S1.0007.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "3d27ce1652dc6ed63e9cc4d501c73d56943f83e5f490813fee5d2795636609c8",
+        "count": 512
+      },
+      "nomics": {
+        "sha256": "3d27ce1652dc6ed63e9cc4d501c73d56943f83e5f490813fee5d2795636609c8",
+        "count": 512
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/S1.0008.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "cc8f59188413b07b853bbd41c2b1bc09bce834398e9c9c6d0b0489ad5f575732",
+        "count": 512
+      },
+      "nomics": {
+        "sha256": "cc8f59188413b07b853bbd41c2b1bc09bce834398e9c9c6d0b0489ad5f575732",
+        "count": 512
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/S1.0009.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "469e15f3180a8197d30bd675b8b148c436eb40a36f5c39415155227ed24a52f4",
+        "count": 512
+      },
+      "nomics": {
+        "sha256": "469e15f3180a8197d30bd675b8b148c436eb40a36f5c39415155227ed24a52f4",
+        "count": 512
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/S1.0010.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "eb601ee2603d60db7a7c9de27615e53ab3b86326d7afb432526c4da81ccfab29",
+        "count": 512
+      },
+      "nomics": {
+        "sha256": "eb601ee2603d60db7a7c9de27615e53ab3b86326d7afb432526c4da81ccfab29",
+        "count": 512
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/S1.0011.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "f421d07a3cf2338b6615b0b685fe785bca3e3253917dfc39fe122bdece173e6d",
+        "count": 512
+      },
+      "nomics": {
+        "sha256": "f421d07a3cf2338b6615b0b685fe785bca3e3253917dfc39fe122bdece173e6d",
+        "count": 512
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/S1.0012.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "6e3863a374f7cde2511f08febb1528d2d3a77fec7db4d3532fe5c61bdf693045",
+        "count": 512
+      },
+      "nomics": {
+        "sha256": "6e3863a374f7cde2511f08febb1528d2d3a77fec7db4d3532fe5c61bdf693045",
+        "count": 512
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "md_bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "b8d83f3e5bc32f5466732483875e7e10de93625c2c350759b221b52443166aba",
+        "count": 6400
+      },
+      "nomics": {
+        "sha256": "b8d83f3e5bc32f5466732483875e7e10de93625c2c350759b221b52443166aba",
+        "count": 6400
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "md_metrics",
+      "comparator": "md_metrics",
+      "normalization": "bytes except lines 2 and 4",
+      "reference": {
+        "sha256": "ef2063703fb917f599d74118907a61f00cf8082c0dc30506c59f9fc1490e1d6c",
+        "count": 110
+      },
+      "nomics": {
+        "sha256": "ef2063703fb917f599d74118907a61f00cf8082c0dc30506c59f9fc1490e1d6c",
+        "count": 110
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "recal_table",
+      "comparator": "raw",
+      "normalization": "bytes",
+      "reference": {
+        "sha256": "be393d7d849bde14b2b87ea546f5f8e07b664f01edd5874febefa22715d8ed0c",
+        "count": 727
+      },
+      "nomics": {
+        "sha256": "be393d7d849bde14b2b87ea546f5f8e07b664f01edd5874febefa22715d8ed0c",
+        "count": 727
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "recal_bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "bf9787acc8aa073386bb1c66aa43b334ad578830388383ed2e9bca68cf92561c",
+        "count": 6320
+      },
+      "nomics": {
+        "sha256": "bf9787acc8aa073386bb1c66aa43b334ad578830388383ed2e9bca68cf92561c",
+        "count": 6320
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "vcf",
+      "comparator": "vcf",
+      "normalization": "records; header without ##GATKCommandLine",
+      "reference": {
+        "sha256": "38c2e845acc250aaccff7631cf5c3f96043c259aca0c2e10da5fc927469ed06b",
+        "count": 14
+      },
+      "nomics": {
+        "sha256": "38c2e845acc250aaccff7631cf5c3f96043c259aca0c2e10da5fc927469ed06b",
+        "count": 14
+      },
+      "status": "PASS",
+      "first_difference": null
+    }
+  ],
+  "report_sha256": "2103cc1b22fdbed7b11dd695580b885cc77e84d3ffc9fd6659447844dae4f149"
+}

@@ -17,7 +17,7 @@ flag	--spill-prep	true
 # Workload fit guidance.
 fit	quick	recommended	Synthetic mini-gate (<20 s)
 fit	tier0	recommended	Chr20 exome slice (~45 s, 15.4 GB RSS on Radeon 890M, 41/41 PASS)
-fit	exome	fits	Full HG002 exome (~21m, 32.9 GB RSS on Radeon 890M, 41/41 PASS)
+fit	exome	fits	Full HG002 exome (~23m, 23.0 GB RSS on Radeon 890M, 41/41 PASS)
 fit	wgs20	fits	Single-contig 30x slice with --spill-prep
 fit	wgs30	tight	Requires 64+ GiB RAM and GTT aperture; discrete/Strix Halo unmeasured
 evidence	docs/HIP.md

@@ -2,9 +2,14 @@ name: community-evidence
 on:
   pull_request:
     paths:
-      - "community/evidence/**"
+      - ".github/workflows/community-evidence.yml"
+      - "community/**"
+      - "crates/nomics/descriptors/**"
       - "crates/nomics/profiles/**"
+      - "scripts/build_board.py"
       - "scripts/check_evidence.py"
+      - "scripts/migrate_evidence.py"
+      - "scripts/test_check_evidence.py"
   workflow_dispatch:
 
 permissions:

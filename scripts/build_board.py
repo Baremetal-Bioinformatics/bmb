@@ -16,29 +16,45 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_evidence  # noqa: E402
 
 
+# Tiers whose manifest nomics generates itself rather than a reference run:
+# a pass shows the install works but is not gated evidence (docs/evidence-levels.md).
+SMOKE_TIERS = {"quick-synthetic-v1"}
+
+
 def load_entries(evidence_dir: Path) -> tuple[list[dict], list[dict]]:
     evidence_rows: list[dict] = []
     doctor_rows: list[dict] = []
     for path in sorted(evidence_dir.glob("*.json")):
-        errs = check_evidence.validate_file(path)
+        text = path.read_bytes().decode("utf-8")
+        errs = check_evidence.validate_text(text)
         if errs:
             raise SystemExit(f"FAIL {path}: {'; '.join(errs)}")
-        data = json.loads(path.read_text(encoding="utf-8"))
-        schema = data.get("schema")
-        host = data.get("host") or {}
-        profile = data.get("profile") or {}
-        nomics = data.get("nomics") or (data.get("tools") or {}).get("nomics") or {}
-        if schema == "nomics-evidence/1":
-            workload = data.get("workload") or {}
-            metrics = data.get("metrics") or {}
+        data = check_evidence.load_record(text)
+        schema = data["schema"]
+        host = data["host"]
+        profile = data["profile"]
+        nomics = data["nomics"]
+        identity = {
+            "pipeline": data["pipeline"],
+            "descriptor_sha256": data["descriptor_sha256"],
+            "tier": data["tier"],
+            "reference_identity": data["reference_identity"],
+            "hardware_class": data["hardware_class"],
+            "profile_id": profile["id"],
+            "profile_sha256": profile["sha256"],
+            "energy_source_class": data["energy_source_class"],
+        }
+        if schema == check_evidence.BENCH_SCHEMA:
+            workload = data["workload"]
+            metrics = data["metrics"]
             energy = metrics.get("energy") or {}
-            summary = data.get("summary") or {}
+            summary = data["summary"]
             evidence_rows.append(
                 {
                     "file": path.name,
                     "schema": schema,
                     "created_at": data.get("created_at"),
-                    "tier": workload.get("tier"),
+                    **identity,
                     "pairs": workload.get("pairs"),
                     "cpu": host.get("cpu"),
                     "arch": host.get("arch"),
@@ -47,7 +63,6 @@ def load_entries(evidence_dir: Path) -> tuple[list[dict], list[dict]]:
                     "gpu": host.get("gpu"),
                     "gpu_backend": host.get("gpu_backend", "none"),
                     "os": host.get("os"),
-                    "profile_id": profile.get("id"),
                     "wall_s": metrics.get("wall_s"),
                     "peak_rss_gb": metrics.get("peak_rss_gb"),
                     "energy_wh": energy.get("wh"),
@@ -62,13 +77,14 @@ def load_entries(evidence_dir: Path) -> tuple[list[dict], list[dict]]:
                     "report_sha256": data.get("report_sha256"),
                 }
             )
-        elif schema == "nomics-doctor/1":
-            bench = ((data.get("checks") or {}).get("micro_bench")) or {}
+        else:
+            bench = data["checks"].get("micro_bench") or {}
             doctor_rows.append(
                 {
                     "file": path.name,
                     "schema": schema,
                     "created_at": data.get("created_at"),
+                    **identity,
                     "cpu": host.get("cpu"),
                     "arch": host.get("arch"),
                     "cores": host.get("cores"),
@@ -76,52 +92,63 @@ def load_entries(evidence_dir: Path) -> tuple[list[dict], list[dict]]:
                     "gpu": host.get("gpu"),
                     "gpu_backend": host.get("gpu_backend", "none"),
                     "os": host.get("os"),
-                    "profile_id": profile.get("id"),
                     "cpu_sum_gib_s": bench.get("cpu_sum_gib_s"),
                     "gpu_sum_gib_s": bench.get("gpu_sum_gib_s"),
                     "report_sha256": data.get("report_sha256"),
                 }
             )
-    evidence_rows.sort(key=lambda r: (str(r["tier"]), float(r["wall_s"] or 1e18)))
+    evidence_rows.sort(key=lambda r: (str(r["pipeline"]), str(r["tier"]), float(r["wall_s"] or 1e18)))
     doctor_rows.sort(key=lambda r: (str(r["gpu_backend"]), -(r["memory_gib"] or 0)))
     return evidence_rows, doctor_rows
 
 
+def by_pipeline(evidence_rows: list[dict]) -> dict[str, list[dict]]:
+    grouped: dict[str, list[dict]] = {}
+    for row in evidence_rows:
+        grouped.setdefault(row["pipeline"], []).append(row)
+    return grouped
+
+
 def render_markdown(evidence_rows: list[dict], doctor_rows: list[dict]) -> str:
     lines = [
-        "# Verified Community Hardware Leaderboard",
+        "# Community Hardware Leaderboard",
         "",
         "Generated automatically by `scripts/build_board.py` from SHA-256-sealed",
         "`community/evidence/*.json` files. Every row passed `scripts/check_evidence.py`.",
         "",
-        "## Pipeline Benchmarks (`nomics-evidence/1`)",
-        "",
     ]
     if not evidence_rows:
-        lines.append("_No verified benchmark evidence files yet._")
-    else:
+        lines.extend(["## Pipeline Benchmarks", "", "_No gated benchmark evidence files yet._"])
+    for pipeline, rows in by_pipeline(evidence_rows).items():
         lines.extend(
             [
+                f"## Pipeline Benchmarks (`{pipeline}`)",
+                "",
                 "| Tier | Machine | Backend | RAM | Profile | Wall (s) | Peak RSS | Energy | Gate | Seal |",
                 "|---|---|---|---:|---|---:|---:|---:|---|---|",
             ]
         )
-        for r in evidence_rows:
+        for r in rows:
             rss = f"{r['peak_rss_gb']:.2f} GB" if r["peak_rss_gb"] is not None else "—"
             energy_str = (
-                f"{r['energy_wh']:.3f} Wh ({r['avg_watts']:.0f} W)"
+                f"{r['energy_wh']:.3f} Wh ({r['avg_watts']:.0f} W, {r['energy_source_class']})"
                 if r.get("energy_wh") is not None and r.get("avg_watts") is not None
                 else "—"
             )
-            gate = f"{r['artifacts_pass']}/{r['artifacts_total']} PASS"
+            gate = (
+                "smoke test, unranked"
+                if r["tier"] in SMOKE_TIERS
+                else f"{r['artifacts_pass']}/{r['artifacts_total']} PASS"
+            )
             seal = f"`{str(r['report_sha256'])[:10]}`"
             machine = r["gpu"] or r["cpu"]
             lines.append(
                 f"| `{r['tier']}` | {machine} | `{r['gpu_backend']}` | {r['memory_gib']} GiB | "
                 f"`{r['profile_id']}` | {r['wall_s']:.2f} | {rss} | {energy_str} | {gate} | {seal} |"
             )
+        lines.append("")
 
-    lines.extend(["", "## Hardware Probes (`nomics-doctor/1`)", ""])
+    lines.extend(["## Hardware Probes", ""])
     if not doctor_rows:
         lines.append("_No hardware probe files yet._")
     else:
@@ -153,8 +180,10 @@ def main(argv: list[str]) -> int:
     board_json = (
         json.dumps(
             {
-                "schema": "nomics-board/1",
-                "benchmarks": evidence_rows,
+                "schema": "nomics-board/2",
+                "pipelines": {
+                    pipeline: {"benchmarks": rows} for pipeline, rows in by_pipeline(evidence_rows).items()
+                },
                 "probes": doctor_rows,
             },
             indent=2,

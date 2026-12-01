@@ -8,6 +8,7 @@ use clap::{Args as ClapArgs, Parser, Subcommand};
 mod bench;
 mod doctor;
 mod energy;
+mod evidence;
 mod pipeline;
 mod quick_fixture;
 mod somatic_chain;

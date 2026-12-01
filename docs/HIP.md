@@ -85,7 +85,40 @@ reported as `max_buffer_bytes`.
 The striped `ksw_align2` kernel is not ported. It returns Unavailable and the
 wavefront kernel is used instead, as on Metal.
 
-## Results (Radeon 890M, 20 of 24 threads, 52 GB memory cap)
+## Results (Radeon 890M, 20 of 24 threads)
+
+### Uninstrumented alternating `tier1` A/B (`1fb177f`, 2026-11-25)
+
+Six uninstrumented alternating launches (`cpu, hip, hip, cpu, cpu, hip`, 20
+threads, `--spill-prep`, dense SA interval 4, no `NOMICS_TIMING=1`) ran back to
+back on the idle Radeon 890M container (`91 GiB` physical RAM probed by
+`nomics doctor`, `66.89 GiB/s` 256 MiB GPU sum; `quick-synthetic-v1` `41/41` in
+`0.42 s`, `0.004 Wh`). All six runs passed `41/41` against
+`reference/tier1-wes-20261008-r1.digest.tsv` (`42,358` VCF records each):
+
+| Backend | Wall (s) | Median wall (s) | Align (s) | Median align (s) | Peak RSS (GB) | Digests |
+|---|---|---:|---|---:|---:|---|
+| CPU-only build | 1,555.76, 1,451.54, 1,476.84 | **1,476.84** | 1,338.41, 1,251.77, 1,279.31 | **1,279.31** | 21.31–21.39 | **41/41 PASS (3/3)** |
+| HIP defaults (CPU seed + GPU extend & rescue) | 1,369.12, 1,427.47, 1,353.44 | **1,369.12** | 1,159.38, 1,213.16, 1,142.65 | **1,159.38** | 22.76–23.00 | **41/41 PASS (3/3)** |
+
+At the medians on `1fb177f`, HIP defaults run **1.08× faster end to end**
+(`1,476.84 → 1,369.12 s`) and **1.10× faster in alignment** (`1,279.31 → 1,159.38 s`).
+Every HIP run (`1,353–1,427 s`) beat every CPU run (`1,452–1,556 s`). With
+three runs per arm that is the least evidence that can separate two arms (1
+ordering in 20 by chance), and the slowest HIP run beat the fastest CPU run by
+24 s. Across all nine CPU/HIP pairings the ratio is 1.02–1.15×. Read 1.08× as a
+small measured advantage on this host, not a settled figure.
+
+These timings supersede the single runs below, and the two sets are not
+comparable run for run. Against 2026-11-19 the CPU-only build is faster
+(`1,944 → 1,452–1,556 s`), the HIP defaults are slower
+(`1,274 → 1,353–1,427 s`), and peak RSS is about 10 GB lower on both arms.
+Those differences have not been attributed to a code, configuration or
+host-load change, so the earlier single-run gap (1,944 s against 1,274 s) is
+not a margin that later narrowed. The A/B compared the CPU-only build with the
+HIP defaults only; it did not run GPU seeding or extend without rescue.
+
+### First runs (2026-11-19, single runs, 52 GB memory cap)
 
 | Run | Wall | Peak RSS | Digests |
 |---|---|---|---|
@@ -93,19 +126,18 @@ wavefront kernel is used instead, as on Metal.
 | tier1 exome, `--spill-prep`, CPU-only build | 1,944 s | 32.3 GB | 41/41 PASS |
 | tier1, `--spill-prep`, `NOMICS_DIAG=1 NOMICS_GPU_SEED=1` (GPU seed + extend + rescue) | 1,795 s | 33.1 GB | **41/41 PASS** |
 | tier1, `--spill-prep`, CPU seeding, GPU fused extend only | 1,436 s | 32.9 GB | **41/41 PASS** |
-| tier1, `--spill-prep`, CPU seeding, GPU extend + rescue (**the HIP defaults**) | **1,274 s** | 32.9 GB | **41/41 PASS** |
+| tier1, `--spill-prep`, CPU seeding, GPU extend + rescue (the HIP defaults) | 1,274 s | 32.9 GB | **41/41 PASS** |
 
 **Timing caveat.** Each tier1 row is a single run on a laptop iGPU, and the
 machine was not confirmed idle during the runs. The digests are firm; the wall
-times are indicative only. The defaults ran about a third faster than the
-CPU-only build (1,274 s against 1,944 s). The gap between extend only and
-extend + rescue is within what one run per configuration can resolve. The GPU
-seeding row also ran with `NOMICS_DIAG=1` (guard pages and canaries), so its
-time is not comparable with the others. Quote no speedup until each
-configuration has at least three runs on an idle machine.
+times are indicative only and are superseded by the A/B above. The gap between
+extend only and extend + rescue is within what one run per configuration can
+resolve, and it has not been repeated. The GPU seeding row also ran with
+`NOMICS_DIAG=1` (guard pages and canaries), so its time is not comparable with
+the others.
 
-All 507 M fused-extend jobs ran on the GPU with 0 CPU fallbacks and 0 band
-retries. Tests that pass:
+In these tier1 GPU runs, all 507 M fused-extend jobs ran on the GPU with 0 CPU
+fallbacks and 0 band retries. Tests that pass:
 
 - `nomics-gpu` unit tests, `nomics selftest`, and `ksw_align2_gpu` (GPU vs CPU
   at every kernel width).
@@ -134,7 +166,8 @@ streaming. The BWT walk is all random loads.
     so 151 bp exomes use `<5>`, which doesn't spill.
 
 So kernel tuning has little to gain on this box. Moving CPU work to the GPU is
-what pays, as GPU rescue did.
+the likelier lever. The single runs suggest GPU rescue did that (1,436 s with
+extend only against 1,274 s with rescue), but that gap has not been repeated.
 
 ## PairHMM
 

@@ -1,5 +1,16 @@
 {
-  "schema": "nomics-doctor/1",
+  "schema": "nomics-doctor/2",
+  "pipeline": "sarek-3.10.0-germline",
+  "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+  "reference_identity": null,
+  "tier": null,
+  "hardware_class": {
+    "chip_model": "Apple M4 Pro",
+    "memory_tier_gib": 24,
+    "backend": "metal"
+  },
+  "energy_source_class": null,
+  "machine_fingerprint": "migrated-from-v1",
   "created_at": "2026-11-24T23:16:48Z",
   "nomics": {
     "version": "0.1.0",
@@ -87,5 +98,5 @@
     ]
   },
   "hint": null,
-  "report_sha256": "7a8ccf9c7f81003d008cef24f2ce0cdfbf9ad0cb2905ef5dac0597353dc8d62e"
+  "report_sha256": "96aa8963bb6d71937d6a63ae698bbbb0dc2e2c59e74bf2d7fd644beaff967cf1"
 }

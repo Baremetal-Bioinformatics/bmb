@@ -25,6 +25,68 @@ pub struct Host {
     pub kernel: String,
 }
 
+/// Salted SHA-256 of a random per-install ID kept on this machine.
+///
+/// No hardware identifier (platform UUID, DMI UUID, serial) is read: a fixed-salt
+/// hash of one would be linkable and, for low-entropy serials, reversible. The ID
+/// is 32 random bytes written once to `$NOMICS_MACHINE_ID_FILE`, or
+/// `$XDG_CONFIG_HOME/nomics/machine-id`, or `~/.config/nomics/machine-id`.
+/// Deleting the file yields a new fingerprint; like every evidence field it is
+/// self-reported, and reproduction independence also rests on the submitter's
+/// account. Returns `unavailable` when the ID can be neither read nor created.
+pub fn machine_fingerprint() -> String {
+    match machine_id_path().and_then(|path| load_or_create_machine_id(&path)) {
+        Some(id) => fingerprint_of(&id),
+        None => "unavailable".to_owned(),
+    }
+}
+
+fn fingerprint_of(id: &str) -> String {
+    super::sha256_hex(format!("nomics-machine-fingerprint-v2\0{id}").as_bytes())
+}
+
+fn machine_id_path() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("NOMICS_MACHINE_ID_FILE") {
+        return Some(path.into());
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+    Some(config.join("nomics").join("machine-id"))
+}
+
+fn is_machine_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn load_or_create_machine_id(path: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Write};
+    if let Ok(text) = std::fs::read_to_string(path) {
+        let id = text.trim();
+        return is_machine_id(id).then(|| id.to_owned());
+    }
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut bytes).ok()?;
+    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).ok()?;
+    }
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut f) => {
+            f.write_all(format!("{id}\n").as_bytes()).ok()?;
+            Some(id)
+        }
+        // Another process created it first: use theirs.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let text = std::fs::read_to_string(path).ok()?;
+            let id = text.trim();
+            is_machine_id(id).then(|| id.to_owned())
+        }
+        Err(_) => None,
+    }
+}
+
 pub fn compiled_gpu_backend() -> &'static str {
     if cfg!(feature = "metal") {
         "metal"
@@ -183,6 +245,22 @@ pub fn probe() -> Host {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn machine_id_is_random_persistent_and_hashed() {
+        let dir = std::env::temp_dir().join(format!("nomics-machine-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("machine-id");
+        let first = load_or_create_machine_id(&path).expect("created");
+        assert!(is_machine_id(&first));
+        assert_eq!(load_or_create_machine_id(&path).as_deref(), Some(first.as_str()));
+        let fp = fingerprint_of(&first);
+        assert!(is_machine_id(&fp));
+        assert_ne!(fp, first, "the stored ID itself is never published");
+        std::fs::write(&path, "not-an-id\n").unwrap();
+        assert_eq!(load_or_create_machine_id(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]

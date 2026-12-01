@@ -1,0 +1,98 @@
+{
+  "schema": "nomics-doctor/2",
+  "pipeline": "sarek-3.10.0-germline",
+  "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+  "reference_identity": null,
+  "tier": null,
+  "hardware_class": {
+    "chip_model": "NVIDIA GB10",
+    "memory_tier_gib": 121,
+    "backend": "cuda"
+  },
+  "energy_source_class": null,
+  "machine_fingerprint": "migrated-from-v1",
+  "created_at": "2026-11-24T23:30:13Z",
+  "nomics": {
+    "version": "0.1.0",
+    "commit": "424e861aa86970b29da6312bde8d841005e852ab",
+    "build_profile": "release",
+    "features": [
+      "cuda",
+      "mimalloc"
+    ]
+  },
+  "host": {
+    "arch": "aarch64",
+    "cpu": "Cortex-X925",
+    "cores": 20,
+    "p_cores": null,
+    "e_cores": null,
+    "memory_gib": 121,
+    "gpu": "NVIDIA GB10",
+    "gpu_backend": "cuda",
+    "gpu_cores": 48,
+    "gpu_working_set_gib": 121,
+    "gpu_max_buffer_gib": null,
+    "gpu_pageable_memory": "true",
+    "os": "Ubuntu 24.04.5 LTS",
+    "kernel": "7.0.0-1025-nvidia"
+  },
+  "checks": {
+    "quality_sum_selfcheck": {
+      "status": "PASS",
+      "cases": 300
+    },
+    "micro_bench": {
+      "mib": 256,
+      "cpu_sum_gib_s": 34.197,
+      "huge_page_mib": 256,
+      "gpu_sum_gib_s": 156.890,
+      "gpu_kernel_ms": 1.593,
+      "gpu_error": null
+    }
+  },
+  "profile": {
+    "id": "nvidia-spark-gb10",
+    "title": "NVIDIA Unified Memory (CUDA, GB10 / Grace)",
+    "backend": "cuda",
+    "status": "verified",
+    "sha256": "513026595d399f2b4be912c82323ce1463b261d0ac312197eaf257d306989a4c",
+    "evidence": "RESULTS.md",
+    "env": {
+      "NOMICS_GPU_SEED": "1",
+      "NOMICS_GPU_EXTEND": "fused"
+    },
+    "flags": {
+      "--dense-sa-interval": "2"
+    },
+    "fit": [
+      {
+        "tier": "quick",
+        "rating": "recommended",
+        "note": "Synthetic mini-gate (<10 s)"
+      },
+      {
+        "tier": "tier0",
+        "rating": "recommended",
+        "note": "Chr20 exome slice (~7-10 s, 41/41 PASS)"
+      },
+      {
+        "tier": "exome",
+        "rating": "recommended",
+        "note": "Full HG002 exome (4m58s, 13.8x vs sarek, 18/18 PASS)"
+      },
+      {
+        "tier": "wgs20",
+        "rating": "recommended",
+        "note": "Full 30x chr20 slice (41/41 PASS)"
+      },
+      {
+        "tier": "wgs30",
+        "rating": "recommended",
+        "note": "Full 30x WGS (1h00m-1h05m, 72.5-77 GB RSS, 11.3x vs sarek, 41/41 PASS)"
+      }
+    ]
+  },
+  "hint": null,
+  "report_sha256": "dcf5cbd7ff6e7814f62cf7cadd4bc7c33aca77d2919245ecc175fda7a882758b"
+}

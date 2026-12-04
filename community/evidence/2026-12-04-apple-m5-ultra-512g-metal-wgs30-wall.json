@@ -1,0 +1,714 @@
+{
+  "schema": "nomics-evidence/2",
+  "pipeline": "sarek-3.10.0-germline",
+  "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+  "reference_identity": "d280eec89680ae77bea4b00e1d8439d658cdb11ce23a65f2e1c6216e3f0d974a",
+  "tier": "wgs30-x86-r1",
+  "hardware_class": {
+    "chip_model": "Apple M5 Ultra",
+    "memory_tier_gib": 512,
+    "backend": "metal"
+  },
+  "energy_source_class": "wall-meter",
+  "machine_fingerprint": "1af27ce0395f72d1c4827412fac3b30b6087425db39bef9bc496c20eba3ac95d",
+  "verdict": "PASS",
+  "verdict_reason": "41/41 artifacts identical; 4,773,797 VCF records",
+  "created_at": "2026-12-04T19:51:52Z",
+  "nomics": {
+    "version": "0.1.0",
+    "commit": "8424b8739d7dd5edf070c029e98c0773627de75f",
+    "build_profile": "release",
+    "features": [
+      "metal",
+      "mimalloc"
+    ]
+  },
+  "host": {
+    "arch": "aarch64",
+    "cpu": "Apple M5 Ultra",
+    "cores": 36,
+    "p_cores": 12,
+    "e_cores": 24,
+    "memory_gib": 512,
+    "gpu": "Apple M5 Ultra",
+    "gpu_backend": "metal",
+    "gpu_cores": 80,
+    "os": "macOS 27.2 (26B123)",
+    "kernel": "Darwin 27.2.0"
+  },
+  "profile": {
+    "id": "apple-metal-ultra",
+    "backend": "metal",
+    "status": "experimental",
+    "sha256": "f80611026dfce7ff32c342eec3182ee99f5c0f1244eda392e27d71dddd898f97",
+    "env": {
+      "NOMICS_GPU_SEED": "1",
+      "NOMICS_GPU_EXTEND": "fused",
+      "NOMICS_GPU_EXTEND_LANES": "6",
+      "NOMICS_GPU_EXTEND_CPU_LANES": "2",
+      "NOMICS_GPU_RESCUE_SHARE": "1.0",
+      "NOMICS_FOLLOW_CHUNKS": "3"
+    },
+    "flags": {
+      "--dense-sa-interval": "2"
+    }
+  },
+  "workload": {
+    "tier": "wgs30-x86-r1",
+    "pairs": null,
+    "manifest": "wgs30-x86-r1.digest.tsv",
+    "manifest_sha256": "d280eec89680ae77bea4b00e1d8439d658cdb11ce23a65f2e1c6216e3f0d974a"
+  },
+  "metrics": {
+    "wall_s": 1602.928,
+    "peak_rss_gb": 159.080,
+    "energy": {
+      "source": "external wall meter",
+      "attached": "user",
+      "wh": 1.292e2,
+      "avg_watts": 2.901689907469331e2,
+      "note": "Batch mean, not this run alone: whole-box power from a metered PDU outlet via Home Assistant (about 67 s sampling), trapezoid-integrated over each of 3 back-to-back harness wgs30 runs of the same build and inputs (128.2, 127.9, 131.6 Wh), 2026-12-04 18:02-19:41Z, nomics 8424b87. Includes about 20-25 W idle. Meter accuracy about +/-5%.",
+      "telemetry": {
+        "source": "macos:powermetrics",
+        "wh": 82.931,
+        "avg_watts": 186.287,
+        "peak_watts": 355.559,
+        "samples": 5336,
+        "energy_source_class": "soc-telemetry"
+      }
+    },
+    "stages_s": {
+      "prep": 252.622,
+      "align": 1065.489,
+      "markdup": 138.125,
+      "bqsr": 65.438,
+      "haplotypecaller": 331.273
+    }
+  },
+  "summary": {
+    "artifacts": 41,
+    "pass": 41,
+    "fail": 0,
+    "missing": 0,
+    "empty": 0,
+    "unreadable": 0
+  },
+  "artifacts": [
+    {
+      "name": "chunk/0001.HG002_WGS30-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "8bb1e053ff5f9dbd9796d815e5df32c88e47df9bd77982e02bd5965ef89d041b",
+        "count": 29187718
+      },
+      "nomics": {
+        "sha256": "8bb1e053ff5f9dbd9796d815e5df32c88e47df9bd77982e02bd5965ef89d041b",
+        "count": 29187718
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0001.HG002_WGS30-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "655aa5992a8fa220c47ba47e0da9467e11d08635cda44092c0ca272e7aaa9d25",
+        "count": 29187718
+      },
+      "nomics": {
+        "sha256": "655aa5992a8fa220c47ba47e0da9467e11d08635cda44092c0ca272e7aaa9d25",
+        "count": 29187718
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0002.HG002_WGS30-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "fb5ba474c95506b2212bcdca842414af4b6ac551590153fa88fe4b84d6ac8e59",
+        "count": 29189180
+      },
+      "nomics": {
+        "sha256": "fb5ba474c95506b2212bcdca842414af4b6ac551590153fa88fe4b84d6ac8e59",
+        "count": 29189180
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0002.HG002_WGS30-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "1e78e83c5c939c5995e4ecf1936c7dca01ba0d6694fd3b05b7e013e341d3a570",
+        "count": 29189180
+      },
+      "nomics": {
+        "sha256": "1e78e83c5c939c5995e4ecf1936c7dca01ba0d6694fd3b05b7e013e341d3a570",
+        "count": 29189180
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0003.HG002_WGS30-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "9064bc240f9e030a44dd4fdd3defba28f366c6302485d3a7ca3ffe381f7622f7",
+        "count": 29189960
+      },
+      "nomics": {
+        "sha256": "9064bc240f9e030a44dd4fdd3defba28f366c6302485d3a7ca3ffe381f7622f7",
+        "count": 29189960
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0003.HG002_WGS30-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "e323f9628e460e5e3441c77bbd616ff2a0477a24ce0a652723327b5bd7e3e654",
+        "count": 29189960
+      },
+      "nomics": {
+        "sha256": "e323f9628e460e5e3441c77bbd616ff2a0477a24ce0a652723327b5bd7e3e654",
+        "count": 29189960
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0004.HG002_WGS30-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "813898ab72a580ce6a2b75000fa0ed1d03052cc4b917e03efcf4802961e5c119",
+        "count": 29189111
+      },
+      "nomics": {
+        "sha256": "813898ab72a580ce6a2b75000fa0ed1d03052cc4b917e03efcf4802961e5c119",
+        "count": 29189111
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0004.HG002_WGS30-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "07359d7855d97c7d66ef9f4db0f55e6d8b92a04db2b907b557bb602ce9f89921",
+        "count": 29189111
+      },
+      "nomics": {
+        "sha256": "07359d7855d97c7d66ef9f4db0f55e6d8b92a04db2b907b557bb602ce9f89921",
+        "count": 29189111
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0005.HG002_WGS30-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "78d86930127a75bc1ecab727772b51902660035185f20c78aac306be41ceaa37",
+        "count": 29187268
+      },
+      "nomics": {
+        "sha256": "78d86930127a75bc1ecab727772b51902660035185f20c78aac306be41ceaa37",
+        "count": 29187268
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0005.HG002_WGS30-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "f465decd10b4ace19a8217482124302f75ae64f97c22ad7f537c1eb15fe5a0e6",
+        "count": 29187268
+      },
+      "nomics": {
+        "sha256": "f465decd10b4ace19a8217482124302f75ae64f97c22ad7f537c1eb15fe5a0e6",
+        "count": 29187268
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0006.HG002_WGS30-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "c745f5d974416028c30b9d61376f7bb828d38ecb1c23f3d6bb162a7c0dd87b95",
+        "count": 29188100
+      },
+      "nomics": {
+        "sha256": "c745f5d974416028c30b9d61376f7bb828d38ecb1c23f3d6bb162a7c0dd87b95",
+        "count": 29188100
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0006.HG002_WGS30-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "76fd80be56d80b130151e83cf1167ab392b961bcd163a47a77ada7c1e740b29b",
+        "count": 29188100
+      },
+      "nomics": {
+        "sha256": "76fd80be56d80b130151e83cf1167ab392b961bcd163a47a77ada7c1e740b29b",
+        "count": 29188100
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0007.HG002_WGS30-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "a45c295c83c850762f3e3f83927f0bf76d87f1061ffdb010aded8520d8523c8f",
+        "count": 29189453
+      },
+      "nomics": {
+        "sha256": "a45c295c83c850762f3e3f83927f0bf76d87f1061ffdb010aded8520d8523c8f",
+        "count": 29189453
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0007.HG002_WGS30-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "ea870e3994236f58684886b7b2d57a4c07a6acdcb5c61abc6b7a1518cd1817ee",
+        "count": 29189453
+      },
+      "nomics": {
+        "sha256": "ea870e3994236f58684886b7b2d57a4c07a6acdcb5c61abc6b7a1518cd1817ee",
+        "count": 29189453
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0008.HG002_WGS30-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "0a423d486f3a4eec0ef26d7ca9c871ea163e505010d43ebb0bdb8b73d91963f8",
+        "count": 29189212
+      },
+      "nomics": {
+        "sha256": "0a423d486f3a4eec0ef26d7ca9c871ea163e505010d43ebb0bdb8b73d91963f8",
+        "count": 29189212
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0008.HG002_WGS30-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "81397aee6ed135913248b789c2a62d594d43ced7304fbbc2ffaf5b49e8b35dd2",
+        "count": 29189212
+      },
+      "nomics": {
+        "sha256": "81397aee6ed135913248b789c2a62d594d43ced7304fbbc2ffaf5b49e8b35dd2",
+        "count": 29189212
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0009.HG002_WGS30-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "1c6543671f91c29b02958cc8ab227027fb7ab913d552e7ed4199df96f65765aa",
+        "count": 29189319
+      },
+      "nomics": {
+        "sha256": "1c6543671f91c29b02958cc8ab227027fb7ab913d552e7ed4199df96f65765aa",
+        "count": 29189319
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0009.HG002_WGS30-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "b412e65fedf2fcfd291f26fd7afe55e66c4e4a0e32ef12fc90055468c2f4f7d1",
+        "count": 29189319
+      },
+      "nomics": {
+        "sha256": "b412e65fedf2fcfd291f26fd7afe55e66c4e4a0e32ef12fc90055468c2f4f7d1",
+        "count": 29189319
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0010.HG002_WGS30-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "67a07e1d79f8f02b065d353a3043a4d92bcb289cf713c834fc4d46264ff3d132",
+        "count": 29188010
+      },
+      "nomics": {
+        "sha256": "67a07e1d79f8f02b065d353a3043a4d92bcb289cf713c834fc4d46264ff3d132",
+        "count": 29188010
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0010.HG002_WGS30-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "978e2075226d9572a4d55998e7cbeae73bbdc3fa72ce7cd50391b72944681be5",
+        "count": 29188010
+      },
+      "nomics": {
+        "sha256": "978e2075226d9572a4d55998e7cbeae73bbdc3fa72ce7cd50391b72944681be5",
+        "count": 29188010
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0011.HG002_WGS30-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "28aca04c58875318bd685d23e1e7a87dfed8ddf997cabb3bfc7332d70fd095ff",
+        "count": 29190034
+      },
+      "nomics": {
+        "sha256": "28aca04c58875318bd685d23e1e7a87dfed8ddf997cabb3bfc7332d70fd095ff",
+        "count": 29190034
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0011.HG002_WGS30-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "77340d5b0589a8eca892a5195f88df0f482166d0c5144356ba9c42ebb73d5738",
+        "count": 29190034
+      },
+      "nomics": {
+        "sha256": "77340d5b0589a8eca892a5195f88df0f482166d0c5144356ba9c42ebb73d5738",
+        "count": 29190034
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0012.HG002_WGS30-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "47eff087cc6772bbd7be3c5696fc83a266834d6041bf8c3bafe10e735da26dec",
+        "count": 29187613
+      },
+      "nomics": {
+        "sha256": "47eff087cc6772bbd7be3c5696fc83a266834d6041bf8c3bafe10e735da26dec",
+        "count": 29187613
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0012.HG002_WGS30-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "4a02123238933f560bfdfb530ebd6dbd4afec3e78e0685d96f0d3c8ec6de5fab",
+        "count": 29187613
+      },
+      "nomics": {
+        "sha256": "4a02123238933f560bfdfb530ebd6dbd4afec3e78e0685d96f0d3c8ec6de5fab",
+        "count": 29187613
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WGS30.0001.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "f5291e6aa3fb42a2e4fe3c39663f5d87012f2c5d464f36e5f4cd9c59f190b0be",
+        "count": 58621557
+      },
+      "nomics": {
+        "sha256": "f5291e6aa3fb42a2e4fe3c39663f5d87012f2c5d464f36e5f4cd9c59f190b0be",
+        "count": 58621557
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WGS30.0002.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "7373fc7ea0fd580f12a5093a9a0688475fdf5f8edefe0465fda01127d8181516",
+        "count": 58623792
+      },
+      "nomics": {
+        "sha256": "7373fc7ea0fd580f12a5093a9a0688475fdf5f8edefe0465fda01127d8181516",
+        "count": 58623792
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WGS30.0003.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "85c387a8671df4520ab66d0478154951e1708e42f3dcbb3e49936a3e9350500b",
+        "count": 58624594
+      },
+      "nomics": {
+        "sha256": "85c387a8671df4520ab66d0478154951e1708e42f3dcbb3e49936a3e9350500b",
+        "count": 58624594
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WGS30.0004.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "2e15aa76990ee82af3a8fe6c505d2424ec3dfe9f6e86eba53d1313c37a39ac27",
+        "count": 58622725
+      },
+      "nomics": {
+        "sha256": "2e15aa76990ee82af3a8fe6c505d2424ec3dfe9f6e86eba53d1313c37a39ac27",
+        "count": 58622725
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WGS30.0005.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "37ce5cae14b8eb927873449f557c207fa4c3188bf2241f35ce66d32154c5eb71",
+        "count": 58619359
+      },
+      "nomics": {
+        "sha256": "37ce5cae14b8eb927873449f557c207fa4c3188bf2241f35ce66d32154c5eb71",
+        "count": 58619359
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WGS30.0006.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "8c985c86cfbc0e1d252ac694cd220d49a9334371e8efb77e7ad58a5e34d402a7",
+        "count": 58622004
+      },
+      "nomics": {
+        "sha256": "8c985c86cfbc0e1d252ac694cd220d49a9334371e8efb77e7ad58a5e34d402a7",
+        "count": 58622004
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WGS30.0007.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "b7d2d9474e6ce5829effa0b33ff1af0755995bf1f639ad2e7543fa453425f1d8",
+        "count": 58623788
+      },
+      "nomics": {
+        "sha256": "b7d2d9474e6ce5829effa0b33ff1af0755995bf1f639ad2e7543fa453425f1d8",
+        "count": 58623788
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WGS30.0008.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "7f1f260eb4833d7e1bdef5649363d66d0fed870c33d4f94185fcc2e5ebf0a7b6",
+        "count": 58623741
+      },
+      "nomics": {
+        "sha256": "7f1f260eb4833d7e1bdef5649363d66d0fed870c33d4f94185fcc2e5ebf0a7b6",
+        "count": 58623741
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WGS30.0009.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "9ddddf25523b7b0518b5f029548e80fba4ca131ffb3b7b0cad127112972e36c5",
+        "count": 58623169
+      },
+      "nomics": {
+        "sha256": "9ddddf25523b7b0518b5f029548e80fba4ca131ffb3b7b0cad127112972e36c5",
+        "count": 58623169
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WGS30.0010.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "181bbe5d95628991d0e20be5d7dbc3d5fad3ac4d27da2580305f19440d19f20b",
+        "count": 58621213
+      },
+      "nomics": {
+        "sha256": "181bbe5d95628991d0e20be5d7dbc3d5fad3ac4d27da2580305f19440d19f20b",
+        "count": 58621213
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WGS30.0011.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "ed4704e62927c432be035cb3b86be2cb47e40882153735de9f8334c4c663b138",
+        "count": 58625048
+      },
+      "nomics": {
+        "sha256": "ed4704e62927c432be035cb3b86be2cb47e40882153735de9f8334c4c663b138",
+        "count": 58625048
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WGS30.0012.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "0a26fa34a5294244888d20a342e47b33e9cba9291a14c5bc225acfb28ca7d3ee",
+        "count": 58619863
+      },
+      "nomics": {
+        "sha256": "0a26fa34a5294244888d20a342e47b33e9cba9291a14c5bc225acfb28ca7d3ee",
+        "count": 58619863
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "md_bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "aa8330f19416c383b84488254a40f46c4a4a7fe5d5ba27f1f724ade517fe5fbf",
+        "count": 703470853
+      },
+      "nomics": {
+        "sha256": "aa8330f19416c383b84488254a40f46c4a4a7fe5d5ba27f1f724ade517fe5fbf",
+        "count": 703470853
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "md_metrics",
+      "comparator": "md_metrics",
+      "normalization": "bytes except lines 2 and 4",
+      "reference": {
+        "sha256": "3a65ea2f5a32beb70e5b2ad1d819a5e1725609c396c4aa65252241c69b2be329",
+        "count": 153
+      },
+      "nomics": {
+        "sha256": "3a65ea2f5a32beb70e5b2ad1d819a5e1725609c396c4aa65252241c69b2be329",
+        "count": 153
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "recal_table",
+      "comparator": "raw",
+      "normalization": "bytes",
+      "reference": {
+        "sha256": "40cf65bca1757885bf44517fc373796d77de4a4d5fcb4f42b0649896e9724969",
+        "count": 1090
+      },
+      "nomics": {
+        "sha256": "40cf65bca1757885bf44517fc373796d77de4a4d5fcb4f42b0649896e9724969",
+        "count": 1090
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "recal_bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "e94ca0a20b38a8adbcfbb4a4c0fe8ca2822686c8911d3c91f17fbb814176ff8b",
+        "count": 676643121
+      },
+      "nomics": {
+        "sha256": "e94ca0a20b38a8adbcfbb4a4c0fe8ca2822686c8911d3c91f17fbb814176ff8b",
+        "count": 676643121
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "vcf",
+      "comparator": "vcf",
+      "normalization": "records; header without ##GATKCommandLine",
+      "reference": {
+        "sha256": "dc8c3a7c67a1f921d7844e2868c1f3be2bcc28521b691237425b2dce32964492",
+        "count": 4773797
+      },
+      "nomics": {
+        "sha256": "dc8c3a7c67a1f921d7844e2868c1f3be2bcc28521b691237425b2dce32964492",
+        "count": 4773797
+      },
+      "status": "PASS",
+      "first_difference": null
+    }
+  ],
+  "report_sha256": "3a40fd05a0f3d0afe0dcbc8f67e2520f01c0a5e11fe9182a2f0deb78500fd747"
+}

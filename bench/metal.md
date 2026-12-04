@@ -116,6 +116,85 @@ whole-genome knobs were measured on one machine and one sample.
 - Exome memory: whole-genome (spill) mode would let the exome use dense SA 2 and drop the
   ~125 GB peak. Not measured.
 
+## M5 Ultra (Mac Studio, 512 GB, macOS 27.2), 30× whole genome, 36 threads
+
+12 Super + 24 Performance cores, 80-core GPU (Apple10). Commit `f133eba`, dense SA interval 2,
+persistent dense-SA and known-sites caches, inputs in the page cache, `--write-intermediates`.
+Every run 41/41 against `reference/wgs30-x86-r1.digest.tsv` with zero GPU failures. Wall energy
+is from a metered PDU outlet (about one reading a minute, ±5%). Full log, profile and the
+rejected screens: `docs/strategy/m5-ultra-sprint.md`.
+
+| Configuration | runs (s) | median | prep | align | markdup | BQSR | HC | peak RSS | wall Wh |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `apple-metal-workstation` knobs (CPU lanes 2, rescue share 0.75) | 2,004, 1,991 | ~2,000 | 195 | 1,343 | 174 | 70 | 402 | 114 GB | |
+| rescue share 1.0, CPU lanes 0 | 9 clean runs, 1,848–1,857 | 1,853 | 190 | 1,203 | 174 | 70 | 402 | 115 GB | 118–129 |
+| **`apple-metal-ultra`** (rescue share 1.0, CPU lanes 2, follow 3 chunks) | **1,732, 1,720, 1,712** | **1,720** | 247–256 | 1,064–1,086 | 174 | 70 | 401 | 168–173 GB | 122–129 |
+
+The last two rows ran as three interleaved triplets with a follow-3-only arm (1,759 s median):
+the ultra profile was faster in every triplet, by 6.5–7.6% against the second row. Prep times
+overlap align (align follows prep's chunks). The CPU arm on the same machine took 4,464 s
+(Metal 2.23× end to end).
+
+On this machine the GPU bounds alignment (94% busy in a Metal trace at steady state; 2,008 s
+of kernel time inside 1,203 s of align), the reverse of the M4 Max, so all mate rescue goes to
+the GPU. Following three prep chunks instead of one removes ~190 s of GPU starvation at the
+start of align, at ~+55 GB peak RSS. Comparison: M4 Max 4,592 s (2.7×), Spark 4,003 s (2.3×,
+172–176 Wh at the wall).
+
+### `main` @ `8424b87`: sealed release timing (2026-12-04)
+
+Main now carries the code stack measured in the 2026-12-03 release check: the markdup lanes,
+the parallel BQSR scan and HaplotypeCaller overlap. It also has the later failure-path fixes,
+which cost nothing measurable. Three wgs30 runs used `apple-metal-ultra` settings
+(`NOMICS_GPU_SEED=1 NOMICS_GPU_EXTEND=fused NOMICS_GPU_EXTEND_LANES=6
+NOMICS_GPU_EXTEND_CPU_LANES=2 NOMICS_GPU_RESCUE_SHARE=1.0 NOMICS_FOLLOW_CHUNKS=3`, SA interval
+2) with the same inputs, caches and flags as the table above. They ran back to back on an
+otherwise idle machine. Each run passed 41/41 against `reference/wgs30-x86-r1.digest.tsv`,
+with Metal warm-up and zero GPU fallbacks. Wall times are `stages.tsv` TOTAL. Peak RSS is
+from `/usr/bin/time -l` (nomics' own counter reads 157.6–158.0 GB). Wall Wh is from the same
+PDU outlet: Home Assistant readings about every 67 s, trapezoid-integrated over each run
+(`bench/m5-ultra-wall-20261204`). SoC Wh is `powermetrics` CPU + GPU + ANE at 1 s. It is
+telemetry, not a wall measurement.
+
+| Configuration | runs (s) | median | prep | align | markdup | BQSR | HC | peak RSS | wall Wh | SoC Wh |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`apple-metal-ultra` at `8424b87`** | **1,635.0, 1,595.0, 1,607.2** | **1,607.2** | 250.7 | 1,074.5 | 137.2 | 62.9 | 331.5 | 169.2–169.6 GB | 128.2, 127.9, 131.6 | 79.0–79.1 |
+
+Stage columns are medians. Per run: prep 263.3 / 249.7 / 250.7, align 1,101.0 / 1,059.8 /
+1,074.5, markdup 137.2 / 138.4 / 137.0, BQSR 63.0 / 62.9 / 62.8, HC 331.5 / 331.5 / 330.7.
+The median is **−112.8 s (−6.6%) against the 1,720 s profile row above**, the same as the
+release-check stack (1,607.0, 1,607.2, 1,618.7 s). Markdup (−37 s), BQSR (−7 s) and HC
+(−70 s) account for the gain. Prep and align are unchanged within noise. Energy per genome
+is the same within the meter's ±5% (129.2 Wh mean against 122–129 Wh). The shorter run
+draws more average power (≈290 W).
+
+A fourth back-to-back run produced the sealed record
+`community/evidence/2026-12-04-apple-m5-ultra-512g-metal-wgs30-wall.json` through
+`nomics bench --tier manifest`. It ran the same build, profile and identity flags and took
+1,602.9 s: prep 252.6, align 1,065.5, markdup 138.1, BQSR 65.4, HC 331.3. It passed 41/41
+with 4,773,797 VCF records, Metal warm-up and zero GPU fallbacks. Peak RSS was 159.1 GB by
+the nomics counter and 170.8 GB by `/usr/bin/time`. Bench passes no known-sites cache, so
+this run parsed the three VCFs (32.5 s), but markdup hid the parse. A wall reading has to
+be supplied before a run starts, so the record carries the mean of the three harness runs
+(129.2 Wh, labelled as a batch mean). Its own window integrates to 130.5 Wh. Its
+`powermetrics` telemetry reads 82.9 Wh (`soc-telemetry`).
+
+**CPU arm at `8424b87`.** One wgs30 run of the same commit built without `--features metal`
+(`studio_germline_v3.sh wgs30 cpu`, 36 threads, same inputs and caches), right after the runs
+above: 4,288.1 s, 41/41, zero fallbacks. Stages: prep 318.1, align 3,753.2, markdup 138.7,
+BQSR 63.4, HC 330.2; peak RSS 143.3 GB (`/usr/bin/time`). Wall energy 223.4 Wh (same outlet and
+method, `bench/m5-ultra-wall-20261204`). **Metal is 2.67× the CPU arm end to end** (1,607.2 s
+median against one 4,288 s run), almost all of it in align (3.49×; prep 1.27×), and takes 42% less wall energy per
+genome (129.2 against 223.4 Wh). The earlier 2.23× was measured at `f133eba` against a 4,464 s CPU run.
+
+The same build's other sealed records are `-doctor`, `-quick` and `-tier0` in
+`community/evidence/2026-12-04-apple-m5-ultra-512g-metal-*`:
+- Quick: 41/41 in 0.16 s. `powermetrics` collected no sample in a run that short, so the
+  record has no energy.
+- tier0: 41/41 and 1,047 VCF records in 35.3 s, with SoC telemetry 0.139 Wh. Most of that
+  time (28.6 s, inside BQSR) is the uncached known-sites parse, which a short exome cannot
+  hide. tier0 on this record measures setup cost, not throughput.
+
 ## M4 Pro on macOS 27.3
 
 The local machine has 14 CPU cores, 20 GPU cores and 24 GiB of unified memory.

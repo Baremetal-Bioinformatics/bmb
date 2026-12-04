@@ -924,7 +924,8 @@ fn rewrite_batch<'a>(
     pg_id: &[u8],
     bufs: &mut [Vec<u8>],
     metrics: &mut metrics::Accumulator,
-    out: &mut impl io::Write,
+    out: &mut Vec<u8>,
+    mut offsets: Option<&mut Vec<usize>>,
 ) -> io::Result<()> {
     let n = duplicate.len();
     let per = n.div_ceil(bufs.len());
@@ -953,16 +954,25 @@ fn rewrite_batch<'a>(
             .collect()
     });
     results.into_iter().collect::<io::Result<()>>()?;
+    if let Some(offsets) = &mut offsets {
+        offsets.clear();
+        offsets.reserve(n + 1);
+        offsets.push(out.len());
+    }
     let mut i = 0;
     for buf in bufs.iter() {
+        let base = out.len();
         let mut at = 0;
         while at < buf.len() {
             let len = i32::from_le_bytes(buf[at..at + 4].try_into().unwrap()) as usize;
             metrics.add(&buf[at + 4..at + 4 + len], duplicate[i])?;
             at += 4 + len;
+            if let Some(offsets) = &mut offsets {
+                offsets.push(base + at);
+            }
             i += 1;
         }
-        out.write_all(buf)?;
+        out.extend_from_slice(buf);
     }
     Ok(())
 }
@@ -1313,6 +1323,24 @@ pub fn mark_files_with(
     opts: &Options,
     mut sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
 ) -> io::Result<DuplicationMetrics> {
+    mark_files_impl(opts, false, |stream, _| sink(stream))
+}
+
+/// Like [`mark_files_with`], with the offsets of the rewritten records.
+/// The offsets start at zero, point to each record's length prefix, and
+/// end at the batch length. The sink may also take the offsets buffer.
+pub fn mark_files_indexed(
+    opts: &Options,
+    sink: impl FnMut(&mut Vec<u8>, &mut Vec<usize>) -> io::Result<()>,
+) -> io::Result<DuplicationMetrics> {
+    mark_files_impl(opts, true, sink)
+}
+
+fn mark_files_impl(
+    opts: &Options,
+    indexed: bool,
+    mut sink: impl FnMut(&mut Vec<u8>, &mut Vec<usize>) -> io::Result<()>,
+) -> io::Result<DuplicationMetrics> {
     let header = files_header(opts)?;
     let rgs = read_group_libraries(&header);
     let mut t = std::time::Instant::now();
@@ -1374,6 +1402,7 @@ pub fn mark_files_with(
     stream.clear();
     let mut m = metrics::Accumulator::new(&header);
     let mut bufs: Vec<Vec<u8>> = vec![Vec::new(); threads];
+    let mut rewritten_offsets = Vec::new();
     let mut done = 0usize;
     merge_files_batched(&opts.inputs, REWRITE_BATCH, |batch, offsets| {
         let n = offsets.len() - 1;
@@ -1389,9 +1418,10 @@ pub fn mark_files_with(
             &mut bufs,
             &mut m,
             &mut stream,
+            indexed.then_some(&mut rewritten_offsets),
         )?;
         out.write_all(&stream)?;
-        sink(&mut stream)?;
+        sink(&mut stream, &mut rewritten_offsets)?;
         stream.clear();
         done += n;
         Ok(())
@@ -1481,6 +1511,7 @@ pub fn mark_sets(
             &mut bufs,
             &mut m,
             &mut stream,
+            None,
         )?;
         t_encode += t0.elapsed();
     }

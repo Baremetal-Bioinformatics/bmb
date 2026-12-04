@@ -1,0 +1,706 @@
+{
+  "schema": "nomics-evidence/2",
+  "pipeline": "sarek-3.10.0-germline",
+  "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+  "reference_identity": "ab37b9432e3021801bfb83b7972bf7403224fac0cc1807b2fcfe64e36a80e5c0",
+  "tier": "tier0-wes-20261008-r1",
+  "hardware_class": {
+    "chip_model": "Apple M5 Ultra",
+    "memory_tier_gib": 512,
+    "backend": "metal"
+  },
+  "energy_source_class": "soc-telemetry",
+  "machine_fingerprint": "1af27ce0395f72d1c4827412fac3b30b6087425db39bef9bc496c20eba3ac95d",
+  "verdict": "PASS",
+  "verdict_reason": "41/41 artifacts identical; 1,047 VCF records",
+  "created_at": "2026-12-04T17:59:35Z",
+  "nomics": {
+    "version": "0.1.0",
+    "commit": "8424b8739d7dd5edf070c029e98c0773627de75f",
+    "build_profile": "release",
+    "features": [
+      "metal",
+      "mimalloc"
+    ]
+  },
+  "host": {
+    "arch": "aarch64",
+    "cpu": "Apple M5 Ultra",
+    "cores": 36,
+    "p_cores": 12,
+    "e_cores": 24,
+    "memory_gib": 512,
+    "gpu": "Apple M5 Ultra",
+    "gpu_backend": "metal",
+    "gpu_cores": 80,
+    "os": "macOS 27.2 (26B123)",
+    "kernel": "Darwin 27.2.0"
+  },
+  "profile": {
+    "id": "apple-metal-ultra",
+    "backend": "metal",
+    "status": "experimental",
+    "sha256": "f80611026dfce7ff32c342eec3182ee99f5c0f1244eda392e27d71dddd898f97",
+    "env": {
+      "NOMICS_GPU_SEED": "1",
+      "NOMICS_GPU_EXTEND": "fused",
+      "NOMICS_GPU_EXTEND_LANES": "6",
+      "NOMICS_GPU_EXTEND_CPU_LANES": "2",
+      "NOMICS_GPU_RESCUE_SHARE": "1.0",
+      "NOMICS_FOLLOW_CHUNKS": "3"
+    },
+    "flags": {
+      "--dense-sa-interval": "2"
+    }
+  },
+  "workload": {
+    "tier": "tier0-wes-20261008-r1",
+    "pairs": null,
+    "manifest": "tier0-wes-20261008-r1.digest.tsv",
+    "manifest_sha256": "ab37b9432e3021801bfb83b7972bf7403224fac0cc1807b2fcfe64e36a80e5c0"
+  },
+  "metrics": {
+    "wall_s": 35.297,
+    "peak_rss_gb": 24.699,
+    "energy": {
+      "source": "macos:powermetrics",
+      "wh": 0.139,
+      "avg_watts": 14.407,
+      "peak_watts": 60.056,
+      "samples": 116
+    },
+    "stages_s": {
+      "prep": 0.461,
+      "align": 4.005,
+      "markdup": 0.310,
+      "bqsr": 29.204,
+      "haplotypecaller": 1.276
+    }
+  },
+  "summary": {
+    "artifacts": 41,
+    "pass": 41,
+    "fail": 0,
+    "missing": 0,
+    "empty": 0,
+    "unreadable": 0
+  },
+  "artifacts": [
+    {
+      "name": "chunk/0001.HG002_WES-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "b7a1f6af432bf36a8a385642518a4644e7d862602721977bce79ac718a41120f",
+        "count": 40797
+      },
+      "nomics": {
+        "sha256": "b7a1f6af432bf36a8a385642518a4644e7d862602721977bce79ac718a41120f",
+        "count": 40797
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0001.HG002_WES-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "223567f3f39aafcd1710073815487086d39f831f7523fcaaa605c08da1e33fee",
+        "count": 40797
+      },
+      "nomics": {
+        "sha256": "223567f3f39aafcd1710073815487086d39f831f7523fcaaa605c08da1e33fee",
+        "count": 40797
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0002.HG002_WES-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "5903290b98d1c2abc1d4d64b157975062376136766652c85d407f9ca12605f46",
+        "count": 40826
+      },
+      "nomics": {
+        "sha256": "5903290b98d1c2abc1d4d64b157975062376136766652c85d407f9ca12605f46",
+        "count": 40826
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0002.HG002_WES-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "b74eb0524ac364bbb03160afd9dc3044e4dc9157631d342dded8550530db01c6",
+        "count": 40826
+      },
+      "nomics": {
+        "sha256": "b74eb0524ac364bbb03160afd9dc3044e4dc9157631d342dded8550530db01c6",
+        "count": 40826
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0003.HG002_WES-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "96828c2a49f4f46e07140eb33170c8512e8b3e6ba9214a69d2bb8c4a54da14ad",
+        "count": 40823
+      },
+      "nomics": {
+        "sha256": "96828c2a49f4f46e07140eb33170c8512e8b3e6ba9214a69d2bb8c4a54da14ad",
+        "count": 40823
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0003.HG002_WES-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "2846a1d1db4acb4891d91d3ca591c067ab5e3b3e405a48ccad2457b36bbcc6fd",
+        "count": 40823
+      },
+      "nomics": {
+        "sha256": "2846a1d1db4acb4891d91d3ca591c067ab5e3b3e405a48ccad2457b36bbcc6fd",
+        "count": 40823
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0004.HG002_WES-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "0db693e33d2f765cf120df75f529d9a3cea89388a4837832ff44f10d7aa16ff6",
+        "count": 40746
+      },
+      "nomics": {
+        "sha256": "0db693e33d2f765cf120df75f529d9a3cea89388a4837832ff44f10d7aa16ff6",
+        "count": 40746
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0004.HG002_WES-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "5547043be0dff0ad4e1d066467782ea3cca690e0f2335224c0c111c4ca3f5335",
+        "count": 40746
+      },
+      "nomics": {
+        "sha256": "5547043be0dff0ad4e1d066467782ea3cca690e0f2335224c0c111c4ca3f5335",
+        "count": 40746
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0005.HG002_WES-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "6dad7c6288dedc066463e5a513032a1935323ae0f3273638e6fa0c001cf82965",
+        "count": 40572
+      },
+      "nomics": {
+        "sha256": "6dad7c6288dedc066463e5a513032a1935323ae0f3273638e6fa0c001cf82965",
+        "count": 40572
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0005.HG002_WES-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "a8e4dac63be4eed55a173a16cc7cfb52fbacaba27c7bf4203396a7a821eeb21b",
+        "count": 40572
+      },
+      "nomics": {
+        "sha256": "a8e4dac63be4eed55a173a16cc7cfb52fbacaba27c7bf4203396a7a821eeb21b",
+        "count": 40572
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0006.HG002_WES-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "b3f1e01439332527838dba9a15bfb9a627ece2962d726564b4acd01be9634e9b",
+        "count": 40549
+      },
+      "nomics": {
+        "sha256": "b3f1e01439332527838dba9a15bfb9a627ece2962d726564b4acd01be9634e9b",
+        "count": 40549
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0006.HG002_WES-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "ffe0522688a218cf276661f9813c81f501afe6afe5524bd68874c0a78778417d",
+        "count": 40549
+      },
+      "nomics": {
+        "sha256": "ffe0522688a218cf276661f9813c81f501afe6afe5524bd68874c0a78778417d",
+        "count": 40549
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0007.HG002_WES-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "c93a990ac635e91cefebc2cace6d282c6568d90c69f698fd13ac7bb3bfe0252d",
+        "count": 40531
+      },
+      "nomics": {
+        "sha256": "c93a990ac635e91cefebc2cace6d282c6568d90c69f698fd13ac7bb3bfe0252d",
+        "count": 40531
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0007.HG002_WES-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "cdbc3ee8ad8d7fb21c4fb2115ba886fef0a1f70db0f281853a28f6d7ce941a66",
+        "count": 40531
+      },
+      "nomics": {
+        "sha256": "cdbc3ee8ad8d7fb21c4fb2115ba886fef0a1f70db0f281853a28f6d7ce941a66",
+        "count": 40531
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0008.HG002_WES-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "993dff8396483c5af8e693868d704f27afe9ddf6faa148dfac34836460e4af35",
+        "count": 40561
+      },
+      "nomics": {
+        "sha256": "993dff8396483c5af8e693868d704f27afe9ddf6faa148dfac34836460e4af35",
+        "count": 40561
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0008.HG002_WES-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "c0b5263c5ba0b12ed29451311889c608cc780c5f56c448ab901c0560c316cd02",
+        "count": 40561
+      },
+      "nomics": {
+        "sha256": "c0b5263c5ba0b12ed29451311889c608cc780c5f56c448ab901c0560c316cd02",
+        "count": 40561
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0009.HG002_WES-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "2f09acb27796472db89a7db7abb83f79865f05a18b174c70e015e51fe59231bc",
+        "count": 40581
+      },
+      "nomics": {
+        "sha256": "2f09acb27796472db89a7db7abb83f79865f05a18b174c70e015e51fe59231bc",
+        "count": 40581
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0009.HG002_WES-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "f48c5facc464891cdf70409e7f06ac4bd7e46fcbaf728470f0b6cb26b77c506f",
+        "count": 40581
+      },
+      "nomics": {
+        "sha256": "f48c5facc464891cdf70409e7f06ac4bd7e46fcbaf728470f0b6cb26b77c506f",
+        "count": 40581
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0010.HG002_WES-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "ad9db074470d47f035e52cb33bde591f5cf29b93497f59ab6c80dc2bbcf548f8",
+        "count": 40619
+      },
+      "nomics": {
+        "sha256": "ad9db074470d47f035e52cb33bde591f5cf29b93497f59ab6c80dc2bbcf548f8",
+        "count": 40619
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0010.HG002_WES-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "53410547f71750314281fbd5239e7eb68f8cfe9f5de7fb9b9ce794e34e9bd2f8",
+        "count": 40619
+      },
+      "nomics": {
+        "sha256": "53410547f71750314281fbd5239e7eb68f8cfe9f5de7fb9b9ce794e34e9bd2f8",
+        "count": 40619
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0011.HG002_WES-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "79c2cb8812a410c470788f2a87dfb1853ce2530f77ab0d68d8041910fbe21362",
+        "count": 40604
+      },
+      "nomics": {
+        "sha256": "79c2cb8812a410c470788f2a87dfb1853ce2530f77ab0d68d8041910fbe21362",
+        "count": 40604
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0011.HG002_WES-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "d2faf56f362d16785b889694eb06ab81b81f207a7642a98d0663a3e0a7477852",
+        "count": 40604
+      },
+      "nomics": {
+        "sha256": "d2faf56f362d16785b889694eb06ab81b81f207a7642a98d0663a3e0a7477852",
+        "count": 40604
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0012.HG002_WES-L1_R1.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "2bf7058fdffe682de57a70ce7344dbc4c8567f0f79997f9263f358aa29febef3",
+        "count": 40609
+      },
+      "nomics": {
+        "sha256": "2bf7058fdffe682de57a70ce7344dbc4c8567f0f79997f9263f358aa29febef3",
+        "count": 40609
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "chunk/0012.HG002_WES-L1_R2.fastp.fastq.gz",
+      "comparator": "fastq_chunk",
+      "normalization": "decompressed content per chunk",
+      "reference": {
+        "sha256": "a9bffb2684a34d890934b4c67975896178f39fdec92e0328988aa04cb93e28df",
+        "count": 40609
+      },
+      "nomics": {
+        "sha256": "a9bffb2684a34d890934b4c67975896178f39fdec92e0328988aa04cb93e28df",
+        "count": 40609
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WES.0001.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "00068d40835da17a92d771f0b655276a7cdfc26887a63a8d9b8acaed29ac0ce0",
+        "count": 81777
+      },
+      "nomics": {
+        "sha256": "00068d40835da17a92d771f0b655276a7cdfc26887a63a8d9b8acaed29ac0ce0",
+        "count": 81777
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WES.0002.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "9be362b0e2615e3d59604f0fb57e66b65803cced25141df9aa5b3f06ba7abad6",
+        "count": 81828
+      },
+      "nomics": {
+        "sha256": "9be362b0e2615e3d59604f0fb57e66b65803cced25141df9aa5b3f06ba7abad6",
+        "count": 81828
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WES.0003.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "84b17751468675dbf99829f8369be9b62ee91e25aacfbe5f0c35bbd63f3445fa",
+        "count": 81803
+      },
+      "nomics": {
+        "sha256": "84b17751468675dbf99829f8369be9b62ee91e25aacfbe5f0c35bbd63f3445fa",
+        "count": 81803
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WES.0004.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "f8ab14e1ba20db7272fe00eae4dbc4640f57c8bff766b3112a47a31066bb4ca5",
+        "count": 81661
+      },
+      "nomics": {
+        "sha256": "f8ab14e1ba20db7272fe00eae4dbc4640f57c8bff766b3112a47a31066bb4ca5",
+        "count": 81661
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WES.0005.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "c3c1d90f20fceac792bc2d47eba7aeb680152344f70e949b476f418a150ae77f",
+        "count": 81327
+      },
+      "nomics": {
+        "sha256": "c3c1d90f20fceac792bc2d47eba7aeb680152344f70e949b476f418a150ae77f",
+        "count": 81327
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WES.0006.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "d3588eee401370b775e578bb9b3b7aeba414441b3c6905b9eac4456814a0fb42",
+        "count": 81287
+      },
+      "nomics": {
+        "sha256": "d3588eee401370b775e578bb9b3b7aeba414441b3c6905b9eac4456814a0fb42",
+        "count": 81287
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WES.0007.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "475f9e1cb5cae57623d4243b84d68fed6bba3647f5263d223def69399f3924e8",
+        "count": 81222
+      },
+      "nomics": {
+        "sha256": "475f9e1cb5cae57623d4243b84d68fed6bba3647f5263d223def69399f3924e8",
+        "count": 81222
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WES.0008.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "75ac5039ca6086c32caa3a7ab02359c8e07133d470048e305eaa2ea549d4296b",
+        "count": 81325
+      },
+      "nomics": {
+        "sha256": "75ac5039ca6086c32caa3a7ab02359c8e07133d470048e305eaa2ea549d4296b",
+        "count": 81325
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WES.0009.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "f330d5cdc1d4267b59a08b1b5c103a09fec4ad72969578514673863278cf7726",
+        "count": 81308
+      },
+      "nomics": {
+        "sha256": "f330d5cdc1d4267b59a08b1b5c103a09fec4ad72969578514673863278cf7726",
+        "count": 81308
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WES.0010.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "c36397719eb01496df23da07cedff58e3a0c62d60101b5dee59a8f3059fdebbc",
+        "count": 81419
+      },
+      "nomics": {
+        "sha256": "c36397719eb01496df23da07cedff58e3a0c62d60101b5dee59a8f3059fdebbc",
+        "count": 81419
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WES.0011.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "9c4206e939d64bfa0144545e14388b73aa471da99c3a0bf213095c2439af11a5",
+        "count": 81387
+      },
+      "nomics": {
+        "sha256": "9c4206e939d64bfa0144545e14388b73aa471da99c3a0bf213095c2439af11a5",
+        "count": 81387
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "mapped/HG002_WES.0012.bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "eb7297f0c9abab2d1d43f261c0d1eeccdacde6017559f52266cbced64bb169bd",
+        "count": 81394
+      },
+      "nomics": {
+        "sha256": "eb7297f0c9abab2d1d43f261c0d1eeccdacde6017559f52266cbced64bb169bd",
+        "count": 81394
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "md_bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "c341ad59766c334c69e0775a37f4a4dacdca7763a806af701b2dbd5699fee515",
+        "count": 977738
+      },
+      "nomics": {
+        "sha256": "c341ad59766c334c69e0775a37f4a4dacdca7763a806af701b2dbd5699fee515",
+        "count": 977738
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "md_metrics",
+      "comparator": "md_metrics",
+      "normalization": "bytes except lines 2 and 4",
+      "reference": {
+        "sha256": "9fc7ac1253edab4e0abd19e3dc3c4465e37eab8f4eb90006909a91a0a5d7b376",
+        "count": 110
+      },
+      "nomics": {
+        "sha256": "9fc7ac1253edab4e0abd19e3dc3c4465e37eab8f4eb90006909a91a0a5d7b376",
+        "count": 110
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "recal_table",
+      "comparator": "raw",
+      "normalization": "bytes",
+      "reference": {
+        "sha256": "3f1cb344fd5bcb411b3e06c57f450e9732b26dbd8c0292b2bf74d64b94339634",
+        "count": 1090
+      },
+      "nomics": {
+        "sha256": "3f1cb344fd5bcb411b3e06c57f450e9732b26dbd8c0292b2bf74d64b94339634",
+        "count": 1090
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "recal_bam",
+      "comparator": "bam",
+      "normalization": "records; header without @PG",
+      "reference": {
+        "sha256": "779b986aaf811f9796eab872a0fe14cb75303fbfb73ad9e762f54cd7b1f87dcf",
+        "count": 873049
+      },
+      "nomics": {
+        "sha256": "779b986aaf811f9796eab872a0fe14cb75303fbfb73ad9e762f54cd7b1f87dcf",
+        "count": 873049
+      },
+      "status": "PASS",
+      "first_difference": null
+    },
+    {
+      "name": "vcf",
+      "comparator": "vcf",
+      "normalization": "records; header without ##GATKCommandLine",
+      "reference": {
+        "sha256": "4bdec7b9094fb2e1efb674dc3d9dc6ae8a4b677259163a0b147ba5b789915148",
+        "count": 1047
+      },
+      "nomics": {
+        "sha256": "4bdec7b9094fb2e1efb674dc3d9dc6ae8a4b677259163a0b147ba5b789915148",
+        "count": 1047
+      },
+      "status": "PASS",
+      "first_difference": null
+    }
+  ],
+  "report_sha256": "b6053b6ce0808de71fe29d7139b8345c2452a6dd246c5d5209eab55d0053c930"
+}

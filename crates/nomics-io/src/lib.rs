@@ -24,3 +24,50 @@ pub mod inflate;
 pub mod spill;
 pub mod tabix;
 pub mod vcf;
+
+#[cfg(test)]
+mod read_ahead_tests {
+    use std::io::{self, Read};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::Duration;
+
+    pub(crate) struct BlockedRead {
+        entered: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl Read for BlockedRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            let _ = self.entered.send(());
+            // Block indefinitely until the test releases the gate for cleanup.
+            let _ = self.release.recv();
+            Ok(0)
+        }
+    }
+
+    pub(crate) fn assert_drop_while_read_is_blocked<T: Send + 'static>(
+        open: impl FnOnce(BlockedRead) -> T,
+    ) {
+        let timeout = Duration::from_secs(5);
+        let (entered, reading) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let stream = open(BlockedRead {
+            entered,
+            release: gate,
+        });
+        if let Err(error) = reading.recv_timeout(timeout) {
+            drop(release);
+            panic!("worker did not enter read: {error}");
+        }
+
+        let (done, dropped) = mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(stream);
+            let _ = done.send(());
+        });
+        let result = dropped.recv_timeout(timeout);
+        drop(release);
+        result.expect("stream dropped while read was blocked");
+        dropper.join().unwrap();
+    }
+}

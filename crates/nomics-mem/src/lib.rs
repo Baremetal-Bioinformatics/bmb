@@ -107,20 +107,51 @@ pub fn locked_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
-/// Maximum resident set size of this process so far, in bytes.
-pub fn peak_rss_bytes() -> Option<u64> {
+fn process_usage() -> Option<libc::rusage> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage writes to the supplied rusage on success.
     if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
         return None;
     }
-    let rss = unsafe { usage.assume_init() }.ru_maxrss as u64;
+    Some(unsafe { usage.assume_init() })
+}
+
+/// Maximum resident set size of this process so far, in bytes.
+pub fn peak_rss_bytes() -> Option<u64> {
+    let rss = process_usage()?.ru_maxrss as u64;
     #[cfg(target_os = "macos")]
     return Some(rss);
     #[cfg(not(target_os = "macos"))]
     return Some(rss * 1024);
 }
 
+/// User and system CPU time accumulated by all threads in this process.
+pub fn process_cpu_seconds() -> Option<f64> {
+    let usage = process_usage()?;
+    let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
+    Some(seconds(usage.ru_utime) + seconds(usage.ru_stime))
+}
+
+/// Installed physical memory, in bytes.
+#[cfg(target_os = "macos")]
+pub fn physical_memory_bytes() -> Option<u64> {
+    let mut bytes = 0u64;
+    let mut len = std::mem::size_of_val(&bytes);
+    // SAFETY: the name is NUL-terminated and the output points to a writable u64.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            std::ptr::from_mut(&mut bytes).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && len == std::mem::size_of_val(&bytes) && bytes > 0).then_some(bytes)
+}
+
 /// Installed physical memory (`_SC_PHYS_PAGES * _SC_PAGESIZE`), in bytes.
+#[cfg(not(target_os = "macos"))]
 pub fn physical_memory_bytes() -> Option<u64> {
     // SAFETY: sysconf takes no pointers and only reads system configuration.
     let (pages, size) = unsafe {
@@ -130,6 +161,26 @@ pub fn physical_memory_bytes() -> Option<u64> {
         )
     };
     (pages > 0 && size > 0).then(|| pages as u64 * size as u64)
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod cgroup;
+
+/// The lower of installed RAM and the effective cgroup memory limit on Linux.
+pub fn effective_memory_bytes() -> Option<u64> {
+    let host = physical_memory_bytes();
+    #[cfg(target_os = "linux")]
+    if let Some(limit) = cgroup_memory_limit() {
+        return Some(host.map_or(limit, |host| host.min(limit)));
+    }
+    host
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_memory_limit() -> Option<u64> {
+    let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    cgroup::memory_limit(&membership, &mounts, |path| std::fs::read_to_string(path).ok())
 }
 
 /// A 2 MiB-aligned anonymous mapping, advised for transparent huge pages.

@@ -9,14 +9,14 @@
     "memory_tier_gib": 121,
     "backend": "cuda"
   },
-  "energy_source_class": "gpu-only",
-  "machine_fingerprint": "migrated-from-v1",
+  "energy_source_class": "wall-meter",
+  "machine_fingerprint": "879dd2c6b73a38dff797cfe4731f2619c5668d6462024e0310fccda1e77d3dab",
   "verdict": "PASS",
   "verdict_reason": "41/41 artifacts identical; 42,358 VCF records",
-  "created_at": "2026-11-24T23:31:58Z",
+  "created_at": "2026-12-01T19:54:02Z",
   "nomics": {
     "version": "0.1.0",
-    "commit": "424e861aa86970b29da6312bde8d841005e852ab",
+    "commit": "f133eba46ff7f5ad053fe2111bfdc45ef0bba726",
     "build_profile": "release",
     "features": [
       "cuda",
@@ -56,21 +56,29 @@
     "manifest_sha256": "06768b8af642caf27f9177509b3d4a313aeb74753e835f6d927326824f598d2c"
   },
   "metrics": {
-    "wall_s": 431.715,
-    "peak_rss_gb": 70.752,
+    "wall_s": 328.326,
+    "peak_rss_gb": 70.722,
     "energy": {
-      "source": "linux:nvidia-smi",
-      "wh": 3.888,
-      "avg_watts": 32.207,
-      "peak_watts": 65.940,
-      "samples": 1520
+      "source": "external wall meter",
+      "attached": "user",
+      "wh": 1.373e1,
+      "avg_watts": 1.505454944171342e2,
+      "note": "Batch mean, not this run alone: whole-box power from PDU outlet 13 via Home Assistant (about 67 s sampling), trapezoid-integrated over 6 back-to-back tier1 runs, 2026-12-01 18:39-19:15Z, nomics f133eba. Includes about 27 W idle. Window-edge sampling error about +/-4%.",
+      "telemetry": {
+        "source": "linux:nvidia-smi",
+        "wh": 3.377,
+        "avg_watts": 36.740,
+        "peak_watts": 64.510,
+        "samples": 1153,
+        "energy_source_class": "gpu-only"
+      }
     },
     "stages_s": {
-      "prep": 48.363,
-      "align": 282.565,
-      "markdup": 32.375,
-      "bqsr": 49.445,
-      "haplotypecaller": 18.722
+      "prep": 39.856,
+      "align": 194.617,
+      "markdup": 28.870,
+      "bqsr": 45.925,
+      "haplotypecaller": 18.835
     }
   },
   "summary": {
@@ -698,5 +706,5 @@
       "first_difference": null
     }
   ],
-  "report_sha256": "694def3cf68ae054e2bdc106cbaf4109dd51454deea0a59c3ffc56ee61668675"
+  "report_sha256": "842458eed3cf363ccbcc842277e69037da535f85d31714c20ea484bfb15c4130"
 }

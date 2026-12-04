@@ -25,6 +25,11 @@ const BUILTIN_PROFILE_TEXTS: &[(&str, &str)] = &[
         "apple-metal-compact",
         include_str!("../profiles/apple-metal-compact.tsv"),
     ),
+    // Ultra before workstation: selection takes the first match, and both have no memory cap.
+    (
+        "apple-metal-ultra",
+        include_str!("../profiles/apple-metal-ultra.tsv"),
+    ),
     (
         "apple-metal-workstation",
         include_str!("../profiles/apple-metal-workstation.tsv"),
@@ -744,7 +749,7 @@ mod tests {
     #[test]
     fn all_builtin_profiles_parse_and_have_fit_entries() {
         let profiles = builtin_profiles();
-        assert_eq!(profiles.len(), 5);
+        assert_eq!(profiles.len(), 6);
         for p in &profiles {
             assert!(!p.id.is_empty());
             assert!(!p.fit.is_empty(), "profile {} missing fit rows", p.id);
@@ -766,6 +771,12 @@ mod tests {
                 .unwrap()
                 .id,
             "apple-metal-workstation"
+        );
+        assert_eq!(
+            select_profile(&fake_host("aarch64", 512, "metal"), &profiles)
+                .unwrap()
+                .id,
+            "apple-metal-ultra"
         );
         assert_eq!(
             select_profile(&fake_host("aarch64", 128, "cuda"), &profiles)

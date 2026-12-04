@@ -20,7 +20,7 @@ Measurements behind these rows are in [RESULTS.md](../RESULTS.md).
 | Platform | Status |
 |---|---|
 | NVIDIA DGX Spark (GB10, CUDA) | **Primary platform**; the headline numbers |
-| Apple Silicon (Metal) | Experimental: exact (41/41 at 30×), 1 h 17 min on an M4 Max; on a 24 GB M4 Pro, exact but no end-to-end gain over CPU ([bench/metal.md](../bench/metal.md)) |
+| Apple Silicon (Metal) | Experimental: exact (41/41 at 30×), 26 min 47 s on an M5 Ultra (sealed evidence), 1 h 17 min on an M4 Max; on a 24 GB M4 Pro, exact but no end-to-end gain over CPU ([bench/metal.md](../bench/metal.md)) |
 | AMD GPUs (HIP/ROCm, RDNA) | Experimental: exact (41/41, exome) on a Radeon 890M iGPU; 1.08× over the CPU-only build at the medians of three runs per arm ([HIP.md](HIP.md)) |
 | x86-64, CPU only | Exact at 30× (4 h 46 min, [research/x86-lane-r1](research/x86-lane-r1/)); no GPU path |
 

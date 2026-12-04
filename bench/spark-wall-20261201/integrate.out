@@ -1,0 +1,8 @@
+window	seconds	Wh_hold	Wh_trap	avg_W	runs	Wh_per_run_hold	Wh_per_run_trap
+idle-quick	300.0	2.318	2.316	27.8			
+quick	899.4	11.284	11.423	45.2	1209	0.0093	0.0094
+idle-tier0	300.0	2.436	2.409	29.2			
+tier0	917.4	18.027	18.279	70.7	11	1.6388	1.6618
+idle-tier1	300.0	2.681	2.357	32.2			
+tier1	2140.6	81.852	82.399	137.7	6	13.6421	13.7332
+idle-tail	300.0	3.297	2.617	39.6			

@@ -9,6 +9,7 @@ mod bench;
 mod doctor;
 mod energy;
 mod evidence;
+mod hc_groups;
 mod pipeline;
 mod quick_fixture;
 mod somatic_chain;

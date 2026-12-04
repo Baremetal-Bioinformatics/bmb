@@ -162,7 +162,7 @@ pub fn merge(parts: Vec<Likelihoods>, chunk: usize, haplotypes: usize) -> Likeli
 /// and prepared reads) for offline PairHMM benchmarks. Little-endian
 /// records: `u32 n_haps, (u32 len, bases)*, u32 n_reads,
 /// (u32 len, bases, quals, ins, del)*`; the gap-continuation penalty is
-/// always 10.
+/// always 10. Batch order follows the dump lock and depends on scheduling.
 fn dump_sink() -> Option<&'static std::sync::Mutex<std::fs::File>> {
     static SINK: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
         std::sync::OnceLock::new();

@@ -5,6 +5,9 @@
 //!
 //! Gate: the regions of `--assembly-region-out` (start, end, active).
 
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use nomics_io::bam::{RecordSet, RecordView};
 
 use crate::reads::Interval;
@@ -47,15 +50,46 @@ const BIALLELIC_PRIOR_TERMS: [u64; 3] = [
 /// `on_call` must have finished its draws when `before_draw` returns: the
 /// downsampler draws next.
 pub trait RegionSink {
-    fn on_call(&mut self, region: &Region, reads: &[u32], rng: &mut crate::jrandom::JavaRandom);
-    fn before_draw(&mut self, _rng: &mut crate::jrandom::JavaRandom) {}
+    fn on_call(
+        &mut self,
+        region: &Region,
+        reads: &[u32],
+        rng: &mut crate::jrandom::JavaRandom,
+    ) -> io::Result<()>;
+    fn check(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn before_draw(&mut self, _rng: &mut crate::jrandom::JavaRandom) -> io::Result<()> {
+        Ok(())
+    }
     /// The downsampler has just drawn; `rng` is the state later regions see.
-    fn after_draw(&mut self, _rng: &mut crate::jrandom::JavaRandom) {}
+    fn after_draw(&mut self, _rng: &mut crate::jrandom::JavaRandom) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl<F: FnMut(&Region, &[u32], &mut crate::jrandom::JavaRandom)> RegionSink for F {
-    fn on_call(&mut self, region: &Region, reads: &[u32], rng: &mut crate::jrandom::JavaRandom) {
-        self(region, reads, rng)
+    fn on_call(
+        &mut self,
+        region: &Region,
+        reads: &[u32],
+        rng: &mut crate::jrandom::JavaRandom,
+    ) -> io::Result<()> {
+        self(region, reads, rng);
+        Ok(())
+    }
+}
+
+pub(crate) static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
+    if cancelled.load(Relaxed) {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "HaplotypeCaller cancelled",
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -646,7 +680,8 @@ fn precompute_activity(
     threads: usize,
     log10_ploidy: f64,
     one_third: f64,
-) -> Precomputed {
+    cancelled: &AtomicBool,
+) -> io::Result<Precomputed> {
     let mut dirty = Vec::new();
     let mut at = 0usize;
     for g in groups {
@@ -699,6 +734,9 @@ fn precompute_activity(
                     active.clear();
                     let mut out = Vec::with_capacity(o1 - o0);
                     for o in o0..o1 {
+                        if o.is_multiple_of(4096) && cancelled.load(Relaxed) {
+                            return;
+                        }
                         let pos = locus(o);
                         while admitted < all.len() && all[admitted].start <= pos {
                             active.push((admitted, (0, all[admitted].start, 0)));
@@ -727,11 +765,12 @@ fn precompute_activity(
             });
         }
     });
+    check_cancelled(cancelled)?;
     drop(slots);
-    Precomputed {
+    Ok(Precomputed {
         states: parts.into_iter().flatten().collect(),
         dirty,
-    }
+    })
 }
 
 /// First position `>= x` with a non-empty LIBS context (some read with an
@@ -793,10 +832,37 @@ pub fn traverse(
     sink: &mut dyn RegionSink,
     threads: usize,
 ) -> std::io::Result<Traversal> {
+    traverse_measured(
+        bam,
+        stream,
+        unpadded,
+        reference,
+        contig_lens,
+        rng,
+        sink,
+        threads,
+        &NEVER_CANCELLED,
+    )
+    .map(|(traversal, _)| traversal)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn traverse_measured(
+    bam: &RecordSet,
+    stream: &crate::reads::ReadStream,
+    unpadded: &[Vec<Interval>],
+    reference: &(dyn Fn(usize, i64) -> u8 + Sync),
+    contig_lens: &[i64],
+    rng: &mut crate::jrandom::JavaRandom,
+    sink: &mut dyn RegionSink,
+    threads: usize,
+    cancelled: &AtomicBool,
+) -> std::io::Result<(Traversal, std::time::Duration)> {
     let log10_ploidy = crate::jmath::log10(2.0);
     let timing_on = std::env::var_os("NOMICS_TIMING").is_some();
     // ingest, pileup, isActive, profile + regions
     let mut tm = [std::time::Duration::ZERO; 4];
+    let mut precompute = std::time::Duration::ZERO;
     let mut tick = |k: usize, t: &mut std::time::Instant| {
         if timing_on {
             let now = std::time::Instant::now();
@@ -810,6 +876,8 @@ pub fn traverse(
         draws: 0,
     };
     for (c, groups) in stream.groups.iter().enumerate() {
+        check_cancelled(cancelled)?;
+        sink.check()?;
         let ivs = &unpadded[c];
         // All filtered reads of the contig, by start (for context lookahead).
         let all: Vec<Read> = groups
@@ -833,11 +901,13 @@ pub fn traverse(
         let fire_until = |limit: i64,
                           sink: &mut dyn RegionSink,
                           calls: &mut std::collections::VecDeque<Call>,
-                          rng: &mut crate::jrandom::JavaRandom| {
+                          rng: &mut crate::jrandom::JavaRandom|
+         -> io::Result<()> {
             while calls.front().is_some_and(|(y, _, _)| *y < limit) {
                 let (_, r, m) = calls.pop_front().unwrap();
-                sink.on_call(&r, &m, rng);
+                sink.on_call(&r, &m, rng)?;
             }
+            Ok(())
         };
         if ivs.is_empty() {
             // No loci, so no shard and no traversal: these reads are never
@@ -845,24 +915,27 @@ pub fn traverse(
             continue;
         }
         // isActive off this thread, except where downsampling can matter.
-        let pre = (threads > 1).then(|| {
-            crate::caller::progress::IN_PRECOMPUTE
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            let p = precompute_activity(
-                &all,
-                groups,
-                ivs,
-                c,
-                reference,
-                max_span,
-                threads,
-                log10_ploidy,
-                one_third,
-            );
-            crate::caller::progress::IN_PRECOMPUTE
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            p
-        });
+        let pre = (threads > 1)
+            .then(|| {
+                let started = timing_on.then(std::time::Instant::now);
+                let p = precompute_activity(
+                    &all,
+                    groups,
+                    ivs,
+                    c,
+                    reference,
+                    max_span,
+                    threads,
+                    log10_ploidy,
+                    one_third,
+                    cancelled,
+                );
+                if let Some(t) = started {
+                    precompute += t.elapsed();
+                }
+                p
+            })
+            .transpose()?;
         let mut li = 0usize; // locus ordinal along the intervals
         let mut dirty_at = 0usize; // first merged dirty span not ending before `pos`
         let mut active_valid = true;
@@ -907,7 +980,13 @@ pub fn traverse(
         let mut pos = ivs[0].start;
         let mut clk = std::time::Instant::now();
         let mut nz_at = 0usize; // next locus ordinal with a nonzero precomputed state
+        let mut next_check = 0;
         loop {
+            if li >= next_check {
+                check_cancelled(cancelled)?;
+                sink.check()?;
+                next_check = li + 4096;
+            }
             // Read-free stretches: every locus has probability 0 and no soft
             // clips, no group enters, nothing is downsampled and the profile
             // holds only inactive states. Then the only events are length
@@ -968,13 +1047,13 @@ pub fn traverse(
             }
             // Groups starting at or before this locus enter the stream.
             while next_group < groups.len() && groups[next_group].pos <= pos {
-                fire_until(t[next_group], &mut *sink, &mut calls, rng);
+                fire_until(t[next_group], &mut *sink, &mut calls, rng)?;
                 if groups[next_group].reads.len() > crate::reads::MAX_READS_PER_START {
-                    sink.before_draw(rng);
+                    sink.before_draw(rng)?;
                 }
                 let (kept, d) = crate::reads::downsample(&groups[next_group], rng);
                 if d > 0 {
-                    sink.after_draw(rng);
+                    sink.after_draw(rng)?;
                 }
                 out.draws += d;
                 for i in kept {
@@ -1076,13 +1155,13 @@ pub fn traverse(
         // read and downsampled), then the profile is forced out; each
         // remaining region is loaded by a next() call after that.
         while next_group < groups.len() {
-            fire_until(t[next_group], &mut *sink, &mut calls, rng);
+            fire_until(t[next_group], &mut *sink, &mut calls, rng)?;
             if groups[next_group].reads.len() > crate::reads::MAX_READS_PER_START {
-                sink.before_draw(rng);
+                sink.before_draw(rng)?;
             }
             let (kept, d) = crate::reads::downsample(&groups[next_group], rng);
             if d > 0 {
-                sink.after_draw(rng);
+                sink.after_draw(rng)?;
             }
             out.draws += d;
             for i in kept {
@@ -1107,9 +1186,9 @@ pub fn traverse(
         if let Some((last, lm)) = emitted.take() {
             calls.push_back((i64::MAX, last, lm));
         }
-        fire_until(i64::MAX, &mut *sink, &mut calls, rng);
+        fire_until(i64::MAX, &mut *sink, &mut calls, rng)?;
         while let Some((_, r, m)) = calls.pop_front() {
-            sink.on_call(&r, &m, rng);
+            sink.on_call(&r, &m, rng)?;
         }
     }
     if timing_on {
@@ -1121,5 +1200,5 @@ pub fn traverse(
             tm[3].as_secs_f64()
         );
     }
-    Ok(out)
+    Ok((out, precompute))
 }

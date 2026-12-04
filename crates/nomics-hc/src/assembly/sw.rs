@@ -370,7 +370,8 @@ fn wave_fill(
 /// call (at most `NOMICS_DUMP_SW_MAX`, default 2,000,000). Little-endian
 /// records: `u8 strategy (0 Softclip, 1 LeadingIndel), i32 match, mismatch,
 /// gap_open, gap_extend, u32 len, reference, u32 len, alternate,
-/// u32 n_elems, (u32 len, u8 op)*, i32 offset`.
+/// u32 n_elems, (u32 len, u8 op)*, i32 offset`. Lock acquisition order
+/// determines which calls fit under the process-wide cap.
 pub(crate) fn dump_sink() -> Option<&'static std::sync::Mutex<(std::fs::File, u64)>> {
     static SINK: std::sync::OnceLock<Option<std::sync::Mutex<(std::fs::File, u64)>>> =
         std::sync::OnceLock::new();

@@ -15,16 +15,17 @@ mod tables;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nomics_io::bam::{Header, RecordSet};
 use nomics_io::bamstream::{BamStream, Batch};
 use nomics_io::fasta::Fasta;
 use nomics_io::vcf::for_each_record;
+use rayon::prelude::*;
 
 use reads::{
-    Read, clip_for_recalibration, context_keys, cycle_key, is_regular_base, known_site_mask,
-    snp_errors,
+    Read, clip_for_recalibration, context_keys, context_keys_into, cycle_key, is_regular_base,
+    known_site_mask, snp_errors,
 };
 use tables::{Counts, N_QUAL, Recalibration, Tables, build_report, gathered_estimates};
 
@@ -636,8 +637,8 @@ pub struct BuiltTables {
 /// straight from the stage that writes it.
 ///
 /// Every count is an integer (`Counts { obs: u64, err: u64 }`), with one
-/// accumulator per worker kept across batches and summed at the end, so how
-/// the records are split into batches and workers never changes the sums.
+/// accumulator per shard kept across batches and summed at the end, so how
+/// the records are split into batches and shards never changes the sums.
 /// Floating point (`qual_summary`, `gathered_estimates`, `build_report`,
 /// `Recalibration::new`) only ever sees the final merged integers.
 pub struct TableBuilder {
@@ -646,30 +647,51 @@ pub struct TableBuilder {
     fasta: Fasta,
     /// Reference contigs in BAM header order.
     reference: Vec<Option<usize>>,
-    /// Per worker: the summed tables, and each group's quality rows
-    /// (`[group][rg][q]`) for GatherBQSRReports' read-group estimates.
-    accumulators: Vec<std::sync::Mutex<(Tables, Vec<Counts>)>>,
+    accumulators: Vec<TableShard>,
     /// Records added so far (for error messages).
     seen: usize,
-    threads: usize,
+    /// Set while a batch is being counted and left set if it fails (error or
+    /// unwind): the shards may then hold part of a batch, so the builder
+    /// refuses further batches and never writes a report.
+    failed: bool,
+    pool: rayon::ThreadPool,
     output_table: PathBuf,
+    timing: Option<BatchTiming>,
+}
+
+#[derive(Default)]
+struct BatchTiming {
+    batches: usize,
+    scan: Duration,
+    validate: Duration,
+    add: Duration,
+}
+
+struct TableShard {
+    tables: Tables,
+    /// Quality rows (`[group][rg][q]`) for GatherBQSRReports' read-group estimates.
+    group_qual: Vec<Counts>,
+    context: Vec<i32>,
 }
 
 /// The record bodies of a `block_size`-prefixed record stream.
 struct StreamRecords<'a> {
     data: &'a [u8],
-    /// Record `i` is `data[starts[i]..starts[i + 1] - 4]`; the last one ends
-    /// at `data.len()`.
-    starts: Vec<usize>,
+    /// Includes each length prefix's offset and the final end offset.
+    offsets: &'a [usize],
+}
+
+fn stream_record_len(data: &[u8]) -> Option<usize> {
+    let prefix = data.first_chunk::<4>()?;
+    usize::try_from(i32::from_le_bytes(*prefix)).ok()
 }
 
 impl Records for StreamRecords<'_> {
     fn len(&self) -> usize {
-        self.starts.len()
+        self.offsets.len() - 1
     }
     fn record(&self, i: usize) -> &[u8] {
-        let end = self.starts.get(i + 1).map_or(self.data.len(), |&s| s - 4);
-        &self.data[self.starts[i]..end]
+        &self.data[self.offsets[i] + 4..self.offsets[i + 1]]
     }
 }
 
@@ -699,13 +721,17 @@ impl TableBuilder {
         lap("reference", &mut t);
         let n = setup.groups.len() * setup.rg_names.len() * N_QUAL;
         let accumulators = (0..threads)
-            .map(|_| {
-                std::sync::Mutex::new((
-                    Tables::new(setup.rg_names.clone()),
-                    vec![Counts::default(); n],
-                ))
+            .map(|_| TableShard {
+                tables: Tables::new(setup.rg_names.clone()),
+                group_qual: vec![Counts::default(); n],
+                context: Vec::new(),
             })
             .collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("bqsr-table-{i}"))
+            .build()
+            .map_err(io::Error::other)?;
         Ok(TableBuilder {
             setup,
             known,
@@ -713,41 +739,98 @@ impl TableBuilder {
             reference,
             accumulators,
             seen: 0,
-            threads,
+            failed: false,
+            pool,
             output_table: opts.output_table.clone(),
+            timing: std::env::var_os("NOMICS_TIMING")
+                .is_some()
+                .then(BatchTiming::default),
         })
     }
 
     /// Add the next records: `block_size`-prefixed BAM records, as they
     /// follow the header in the uncompressed BAM.
     pub fn add_stream(&mut self, data: &[u8]) -> io::Result<()> {
-        let mut starts = Vec::new();
+        let started = self.timing.as_ref().map(|_| Instant::now());
+        let offsets = self.scan_stream(data)?;
+        if let (Some(timing), Some(started)) = (&mut self.timing, started) {
+            timing.scan += started.elapsed();
+        }
+        self.add(&StreamRecords {
+            data,
+            offsets: &offsets,
+        })
+    }
+
+    /// Add pre-indexed `block_size`-prefixed BAM records. Offsets start at
+    /// zero, point to each length prefix, and end at `data.len()`.
+    ///
+    /// If the offsets fail validation, a serial rescan checks the record
+    /// framing. If the rescan succeeds, this returns `InvalidData` with
+    /// "BQSR record offsets do not match the stream" before counting any
+    /// records. The builder is not poisoned and can retry with correct offsets.
+    pub fn add_indexed_stream(&mut self, data: &[u8], offsets: &[usize]) -> io::Result<()> {
+        let started = self.timing.as_ref().map(|_| Instant::now());
+        let valid = offsets.first() == Some(&0)
+            && offsets.last() == Some(&data.len())
+            && self.pool.install(|| {
+                offsets.par_windows(2).with_min_len(512).all(|pair| {
+                    data.get(pair[0]..pair[1]).is_some_and(|record| {
+                        stream_record_len(record).is_some_and(|len| len == record.len() - 4)
+                    })
+                })
+            });
+        if !valid {
+            // On malformed bytes, report the same record index as the
+            // unindexed path, regardless of where the offsets disagree.
+            self.scan_stream(data)?;
+            return Err(invalid(
+                "BQSR record offsets do not match the stream".into(),
+            ));
+        }
+        if let (Some(timing), Some(started)) = (&mut self.timing, started) {
+            timing.validate += started.elapsed();
+        }
+        self.add(&StreamRecords { data, offsets })
+    }
+
+    fn scan_stream(&self, data: &[u8]) -> io::Result<Vec<usize>> {
+        let mut offsets = vec![0];
         let mut at = 0;
         while at < data.len() {
-            let len = data
-                .get(at..at + 4)
-                .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|&n| at + 4 + n <= data.len())
+            let len = stream_record_len(&data[at..])
+                .filter(|&n| n <= data.len() - at - 4)
                 .ok_or_else(|| {
-                    invalid(format!("record {} truncated", self.seen + starts.len()))
+                    invalid(format!(
+                        "record {} truncated",
+                        self.seen + offsets.len() - 1
+                    ))
                 })?;
-            starts.push(at + 4);
             at += 4 + len;
+            offsets.push(at);
         }
-        self.add(&StreamRecords { data, starts })
+        Ok(offsets)
     }
 
     fn add(&mut self, bam: &dyn Records) -> io::Result<()> {
+        let started = self.timing.as_ref().map(|_| Instant::now());
+        self.check_not_failed()?;
+        self.failed = true;
         let first = self.seen;
         let (setup, known, fasta, reference) =
             (&self.setup, &self.known, &self.fasta, &self.reference);
-        let accumulators = &self.accumulators;
+        let n = bam.len();
+        let per = n.div_ceil(self.accumulators.len()).max(1);
+        let accumulators = &mut self.accumulators[..n.div_ceil(per)];
         let n_rg = setup.rg_names.len();
-        par_chunks(bam.len(), self.threads, |k, range| -> io::Result<()> {
-            let mut acc = accumulators[k].lock().expect("accumulator poisoned");
-            let (tables, group_qual) = &mut *acc;
-            for i in range {
+        let count = |(shard, acc): (usize, &mut TableShard)| -> io::Result<()> {
+            let TableShard {
+                tables,
+                group_qual,
+                context,
+            } = acc;
+            let start = shard * per;
+            for i in start..(start + per).min(n) {
                 let Some(r) = Read::decode(bam.record(i)) else {
                     return Err(invalid(format!("record {} undecodable", first + i)));
                 };
@@ -763,7 +846,9 @@ impl TableBuilder {
                 };
                 let refseq = reference[r.ref_id as usize]
                     .map(|ci| fasta.contig(ci))
-                    .ok_or_else(|| invalid(format!("contig {} missing from reference", r.ref_id)))?;
+                    .ok_or_else(|| {
+                        invalid(format!("contig {} missing from reference", r.ref_id))
+                    })?;
                 let bases = &r.bases[c.lo..c.hi];
                 let quals = &r.quals[c.lo..c.hi];
                 let snp = snp_errors(bases, &c, refseq);
@@ -771,8 +856,9 @@ impl TableBuilder {
                     &c,
                     known.overlapping(r.ref_id as usize, r.pos1, r.alignment_end()),
                 );
-                let ctx = context_keys(bases, quals, r.reverse(), LOW_QUAL_TAIL);
+                context_keys_into(bases, quals, r.reverse(), LOW_QUAL_TAIL, context);
                 let len = c.len();
+                let visits = groups_visiting.count_ones() as u64;
                 for k in 0..len {
                     if !is_regular_base(bases[k])
                         || quals[k] < PRESERVE_QSCORES_LESS_THAN
@@ -782,14 +868,7 @@ impl TableBuilder {
                     }
                     let error = snp[k] == 1;
                     let q = quals[k] as usize;
-                    tables.add_base(
-                        rg,
-                        q,
-                        ctx[k],
-                        cycle_key(k, len, r.flag),
-                        error,
-                        groups_visiting.count_ones() as u64,
-                    );
+                    tables.add_base(rg, q, context[k], cycle_key(k, len, r.flag), error, visits);
                     let mut m = groups_visiting;
                     while m != 0 {
                         let g = m.trailing_zeros() as usize;
@@ -801,8 +880,30 @@ impl TableBuilder {
                 }
             }
             Ok(())
-        })?;
-        self.seen += bam.len();
+        };
+        // Each job borrows its shard exclusively. Collect in shard order so
+        // malformed records still surface the earliest chunk's error.
+        let results: Vec<_> = self
+            .pool
+            .install(|| accumulators.par_iter_mut().enumerate().map(count).collect());
+        for result in results {
+            result?;
+        }
+        self.seen += n;
+        self.failed = false;
+        if let (Some(timing), Some(started)) = (&mut self.timing, started) {
+            timing.batches += 1;
+            timing.add += started.elapsed();
+        }
+        Ok(())
+    }
+
+    fn check_not_failed(&self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other(
+                "BQSR table builder: an earlier batch failed; its tables are partial",
+            ));
+        }
         Ok(())
     }
 
@@ -811,18 +912,31 @@ impl TableBuilder {
         self.seen
     }
 
-    /// Sum the workers' tables and write the report to `output_table`.
+    /// Sum the shards' tables and write the report to `output_table`.
     pub fn finish(self) -> io::Result<BuiltTables> {
+        self.check_not_failed()?;
+        if let Some(timing) = &self.timing {
+            eprintln!(
+                "bqsr table summary batches={} records={} threads={} scan_s={:.6} validate_s={:.6} add_s={:.6}",
+                timing.batches,
+                self.seen,
+                self.accumulators.len(),
+                timing.scan.as_secs_f64(),
+                timing.validate.as_secs_f64(),
+                timing.add.as_secs_f64(),
+            );
+        }
         let mut t = Instant::now();
         let n_rg = self.setup.rg_names.len();
-        let mut parts = self
-            .accumulators
-            .into_iter()
-            .map(|m| m.into_inner().expect("accumulator poisoned"));
-        let (mut tables, mut group_qual) = parts.next().expect("at least one worker");
-        for (p, gq) in parts {
-            tables.merge(&p);
-            for (a, b) in group_qual.iter_mut().zip(&gq) {
+        let mut parts = self.accumulators.into_iter();
+        let TableShard {
+            mut tables,
+            mut group_qual,
+            ..
+        } = parts.next().expect("at least one shard");
+        for part in parts {
+            tables.merge(&part.tables);
+            for (a, b) in group_qual.iter_mut().zip(part.group_qual) {
                 a.obs += b.obs;
                 a.err += b.err;
             }
@@ -1089,7 +1203,133 @@ fn run_on_impl(
 
 #[cfg(test)]
 mod tests {
-    use super::publish_atomically;
+    use super::{Options, TableBuilder, publish_atomically};
+    use nomics_io::bam::{BinRule, Header, Record, Reference, Value};
+
+    fn table_fixture(test: &str) -> (Header, Options) {
+        let dir = std::env::temp_dir().join(format!("nomics-bqsr-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ref.fa"), ">chr1\nACGTACGT\n").unwrap();
+        std::fs::write(dir.join("ref.fa.fai"), "chr1\t8\t6\t8\t9\n").unwrap();
+        std::fs::write(dir.join("t.bed"), "chr1\t0\t8\n").unwrap();
+        let header = Header {
+            text: b"@RG\tID:rg1\tSM:s\n".to_vec(),
+            refs: vec![Reference {
+                name: b"chr1".to_vec(),
+                len: 8,
+            }],
+        };
+        let opts = Options {
+            input: dir.join("in.bam"),
+            reference: dir.join("ref.fa"),
+            known_sites: Vec::new(),
+            intervals: dir.join("t.bed"),
+            scatter: None,
+            known_sites_cache: None,
+            output_table: dir.join("out.table"),
+            output_bam: None,
+            pg_command_line: String::new(),
+            threads: 2,
+        };
+        (header, opts)
+    }
+
+    #[test]
+    fn indexed_stream_matches_scanned_stream() {
+        let (header, mut opts) = table_fixture("indexed");
+        let scanned_path = opts.output_table.clone();
+        let mut scanned = TableBuilder::new(&header, &opts).unwrap();
+        opts.output_table.set_file_name("indexed.table");
+        let mut indexed = TableBuilder::new(&header, &opts).unwrap();
+        let mut rec = Record {
+            ref_id: 0,
+            pos: 0,
+            mapq: 60,
+            flag: 0,
+            next_ref_id: -1,
+            next_pos: -1,
+            tlen: 0,
+            read_name: b"read".to_vec(),
+            cigar: vec![4 << 4],
+            seq: b"AGGT".to_vec(),
+            qual: vec![30; 4],
+            tags: vec![(*b"RG", Value::String(b"rg1".to_vec()))],
+        };
+        let mut data = Vec::new();
+        let mut offsets = vec![0];
+        for i in 0..1030 {
+            rec.read_name = format!("read{i}").into_bytes();
+            let mut body = Vec::new();
+            rec.encode(BinRule::Htsjdk, &mut body).unwrap();
+            data.extend_from_slice(&(body.len() as i32).to_le_bytes());
+            data.extend_from_slice(&body);
+            offsets.push(data.len());
+        }
+        // Count one batch so the next errors must use the global record index.
+        scanned.add_stream(&data).unwrap();
+        indexed.add_indexed_stream(&data, &offsets).unwrap();
+        let last = offsets[offsets.len() - 2];
+        for end in [last + 3, data.len() - 1] {
+            let truncated = &data[..end];
+            let old_error = scanned.add_stream(truncated).unwrap_err();
+            assert_eq!(old_error.to_string(), "record 2059 truncated");
+            let mut truncated_offsets = offsets.clone();
+            *truncated_offsets.last_mut().unwrap() = end;
+            for candidates in [&offsets, &truncated_offsets] {
+                let new_error = indexed
+                    .add_indexed_stream(truncated, candidates)
+                    .unwrap_err();
+                assert_eq!(new_error.kind(), old_error.kind());
+                assert_eq!(new_error.to_string(), old_error.to_string());
+            }
+        }
+        let mut bad_offsets = offsets.clone();
+        bad_offsets[1] += 1;
+        let error = indexed.add_indexed_stream(&data, &bad_offsets).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "BQSR record offsets do not match the stream"
+        );
+        assert_eq!(scanned.records(), 1030);
+        assert_eq!(indexed.records(), scanned.records());
+        // Framing errors leave the previous counts intact and permit a retry.
+        scanned.add_stream(&data).unwrap();
+        indexed.add_indexed_stream(&data, &offsets).unwrap();
+        let expected = scanned.finish().unwrap();
+        assert_eq!(expected.tables.qual[30].obs, 8240);
+        assert_eq!(expected.tables.qual[30].err, 2060);
+        indexed.finish().unwrap();
+        assert_eq!(
+            std::fs::read(&scanned_path).unwrap(),
+            std::fs::read(&opts.output_table).unwrap(),
+        );
+        std::fs::remove_dir_all(scanned_path.parent().unwrap()).unwrap();
+    }
+
+    /// A batch that fails part-way leaves the builder refusing more batches
+    /// and refusing to write a report from partial tables.
+    #[test]
+    fn failed_batch_poisons_builder() {
+        let (header, opts) = table_fixture("failed");
+        let mut b = TableBuilder::new(&header, &opts).unwrap();
+        // One 4-byte record body: too short to decode.
+        assert!(
+            b.add_indexed_stream(&[4, 0, 0, 0, 0, 0, 0, 0], &[0, 8])
+                .is_err()
+        );
+        let again = b.add_stream(&[]).unwrap_err();
+        assert!(
+            again.to_string().contains("earlier batch failed"),
+            "{again}"
+        );
+        let again = b.add_indexed_stream(&[], &[0]).unwrap_err();
+        assert!(again.to_string().contains("earlier batch failed"), "{again}");
+        let fin = b.finish().err().expect("finish must refuse partial tables");
+        assert!(fin.to_string().contains("earlier batch failed"), "{fin}");
+        assert!(!opts.output_table.exists());
+        std::fs::remove_dir_all(opts.output_table.parent().unwrap()).unwrap();
+    }
 
     /// Concurrent builders of one cache each write their own temporary file;
     /// the cache ends whole (one builder's bytes) and no temporary file is left.

@@ -1,0 +1,7 @@
+run	seconds	samples	Wh_hold	Wh_trap	avg_W_trap
+w1	1635	25	128.21	128.17	282.2
+w2	1596	24	126.39	127.85	288.4
+w3	1607	24	130.14	131.57	294.7
+w4-bench	1603	62	129.19	130.50	293.1
+c1-cpu	4288	65	222.84	223.39	187.5
+harness mean (trapezoid)				129.20

@@ -1,0 +1,35 @@
+utc	event
+2026-12-01T17:54:00.885Z	nomics 0.1.0 commit f133eba
+2026-12-01T17:54:00.886Z	idle_start quick
+2026-12-01T17:59:00.889Z	idle_end quick
+2026-12-01T17:59:00.890Z	batch_start quick
+# 1209 run_ok quick lines omitted (0 run_fail, about 0.74 s per run)
+2026-12-01T18:14:00.277Z	batch_end quick runs=1209 failed=0
+2026-12-01T18:14:00.278Z	idle_start tier0
+2026-12-01T18:19:00.281Z	idle_end tier0
+2026-12-01T18:19:00.282Z	batch_start tier0
+2026-12-01T18:20:32.321Z	run_ok tier0 1
+2026-12-01T18:21:56.915Z	run_ok tier0 2
+2026-12-01T18:23:19.008Z	run_ok tier0 3
+2026-12-01T18:24:41.280Z	run_ok tier0 4
+2026-12-01T18:26:03.392Z	run_ok tier0 5
+2026-12-01T18:27:25.583Z	run_ok tier0 6
+2026-12-01T18:28:48.026Z	run_ok tier0 7
+2026-12-01T18:30:10.551Z	run_ok tier0 8
+2026-12-01T18:31:33.039Z	run_ok tier0 9
+2026-12-01T18:32:55.183Z	run_ok tier0 10
+2026-12-01T18:34:17.648Z	run_ok tier0 11
+2026-12-01T18:34:17.649Z	batch_end tier0 runs=11 failed=0
+2026-12-01T18:34:17.651Z	idle_start tier1
+2026-12-01T18:39:17.654Z	idle_end tier1
+2026-12-01T18:39:17.655Z	batch_start tier1
+2026-12-01T18:45:14.433Z	run_ok tier1 1
+2026-12-01T18:51:13.948Z	run_ok tier1 2
+2026-12-01T18:57:09.080Z	run_ok tier1 3
+2026-12-01T19:03:05.038Z	run_ok tier1 4
+2026-12-01T19:09:01.322Z	run_ok tier1 5
+2026-12-01T19:14:58.206Z	run_ok tier1 6
+2026-12-01T19:14:58.216Z	batch_end tier1 runs=6 failed=0
+2026-12-01T19:14:58.218Z	idle_start tail
+2026-12-01T19:19:58.220Z	idle_end tail
+2026-12-01T19:19:58.221Z	done

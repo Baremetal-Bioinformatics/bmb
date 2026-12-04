@@ -253,6 +253,7 @@ name = "nomics-bqsr"
 version = "0.1.0"
 dependencies = [
  "nomics-io",
+ "rayon",
 ]
 
 [[package]]

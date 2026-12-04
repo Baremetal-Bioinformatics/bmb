@@ -1,0 +1,28 @@
+# nomics hardware profile: Apple Silicon Ultra (256+ GiB unified memory, Metal).
+# Tab-separated: key, then values. Verified against bench/metal.md (M5 Ultra 512 GiB).
+format	nomics-profile/1
+id	apple-metal-ultra
+title	Apple Silicon Ultra (Metal, 256+ GiB)
+backend	metal
+match_arch	aarch64
+min_memory_gib	256
+max_memory_gib	0
+status	experimental
+# Recommended runtime environment variables. On the M5 Ultra the GPU, not the CPU, bounds
+# alignment, so all mate rescue goes to the GPU, and alignment follows three prep chunks
+# (~+55 GB peak RSS, hidden prep).
+env	NOMICS_GPU_SEED	1
+env	NOMICS_GPU_EXTEND	fused
+env	NOMICS_GPU_EXTEND_LANES	6
+env	NOMICS_GPU_EXTEND_CPU_LANES	2
+env	NOMICS_GPU_RESCUE_SHARE	1.0
+env	NOMICS_FOLLOW_CHUNKS	3
+# Recommended `nomics run` flags.
+flag	--dense-sa-interval	2
+# Workload fit guidance.
+fit	quick	recommended	Synthetic mini-gate (<10 s)
+fit	tier0	recommended	Chr20 exome slice (41/41 PASS)
+fit	exome	recommended	Full HG002 exome (41/41 PASS)
+fit	wgs20	recommended	Full 30x chr20 slice
+fit	wgs30	recommended	Full 30x WGS (28m40s median of 3, ~170 GB RSS on 512 GiB M5 Ultra, 41/41 PASS)
+evidence	bench/metal.md

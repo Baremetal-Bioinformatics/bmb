@@ -19,6 +19,9 @@
           "profile_id": "apple-metal-compact",
           "profile_sha256": "1544f5c031b26fee82ad4f080c0ae49597374066afd3fcc285c235850a0b6014",
           "energy_source_class": null,
+          "account": null,
+          "rerun_of": null,
+          "machine_fingerprint": "migrated-from-v1",
           "pairs": 3200,
           "cpu": "Apple M4 Pro",
           "arch": "aarch64",
@@ -47,9 +50,55 @@
           "report_sha256": "fd147c22617f3f8a7192e8cac64ab8c7c79d414871efc2739e7a6b3280f6ed1a"
         },
         {
-          "file": "2026-11-24-nvidia-dgx-spark-gb10-cuda-quick.json",
+          "file": "2026-12-04-apple-m5-ultra-512g-metal-quick.json",
           "schema": "nomics-evidence/2",
-          "created_at": "2026-11-24T23:30:13Z",
+          "created_at": "2026-12-04T17:59:26Z",
+          "pipeline": "sarek-3.10.0-germline",
+          "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+          "tier": "quick-synthetic-v1",
+          "reference_identity": "f250534b2f5619461766cba525d3cc67ecb72ac7b0f3d35357f93da4e7c03b66",
+          "hardware_class": {
+            "chip_model": "Apple M5 Ultra",
+            "memory_tier_gib": 512,
+            "backend": "metal"
+          },
+          "profile_id": "apple-metal-ultra",
+          "profile_sha256": "f80611026dfce7ff32c342eec3182ee99f5c0f1244eda392e27d71dddd898f97",
+          "energy_source_class": null,
+          "account": null,
+          "rerun_of": null,
+          "machine_fingerprint": "1af27ce0395f72d1c4827412fac3b30b6087425db39bef9bc496c20eba3ac95d",
+          "pairs": 3200,
+          "cpu": "Apple M5 Ultra",
+          "arch": "aarch64",
+          "cores": 36,
+          "memory_gib": 512,
+          "gpu": "Apple M5 Ultra",
+          "gpu_backend": "metal",
+          "os": "macOS 27.2 (26B123)",
+          "wall_s": 0.157,
+          "peak_rss_gb": 0.937,
+          "energy_wh": null,
+          "avg_watts": null,
+          "energy_source": null,
+          "stages_s": {
+            "prep": 0.002,
+            "align": 0.09,
+            "markdup": 0.003,
+            "bqsr": 0.02,
+            "haplotypecaller": 0.018
+          },
+          "artifacts_pass": 41,
+          "artifacts_total": 41,
+          "nomics_version": "0.1.0",
+          "nomics_commit": "8424b8739d7dd5edf070c029e98c0773627de75f",
+          "build_profile": "release",
+          "report_sha256": "4e48eb61ea095fa8da3ad137ffb067765bf2f47661c502077659fcc0a05c2827"
+        },
+        {
+          "file": "2026-12-01-nvidia-dgx-spark-gb10-cuda-quick-wall.json",
+          "schema": "nomics-evidence/2",
+          "created_at": "2026-12-01T19:52:39Z",
           "pipeline": "sarek-3.10.0-germline",
           "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
           "tier": "quick-synthetic-v1",
@@ -61,7 +110,10 @@
           },
           "profile_id": "nvidia-spark-gb10",
           "profile_sha256": "513026595d399f2b4be912c82323ce1463b261d0ac312197eaf257d306989a4c",
-          "energy_source_class": "gpu-only",
+          "energy_source_class": "wall-meter",
+          "account": null,
+          "rerun_of": null,
+          "machine_fingerprint": "879dd2c6b73a38dff797cfe4731f2619c5668d6462024e0310fccda1e77d3dab",
           "pairs": 3200,
           "cpu": "Cortex-X925",
           "arch": "aarch64",
@@ -70,24 +122,70 @@
           "gpu": "NVIDIA GB10",
           "gpu_backend": "cuda",
           "os": "Ubuntu 24.04.5 LTS",
-          "wall_s": 0.345,
-          "peak_rss_gb": 0.512,
-          "energy_wh": 0.001,
-          "avg_watts": 8.085,
-          "energy_source": "linux:nvidia-smi",
+          "wall_s": 0.405,
+          "peak_rss_gb": 0.528,
+          "energy_wh": 0.0094,
+          "avg_watts": 83.55555555555556,
+          "energy_source": "external wall meter",
           "stages_s": {
             "prep": 0.004,
-            "align": 0.085,
+            "align": 0.084,
             "markdup": 0.002,
             "bqsr": 0.017,
-            "haplotypecaller": 0.025
+            "haplotypecaller": 0.026
           },
           "artifacts_pass": 41,
           "artifacts_total": 41,
           "nomics_version": "0.1.0",
-          "nomics_commit": "424e861aa86970b29da6312bde8d841005e852ab",
+          "nomics_commit": "f133eba46ff7f5ad053fe2111bfdc45ef0bba726",
           "build_profile": "release",
-          "report_sha256": "2103cc1b22fdbed7b11dd695580b885cc77e84d3ffc9fd6659447844dae4f149"
+          "report_sha256": "7f6274c9dda6f2e74ba21fe65500f14a1728803aa2e37e11225535959a778bcc"
+        },
+        {
+          "file": "2026-12-04-apple-m5-ultra-512g-metal-tier0.json",
+          "schema": "nomics-evidence/2",
+          "created_at": "2026-12-04T17:59:35Z",
+          "pipeline": "sarek-3.10.0-germline",
+          "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+          "tier": "tier0-wes-20261008-r1",
+          "reference_identity": "ab37b9432e3021801bfb83b7972bf7403224fac0cc1807b2fcfe64e36a80e5c0",
+          "hardware_class": {
+            "chip_model": "Apple M5 Ultra",
+            "memory_tier_gib": 512,
+            "backend": "metal"
+          },
+          "profile_id": "apple-metal-ultra",
+          "profile_sha256": "f80611026dfce7ff32c342eec3182ee99f5c0f1244eda392e27d71dddd898f97",
+          "energy_source_class": "soc-telemetry",
+          "account": null,
+          "rerun_of": null,
+          "machine_fingerprint": "1af27ce0395f72d1c4827412fac3b30b6087425db39bef9bc496c20eba3ac95d",
+          "pairs": null,
+          "cpu": "Apple M5 Ultra",
+          "arch": "aarch64",
+          "cores": 36,
+          "memory_gib": 512,
+          "gpu": "Apple M5 Ultra",
+          "gpu_backend": "metal",
+          "os": "macOS 27.2 (26B123)",
+          "wall_s": 35.297,
+          "peak_rss_gb": 24.699,
+          "energy_wh": 0.139,
+          "avg_watts": 14.407,
+          "energy_source": "macos:powermetrics",
+          "stages_s": {
+            "prep": 0.461,
+            "align": 4.005,
+            "markdup": 0.31,
+            "bqsr": 29.204,
+            "haplotypecaller": 1.276
+          },
+          "artifacts_pass": 41,
+          "artifacts_total": 41,
+          "nomics_version": "0.1.0",
+          "nomics_commit": "8424b8739d7dd5edf070c029e98c0773627de75f",
+          "build_profile": "release",
+          "report_sha256": "b6053b6ce0808de71fe29d7139b8345c2452a6dd246c5d5209eab55d0053c930"
         },
         {
           "file": "2026-11-24-apple-m4-pro-24g-metal-tier0.json",
@@ -105,6 +203,9 @@
           "profile_id": "apple-metal-compact",
           "profile_sha256": "1544f5c031b26fee82ad4f080c0ae49597374066afd3fcc285c235850a0b6014",
           "energy_source_class": null,
+          "account": null,
+          "rerun_of": null,
+          "machine_fingerprint": "migrated-from-v1",
           "pairs": null,
           "cpu": "Apple M4 Pro",
           "arch": "aarch64",
@@ -133,9 +234,9 @@
           "report_sha256": "69bb625f808fc7c0123e443bff69e2010477a19812a63d43069b6eb59ed221d3"
         },
         {
-          "file": "2026-11-24-nvidia-dgx-spark-gb10-cuda-tier0.json",
+          "file": "2026-12-01-nvidia-dgx-spark-gb10-cuda-tier0-wall.json",
           "schema": "nomics-evidence/2",
-          "created_at": "2026-11-24T23:30:14Z",
+          "created_at": "2026-12-01T19:52:39Z",
           "pipeline": "sarek-3.10.0-germline",
           "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
           "tier": "tier0-wes-20261008-r1",
@@ -147,7 +248,10 @@
           },
           "profile_id": "nvidia-spark-gb10",
           "profile_sha256": "513026595d399f2b4be912c82323ce1463b261d0ac312197eaf257d306989a4c",
-          "energy_source_class": "gpu-only",
+          "energy_source_class": "wall-meter",
+          "account": null,
+          "rerun_of": null,
+          "machine_fingerprint": "879dd2c6b73a38dff797cfe4731f2619c5668d6462024e0310fccda1e77d3dab",
           "pairs": null,
           "cpu": "Cortex-X925",
           "arch": "aarch64",
@@ -156,29 +260,29 @@
           "gpu": "NVIDIA GB10",
           "gpu_backend": "cuda",
           "os": "Ubuntu 24.04.5 LTS",
-          "wall_s": 102.654,
-          "peak_rss_gb": 23.526,
-          "energy_wh": 0.328,
-          "avg_watts": 11.52,
-          "energy_source": "linux:nvidia-smi",
+          "wall_s": 81.408,
+          "peak_rss_gb": 23.295,
+          "energy_wh": 1.66,
+          "avg_watts": 73.40801886792453,
+          "energy_source": "external wall meter",
           "stages_s": {
-            "prep": 0.452,
-            "align": 59.729,
-            "markdup": 0.292,
-            "bqsr": 40.04,
-            "haplotypecaller": 1.901
+            "prep": 0.52,
+            "align": 44.387,
+            "markdup": 0.319,
+            "bqsr": 33.993,
+            "haplotypecaller": 1.96
           },
           "artifacts_pass": 41,
           "artifacts_total": 41,
           "nomics_version": "0.1.0",
-          "nomics_commit": "424e861aa86970b29da6312bde8d841005e852ab",
+          "nomics_commit": "f133eba46ff7f5ad053fe2111bfdc45ef0bba726",
           "build_profile": "release",
-          "report_sha256": "3faa9bc8b3c5c95b6775e1c10a64008359e8853fde109b508a4d44d7fd6e0b44"
+          "report_sha256": "c120344a1c022de861576e9a7955b4d7b7acb7ab78a0cd12314e2b6c037dc2de"
         },
         {
-          "file": "2026-11-24-nvidia-dgx-spark-gb10-cuda-tier1.json",
+          "file": "2026-12-01-nvidia-dgx-spark-gb10-cuda-tier1-wall.json",
           "schema": "nomics-evidence/2",
-          "created_at": "2026-11-24T23:31:58Z",
+          "created_at": "2026-12-01T19:54:02Z",
           "pipeline": "sarek-3.10.0-germline",
           "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
           "tier": "tier1-wes-20261008-r1",
@@ -190,7 +294,10 @@
           },
           "profile_id": "nvidia-spark-gb10",
           "profile_sha256": "513026595d399f2b4be912c82323ce1463b261d0ac312197eaf257d306989a4c",
-          "energy_source_class": "gpu-only",
+          "energy_source_class": "wall-meter",
+          "account": null,
+          "rerun_of": null,
+          "machine_fingerprint": "879dd2c6b73a38dff797cfe4731f2619c5668d6462024e0310fccda1e77d3dab",
           "pairs": null,
           "cpu": "Cortex-X925",
           "arch": "aarch64",
@@ -199,24 +306,207 @@
           "gpu": "NVIDIA GB10",
           "gpu_backend": "cuda",
           "os": "Ubuntu 24.04.5 LTS",
-          "wall_s": 431.715,
-          "peak_rss_gb": 70.752,
-          "energy_wh": 3.888,
-          "avg_watts": 32.207,
-          "energy_source": "linux:nvidia-smi",
+          "wall_s": 328.326,
+          "peak_rss_gb": 70.722,
+          "energy_wh": 13.73,
+          "avg_watts": 150.5454944171342,
+          "energy_source": "external wall meter",
           "stages_s": {
-            "prep": 48.363,
-            "align": 282.565,
-            "markdup": 32.375,
-            "bqsr": 49.445,
-            "haplotypecaller": 18.722
+            "prep": 39.856,
+            "align": 194.617,
+            "markdup": 28.87,
+            "bqsr": 45.925,
+            "haplotypecaller": 18.835
           },
           "artifacts_pass": 41,
           "artifacts_total": 41,
           "nomics_version": "0.1.0",
-          "nomics_commit": "424e861aa86970b29da6312bde8d841005e852ab",
+          "nomics_commit": "f133eba46ff7f5ad053fe2111bfdc45ef0bba726",
           "build_profile": "release",
-          "report_sha256": "694def3cf68ae054e2bdc106cbaf4109dd51454deea0a59c3ffc56ee61668675"
+          "report_sha256": "842458eed3cf363ccbcc842277e69037da535f85d31714c20ea484bfb15c4130"
+        },
+        {
+          "file": "2026-12-04-apple-m5-ultra-512g-metal-wgs30-wall.json",
+          "schema": "nomics-evidence/2",
+          "created_at": "2026-12-04T19:51:52Z",
+          "pipeline": "sarek-3.10.0-germline",
+          "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+          "tier": "wgs30-x86-r1",
+          "reference_identity": "d280eec89680ae77bea4b00e1d8439d658cdb11ce23a65f2e1c6216e3f0d974a",
+          "hardware_class": {
+            "chip_model": "Apple M5 Ultra",
+            "memory_tier_gib": 512,
+            "backend": "metal"
+          },
+          "profile_id": "apple-metal-ultra",
+          "profile_sha256": "f80611026dfce7ff32c342eec3182ee99f5c0f1244eda392e27d71dddd898f97",
+          "energy_source_class": "wall-meter",
+          "account": null,
+          "rerun_of": null,
+          "machine_fingerprint": "1af27ce0395f72d1c4827412fac3b30b6087425db39bef9bc496c20eba3ac95d",
+          "pairs": null,
+          "cpu": "Apple M5 Ultra",
+          "arch": "aarch64",
+          "cores": 36,
+          "memory_gib": 512,
+          "gpu": "Apple M5 Ultra",
+          "gpu_backend": "metal",
+          "os": "macOS 27.2 (26B123)",
+          "wall_s": 1602.928,
+          "peak_rss_gb": 159.08,
+          "energy_wh": 129.2,
+          "avg_watts": 290.1689907469331,
+          "energy_source": "external wall meter",
+          "stages_s": {
+            "prep": 252.622,
+            "align": 1065.489,
+            "markdup": 138.125,
+            "bqsr": 65.438,
+            "haplotypecaller": 331.273
+          },
+          "artifacts_pass": 41,
+          "artifacts_total": 41,
+          "nomics_version": "0.1.0",
+          "nomics_commit": "8424b8739d7dd5edf070c029e98c0773627de75f",
+          "build_profile": "release",
+          "report_sha256": "3a40fd05a0f3d0afe0dcbc8f67e2520f01c0a5e11fe9182a2f0deb78500fd747"
+        }
+      ],
+      "hardware_classes": [
+        {
+          "pipeline": "sarek-3.10.0-germline",
+          "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+          "reference_identity": "06768b8af642caf27f9177509b3d4a313aeb74753e835f6d927326824f598d2c",
+          "tier": "tier1-wes-20261008-r1",
+          "hardware_class": {
+            "chip_model": "NVIDIA GB10",
+            "memory_tier_gib": 121,
+            "backend": "cuda"
+          },
+          "level": "gated",
+          "n": 1,
+          "median_wall_s": 328.326,
+          "wall_s_spread": {
+            "min": 328.326,
+            "max": 328.326
+          },
+          "energy_by_class": {
+            "wall-meter": {
+              "median_wh": 13.73,
+              "n": 1
+            }
+          },
+          "members": [
+            "2026-12-01-nvidia-dgx-spark-gb10-cuda-tier1-wall.json"
+          ],
+          "disagreements": {}
+        },
+        {
+          "pipeline": "sarek-3.10.0-germline",
+          "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+          "reference_identity": "ab37b9432e3021801bfb83b7972bf7403224fac0cc1807b2fcfe64e36a80e5c0",
+          "tier": "tier0-wes-20261008-r1",
+          "hardware_class": {
+            "chip_model": "Apple M4 Pro",
+            "memory_tier_gib": 24,
+            "backend": "metal"
+          },
+          "level": "gated",
+          "n": 1,
+          "median_wall_s": 49.783,
+          "wall_s_spread": {
+            "min": 49.783,
+            "max": 49.783
+          },
+          "energy_by_class": {},
+          "members": [
+            "2026-11-24-apple-m4-pro-24g-metal-tier0.json"
+          ],
+          "disagreements": {}
+        },
+        {
+          "pipeline": "sarek-3.10.0-germline",
+          "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+          "reference_identity": "ab37b9432e3021801bfb83b7972bf7403224fac0cc1807b2fcfe64e36a80e5c0",
+          "tier": "tier0-wes-20261008-r1",
+          "hardware_class": {
+            "chip_model": "Apple M5 Ultra",
+            "memory_tier_gib": 512,
+            "backend": "metal"
+          },
+          "level": "gated",
+          "n": 1,
+          "median_wall_s": 35.297,
+          "wall_s_spread": {
+            "min": 35.297,
+            "max": 35.297
+          },
+          "energy_by_class": {
+            "soc-telemetry": {
+              "median_wh": 0.139,
+              "n": 1
+            }
+          },
+          "members": [
+            "2026-12-04-apple-m5-ultra-512g-metal-tier0.json"
+          ],
+          "disagreements": {}
+        },
+        {
+          "pipeline": "sarek-3.10.0-germline",
+          "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+          "reference_identity": "ab37b9432e3021801bfb83b7972bf7403224fac0cc1807b2fcfe64e36a80e5c0",
+          "tier": "tier0-wes-20261008-r1",
+          "hardware_class": {
+            "chip_model": "NVIDIA GB10",
+            "memory_tier_gib": 121,
+            "backend": "cuda"
+          },
+          "level": "gated",
+          "n": 1,
+          "median_wall_s": 81.408,
+          "wall_s_spread": {
+            "min": 81.408,
+            "max": 81.408
+          },
+          "energy_by_class": {
+            "wall-meter": {
+              "median_wh": 1.66,
+              "n": 1
+            }
+          },
+          "members": [
+            "2026-12-01-nvidia-dgx-spark-gb10-cuda-tier0-wall.json"
+          ],
+          "disagreements": {}
+        },
+        {
+          "pipeline": "sarek-3.10.0-germline",
+          "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+          "reference_identity": "d280eec89680ae77bea4b00e1d8439d658cdb11ce23a65f2e1c6216e3f0d974a",
+          "tier": "wgs30-x86-r1",
+          "hardware_class": {
+            "chip_model": "Apple M5 Ultra",
+            "memory_tier_gib": 512,
+            "backend": "metal"
+          },
+          "level": "gated",
+          "n": 1,
+          "median_wall_s": 1602.928,
+          "wall_s_spread": {
+            "min": 1602.928,
+            "max": 1602.928
+          },
+          "energy_by_class": {
+            "wall-meter": {
+              "median_wh": 129.2,
+              "n": 1
+            }
+          },
+          "members": [
+            "2026-12-04-apple-m5-ultra-512g-metal-wgs30-wall.json"
+          ],
+          "disagreements": {}
         }
       ]
     }
@@ -248,6 +538,33 @@
       "cpu_sum_gib_s": 34.197,
       "gpu_sum_gib_s": 156.89,
       "report_sha256": "dcf5cbd7ff6e7814f62cf7cadd4bc7c33aca77d2919245ecc175fda7a882758b"
+    },
+    {
+      "file": "2026-12-04-apple-m5-ultra-512g-metal-doctor.json",
+      "schema": "nomics-doctor/2",
+      "created_at": "2026-12-04T17:59:21Z",
+      "pipeline": "sarek-3.10.0-germline",
+      "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+      "tier": null,
+      "reference_identity": null,
+      "hardware_class": {
+        "chip_model": "Apple M5 Ultra",
+        "memory_tier_gib": 512,
+        "backend": "metal"
+      },
+      "profile_id": "apple-metal-ultra",
+      "profile_sha256": "f80611026dfce7ff32c342eec3182ee99f5c0f1244eda392e27d71dddd898f97",
+      "energy_source_class": null,
+      "cpu": "Apple M5 Ultra",
+      "arch": "aarch64",
+      "cores": 36,
+      "memory_gib": 512,
+      "gpu": "Apple M5 Ultra",
+      "gpu_backend": "metal",
+      "os": "macOS 27.2 (26B123)",
+      "cpu_sum_gib_s": 87.075,
+      "gpu_sum_gib_s": 603.44,
+      "report_sha256": "def33f25d38c6481cf7e6d7c6208ba3fde2244a31e69c6c56ae8ad48d6123383"
     },
     {
       "file": "2026-11-24-apple-m4-pro-24g-metal-doctor.json",

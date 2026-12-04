@@ -14,6 +14,8 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
 
 use rayon::prelude::*;
@@ -21,7 +23,9 @@ use std::time::{Duration, Instant};
 
 use nomics_io::bam::{RecordSet, RecordView};
 
-use crate::activity::{Region, RegionSink, Traversal, traverse};
+use crate::activity::{
+    NEVER_CANCELLED, Region, RegionSink, Traversal, check_cancelled, traverse_measured,
+};
 use crate::annotate::{AnnotationCall, AnnotationGenotype, AnnotationRead, annotate_mode};
 use crate::assembly::{AsmRead, assemble};
 use crate::call::{CallRegionInput, EvidenceIndex, call_region};
@@ -84,6 +88,19 @@ pub struct Prepared {
 /// Wall time per stage, summed over threads: finalize, assemble, trim,
 /// likelihoods, realign, call loop, annotate + dbSNP, worker reference confidence.
 pub type Timing = [Duration; 8];
+
+/// Wall times for one invocation. For a streamed group these can be summed
+/// across its contigs. Precompute and drain are part of traversal; finisher
+/// work can overlap it.
+#[derive(Default)]
+pub struct CallTiming {
+    pub traversal: Duration,
+    pub precompute: Duration,
+    pub drain: Duration,
+    pub finisher_busy: Duration,
+}
+
+type MeasuredCall = (Traversal, Vec<Record>, Timing, CallTiming);
 
 fn lap(timing: &mut Timing, stage: usize, t: &mut Instant) {
     let now = Instant::now();
@@ -357,7 +374,7 @@ impl GpuRoute<'_> {
         if !fits
             || self
                 .pending
-                .fetch_update(AcqRel, std::sync::atomic::Ordering::Acquire, |p| {
+                .try_update(AcqRel, std::sync::atomic::Ordering::Acquire, |p| {
                     (p + cells <= self.budget).then_some(p + cells)
                 })
                 .is_err()
@@ -387,13 +404,14 @@ const GPU_MAX_READ_LEN: usize = nomics_gpu::PAIRHMM_MAX_READ_LEN;
 /// `examples/pairhmm_bench.rs`), finishes them exactly as the CPU path does,
 /// and hands each region's realignment back to the pool.
 #[cfg(feature = "cuda")]
-fn gpu_loop(
+fn gpu_loop<'scope>(
     rx: mpsc::Receiver<GpuJob>,
     pending: &std::sync::atomic::AtomicU64,
-    pool: &rayon::ThreadPool,
-    done: mpsc::Sender<Msg>,
+    scope: &rayon::Scope<'scope>,
+    done: &mpsc::Sender<Msg>,
     batch_pairs: usize,
-) {
+    control: CallControl<'scope>,
+) -> io::Result<()> {
     use crate::pairhmm::{initial_condition, row_params};
     use crate::readprep::hmm_qualities;
     use nomics_gpu::{GpuPairHmm, GpuPairHmmPair};
@@ -403,6 +421,7 @@ fn gpu_loop(
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let pairs_of = |j: &GpuJob| j.staged.reads.len() * j.staged.haplotypes.len();
     while let Ok(first) = rx.recv() {
+        control.check()?;
         let mut n = pairs_of(&first);
         let mut jobs = vec![first];
         while n < batch_pairs {
@@ -471,21 +490,23 @@ fn gpu_loop(
             });
             pending.fetch_sub(j.cells, std::sync::atomic::Ordering::AcqRel);
             let done = done.clone();
-            pool.spawn(move || {
+            scope.spawn(move |_| {
                 let GpuJob {
                     seq,
                     staged,
-                    mut timing,
+                    timing,
                     ..
                 } = j;
-                // A failed launch falls back to the CPU for the whole batch.
-                let lk = lk.unwrap_or_else(|| cpu_likelihoods(&staged));
-                let p = complete(staged, lk, &mut timing);
-                progress::PREPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let _ = done.send(Msg::Done(seq, Ok(Some(p)), timing));
+                finish_gpu_region(&done, seq, timing, |timing| {
+                    control.check()?;
+                    // A failed launch falls back to the CPU for the whole batch.
+                    let lk = lk.unwrap_or_else(|| cpu_likelihoods(&staged));
+                    Ok(Some(complete(staged, lk, timing)))
+                });
             });
         }
     }
+    Ok(())
 }
 
 /// The ordered tail of `callRegion`: the genotyper (whose span-deletion
@@ -675,34 +696,113 @@ impl Finisher {
     }
 }
 
-/// Progress counters for the `NOMICS_TIMING` utilization timeline.
-pub(crate) mod progress {
-    use std::sync::atomic::{AtomicBool, AtomicU64};
-    pub static SENT: AtomicU64 = AtomicU64::new(0);
-    pub static PREPARED: AtomicU64 = AtomicU64::new(0);
-    pub static FINISHED: AtomicU64 = AtomicU64::new(0);
-    pub static IN_DRAIN: AtomicBool = AtomicBool::new(false);
-    pub static IN_PRECOMPUTE: AtomicBool = AtomicBool::new(false);
-}
-
-/// Process CPU seconds (user + system) from `/proc/self/stat`.
-fn cpu_seconds() -> Option<f64> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let rest = &stat[stat.rfind(')')? + 2..];
-    let f: Vec<&str> = rest.split(' ').collect();
-    let ticks: f64 = f.get(11)?.parse::<f64>().ok()? + f.get(12)?.parse::<f64>().ok()?;
-    Some(ticks / 100.0)
-}
-
 /// Messages to the finisher thread, from the workers and the traversal.
 enum Msg {
     /// A prepared region, by dispatch order.
     Done(u64, io::Result<Option<Prepared>>, Timing),
+    /// The GPU coordinator failed, so every outstanding GPU job is terminal.
+    #[cfg(any(feature = "cuda", test))]
+    GpuFailed(io::Error),
     /// A drain: finish every region below this sequence number, then send
     /// the RNG back.
     Sync(u64),
     /// The RNG after the downsampler's draws; resume finishing.
     Rng(JavaRandom),
+}
+
+fn caught<T>(what: impl FnOnce() -> String, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    catch_unwind(AssertUnwindSafe(work)).map_err(|panic| {
+        let message = what();
+        if let Some(detail) = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        {
+            io::Error::other(format!("{message}: {detail}"))
+        } else {
+            // Dropping an opaque payload can panic again, before the error
+            // reaches the ordered tail.
+            std::mem::forget(panic);
+            io::Error::other(message)
+        }
+    })?
+}
+
+/// A dispatched region must produce a terminal message even if a panic
+/// escapes its normal error conversion.
+struct Completion<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Completion<F> {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for Completion<F> {
+    fn drop(&mut self) {
+        if let Some(failed) = self.0.take() {
+            failed();
+        }
+    }
+}
+
+fn region_panic(seq: u64) -> String {
+    format!("HaplotypeCaller region {seq} panicked")
+}
+
+fn region_work<T>(seq: u64, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    caught(|| region_panic(seq), work)
+}
+
+fn pending_vcf_region(done: &mpsc::Sender<Msg>, seq: u64) -> Completion<impl FnOnce()> {
+    Completion(Some(move || {
+        let _ = done.send(Msg::Done(
+            seq,
+            Err(io::Error::other(region_panic(seq))),
+            Timing::default(),
+        ));
+    }))
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn run_gpu_coordinator(done: &mpsc::Sender<Msg>, work: impl FnOnce() -> io::Result<()>) {
+    let result = caught(|| "HaplotypeCaller GPU coordinator panicked".into(), work);
+    if let Err(e) = result {
+        let _ = done.send(Msg::GpuFailed(e));
+    }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn finish_gpu_region(
+    done: &mpsc::Sender<Msg>,
+    seq: u64,
+    mut timing: Timing,
+    work: impl FnOnce(&mut Timing) -> io::Result<Option<Prepared>>,
+) {
+    let completion = pending_vcf_region(done, seq);
+    let result = region_work(seq, || work(&mut timing));
+    let _ = done.send(Msg::Done(seq, result, timing));
+    completion.disarm();
+}
+
+#[derive(Clone, Copy)]
+struct CallControl<'a> {
+    cancelled: &'a AtomicBool,
+    tail_stopped: &'a AtomicBool,
+}
+
+impl CallControl<'_> {
+    fn check(self) -> io::Result<()> {
+        check_cancelled(self.cancelled)?;
+        if self.tail_stopped.load(Relaxed) {
+            return Err(tail_stopped());
+        }
+        Ok(())
+    }
+}
+
+fn tail_stopped() -> io::Error {
+    io::Error::other("HaplotypeCaller finisher stopped")
 }
 
 /// The traversal side: dispatches regions to the rayon pool and hands the
@@ -715,62 +815,83 @@ struct Pipeline<'s, 'c, 'a> {
     rng_back: mpsc::Receiver<JavaRandom>,
     sent: u64,
     /// Time the traversal spent blocked in `before_draw`.
-    drain_wait: Duration,
+    drain_wait: Option<Duration>,
     gpu: Option<GpuRoute<'c>>,
+    control: CallControl<'c>,
 }
 
 impl<'c> RegionSink for Pipeline<'_, 'c, '_> {
-    fn on_call(&mut self, region: &Region, reads: &[u32], _rng: &mut JavaRandom) {
+    fn check(&mut self) -> io::Result<()> {
+        self.control.check()
+    }
+
+    fn on_call(&mut self, region: &Region, reads: &[u32], _rng: &mut JavaRandom) -> io::Result<()> {
+        self.check()?;
         if !region.active || reads.is_empty() {
-            return;
+            return Ok(());
         }
         let (ctx, bam, tx) = (self.ctx, self.bam, self.to_finisher.clone());
         let (seq, region, members) = (self.sent, *region, reads.to_vec());
+        let control = self.control;
         let gpu = self.gpu.as_ref().map(|g| GpuRoute {
             tx: g.tx.clone(),
             pending: g.pending,
             budget: g.budget,
         });
         self.scope.spawn(move |_| {
+            // Cancellation still has to resolve the sequence if traversal is
+            // already waiting for the RNG.
+            let completion = pending_vcf_region(&tx, seq);
             let mut timing = Timing::default();
-            let r = match stage(ctx, bam, &region, &members, &mut timing) {
-                Ok(Some(st)) => {
-                    let st = match &gpu {
-                        Some(g) => match g.try_submit(seq, st, timing) {
-                            Ok(()) => return, // the GPU thread completes it
-                            Err(st) => st,
-                        },
-                        None => st,
-                    };
-                    let t = Instant::now();
-                    let lk = cpu_likelihoods(&st);
-                    timing[3] += t.elapsed();
-                    Ok(Some(complete(st, lk, &mut timing)))
-                }
-                other => other.map(|_| None),
-            };
-            progress::PREPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let _ = tx.send(Msg::Done(seq, r, timing));
+            let mut handed_off = false;
+            let result = region_work(seq, || {
+                control.check()?;
+                let Some(staged) = stage(ctx, bam, &region, &members, &mut timing)? else {
+                    return Ok(None);
+                };
+                let staged = match &gpu {
+                    Some(gpu) => match gpu.try_submit(seq, staged, timing) {
+                        Ok(()) => {
+                            handed_off = true;
+                            return Ok(None);
+                        }
+                        Err(staged) => staged,
+                    },
+                    None => staged,
+                };
+                let t = Instant::now();
+                let lk = cpu_likelihoods(&staged);
+                timing[3] += t.elapsed();
+                Ok(Some(complete(staged, lk, &mut timing)))
+            });
+            if !handed_off {
+                let _ = tx.send(Msg::Done(seq, result, timing));
+            }
+            // A successful submission makes the GPU coordinator responsible
+            // for completing the sequence or reporting a coordinator failure.
+            completion.disarm();
         });
         self.sent += 1;
-        progress::SENT.store(self.sent, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
-    fn before_draw(&mut self, rng: &mut JavaRandom) {
-        let t = Instant::now();
-        progress::IN_DRAIN.store(true, std::sync::atomic::Ordering::Relaxed);
+    fn before_draw(&mut self, rng: &mut JavaRandom) -> io::Result<()> {
+        self.check()?;
+        let started = self.drain_wait.map(|_| Instant::now());
         self.to_finisher
             .send(Msg::Sync(self.sent))
-            .expect("finisher alive");
-        *rng = self.rng_back.recv().expect("finisher alive");
-        progress::IN_DRAIN.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.drain_wait += t.elapsed();
+            .map_err(|_| tail_stopped())?;
+        *rng = self.rng_back.recv().map_err(|_| tail_stopped())?;
+        if let (Some(total), Some(t)) = (&mut self.drain_wait, started) {
+            *total += t.elapsed();
+        }
+        Ok(())
     }
 
-    fn after_draw(&mut self, rng: &mut JavaRandom) {
+    fn after_draw(&mut self, rng: &mut JavaRandom) -> io::Result<()> {
         self.to_finisher
             .send(Msg::Rng(rng.clone()))
-            .expect("finisher alive");
+            .map_err(|_| tail_stopped())
     }
 }
 
@@ -782,26 +903,23 @@ fn finish_loop(
     rx: mpsc::Receiver<Msg>,
     rng_back: mpsc::Sender<JavaRandom>,
     initial_rng: JavaRandom,
-) -> (io::Result<Vec<Record>>, Timing, Option<JavaRandom>) {
+    measure: bool,
+    cancelled: &AtomicBool,
+) -> io::Result<(Vec<Record>, Timing, Option<JavaRandom>, Duration)> {
     let mut rng = Some(initial_rng);
-    let mut ready: BTreeMap<u64, io::Result<Option<Prepared>>> = BTreeMap::new();
+    let mut ready = BTreeMap::<u64, Option<Prepared>>::new();
     let (mut next, mut sync): (u64, Option<u64>) = (0, None);
-    let (mut records, mut timing, mut error) = (Vec::new(), Timing::default(), None);
+    let (mut records, mut timing) = (Vec::new(), Timing::default());
+    let mut busy = Duration::ZERO;
+    let mut working = measure.then(Instant::now);
     loop {
         // Finish everything that is next in order.
         if let Some(r) = rng.as_mut() {
             while let Some(p) = ready.remove(&next) {
                 next += 1;
-                progress::FINISHED.store(next, std::sync::atomic::Ordering::Relaxed);
-                let out = p.and_then(|p| match p {
-                    Some(p) => finisher.finish(ctx, p, r, &mut timing),
-                    None => Ok(Vec::new()),
-                });
-                match out {
-                    Ok(recs) => records.extend(recs),
-                    Err(e) => {
-                        error.get_or_insert(e);
-                    }
+                if let Some(p) = p {
+                    check_cancelled(cancelled)?;
+                    records.extend(finisher.finish(ctx, p, r, &mut timing)?);
                 }
             }
         }
@@ -811,23 +929,28 @@ fn finish_loop(
             sync = None;
             let _ = rng_back.send(rng.take().expect("finisher holds the RNG"));
         }
-        match rx.recv() {
+        if let Some(t) = working {
+            busy += t.elapsed();
+        }
+        let message = rx.recv();
+        working = measure.then(Instant::now);
+        match message {
             Ok(Msg::Done(seq, r, t)) => {
                 for (a, b) in timing.iter_mut().zip(t) {
                     *a += b;
                 }
-                ready.insert(seq, r);
+                // A failed sequence aborts even if the RNG is with traversal
+                // or an earlier sequence has not yet finished.
+                ready.insert(seq, r?);
             }
+            #[cfg(any(feature = "cuda", test))]
+            Ok(Msg::GpuFailed(e)) => return Err(e),
             Ok(Msg::Sync(upto)) => sync = Some(upto),
             Ok(Msg::Rng(r)) => rng = Some(r),
             Err(_) => break,
         }
     }
-    let result = match error {
-        Some(e) => Err(e),
-        None => Ok(records),
-    };
-    (result, timing, rng)
+    Ok((records, timing, rng, busy))
 }
 
 /// The whole HaplotypeCaller run: `activity::traverse` on this thread,
@@ -856,6 +979,45 @@ pub fn run_with_rng(
     threads: usize,
     rng: &mut JavaRandom,
 ) -> io::Result<(Traversal, Vec<Record>, Timing)> {
+    run_with_rng_measured(ctx, bam, stream, unpadded, reference, threads, rng)
+        .map(|(tr, records, timing, _)| (tr, records, timing))
+}
+
+/// As run_with_rng, with per-invocation durations when NOMICS_TIMING is set.
+pub fn run_with_rng_measured(
+    ctx: &Context,
+    bam: &RecordSet,
+    stream: &ReadStream,
+    unpadded: &[Vec<Interval>],
+    reference: &(dyn Fn(usize, i64) -> u8 + Sync),
+    threads: usize,
+    rng: &mut JavaRandom,
+) -> io::Result<MeasuredCall> {
+    run_cancellable(
+        ctx,
+        bam,
+        stream,
+        unpadded,
+        reference,
+        threads,
+        rng,
+        &NEVER_CANCELLED,
+    )
+}
+
+/// As run_with_rng_measured, stopping at traversal and region boundaries on cancellation.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cancellable(
+    ctx: &Context,
+    bam: &RecordSet,
+    stream: &ReadStream,
+    unpadded: &[Vec<Interval>],
+    reference: &(dyn Fn(usize, i64) -> u8 + Sync),
+    threads: usize,
+    rng: &mut JavaRandom,
+    cancelled: &AtomicBool,
+) -> io::Result<MeasuredCall> {
+    let measure = std::env::var_os("NOMICS_TIMING").is_some();
     // NOMICS_SEQ_ACTIVITY=1 computes every pileup on the traversal thread.
     let activity_threads = if std::env::var_os("NOMICS_SEQ_ACTIVITY").is_some() {
         1
@@ -869,7 +1031,6 @@ pub fn run_with_rng(
         .map_err(io::Error::other)?;
     let (to_finisher, rx) = mpsc::channel::<Msg>();
     let (rng_tx, rng_back) = mpsc::channel::<JavaRandom>();
-    let stop = std::sync::atomic::AtomicBool::new(false);
     let gpu_pending = std::sync::atomic::AtomicU64::new(0);
     let env_num = |k: &str, d: u64| {
         std::env::var(k)
@@ -889,47 +1050,29 @@ pub fn run_with_rng(
         };
     let gpu_budget = env_num("NOMICS_GPU_BUDGET", 2_000_000_000);
     let gpu_batch = env_num("NOMICS_GPU_BATCH", 65_536) as usize;
+    let stopped = AtomicBool::new(false);
+    let control = CallControl {
+        cancelled,
+        tail_stopped: &stopped,
+    };
     std::thread::scope(|threads_scope| {
         // Deep recursion in the call loop/annotations wants more than the
         // 2 MiB default (the main thread has 8 MiB).
         let initial_rng = rng.clone();
+        let stopped_ref = &stopped;
         let finisher = std::thread::Builder::new()
             .name("hc-finisher".into())
             .stack_size(256 << 20)
             .spawn_scoped(threads_scope, move || {
-                finish_loop(ctx, Finisher::new(), rx, rng_tx, initial_rng)
+                let result = caught(
+                    || "HaplotypeCaller finisher panicked".into(),
+                    || {
+                        finish_loop(ctx, Finisher::new(), rx, rng_tx, initial_rng, measure, cancelled)
+                    },
+                );
+                stopped_ref.store(true, Relaxed);
+                result
             })?;
-        if std::env::var_os("NOMICS_TIMING").is_some() {
-            let stop = &stop;
-            threads_scope.spawn(move || {
-                use std::sync::atomic::Ordering::Relaxed;
-                let t0 = Instant::now();
-                let mut last = cpu_seconds().unwrap_or(0.0);
-                while !stop.load(Relaxed) {
-                    std::thread::sleep(Duration::from_secs(1));
-                    let now = cpu_seconds().unwrap_or(0.0);
-                    eprintln!(
-                        "t={:>3.0}s cores={:>5.1} sent={} prepared={} finished={}{}{}",
-                        t0.elapsed().as_secs_f64(),
-                        now - last,
-                        progress::SENT.load(Relaxed),
-                        progress::PREPARED.load(Relaxed),
-                        progress::FINISHED.load(Relaxed),
-                        if progress::IN_DRAIN.load(Relaxed) {
-                            " DRAIN"
-                        } else {
-                            ""
-                        },
-                        if progress::IN_PRECOMPUTE.load(Relaxed) {
-                            " PRECOMPUTE"
-                        } else {
-                            ""
-                        },
-                    );
-                    last = now;
-                }
-            });
-        }
         let (gpu_tx, gpu_rx) = mpsc::channel::<GpuJob>();
         #[cfg(feature = "cuda")]
         if gpu_enabled {
@@ -937,7 +1080,11 @@ pub fn run_with_rng(
             std::thread::Builder::new()
                 .name("hc-gpu".into())
                 .spawn_scoped(threads_scope, move || {
-                    gpu_loop(gpu_rx, pending, pool, done, gpu_batch)
+                    pool.in_place_scope(|scope| {
+                        run_gpu_coordinator(&done, || {
+                            gpu_loop(gpu_rx, pending, scope, &done, gpu_batch, control)
+                        });
+                    });
                 })?;
         }
         #[cfg(not(feature = "cuda"))]
@@ -947,42 +1094,55 @@ pub fn run_with_rng(
             pending: &gpu_pending,
             budget: gpu_budget,
         });
-        let (tr, drain_wait) = pool.in_place_scope(|scope| {
-            let mut pipe = Pipeline {
-                gpu,
-                ctx,
-                bam,
-                scope,
-                to_finisher,
-                rng_back,
-                sent: 0,
-                drain_wait: Duration::ZERO,
-            };
-            let tr = traverse(
-                bam,
-                stream,
-                unpadded,
-                reference,
-                &ctx.contig_lens,
-                rng,
-                &mut pipe,
-                activity_threads,
-            );
-            (tr, pipe.drain_wait)
-        });
+        let scoped = caught(
+            || "HaplotypeCaller traversal panicked".into(),
+            || {
+                Ok(pool.in_place_scope(|scope| {
+                    let mut pipe = Pipeline {
+                        gpu,
+                        ctx,
+                        bam,
+                        scope,
+                        to_finisher,
+                        rng_back,
+                        sent: 0,
+                        drain_wait: measure.then_some(Duration::ZERO),
+                        control,
+                    };
+                    let started = measure.then(Instant::now);
+                    let tr = traverse_measured(
+                        bam,
+                        stream,
+                        unpadded,
+                        reference,
+                        &ctx.contig_lens,
+                        rng,
+                        &mut pipe,
+                        activity_threads,
+                        cancelled,
+                    );
+                    (
+                        tr,
+                        started.map_or(Duration::ZERO, |t| t.elapsed()),
+                        pipe.drain_wait,
+                    )
+                }))
+            },
+        );
         // The pool scope has joined every task, and the Pipeline (with its
         // sender) is gone, so the finisher drains and exits.
-        let (records, timing, final_rng) = finisher.join().expect("finisher panicked");
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if std::env::var_os("NOMICS_TIMING").is_some() {
-            eprintln!(
-                "traversal blocked in drains: {:.1}s",
-                drain_wait.as_secs_f64()
-            );
-        }
-        let tr = tr?;
+        let (records, timing, final_rng, finisher_busy) =
+            finisher.join().map_err(|_| tail_stopped())??;
+        let (tr, traversal, drain_wait) = scoped?;
+        let (tr, precompute) = tr?;
         *rng = final_rng.ok_or_else(|| io::Error::other("missing final HaplotypeCaller RNG"))?;
-        Ok((tr, records?, timing))
+        let diagnostics = CallTiming {
+            traversal,
+            precompute,
+            drain: drain_wait.unwrap_or_default(),
+            finisher_busy,
+        };
+        Ok((tr, records, timing, diagnostics))
     })
 }
 
@@ -1207,6 +1367,45 @@ pub fn run_gvcf_with_rng(
     threads: usize,
     rng: &mut JavaRandom,
 ) -> io::Result<(Traversal, Vec<Record>, Timing)> {
+    run_gvcf_with_rng_measured(ctx, bam, stream, unpadded, reference, threads, rng)
+        .map(|(tr, records, timing, _)| (tr, records, timing))
+}
+
+/// As run_gvcf_with_rng, with per-invocation durations when NOMICS_TIMING is set.
+pub fn run_gvcf_with_rng_measured(
+    ctx: &Context,
+    bam: &RecordSet,
+    stream: &ReadStream,
+    unpadded: &[Vec<Interval>],
+    reference: &(dyn Fn(usize, i64) -> u8 + Sync),
+    threads: usize,
+    rng: &mut JavaRandom,
+) -> io::Result<MeasuredCall> {
+    run_gvcf_cancellable(
+        ctx,
+        bam,
+        stream,
+        unpadded,
+        reference,
+        threads,
+        rng,
+        &NEVER_CANCELLED,
+    )
+}
+
+/// As run_gvcf_with_rng_measured, stopping at traversal and region boundaries on cancellation.
+#[allow(clippy::too_many_arguments)]
+pub fn run_gvcf_cancellable(
+    ctx: &Context,
+    bam: &RecordSet,
+    stream: &ReadStream,
+    unpadded: &[Vec<Interval>],
+    reference: &(dyn Fn(usize, i64) -> u8 + Sync),
+    threads: usize,
+    rng: &mut JavaRandom,
+    cancelled: &AtomicBool,
+) -> io::Result<MeasuredCall> {
+    let measure = std::env::var_os("NOMICS_TIMING").is_some();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads.max(1))
         .stack_size(64 << 20)
@@ -1222,7 +1421,7 @@ pub fn run_gvcf_with_rng(
         busy: Duration::ZERO,
     };
     let report = |tail: &GvcfTail| {
-        if std::env::var_os("NOMICS_TIMING").is_some() {
+        if measure {
             eprintln!(
                 "gvcf tail: busy {:.1}s, reference confidence {:.1}s",
                 tail.busy.as_secs_f64(),
@@ -1235,40 +1434,67 @@ pub fn run_gvcf_with_rng(
         struct Serial<'a, 'b> {
             bam: &'a RecordSet,
             tail: GvcfTail<'a, 'b>,
-            error: Option<io::Error>,
+            measure: bool,
+            cancelled: &'a AtomicBool,
         }
         impl RegionSink for Serial<'_, '_> {
-            fn on_call(&mut self, region: &Region, members: &[u32], _rng: &mut JavaRandom) {
-                if self.error.is_some() {
-                    return;
-                }
-                let r = gvcf_stage(self.tail.ctx, self.bam, region, members, &mut self.tail.timing)
-                    .and_then(|st| self.tail.finish_region(region, st));
-                self.error = r.err();
+            fn on_call(
+                &mut self,
+                region: &Region,
+                members: &[u32],
+                _rng: &mut JavaRandom,
+            ) -> io::Result<()> {
+                check_cancelled(self.cancelled)?;
+                gvcf_stage(
+                    self.tail.ctx,
+                    self.bam,
+                    region,
+                    members,
+                    &mut self.tail.timing,
+                )
+                .and_then(|st| {
+                    let started = self.measure.then(Instant::now);
+                    let result = self.tail.finish_region(region, st);
+                    if let Some(t) = started {
+                        self.tail.busy += t.elapsed();
+                    }
+                    result
+                })
             }
         }
-        return pool.install(|| {
-            let mut sink = Serial {
-                bam,
-                tail: tail(),
-                error: None,
-            };
-            let tr = traverse(
-                bam,
-                stream,
-                unpadded,
-                reference,
-                &ctx.contig_lens,
-                rng,
-                &mut sink,
-                threads,
-            )?;
-            if let Some(e) = sink.error {
-                return Err(e);
-            }
-            report(&sink.tail);
-            Ok((tr, sink.tail.blocks.finish(), sink.tail.timing))
-        });
+        return caught(
+            || "HaplotypeCaller serial gVCF work panicked".into(),
+            || {
+                pool.install(|| {
+                    let mut sink = Serial {
+                        bam,
+                        tail: tail(),
+                        measure,
+                        cancelled,
+                    };
+                    let started = measure.then(Instant::now);
+                    let (tr, precompute) = traverse_measured(
+                        bam,
+                        stream,
+                        unpadded,
+                        reference,
+                        &ctx.contig_lens,
+                        rng,
+                        &mut sink,
+                        threads,
+                        cancelled,
+                    )?;
+                    report(&sink.tail);
+                    let diagnostics = CallTiming {
+                        traversal: started.map_or(Duration::ZERO, |t| t.elapsed()),
+                        precompute,
+                        finisher_busy: sink.tail.busy,
+                        ..CallTiming::default()
+                    };
+                    Ok((tr, sink.tail.blocks.finish(), sink.tail.timing, diagnostics))
+                })
+            },
+        );
     }
 
     type Staged = io::Result<GvcfStaged>;
@@ -1278,73 +1504,388 @@ pub fn run_gvcf_with_rng(
         scope: &'s rayon::Scope<'c>,
         tx: mpsc::Sender<(u64, Region, Staged, Timing)>,
         sent: u64,
+        control: CallControl<'c>,
     }
     impl<'c> RegionSink for Dispatch<'_, 'c, '_> {
-        fn on_call(&mut self, region: &Region, members: &[u32], _rng: &mut JavaRandom) {
+        fn check(&mut self) -> io::Result<()> {
+            self.control.check()
+        }
+
+        fn on_call(
+            &mut self,
+            region: &Region,
+            members: &[u32],
+            _rng: &mut JavaRandom,
+        ) -> io::Result<()> {
+            self.check()?;
             let (ctx, bam, tx) = (self.ctx, self.bam, self.tx.clone());
             let (seq, region, members) = (self.sent, *region, members.to_vec());
+            let control = self.control;
             self.scope.spawn(move |_| {
+                let completion = Completion(Some(|| {
+                    let _ = tx.send((
+                        seq,
+                        region,
+                        Err(io::Error::other(region_panic(seq))),
+                        Timing::default(),
+                    ));
+                }));
                 let mut timing = Timing::default();
-                let r = gvcf_stage(ctx, bam, &region, &members, &mut timing);
+                let r = region_work(seq, || {
+                    control.check()?;
+                    gvcf_stage(ctx, bam, &region, &members, &mut timing)
+                });
                 let _ = tx.send((seq, region, r, timing));
+                completion.disarm();
             });
             self.sent += 1;
+            Ok(())
         }
     }
 
+    let stopped = AtomicBool::new(false);
+    let control = CallControl {
+        cancelled,
+        tail_stopped: &stopped,
+    };
     let (tx, rx) = mpsc::channel::<(u64, Region, Staged, Timing)>();
     std::thread::scope(|threads_scope| {
         let mut tail = tail();
+        let stopped = &stopped;
         let tail_thread = std::thread::Builder::new()
             .name("hc-gvcf-tail".into())
             .stack_size(256 << 20)
-            .spawn_scoped(threads_scope, move || -> io::Result<(Vec<Record>, Timing)> {
-                let mut ready = BTreeMap::new();
-                let mut next = 0u64;
-                let mut error = None;
-                for (seq, region, r, t) in rx {
-                    for (a, b) in tail.timing.iter_mut().zip(t) {
-                        *a += b;
-                    }
-                    ready.insert(seq, (region, r));
-                    while let Some((region, r)) = ready.remove(&next) {
-                        next += 1;
-                        if error.is_none() {
-                            let t = Instant::now();
-                            error = r
-                                .and_then(|st| tail.finish_region(&region, st))
-                                .err();
-                            tail.busy += t.elapsed();
+            .spawn_scoped(threads_scope, move || {
+                let result = caught(
+                    || "HaplotypeCaller gVCF finisher panicked".into(),
+                    || {
+                        let mut ready = BTreeMap::new();
+                        let mut next = 0u64;
+                        for (seq, region, r, t) in rx {
+                            let started = measure.then(Instant::now);
+                            for (a, b) in tail.timing.iter_mut().zip(t) {
+                                *a += b;
+                            }
+                            ready.insert(seq, (region, r?));
+                            while let Some((region, st)) = ready.remove(&next) {
+                                next += 1;
+                                check_cancelled(cancelled)?;
+                                tail.finish_region(&region, st)?;
+                            }
+                            if let Some(t) = started {
+                                tail.busy += t.elapsed();
+                            }
                         }
-                    }
-                }
-                report(&tail);
-                match error {
-                    Some(e) => Err(e),
-                    None => Ok((tail.blocks.finish(), tail.timing)),
-                }
+                        report(&tail);
+                        Ok((tail.blocks.finish(), tail.timing, tail.busy))
+                    },
+                );
+                stopped.store(true, Relaxed);
+                result
             })?;
-        let tr = pool.in_place_scope(|scope| {
-            let mut dispatch = Dispatch {
-                ctx,
-                bam,
-                scope,
-                tx,
-                sent: 0,
-            };
-            traverse(
-                bam,
-                stream,
-                unpadded,
-                reference,
-                &ctx.contig_lens,
-                rng,
-                &mut dispatch,
-                threads,
-            )
-        });
+        let scoped = caught(
+            || "HaplotypeCaller gVCF traversal panicked".into(),
+            || {
+                Ok(pool.in_place_scope(|scope| {
+                    let mut dispatch = Dispatch {
+                        ctx,
+                        bam,
+                        scope,
+                        tx,
+                        sent: 0,
+                        control,
+                    };
+                    let started = measure.then(Instant::now);
+                    let tr = traverse_measured(
+                        bam,
+                        stream,
+                        unpadded,
+                        reference,
+                        &ctx.contig_lens,
+                        rng,
+                        &mut dispatch,
+                        threads,
+                        cancelled,
+                    );
+                    (tr, started.map_or(Duration::ZERO, |t| t.elapsed()))
+                }))
+            },
+        );
         // Every task has joined and the dispatcher's sender is gone.
-        let (records, timing) = tail_thread.join().expect("GVCF tail panicked")?;
-        Ok((tr?, records, timing))
+        let (records, timing, finisher_busy) = tail_thread.join().map_err(|_| tail_stopped())??;
+        let (tr, traversal) = scoped?;
+        let (tr, precompute) = tr?;
+        let diagnostics = CallTiming {
+            traversal,
+            precompute,
+            finisher_busy,
+            ..CallTiming::default()
+        };
+        Ok((tr, records, timing, diagnostics))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn bounded(work: impl FnOnce() + Send + 'static) {
+        let (done, result) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            work();
+            done.send(()).unwrap();
+        });
+        assert!(
+            result.recv_timeout(TIMEOUT).is_ok(),
+            "caller failed or hung"
+        );
+        thread.join().unwrap();
+    }
+
+    fn empty_bam() -> RecordSet {
+        RecordSet::from_parts(
+            nomics_io::bam::Header {
+                text: Vec::new(),
+                refs: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap()
+    }
+
+    fn empty_reference() -> Context<'static> {
+        Context {
+            contig_names: vec!["chr1".into()],
+            contig_lens: vec![300],
+            reference: &|_| b"",
+            dbsnp: None,
+        }
+    }
+
+    fn empty_stream() -> ReadStream {
+        ReadStream {
+            groups: vec![vec![]],
+            processed: 0,
+            filtered: [0; 9],
+        }
+    }
+
+    fn with_finisher(
+        exercise: impl FnOnce(mpsc::Sender<Msg>, mpsc::Receiver<JavaRandom>),
+    ) -> io::Error {
+        let ctx = empty_reference();
+        let (tx, rx) = mpsc::channel();
+        let (rng_tx, rng_back) = mpsc::channel();
+        std::thread::scope(|threads| {
+            let finisher = threads.spawn(|| {
+                finish_loop(
+                    &ctx,
+                    Finisher::new(),
+                    rx,
+                    rng_tx,
+                    JavaRandom::gatk(),
+                    false,
+                    &NEVER_CANCELLED,
+                )
+            });
+            exercise(tx, rng_back);
+            finisher.join().unwrap().err().expect("finisher failed")
+        })
+    }
+
+    struct PanicOnDrop;
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("panic payload destructor ran");
+        }
+    }
+
+    #[test]
+    fn finisher_failure_terminates_without_rng_return() {
+        bounded(|| {
+            let error = with_finisher(|tx, rng_back| {
+                assert!(tx.send(Msg::Sync(0)).is_ok());
+                let _rng = rng_back.recv_timeout(TIMEOUT).unwrap();
+                assert!(
+                    tx.send(Msg::Done(
+                        0,
+                        Err(io::Error::other(
+                            "injected failure while traversal has the RNG"
+                        )),
+                        Timing::default(),
+                    ))
+                    .is_ok()
+                );
+                assert!(matches!(
+                    rng_back.recv_timeout(TIMEOUT),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ));
+            });
+            assert_eq!(
+                error.to_string(),
+                "injected failure while traversal has the RNG"
+            );
+        });
+    }
+
+    #[test]
+    fn gpu_coordinator_and_completion_panics_release_rng_handoff() {
+        for coordinator in [false, true] {
+            bounded(move || {
+                let error = with_finisher(|tx, rng_back| {
+                    assert!(tx.send(Msg::Sync(1)).is_ok());
+                    if coordinator {
+                        run_gpu_coordinator(&tx, || std::panic::panic_any(PanicOnDrop));
+                    } else {
+                        finish_gpu_region(&tx, 0, Timing::default(), |_| {
+                            std::panic::panic_any(PanicOnDrop)
+                        });
+                    }
+                    assert!(matches!(
+                        rng_back.recv_timeout(TIMEOUT),
+                        Err(mpsc::RecvTimeoutError::Disconnected)
+                    ));
+                });
+                let expected = if coordinator {
+                    "HaplotypeCaller GPU coordinator panicked"
+                } else {
+                    "HaplotypeCaller region 0 panicked"
+                };
+                assert_eq!(error.to_string(), expected);
+            });
+        }
+    }
+
+    #[test]
+    fn completion_guard_releases_rng_handoff_on_unwind() {
+        bounded(|| {
+            let error = with_finisher(|tx, rng_back| {
+                assert!(tx.send(Msg::Sync(1)).is_ok());
+                assert!(
+                    catch_unwind(|| {
+                        let _completion = pending_vcf_region(&tx, 0);
+                        panic!("injected unwind before sending Done");
+                    })
+                    .is_err()
+                );
+                assert!(matches!(
+                    rng_back.recv_timeout(TIMEOUT),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ));
+            });
+            assert_eq!(error.to_string(), "HaplotypeCaller region 0 panicked");
+        });
+    }
+
+    #[test]
+    fn gvcf_region_panic_returns_error() {
+        bounded(|| {
+            let result = run_gvcf(
+                &empty_reference(),
+                &empty_bam(),
+                &empty_stream(),
+                &[vec![Interval { start: 1, end: 50 }]],
+                &|_, _| b'A',
+                2,
+            );
+            // The traversal callback returns valid bases. The region worker's
+            // reference-confidence calculation instead reads the empty contig.
+            let error = result.err().expect("gVCF region should fail");
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert!(error.to_string().contains("panicked"), "{error}");
+        });
+    }
+
+    #[test]
+    fn vcf_and_gvcf_traversal_panics_return_errors() {
+        bounded(|| {
+            for run in [run_cancellable, run_gvcf_cancellable] {
+                let result = run(
+                    &empty_reference(),
+                    &empty_bam(),
+                    &empty_stream(),
+                    &[], // Missing contig in the traversal's interval dictionary.
+                    &|_, _| b'A',
+                    2,
+                    &mut JavaRandom::gatk(),
+                    &NEVER_CANCELLED,
+                );
+                let error = result.err().expect("traversal should fail");
+                assert_eq!(error.kind(), io::ErrorKind::Other);
+                assert!(error.to_string().contains("panicked"), "{error}");
+            }
+        });
+    }
+
+    #[test]
+    fn region_panic_releases_rng_handoff() {
+        let (result, received) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let bam = empty_bam();
+            let ctx = empty_reference();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let (tx, rx) = mpsc::channel();
+            let (rng_tx, rng_back) = mpsc::channel();
+            let stopped = AtomicBool::new(false);
+            let control = CallControl {
+                cancelled: &NEVER_CANCELLED,
+                tail_stopped: &stopped,
+            };
+            let (handoff, finished) = std::thread::scope(|threads| {
+                let ctx = &ctx;
+                let finisher = threads.spawn(move || {
+                    finish_loop(
+                        ctx,
+                        Finisher::new(),
+                        rx,
+                        rng_tx,
+                        JavaRandom::gatk(),
+                        false,
+                        &NEVER_CANCELLED,
+                    )
+                });
+                let handoff = pool.in_place_scope(|scope| {
+                    let mut pipe = Pipeline {
+                        ctx,
+                        bam: &bam,
+                        scope,
+                        to_finisher: tx,
+                        rng_back,
+                        sent: 0,
+                        drain_wait: None,
+                        gpu: None,
+                        control,
+                    };
+                    let mut rng = JavaRandom::gatk();
+                    let region = Region {
+                        contig: 0,
+                        start: 1,
+                        end: 50,
+                        active: true,
+                    };
+                    // A missing BAM member panics in stage, inside the real Rayon region task.
+                    pipe.on_call(&region, &[0], &mut rng).unwrap();
+                    pipe.before_draw(&mut rng)
+                });
+                (handoff, finisher.join().unwrap())
+            });
+            result
+                .send((handoff.unwrap_err(), finished.err().unwrap()))
+                .unwrap();
+        });
+        let (handoff, error) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(handoff.to_string(), "HaplotypeCaller finisher stopped");
+        assert!(
+            error
+                .to_string()
+                .contains("HaplotypeCaller region 0 panicked")
+        );
+        caller.join().unwrap();
+    }
 }

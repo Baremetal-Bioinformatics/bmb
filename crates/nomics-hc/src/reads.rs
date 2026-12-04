@@ -5,6 +5,9 @@
 //! Gates: the per-filter counts GATK logs, and (later) the RNG draw count
 //! implied by the QD-jitter stream.
 
+use crate::activity::{NEVER_CANCELLED, check_cancelled};
+use std::sync::atomic::AtomicBool;
+
 use std::io;
 use std::path::Path;
 
@@ -262,9 +265,9 @@ pub fn downsample(group: &Group, rng: &mut JavaRandom) -> (Vec<u32>, u64) {
 /// complete once the stream passes its last padded interval; groups that
 /// have not been taken yet are filled along the way, so groups in genome
 /// order hold about one group's records at a time.
-pub struct GroupCollector<'a> {
+pub struct GroupCollector<G> {
     cursor: nomics_io::bamstream::RecordCursor,
-    groups: &'a [Intervals],
+    groups: G,
     /// Each group's last padded interval end, as (contig, end).
     last: Vec<Option<(usize, i64)>>,
     /// Per group, per contig: first padded interval that can still overlap.
@@ -279,12 +282,10 @@ pub struct GroupCollector<'a> {
     record: Vec<u8>,
 }
 
-impl<'a> GroupCollector<'a> {
-    pub fn new(
-        stream: nomics_io::bamstream::BamStream,
-        groups: &'a [Intervals],
-    ) -> GroupCollector<'a> {
-        let last = groups
+impl<G: AsRef<[Intervals]>> GroupCollector<G> {
+    pub fn new(stream: nomics_io::bamstream::BamStream, groups: G) -> Self {
+        let intervals = groups.as_ref();
+        let last = intervals
             .iter()
             .map(|g| {
                 g.padded
@@ -296,10 +297,10 @@ impl<'a> GroupCollector<'a> {
             .collect();
         GroupCollector {
             cursor: nomics_io::bamstream::RecordCursor::new(stream),
-            groups,
             last,
-            at: groups.iter().map(|g| vec![0; g.padded.len()]).collect(),
-            buffers: groups.iter().map(|_| Some(Vec::new())).collect(),
+            at: intervals.iter().map(|g| vec![0; g.padded.len()]).collect(),
+            buffers: intervals.iter().map(|_| Some(Vec::new())).collect(),
+            groups,
             pos: (0, 0),
             finished: false,
             record: Vec::new(),
@@ -319,7 +320,11 @@ impl<'a> GroupCollector<'a> {
 
     /// The records of group `g`, in file order. Each group can be taken once.
     pub fn take(&mut self, g: usize) -> io::Result<RecordSet> {
-        self.collect(g, None)?;
+        self.take_cancellable(g, &NEVER_CANCELLED)
+    }
+
+    pub fn take_cancellable(&mut self, g: usize, cancelled: &AtomicBool) -> io::Result<RecordSet> {
+        self.collect(g, None, cancelled)?;
         let records = self.buffers[g]
             .take()
             .ok_or_else(|| io::Error::other(format!("interval group {g} taken twice")))?;
@@ -329,15 +334,21 @@ impl<'a> GroupCollector<'a> {
     /// Read a single BED group in contig order, leaving the first record of
     /// the next contig in the cursor. Used for a file-backed HaplotypeCaller traversal.
     pub fn take_contig(&mut self, contig: usize) -> io::Result<RecordSet> {
-        assert_eq!(self.groups.len(), 1);
-        self.collect(0, Some(contig))?;
+        assert_eq!(self.groups.as_ref().len(), 1);
+        self.collect(0, Some(contig), &NEVER_CANCELLED)?;
         let records = std::mem::take(self.buffers[0].as_mut().expect("group is active"));
         self.record_set(records)
     }
 
-    fn collect(&mut self, g: usize, through_contig: Option<usize>) -> io::Result<()> {
+    fn collect(
+        &mut self,
+        g: usize,
+        through_contig: Option<usize>,
+        cancelled: &AtomicBool,
+    ) -> io::Result<()> {
         while !self.complete(g) {
-            let Some(rec) = self.cursor.peek()? else {
+            check_cancelled(cancelled)?;
+            let Some(rec) = self.cursor.peek_cancellable(cancelled)? else {
                 self.finished = true;
                 break;
             };
@@ -379,7 +390,7 @@ impl<'a> GroupCollector<'a> {
             start + r.reference_length() as i64 - 1
         };
         self.pos = (c, start);
-        for (g, group) in self.groups.iter().enumerate() {
+        for (g, group) in self.groups.as_ref().iter().enumerate() {
             let Some(buffer) = &mut self.buffers[g] else {
                 continue;
             };
@@ -408,6 +419,15 @@ pub fn read_stream(
     intervals: &Intervals,
     contig_lens: &[i64],
 ) -> io::Result<ReadStream> {
+    read_stream_cancellable(bam, intervals, contig_lens, &NEVER_CANCELLED)
+}
+
+pub fn read_stream_cancellable(
+    bam: &RecordSet,
+    intervals: &Intervals,
+    contig_lens: &[i64],
+    cancelled: &AtomicBool,
+) -> io::Result<ReadStream> {
     let n_contigs = contig_lens.len();
     let mut out = ReadStream {
         groups: vec![Vec::new(); n_contigs],
@@ -416,6 +436,9 @@ pub fn read_stream(
     };
     let mut iv_at = vec![0usize; n_contigs];
     for i in 0..bam.len() {
+        if i.is_multiple_of(4096) {
+            check_cancelled(cancelled)?;
+        }
         let r = RecordView::new(bam.record(i))?;
         let flag = r.flag();
         if r.ref_id() < 0 || r.pos() < 0 {

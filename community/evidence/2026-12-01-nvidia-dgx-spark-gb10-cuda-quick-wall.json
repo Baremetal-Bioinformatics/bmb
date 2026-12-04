@@ -9,14 +9,14 @@
     "memory_tier_gib": 121,
     "backend": "cuda"
   },
-  "energy_source_class": "gpu-only",
-  "machine_fingerprint": "migrated-from-v1",
+  "energy_source_class": "wall-meter",
+  "machine_fingerprint": "879dd2c6b73a38dff797cfe4731f2619c5668d6462024e0310fccda1e77d3dab",
   "verdict": "PASS",
   "verdict_reason": "41/41 artifacts identical; 14 VCF records",
-  "created_at": "2026-11-24T23:30:13Z",
+  "created_at": "2026-12-01T19:52:39Z",
   "nomics": {
     "version": "0.1.0",
-    "commit": "424e861aa86970b29da6312bde8d841005e852ab",
+    "commit": "f133eba46ff7f5ad053fe2111bfdc45ef0bba726",
     "build_profile": "release",
     "features": [
       "cuda",
@@ -56,21 +56,29 @@
     "manifest_sha256": "f250534b2f5619461766cba525d3cc67ecb72ac7b0f3d35357f93da4e7c03b66"
   },
   "metrics": {
-    "wall_s": 0.345,
-    "peak_rss_gb": 0.512,
+    "wall_s": 0.405,
+    "peak_rss_gb": 0.528,
     "energy": {
-      "source": "linux:nvidia-smi",
-      "wh": 0.001,
-      "avg_watts": 8.085,
-      "peak_watts": 9.510,
-      "samples": 2
+      "source": "external wall meter",
+      "attached": "user",
+      "wh": 9.4e-3,
+      "avg_watts": 8.355555555555556e1,
+      "note": "Batch mean, not this run alone: whole-box power from PDU outlet 13 via Home Assistant (about 67 s sampling), trapezoid-integrated over 1209 back-to-back quick runs in 15 min, 2026-12-01 17:59-18:14Z, nomics f133eba. Includes about 27 W idle. Smoke test, unranked.",
+      "telemetry": {
+        "source": "linux:nvidia-smi",
+        "wh": 0.001,
+        "avg_watts": 5.725,
+        "peak_watts": 6.320,
+        "samples": 2,
+        "energy_source_class": "gpu-only"
+      }
     },
     "stages_s": {
       "prep": 0.004,
-      "align": 0.085,
+      "align": 0.084,
       "markdup": 0.002,
       "bqsr": 0.017,
-      "haplotypecaller": 0.025
+      "haplotypecaller": 0.026
     }
   },
   "summary": {
@@ -698,5 +706,5 @@
       "first_difference": null
     }
   ],
-  "report_sha256": "2103cc1b22fdbed7b11dd695580b885cc77e84d3ffc9fd6659447844dae4f149"
+  "report_sha256": "7f6274c9dda6f2e74ba21fe65500f14a1728803aa2e37e11225535959a778bcc"
 }

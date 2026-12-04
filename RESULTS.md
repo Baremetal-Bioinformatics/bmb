@@ -131,10 +131,15 @@ two runs).
 | Platform | 30× FASTQ → VCF | Exome |
 |---|---:|---:|
 | DGX Spark, CUDA | 1 h 00 min | 4 min 58 s |
+| Apple M5 Ultra (36 cores, 80-core GPU, 512 GB), Metal | 26 min 47 s (1,607 s, median of 3; 129 Wh at the wall) | |
+| Apple M5 Ultra, CPU only | 1 h 11 min (4,288 s, one run; 223 Wh at the wall) | |
 | Apple M4 Max (16 cores, 40-core GPU), Metal | 1 h 17 min (4,592 s) | 5 min 20 s (320 s) |
 | Apple M4 Max, CPU only | 2 h 49 min (10,161 s) | 11 min 33 s (693 s) |
 
-Every run on every platform is identical to the same sarek goldens.
+Every run on every platform is identical to the same sarek goldens. The M5 Ultra figures are
+from 2026-12-04 at `8424b87`, with a sealed evidence record in
+[community/evidence](community/evidence/2026-12-04-apple-m5-ultra-512g-metal-wgs30-wall.json);
+method and per-run numbers in [bench/metal.md](bench/metal.md).
 
 Metal is experimental: seed search, mate rescue and seed extension run on the GPU;
 PairHMM stays on the CPU, since Metal has no double precision

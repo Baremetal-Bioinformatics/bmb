@@ -14,11 +14,27 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_evidence  # noqa: E402
+from reproduction import SMOKE_TIERS, group_key, hardware_classes  # noqa: E402
 
 
-# Tiers whose manifest nomics generates itself rather than a reference run:
-# a pass shows the install works but is not gated evidence (docs/evidence-levels.md).
-SMOKE_TIERS = {"quick-synthetic-v1"}
+def apply_provenance(rows: list[dict], provenance: dict) -> None:
+    # CI or maintainers record the introducing PR author outside the sealed JSON.
+    # A named original limits the owned-hardware exception to the attested pair.
+    files = {r["file"]: r for r in rows}
+    for name, entry in provenance.items():
+        if name not in files or not isinstance(entry, dict) or entry.keys() - {"account", "rerun_of"}:
+            raise ValueError(f"invalid benchmark provenance for {name}")
+        account = entry.get("account")
+        if not isinstance(account, str) or not account.strip() or account != account.strip():
+            raise ValueError(f"missing or invalid PR author for {name}")
+        original = entry.get("rerun_of")
+        if original is not None:
+            if (not isinstance(original, str) or original not in files or original == name
+                    or group_key(files[name]) != group_key(files[original])):
+                raise ValueError(f"invalid rerun_of for {name}")
+        files[name].update(account=account, rerun_of=original)
+        if original is not None:
+            files[name]["provenance_type"] = "maintainer-rerun"
 
 
 def load_entries(evidence_dir: Path) -> tuple[list[dict], list[dict]]:
@@ -55,6 +71,10 @@ def load_entries(evidence_dir: Path) -> tuple[list[dict], list[dict]]:
                     "schema": schema,
                     "created_at": data.get("created_at"),
                     **identity,
+                    "account": None,
+                    "rerun_of": None,
+                    "machine_fingerprint": data["machine_fingerprint"],
+                    "artifact_digests": {a["name"]: a["nomics"]["sha256"] for a in data["artifacts"]},
                     "pairs": workload.get("pairs"),
                     "cpu": host.get("cpu"),
                     "arch": host.get("arch"),
@@ -109,23 +129,37 @@ def by_pipeline(evidence_rows: list[dict]) -> dict[str, list[dict]]:
     return grouped
 
 
-def render_markdown(evidence_rows: list[dict], doctor_rows: list[dict]) -> str:
+def make_board(evidence_rows: list[dict], doctor_rows: list[dict]) -> dict:
+    pipelines = {}
+    for pipeline, rows in by_pipeline(evidence_rows).items():
+        pipelines[pipeline] = {
+            "benchmarks": [{k: v for k, v in row.items() if k != "artifact_digests"} for row in rows],
+            "hardware_classes": hardware_classes(rows),
+        }
+    return {"schema": "nomics-board/2", "pipelines": pipelines, "probes": doctor_rows}
+
+
+def render_markdown(board: dict) -> str:
+    doctor_rows = board["probes"]
     lines = [
         "# Community Hardware Leaderboard",
         "",
         "Generated automatically by `scripts/build_board.py` from SHA-256-sealed",
         "`community/evidence/*.json` files. Every row passed `scripts/check_evidence.py`.",
+        "Ranked levels are gated and reproduced. Counts show independent results (one for a singleton).",
         "",
     ]
-    if not evidence_rows:
+    if not board["pipelines"]:
         lines.extend(["## Pipeline Benchmarks", "", "_No gated benchmark evidence files yet._"])
-    for pipeline, rows in by_pipeline(evidence_rows).items():
+    for pipeline, section in board["pipelines"].items():
+        rows = section["benchmarks"]
+        classes = {name: group for group in section["hardware_classes"] for name in group["members"]}
         lines.extend(
             [
                 f"## Pipeline Benchmarks (`{pipeline}`)",
                 "",
-                "| Tier | Machine | Backend | RAM | Profile | Wall (s) | Peak RSS | Energy | Gate | Seal |",
-                "|---|---|---|---:|---|---:|---:|---:|---|---|",
+                "| Tier | Machine | Backend | RAM | Profile | Wall (s) | Peak RSS | Energy | Gate | Class level | Seal |",
+                "|---|---|---|---:|---|---:|---:|---:|---|---|---|",
             ]
         )
         for r in rows:
@@ -135,16 +169,21 @@ def render_markdown(evidence_rows: list[dict], doctor_rows: list[dict]) -> str:
                 if r.get("energy_wh") is not None and r.get("avg_watts") is not None
                 else "—"
             )
-            gate = (
-                "smoke test, unranked"
-                if r["tier"] in SMOKE_TIERS
-                else f"{r['artifacts_pass']}/{r['artifacts_total']} PASS"
-            )
+            gate = f"{r['artifacts_pass']}/{r['artifacts_total']} PASS"
+            level = "smoke test, unranked"
+            if r["file"] in classes:
+                group = classes[r["file"]]
+                level = f"{group['level']} (n={group['n']})"
+                reasons = group["disagreements"].get(r["file"])
+                if reasons:
+                    level += f" (disagrees: {', '.join(reasons)})"
+            if r.get("provenance_type") == "maintainer-rerun":
+                level += " (maintainer-rerun)"
             seal = f"`{str(r['report_sha256'])[:10]}`"
             machine = r["gpu"] or r["cpu"]
             lines.append(
                 f"| `{r['tier']}` | {machine} | `{r['gpu_backend']}` | {r['memory_gib']} GiB | "
-                f"`{r['profile_id']}` | {r['wall_s']:.2f} | {rss} | {energy_str} | {gate} | {seal} |"
+                f"`{r['profile_id']}` | {r['wall_s']:.2f} | {rss} | {energy_str} | {gate} | {level} | {seal} |"
             )
         lines.append("")
 
@@ -177,20 +216,14 @@ def main(argv: list[str]) -> int:
     evidence_dir.mkdir(parents=True, exist_ok=True)
 
     evidence_rows, doctor_rows = load_entries(evidence_dir)
-    board_json = (
-        json.dumps(
-            {
-                "schema": "nomics-board/2",
-                "pipelines": {
-                    pipeline: {"benchmarks": rows} for pipeline, rows in by_pipeline(evidence_rows).items()
-                },
-                "probes": doctor_rows,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
-    board_md = render_markdown(evidence_rows, doctor_rows)
+    provenance = community / "provenance.json"
+    try:
+        apply_provenance(evidence_rows, check_evidence.load_record(provenance.read_text(encoding="utf-8")))
+    except ValueError as exc:
+        raise SystemExit(f"FAIL {provenance}: {exc}") from exc
+    board = make_board(evidence_rows, doctor_rows)
+    board_json = json.dumps(board, indent=2) + "\n"
+    board_md = render_markdown(board)
 
     json_path = community / "benchmarks.json"
     md_path = community / "LEADERBOARD.md"

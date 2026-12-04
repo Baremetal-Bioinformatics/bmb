@@ -15,7 +15,8 @@ field set to the empty string. The seal is tamper-evident, not proof of executio
 | `crates/nomics/descriptors/*.tsv` | `nomics-descriptor/1` | Pinned reference pipeline definitions used by `nomics verify` and `nomics bench` |
 | `reference/quick-synthetic-v1.digest.tsv` | Digest manifest | Canonical 41-artifact gate for the zero-download `nomics bench --tier quick` synthetic mini-genome |
 | `community/evidence/*.json` | `nomics-doctor/2`, `nomics-evidence/2` | Sealed community hardware probes and timed benchmark evidence |
-| `community/benchmarks.json` & `community/LEADERBOARD.md` | Generated board | Built from accepted v2 records via `scripts/build_board.py`, with a top-level `pipeline` in the JSON |
+| `community/benchmarks.json` & `community/LEADERBOARD.md` | Generated board | Built from accepted v2 records via `scripts/build_board.py`, with benchmarks and hardware classes under `pipelines` |
+| `community/provenance.json` | Maintained JSON object | Introducing PR author and optional maintainer re-run attestation by benchmark filename |
 | `scripts/check_evidence.py` | Validator | Verifies SHA-256 seals, schema compliance, and `PASS` verdicts in CI and locally |
 | `scripts/migrate_evidence.py` | Migration | Upgrades sealed v1 bench and doctor records to v2 in place and recalculates the seal |
 
@@ -35,9 +36,7 @@ field set to the empty string. The seal is tamper-evident, not proof of executio
 The fingerprint reads no hardware identifier: it hashes 32 random bytes that
 nomics writes once per install, so it cannot be linked to a serial number or
 platform UUID. Evidence carries only the hash. Like every field it is
-self-reported; reproduction independence also requires a different GitHub
-account. The board requires
-v2 records. To upgrade an archived bench or doctor record, run
+self-reported. The board requires v2 records. To upgrade an archived bench or doctor record, run
 `python3 scripts/migrate_evidence.py <file.json> [...]`. The migration retains
 the original measurements and artifact digests and uses `migrated-from-v1` for
 unknown fingerprints or hashes.
@@ -64,6 +63,46 @@ Nomics marks the main energy block with `"attached": "user"` and derives average
 watts from the benchmark's `wall_s`. When `--energy` also collects telemetry,
 the report stores it separately under `metrics.energy.telemetry` with its own
 source and class.
+
+## Gated and reproduced results
+
+A **gated** benchmark has a valid seal and every output passes its reference gate.
+The board groups these records by pipeline, descriptor hash, reference manifest
+hash, tier, and hardware class. Quick runs remain **smoke test, unranked**.
+Hardware probes have no benchmark level.
+
+CI or a maintainer records the GitHub login of the PR author who added each
+benchmark to the public evidence repository. The builder reads this local
+sidecar offline. Omit a filename when its author is unknown. For example:
+
+```json
+{
+  "original.json": {"account": "submitter"},
+  "repeat.json": {"account": "maintainer", "rerun_of": "original.json"}
+}
+```
+
+Setting `rerun_of` attests that a maintainer repeated that specific benchmark on
+maintainer-owned hardware. The board labels it `maintainer-rerun`. Both records
+need known authors and distinct seals. For all other pairs, both GitHub logins
+(case-insensitive) and both known machine fingerprints must differ.
+`unavailable` and `migrated-from-v1` are unknown fingerprints.
+
+**Reproduced (n=k)** requires at least two pairwise-independent results. Class
+`n` is the largest such set, with a baseline of one. Every member, including
+unattributed or repeated runs, participates in the following agreement checks:
+
+- All named artifact output digests must match across the entire group.
+- Each wall time must fall within ±15% of the group median, inclusive. Wall
+  spread gives the minimum and maximum seconds. For even counts, the median
+  averages the middle two readings.
+- Each measured energy in Wh must fall within ±20% of its own source-class
+  median, inclusive. The energy count is the number of readings. A singleton
+  supplies a measurement only. Missing energy contributes no reading.
+
+Any disagreement keeps the entire class gated. The board lists the affected
+files and metrics. When digest sets differ, it flags every member because the
+comparison alone cannot establish which output is correct.
 
 ## Quick start (zero external downloads, < 30 seconds)
 

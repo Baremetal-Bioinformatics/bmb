@@ -43,6 +43,45 @@ target/release/nomics run --profile auto --dense-sa-cache /path/to/sa2.GRCh38.ns
 
 ## Tuning by hand
 
+### File-backed HaplotypeCaller
+
+File-backed HaplotypeCaller runs up to four interval groups at once on hosts with
+at least 256 GiB of effective memory and up to two otherwise. On Linux this
+is bounded by the detected cgroup memory limit. The cgroup v1 probe also uses
+the inherited limit from `memory.stat`. Cgroup v2 exposes limits only for visible
+ancestors. If a cgroup v2 ancestor with a memory limit is hidden, set
+`NOMICS_HC_OVERLAP_DEPTH` to a positive integer to override the RAM-based default.
+HaplotypeCaller logs the selected depth and reason. `NOMICS_HC_OVERLAP=0` forces
+depth 1, with read-ahead.
+`NOMICS_HC_GROUP_THREADS` sets the worker budget per group and defaults to
+`--threads`. `NOMICS_TIMING=1` logs per-group times and process CPU use.
+
+- **Call inputs** hold a BAM record set per active group, with one completed input
+  read ahead. Each active group also holds its own traversal and calling state.
+- **Collector buffers** hold BAM records already encountered for later groups.
+  Groups with overlapping padded intervals can retain copies of the same reads.
+  The depth limits active calls, so the collector can still accumulate records
+  for several groups.
+- **Results** from completed calls wait for earlier groups before they are added to
+  the output record vector. A slow early group can leave several later results
+  buffered. Multi-group VCF and gVCF open the destination after all groups succeed.
+
+On wgs30, measured peak RSS was 87 GB at depth 2 and about 138 GB at depth 4.
+The measurements include the inputs, collector buffers, and results above.
+
+The Smith–Waterman dump (`NOMICS_DUMP_SW`) writes calls in the order they acquire
+the dump lock. The global cap (`NOMICS_DUMP_SW_MAX`, default 2,000,000) therefore
+makes both the captured subset and its order schedule-dependent. The PairHMM dump
+(`NOMICS_DUMP_PAIRHMM`) writes complete batches in the order they acquire its dump
+lock. For ordered HC captures, set depth 1 and one worker per group. Select the CPU
+PairHMM so that GPU-routed batches do not bypass the CPU dump hook.
+
+```bash
+NOMICS_HC_OVERLAP_DEPTH=1 NOMICS_HC_GROUP_THREADS=1 NOMICS_GPU=0 \
+  NOMICS_DUMP_SW=sw.bin NOMICS_DUMP_PAIRHMM=pairhmm.bin \
+  target/release/nomics hc --threads 1 ...
+```
+
 ### DGX Spark (CUDA)
 
 The published Spark runs turn on GPU seeding with a dense suffix array sampled every two

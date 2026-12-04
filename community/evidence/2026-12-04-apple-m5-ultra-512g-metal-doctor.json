@@ -1,0 +1,102 @@
+{
+  "schema": "nomics-doctor/2",
+  "pipeline": "sarek-3.10.0-germline",
+  "descriptor_sha256": "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117",
+  "reference_identity": null,
+  "tier": null,
+  "hardware_class": {
+    "chip_model": "Apple M5 Ultra",
+    "memory_tier_gib": 512,
+    "backend": "metal"
+  },
+  "energy_source_class": null,
+  "machine_fingerprint": "1af27ce0395f72d1c4827412fac3b30b6087425db39bef9bc496c20eba3ac95d",
+  "created_at": "2026-12-04T17:59:21Z",
+  "nomics": {
+    "version": "0.1.0",
+    "commit": "8424b8739d7dd5edf070c029e98c0773627de75f",
+    "build_profile": "release",
+    "features": [
+      "metal",
+      "mimalloc"
+    ]
+  },
+  "host": {
+    "arch": "aarch64",
+    "cpu": "Apple M5 Ultra",
+    "cores": 36,
+    "p_cores": 12,
+    "e_cores": 24,
+    "memory_gib": 512,
+    "gpu": "Apple M5 Ultra",
+    "gpu_backend": "metal",
+    "gpu_cores": 80,
+    "gpu_working_set_gib": 480,
+    "gpu_max_buffer_gib": 360,
+    "gpu_pageable_memory": "true",
+    "os": "macOS 27.2 (26B123)",
+    "kernel": "Darwin 27.2.0"
+  },
+  "checks": {
+    "quality_sum_selfcheck": {
+      "status": "PASS",
+      "cases": 300
+    },
+    "micro_bench": {
+      "mib": 256,
+      "cpu_sum_gib_s": 87.075,
+      "huge_page_mib": null,
+      "gpu_sum_gib_s": 603.440,
+      "gpu_kernel_ms": 0.414,
+      "gpu_error": null
+    }
+  },
+  "profile": {
+    "id": "apple-metal-ultra",
+    "title": "Apple Silicon Ultra (Metal, 256+ GiB)",
+    "backend": "metal",
+    "status": "experimental",
+    "sha256": "f80611026dfce7ff32c342eec3182ee99f5c0f1244eda392e27d71dddd898f97",
+    "evidence": "bench/metal.md",
+    "env": {
+      "NOMICS_GPU_SEED": "1",
+      "NOMICS_GPU_EXTEND": "fused",
+      "NOMICS_GPU_EXTEND_LANES": "6",
+      "NOMICS_GPU_EXTEND_CPU_LANES": "2",
+      "NOMICS_GPU_RESCUE_SHARE": "1.0",
+      "NOMICS_FOLLOW_CHUNKS": "3"
+    },
+    "flags": {
+      "--dense-sa-interval": "2"
+    },
+    "fit": [
+      {
+        "tier": "quick",
+        "rating": "recommended",
+        "note": "Synthetic mini-gate (<10 s)"
+      },
+      {
+        "tier": "tier0",
+        "rating": "recommended",
+        "note": "Chr20 exome slice (41/41 PASS)"
+      },
+      {
+        "tier": "exome",
+        "rating": "recommended",
+        "note": "Full HG002 exome (41/41 PASS)"
+      },
+      {
+        "tier": "wgs20",
+        "rating": "recommended",
+        "note": "Full 30x chr20 slice"
+      },
+      {
+        "tier": "wgs30",
+        "rating": "recommended",
+        "note": "Full 30x WGS (28m40s median of 3, ~170 GB RSS on 512 GiB M5 Ultra, 41/41 PASS)"
+      }
+    ]
+  },
+  "hint": null,
+  "report_sha256": "def33f25d38c6481cf7e6d7c6208ba3fde2244a31e69c6c56ae8ad48d6123383"
+}

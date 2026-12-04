@@ -553,7 +553,8 @@ fn decode_frame(
 /// frames are handed over, so a damaged file is an error, never a short
 /// stream.
 pub struct SpillReader {
-    rx: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+    rx: Option<std::sync::mpsc::Receiver<io::Result<Vec<u8>>>>,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     recycle: std::sync::mpsc::Sender<Vec<u8>>,
     out: Vec<u8>,
     pos: usize,
@@ -562,10 +563,19 @@ pub struct SpillReader {
 }
 
 impl SpillReader {
-    pub fn new<R: Read + Send + 'static>(mut inner: R, threads: usize) -> Self {
+    pub fn new<R: Read + Send + 'static>(inner: R, threads: usize) -> Self {
+        Self::new_cancellable(inner, threads, Default::default())
+    }
+
+    pub(crate) fn new_cancellable<R: Read + Send + 'static>(
+        mut inner: R,
+        threads: usize,
+        shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         let threads = threads.max(1);
         let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(threads * 2);
         let (recycle, recycled) = std::sync::mpsc::channel::<Vec<u8>>();
+        let stop = shutdown.clone();
         let worker = std::thread::spawn(move || {
             let mut magic = [0u8; 8];
             if let Err(e) = inner.read_exact(&mut magic) {
@@ -583,6 +593,9 @@ impl SpillReader {
                 frames.clear();
                 let mut end = false;
                 while frames.len() < payloads.len() {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
                     let read = read_frame(&mut inner, &mut payloads[frames.len()]).and_then(|f| {
                         if f.is_none() {
                             check_end(&mut inner, raw_total, n_frames)?;
@@ -645,7 +658,8 @@ impl SpillReader {
             }
         });
         SpillReader {
-            rx,
+            rx: Some(rx),
+            shutdown,
             recycle,
             out: Vec::new(),
             pos: 0,
@@ -655,13 +669,22 @@ impl SpillReader {
     }
 }
 
+impl Drop for SpillReader {
+    fn drop(&mut self) {
+        self.shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(self.rx.take());
+        // Detach the worker because a pending read can outlive the decoder.
+        drop(self.worker.take());
+    }
+}
+
 impl BufRead for SpillReader {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         while self.pos == self.out.len() {
             if self.eof {
                 return Ok(&[]);
             }
-            match self.rx.recv() {
+            match self.rx.as_ref().expect("open decoder").recv() {
                 Ok(Ok(next)) => {
                     let used = std::mem::replace(&mut self.out, next);
                     let _ = self.recycle.send(used);
@@ -701,6 +724,14 @@ impl Read for SpillReader {
 /// `path`'s decoded stream: a spill file ([`MAGIC`]) or a BGZF file,
 /// inflated on `threads` threads either way.
 pub fn open_decoded(path: &Path, threads: usize) -> io::Result<Box<dyn Read + Send>> {
+    open_decoded_cancellable(path, threads, Default::default())
+}
+
+pub(crate) fn open_decoded_cancellable(
+    path: &Path,
+    threads: usize,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> io::Result<Box<dyn Read + Send>> {
     let mut file = std::fs::File::open(path)?;
     let mut magic = [0u8; 8];
     let n = read_up_to(&mut file, &mut magic)?;
@@ -708,9 +739,9 @@ pub fn open_decoded(path: &Path, threads: usize) -> io::Result<Box<dyn Read + Se
     file.seek(io::SeekFrom::Start(0))?;
     let file = io::BufReader::with_capacity(1 << 22, file);
     Ok(if n == magic.len() && magic.starts_with(MAGIC_FAMILY) {
-        Box::new(SpillReader::new(file, threads))
+        Box::new(SpillReader::new_cancellable(file, threads, shutdown))
     } else {
-        Box::new(crate::bgzf::ParallelBgzfReader::new(file, threads))
+        Box::new(crate::bgzf::ParallelBgzfReader::new_cancellable(file, threads, shutdown))
     })
 }
 
@@ -987,6 +1018,13 @@ pub fn remove_spill(dir: &Path, files: &[PathBuf]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_does_not_wait_for_a_blocked_read() {
+        crate::read_ahead_tests::assert_drop_while_read_is_blocked(|input| {
+            SpillReader::new(input, 2)
+        });
+    }
 
     fn roundtrip(data: &[u8]) -> usize {
         let mut table = Vec::new();

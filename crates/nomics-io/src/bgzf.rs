@@ -339,7 +339,8 @@ fn decode_chunks(
 /// each on `threads` threads while the consumer reads the previous one. Decoded
 /// buffers are handed off without concatenation and recycled after consumption.
 pub struct ParallelBgzfReader {
-    rx: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+    rx: Option<std::sync::mpsc::Receiver<io::Result<Vec<u8>>>>,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     recycle: std::sync::mpsc::Sender<Vec<u8>>,
     out: Vec<u8>,
     pos: usize,
@@ -348,10 +349,19 @@ pub struct ParallelBgzfReader {
 }
 
 impl ParallelBgzfReader {
-    pub fn new<R: Read + Send + 'static>(mut inner: R, threads: usize) -> Self {
+    pub fn new<R: Read + Send + 'static>(inner: R, threads: usize) -> Self {
+        Self::new_cancellable(inner, threads, Default::default())
+    }
+
+    pub(crate) fn new_cancellable<R: Read + Send + 'static>(
+        mut inner: R,
+        threads: usize,
+        shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         let threads = threads.max(1);
         let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(threads * 2);
         let (recycle, recycled) = std::sync::mpsc::channel::<Vec<u8>>();
+        let stop = shutdown.clone();
         let worker = std::thread::spawn(move || {
             let (mut raw, mut segment, mut coffset) = (Vec::new(), Vec::new(), 0u64);
             let mut outs = vec![Vec::new(); threads];
@@ -359,6 +369,9 @@ impl ParallelBgzfReader {
                 segment.clear();
                 let (mut blocks, mut eof) = (0, false);
                 while blocks < threads * 64 {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
                     match read_raw_block(&mut inner, &mut raw, coffset) {
                         Ok(true) => {}
                         Ok(false) => {
@@ -398,7 +411,8 @@ impl ParallelBgzfReader {
             }
         });
         ParallelBgzfReader {
-            rx,
+            rx: Some(rx),
+            shutdown,
             recycle,
             out: Vec::new(),
             pos: 0,
@@ -408,13 +422,22 @@ impl ParallelBgzfReader {
     }
 }
 
+impl Drop for ParallelBgzfReader {
+    fn drop(&mut self) {
+        self.shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(self.rx.take());
+        // Detach the worker because a pending read can outlive the decoder.
+        drop(self.worker.take());
+    }
+}
+
 impl BufRead for ParallelBgzfReader {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         while self.pos == self.out.len() {
             if self.eof {
                 return Ok(&[]);
             }
-            match self.rx.recv() {
+            match self.rx.as_ref().expect("open decoder").recv() {
                 Ok(Ok(next)) => {
                     let used = std::mem::replace(&mut self.out, next);
                     let _ = self.recycle.send(used);
@@ -828,6 +851,13 @@ impl<W: Write + Send + 'static> Write for ParallelBgzfWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_does_not_wait_for_a_blocked_read() {
+        crate::read_ahead_tests::assert_drop_while_read_is_blocked(|input| {
+            ParallelBgzfReader::new(input, 2)
+        });
+    }
 
     fn roundtrip(data: &[u8], profile: Profile) -> (Vec<u8>, Vec<BlockInfo>) {
         let mut w = BgzfWriter::new(Vec::new(), Stored, profile);

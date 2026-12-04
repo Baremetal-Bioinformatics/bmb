@@ -434,40 +434,55 @@ pub fn known_site_mask(c: &Clipped, sites: impl Iterator<Item = (i64, i64)>) -> 
 /// Context covariate keys for every offset of a read (§3.3): mismatch
 /// context size 2 with low-quality-tail N masking. -1 = no context.
 pub fn context_keys(bases: &[u8], quals: &[u8], reverse: bool, low_qual_tail: u8) -> Vec<i32> {
-    const CONTEXT_SIZE: usize = 2;
+    let mut out = Vec::new();
+    context_keys_into(bases, quals, reverse, low_qual_tail, &mut out);
+    out
+}
+
+pub(crate) fn context_keys_into(
+    bases: &[u8],
+    quals: &[u8],
+    reverse: bool,
+    low_qual_tail: u8,
+    out: &mut Vec<i32>,
+) {
     let n = bases.len();
-    // clipLowQualEnds(WRITE_NS)
-    let mut right = n as isize - 1;
-    while right >= 0 && quals[right as usize] <= low_qual_tail {
-        right -= 1;
+    out.resize(n, 0);
+    // clipLowQualEnds(WRITE_NS): masked bases break a two-base context,
+    // and an entirely masked read has its covariate values zeroed.
+    let left = quals.iter().take_while(|&&q| q <= low_qual_tail).count();
+    if left == n {
+        out.fill(0);
+        return;
     }
-    let mut left = 0usize;
-    while left < n && quals[left] <= low_qual_tail {
-        left += 1;
-    }
-    if left as isize > right {
-        return vec![0; n]; // emptied read: covariate values zeroed
-    }
-    let mut stranded: Vec<u8> = bases.to_vec();
-    for b in &mut stranded[(right + 1) as usize..] {
-        *b = b'N';
-    }
-    for b in &mut stranded[..left] {
-        *b = b'N';
-    }
+    let right = n - quals
+        .iter()
+        .rev()
+        .take_while(|&&q| q <= low_qual_tail)
+        .count();
+    out[..left].fill(-1);
+    out[right..].fill(-1);
+    let mut prev = -1;
+    let mut encode = |b, key: &mut i32| {
+        *key = if (prev | b) < 0 {
+            -1
+        } else {
+            2 | (prev << 4) | (b << 6)
+        };
+        prev = b;
+    };
+    let positions = bases[left..right].iter().zip(&mut out[left..right]);
     if reverse {
-        stranded.reverse();
-        for b in &mut stranded {
-            *b = complement(*b);
+        // Walk backwards in BAM offset order and complement each base;
+        // the destination stays in BAM order.
+        for (&b, key) in positions.rev() {
+            encode(base_index(complement(b)), key);
+        }
+    } else {
+        for (&b, key) in positions {
+            encode(base_index(b), key);
         }
     }
-    let keys = read_context_at_each_position(&stranded, CONTEXT_SIZE);
-    let mut out = vec![0i32; n];
-    for (i, &k) in keys.iter().enumerate() {
-        let offset = if reverse { n - i - 1 } else { i };
-        out[offset] = k;
-    }
-    out
 }
 
 pub(crate) fn key_from_context(dna: &[u8]) -> i32 {
@@ -482,61 +497,6 @@ pub(crate) fn key_from_context(dna: &[u8]) -> i32 {
         bit_offset += 2;
     }
     key
-}
-
-/// `ContextCovariate.getReadContextAtEachPosition`, ported literally.
-fn read_context_at_each_position(bases: &[u8], context_size: usize) -> Vec<i32> {
-    let read_length = bases.len();
-    let mut keys = Vec::with_capacity(read_length);
-    for _ in (1..context_size).take_while(|&i| i <= read_length) {
-        keys.push(-1);
-    }
-    if read_length < context_size {
-        return keys;
-    }
-    let mask = {
-        let mut m = 0i32;
-        for _ in 0..context_size {
-            m = (m << 2) | 3;
-        }
-        m << 4
-    };
-    let new_base_offset = 2 * (context_size as i32 - 1) + 4;
-    let mut current_key = key_from_context(&bases[..context_size]);
-    keys.push(current_key);
-    let mut current_n_penalty: i32 = 0;
-    if current_key == -1 {
-        current_key = 0;
-        current_n_penalty = context_size as i32 - 1;
-        let mut offset = new_base_offset;
-        loop {
-            let bi = base_index(bases[current_n_penalty as usize]);
-            if bi == -1 {
-                break;
-            }
-            current_key |= bi << offset;
-            offset -= 2;
-            current_n_penalty -= 1;
-        }
-    }
-    for &b in &bases[context_size..] {
-        let bi = base_index(b);
-        if bi == -1 {
-            current_n_penalty = context_size as i32;
-            current_key = 0;
-        } else {
-            current_key = (current_key >> 2) & mask;
-            current_key |= bi << new_base_offset;
-            current_key |= context_size as i32;
-        }
-        if current_n_penalty == 0 {
-            keys.push(current_key);
-        } else {
-            current_n_penalty -= 1;
-            keys.push(-1);
-        }
-    }
-    keys
 }
 
 /// Cycle covariate key for offset `i` of a read of length `len` (§3.4).
@@ -583,7 +543,7 @@ mod tests {
         assert_eq!(key_from_context(b"TT"), 242);
         assert_eq!(context_from_key(66), "AC");
         // Forward read: first base has no context; N blocks its own and the next position.
-        let k = read_context_at_each_position(b"ACNGTA", 2);
+        let k = context_keys(b"ACNGTA", &[30; 6], false, 2);
         assert_eq!(
             k,
             vec![
@@ -610,6 +570,41 @@ mod tests {
         let keys = context_keys(b"ACGTA", &[30, 30, 30, 2, 2], false, 2);
         assert_eq!(keys[..3], [-1, 66, key_from_context(b"CG")]);
         assert_eq!(keys[3..], [-1, -1]);
+    }
+
+    #[test]
+    fn reused_context_buffer_matches_masked_strand_windows() {
+        let mut actual = vec![123; 8];
+        for bases in [b"ACgNt*=".as_slice(), b"t", b""] {
+            for quality_mask in 0..1 << bases.len() {
+                let quals: Vec<_> = (0..bases.len())
+                    .map(|i| if quality_mask & (1 << i) == 0 { 2 } else { 30 })
+                    .collect();
+                for reverse in [false, true] {
+                    let mut expected = vec![0; bases.len()];
+                    if quality_mask != 0 {
+                        let left = quals.iter().position(|&q| q > 2).unwrap();
+                        let right = quals.iter().rposition(|&q| q > 2).unwrap();
+                        let mut stranded = bases.to_vec();
+                        stranded[..left].fill(b'N');
+                        stranded[right + 1..].fill(b'N');
+                        if reverse {
+                            stranded.reverse();
+                            stranded.iter_mut().for_each(|b| *b = complement(*b));
+                        }
+                        expected[0] = -1;
+                        for (key, window) in expected[1..].iter_mut().zip(stranded.windows(2)) {
+                            *key = key_from_context(window);
+                        }
+                        if reverse {
+                            expected.reverse();
+                        }
+                    }
+                    context_keys_into(bases, &quals, reverse, 2, &mut actual);
+                    assert_eq!(actual, expected, "{bases:?} {quals:?} {reverse}");
+                }
+            }
+        }
     }
 
     #[test]

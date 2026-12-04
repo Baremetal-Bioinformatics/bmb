@@ -10,9 +10,9 @@ use nomics_align::index::Index;
 use nomics_align::follow::FollowReader;
 use nomics_align::mem::{align_chunks_bam, align_chunks_bam_files_following, align_stream};
 use nomics_align::samsort::{header, sort_sam};
-use nomics_hc::caller::{Context, header_meta};
+use nomics_hc::caller::{CallTiming, Context, header_meta};
 use nomics_hc::dbsnp::Dbsnp;
-use nomics_hc::reads::{GroupCollector, Intervals, read_stream};
+use nomics_hc::reads::{GroupCollector, Intervals, read_stream_cancellable};
 use nomics_hc::vcf::{Header, encode, write_records, write_vcf_gz};
 use nomics_io::bam::RecordSet;
 use nomics_io::bgzf::ParallelBgzfWriter;
@@ -306,7 +306,7 @@ fn align_all_files<R: BufRead + Send>(
 /// own `java.util.Random`), then MergeVcfs. Groups are contiguous runs of the
 /// BED in order, so concatenating their records keeps coordinate order.
 /// HaplotypeCaller's input: the recalibrated set in memory, or recal.bam
-/// streamed from disk one interval group at a time (whole genomes).
+/// streamed from disk by interval group (whole genomes).
 enum HcInput<'a> {
     Set(&'a RecordSet),
     File(&'a Path),
@@ -383,6 +383,14 @@ fn call_variants(
     threads: usize,
     mode: CallOutput,
 ) -> io::Result<Option<String>> {
+    use std::sync::atomic::AtomicBool;
+
+    let never_cancelled = AtomicBool::new(false);
+    let group_threads =
+        crate::hc_groups::positive_env_usize("NOMICS_HC_GROUP_THREADS").unwrap_or(threads);
+    let measure = std::env::var_os("NOMICS_TIMING").is_some();
+    let monitor = measure.then(crate::hc_groups::Monitor::start);
+    let progress = monitor.as_ref().map(|monitor| monitor.progress.clone());
     let emit_gvcf = mode != CallOutput::Vcf;
     let stream = match input {
         HcInput::File(path) => Some(nomics_io::bamstream::BamStream::open(path, 1 << 14, 4, 8)?),
@@ -411,35 +419,26 @@ fn call_variants(
         .to_owned();
     let fasta = Fasta::load(fasta_path, threads)?;
     for (i, name) in names.iter().enumerate() {
-        if fasta.index.get(i).map(|entry| &entry.name) != Some(name) {
+        let Some(entry) = fasta.index.get(i).filter(|entry| &entry.name == name) else {
             return Err(other("FASTA and BAM contig order differ"));
+        };
+        if entry.len != lens[i] as u64 {
+            return Err(other(format!(
+                "FASTA and BAM contig lengths differ for {name} ({} and {})",
+                entry.len, lens[i],
+            )));
         }
     }
     let dbsnp = Dbsnp::open(dbsnp_path)?;
-    let reference = |contig: usize, pos: i64| {
-        let base = fasta.contig(contig)[(pos - 1) as usize].to_ascii_uppercase();
-        if matches!(base, b'A' | b'C' | b'G' | b'T') {
-            base
-        } else {
-            b'N'
-        }
-    };
-    let contig_bases = |contig: usize| fasta.contig(contig);
-    let ctx = Context {
-        contig_names: names.clone(),
-        contig_lens: lens.clone(),
-        reference: &contig_bases,
-        dbsnp: Some(&dbsnp),
-    };
     let group_intervals = groups
         .iter()
         .map(|group| Intervals::from_bed(group, &contigs))
         .collect::<io::Result<Vec<_>>>()?;
     let mut records = Vec::new();
     let run = if emit_gvcf {
-        nomics_hc::caller::run_gvcf_with_rng
+        nomics_hc::caller::run_gvcf_cancellable
     } else {
-        nomics_hc::caller::run_with_rng
+        nomics_hc::caller::run_cancellable
     };
     let header_meta = if emit_gvcf {
         nomics_hc::gvcf::header_meta
@@ -457,11 +456,44 @@ fn call_variants(
             .collect(),
         sample,
     };
-    let report_group = |group: &Path,
+    let call_intervals = move |bam: &RecordSet,
+                               intervals: &Intervals,
+                               unpadded: &[Vec<_>],
+                               rng: &mut nomics_hc::jrandom::JavaRandom,
+                               cancelled: &AtomicBool| {
+        let reference = |contig: usize, pos: i64| {
+            let base = fasta.contig(contig)[(pos - 1) as usize].to_ascii_uppercase();
+            if matches!(base, b'A' | b'C' | b'G' | b'T') {
+                base
+            } else {
+                b'N'
+            }
+        };
+        let contig_bases = |contig: usize| fasta.contig(contig);
+        let ctx = Context {
+            contig_names: names.clone(),
+            contig_lens: lens.clone(),
+            reference: &contig_bases,
+            dbsnp: Some(&dbsnp),
+        };
+        let stream = read_stream_cancellable(bam, intervals, &lens, cancelled)?;
+        run(
+            &ctx,
+            bam,
+            &stream,
+            unpadded,
+            &reference,
+            group_threads,
+            rng,
+            cancelled,
+        )
+    };
+    let group_count = groups.len();
+    let report_group = move |group: &Path,
                         regions: usize,
                         records: usize,
                         timing: nomics_hc::caller::Timing| {
-        if groups.len() == 1 {
+        if group_count == 1 {
             for (name, elapsed) in [
                 "finalize",
                 "assemble",
@@ -488,26 +520,7 @@ fn call_variants(
             records
         );
     };
-    let call_group = |g: usize, bam: &RecordSet| {
-        let (group, intervals) = (&groups[g], &group_intervals[g]);
-        let stream = read_stream(bam, intervals, &lens)?;
-        let (traversal, called, timing) = run(
-            &ctx, bam, &stream, &intervals.unpadded, &reference, threads,
-            &mut nomics_hc::jrandom::JavaRandom::gatk(),
-        )?;
-        report_group(group, traversal.regions.len(), called.len(), timing);
-        Ok::<_, io::Error>(called)
-    };
-    // Whole-genome groups are called two at a time (each with its own state,
-    // as before), so one group's tail overlaps the next; NOMICS_HC_OVERLAP=0
-    // calls them one at a time.
-    let overlap = std::env::var("NOMICS_HC_OVERLAP").map_or(true, |v| v != "0");
     match (input, stream) {
-        (HcInput::Set(bam), _) => {
-            for g in 0..groups.len() {
-                records.extend(call_group(g, bam)?);
-            }
-        }
         (HcInput::File(_), Some(stream)) if groups.len() == 1 && hc_per_contig() => {
             // A BED can cover the entire exome in one HC invocation. Consume
             // its BAM one contig at a time, preserving the invocation's RNG.
@@ -520,7 +533,10 @@ fn call_variants(
             } else {
                 None
             };
+            let measured = progress.as_ref().map(|p| p.group(0));
             let mut count = 0;
+            let mut collected = Duration::ZERO;
+            let mut diagnostics = CallTiming::default();
             let mut encode_time = Duration::ZERO;
             let intervals = &group_intervals[0];
             let mut collector = GroupCollector::new(stream, &group_intervals);
@@ -532,12 +548,18 @@ fn call_variants(
                 if targets.is_empty() {
                     continue;
                 }
+                let started = measure.then(Instant::now);
                 let bam = collector.take_contig(c)?;
-                let reads = read_stream(&bam, intervals, &lens)?;
+                if let Some(t) = started {
+                    collected += t.elapsed();
+                }
                 unpadded[c].clone_from(targets);
-                let (traversal, called, elapsed) = run(
-                    &ctx, &bam, &reads, &unpadded, &reference, threads, &mut rng,
-                )?;
+                let (traversal, called, elapsed, contig_timing) =
+                    call_intervals(&bam, intervals, &unpadded, &mut rng, &never_cancelled)?;
+                diagnostics.traversal += contig_timing.traversal;
+                diagnostics.precompute += contig_timing.precompute;
+                diagnostics.drain += contig_timing.drain;
+                diagnostics.finisher_busy += contig_timing.finisher_busy;
                 regions += traversal.regions.len();
                 for (total, t) in timing.iter_mut().zip(elapsed) {
                     *total += t;
@@ -552,6 +574,9 @@ fn call_variants(
                 }
                 unpadded[c].clear();
             }
+            if let Some(measured) = measured {
+                measured.report(collected, &diagnostics, regions);
+            }
             report_group(&groups[0], regions, count, timing);
             if let Some(writer) = streamed {
                 let t = Instant::now();
@@ -565,78 +590,48 @@ fn call_variants(
                 return Ok(None);
             }
         }
-        (HcInput::File(_), Some(stream)) => {
-            // Groups are collected from disk on request, one ahead of the
-            // calling: at most two in memory. Without overlap, group g + 1 is
-            // collected while group g is called. With overlap, g and g + 1 are
-            // called together and g + 2 is requested once g is done.
-            let mut collector = GroupCollector::new(stream, &group_intervals);
-            let n = groups.len();
-            std::thread::scope(|scope| -> io::Result<()> {
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                let (want, wanted) = std::sync::mpsc::channel::<()>();
-                let reader = scope.spawn(move || {
-                    for g in 0..n {
-                        if wanted.recv().is_err() {
-                            return;
-                        }
-                        let set = collector.take(g);
-                        let failed = set.is_err();
-                        if tx.send(set).is_err() || failed {
-                            return;
-                        }
+        input => {
+            let intervals = &group_intervals;
+            let call_group =
+                move |g: usize, bam: &RecordSet, collected: Duration, cancelled: &AtomicBool| {
+                    let measured = progress.as_ref().map(|p| p.group(g));
+                    let intervals = &intervals[g];
+                    let (traversal, called, timing, diagnostics) = call_intervals(
+                        bam,
+                        intervals,
+                        &intervals.unpadded,
+                        &mut nomics_hc::jrandom::JavaRandom::gatk(),
+                        cancelled,
+                    )?;
+                    let regions = traversal.regions.len();
+                    if let Some(measured) = measured {
+                        measured.report(collected, &diagnostics, regions);
                     }
-                });
-                let mut result = Ok(());
-                let call_group = &call_group;
-                let mut running: Option<std::thread::ScopedJoinHandle<'_, io::Result<_>>> = None;
-                let _ = want.send(());
-                for g in 0..n {
-                    let set = match rx.recv() {
-                        Ok(set) => set,
-                        Err(_) => Err(other("interval group reader stopped")),
-                    };
-                    let set = match set {
-                        Ok(set) => set,
-                        Err(e) => {
-                            result = Err(e);
-                            break;
-                        }
-                    };
-                    if overlap {
-                        let next = scope.spawn(move || call_group(g, &set));
-                        if let Some(prev) = running.replace(next) {
-                            result = join_scoped(prev, "HaplotypeCaller group")
-                                .map(|called| records.extend(called));
-                        }
-                        if g + 1 < n {
-                            let _ = want.send(());
-                        }
-                    } else {
-                        if g + 1 < n {
-                            let _ = want.send(());
-                        }
-                        result = call_group(g, &set).map(|called| records.extend(called));
-                    }
-                    if result.is_err() {
-                        break;
+                    report_group(&groups[g], regions, called.len(), timing);
+                    Ok(called)
+                };
+            match input {
+                (HcInput::Set(bam), _) => {
+                    for g in 0..group_count {
+                        records.extend(call_group(g, bam, Duration::ZERO, &never_cancelled)?);
                     }
                 }
-                if let Some(last) = running.take() {
-                    let joined = join_scoped(last, "HaplotypeCaller group");
-                    if result.is_ok() {
-                        result = joined.map(|called| records.extend(called));
-                    }
+                (HcInput::File(_), Some(stream)) => {
+                    let mut collector = GroupCollector::new(stream, intervals);
+                    crate::hc_groups::call_file_groups(
+                        group_count,
+                        crate::hc_groups::depth()?,
+                        measure,
+                        &mut records,
+                        move |g, cancelled| collector.take_cancellable(g, cancelled),
+                        move |g, bam, collected, cancelled| {
+                            call_group(g, &bam, collected, cancelled)
+                        },
+                    )?;
                 }
-                drop(want);
-                drop(rx);
-                reader
-                    .join()
-                    .map_err(|_| other("interval group reader panicked"))?;
-                result
-            })?;
+                (HcInput::File(_), None) => unreachable!("streamed input opens a stream"),
+            }
         }
-        (HcInput::File(_), None) => unreachable!("streamed input opens a stream"),
     }
     let writer = std::io::BufWriter::new(File::create(output)?);
     if mode != CallOutput::JointGvcf {
@@ -1055,12 +1050,19 @@ fn write_stream_cram(
 /// consumer thread; `None` marks the end of the stream. A channel that
 /// closes without `None` (the producing stage failed) is an error to the
 /// consumer, so a stream cut short never makes a complete-looking CRAM.
-type StreamChunk = Option<Arc<Vec<u8>>>;
+type StreamChunk = Option<Arc<StreamBuffer>>;
+
+#[derive(Default)]
+struct StreamBuffer {
+    bytes: Vec<u8>,
+    /// Present on record batches from markdup when BQSR is a consumer.
+    offsets: Vec<usize>,
+}
 
 /// A consumer of a stage's output stream, run on its own thread: its
 /// chunks, and where to return each buffer once read.
 type Consumer<'s> =
-    Box<dyn FnOnce(Receiver<StreamChunk>, Sender<Arc<Vec<u8>>>) -> io::Result<()> + Send + 's>;
+    Box<dyn FnOnce(Receiver<StreamChunk>, Sender<Arc<StreamBuffer>>) -> io::Result<()> + Send + 's>;
 
 /// Hands each chunk of a stage's output stream to every consumer (the I-06
 /// table builder, a CRAM encoder) over bounded channels, one shared buffer
@@ -1068,7 +1070,7 @@ type Consumer<'s> =
 /// with them, and are reused.
 struct Tee {
     txs: Vec<SyncSender<StreamChunk>>,
-    spare: Receiver<Arc<Vec<u8>>>,
+    spare: Receiver<Arc<StreamBuffer>>,
     /// The consumer whose channel closed first: it stopped, and its error
     /// is the cause of the producer's.
     gone: Option<usize>,
@@ -1077,10 +1079,15 @@ struct Tee {
 impl Tee {
     /// Hand over `stream`'s contents (leaving it empty).
     fn send(&mut self, stream: &mut Vec<u8>) -> io::Result<()> {
+        self.send_indexed(stream, &mut Vec::new())
+    }
+
+    /// Hand over the bytes and their record offsets, reusing both buffers.
+    fn send_indexed(&mut self, stream: &mut Vec<u8>, offsets: &mut Vec<usize>) -> io::Result<()> {
         if self.txs.is_empty() {
             return Ok(());
         }
-        let mut next = Vec::new();
+        let mut next = StreamBuffer::default();
         while let Ok(chunk) = self.spare.try_recv() {
             // The last holder of a chunk to return it gets it back whole.
             if let Ok(buf) = Arc::try_unwrap(chunk) {
@@ -1088,9 +1095,11 @@ impl Tee {
                 break;
             }
         }
-        next.clear();
-        let chunk = Arc::new(std::mem::replace(stream, next));
-        self.send_all(Some(chunk))
+        next.bytes.clear();
+        next.offsets.clear();
+        std::mem::swap(stream, &mut next.bytes);
+        std::mem::swap(offsets, &mut next.offsets);
+        self.send_all(Some(Arc::new(next)))
     }
 
     /// The end of the stream.
@@ -1113,14 +1122,14 @@ impl Tee {
 /// once read.
 struct ChunkReader {
     rx: Receiver<StreamChunk>,
-    spare: Sender<Arc<Vec<u8>>>,
-    cur: Arc<Vec<u8>>,
+    spare: Sender<Arc<StreamBuffer>>,
+    cur: Arc<StreamBuffer>,
     at: usize,
     ended: bool,
 }
 
 impl ChunkReader {
-    fn new(rx: Receiver<StreamChunk>, spare: Sender<Arc<Vec<u8>>>) -> Self {
+    fn new(rx: Receiver<StreamChunk>, spare: Sender<Arc<StreamBuffer>>) -> Self {
         ChunkReader {
             rx,
             spare,
@@ -1133,7 +1142,7 @@ impl ChunkReader {
 
 impl io::Read for ChunkReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        while self.at == self.cur.len() {
+        while self.at == self.cur.bytes.len() {
             if self.ended || buf.is_empty() {
                 return Ok(0);
             }
@@ -1151,8 +1160,8 @@ impl io::Read for ChunkReader {
                 }
             }
         }
-        let n = buf.len().min(self.cur.len() - self.at);
-        buf[..n].copy_from_slice(&self.cur[self.at..self.at + n]);
+        let n = buf.len().min(self.cur.bytes.len() - self.at);
+        buf[..n].copy_from_slice(&self.cur.bytes[self.at..self.at + n]);
         self.at += n;
         Ok(n)
     }
@@ -2504,7 +2513,7 @@ fn mark_files_teed<'s>(
         consumers.push((
             "BQSR table builder",
             Box::new(
-                move |rx: Receiver<StreamChunk>, spare: Sender<Arc<Vec<u8>>>| {
+                move |rx: Receiver<StreamChunk>, spare: Sender<Arc<StreamBuffer>>| {
                     let started = Instant::now();
                     let mut b = nomics_bqsr::TableBuilder::new(&header, bqsr_opts)?;
                     eprintln!(
@@ -2529,7 +2538,7 @@ fn mark_files_teed<'s>(
                             continue;
                         }
                         let started = Instant::now();
-                        b.add_stream(&batch)?;
+                        b.add_indexed_stream(&batch.bytes, &batch.offsets)?;
                         busy += started.elapsed();
                         let _ = spare.send(batch);
                     }
@@ -2544,7 +2553,13 @@ fn mark_files_teed<'s>(
         let mut head = Vec::new();
         header.write(&mut head)?;
         tee.send(&mut head)?;
-        nomics_markdup::mark_files_with(md_opts, |stream| tee.send(stream))
+        if bqsr_opts.is_some() {
+            nomics_markdup::mark_files_indexed(md_opts, |stream, offsets| {
+                tee.send_indexed(stream, offsets)
+            })
+        } else {
+            nomics_markdup::mark_files_with(md_opts, |stream| tee.send(stream))
+        }
     })?;
     let built = built
         .lock()
@@ -3478,6 +3493,146 @@ mod cram_output_tests {
         assert_eq!(find_stream(&dir, "s", "md").0, spill);
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    #[test]
+    fn indexed_markdup_tee_matches_bam() {
+        use nomics_io::bam::{BinRule, Record, Reference, Value, write_raw_record};
+        use nomics_io::bamstream::StreamWriter;
+
+        // markdup rewrites 65,536 records per batch. Include a short tail
+        // and also exercise closing the tee immediately after the header.
+        for count in [3 * (1 << 16) + 17, 0] {
+            let dir = scratch(&format!("indexed-tee-{count}"));
+            let mut args = identity_tests::args(&dir, &[], 0);
+            args.outdir = dir.clone();
+            let threads = 2;
+            let fa = dir.join("ref.fa");
+            let len = count + 4;
+            std::fs::write(&fa, format!(">c1\n{}\n", "A".repeat(len))).unwrap();
+            std::fs::write(
+                dir.join("ref.fa.fai"),
+                format!("c1\t{len}\t4\t{len}\t{}\n", len + 1),
+            )
+            .unwrap();
+            std::fs::write(&args.targets, format!("c1\t0\t{len}\n")).unwrap();
+            let header = nomics_io::bam::Header {
+                text: format!(
+                    "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c1\tLN:{len}\n@RG\tID:rg1\tSM:s\n"
+                )
+                .into_bytes(),
+                refs: vec![Reference {
+                    name: b"c1".to_vec(),
+                    len: len as u32,
+                }],
+            };
+            let input = dir.join("input.bam");
+            let mut writer = StreamWriter::create(&input, threads).unwrap();
+            header.write(&mut writer).unwrap();
+            let mut record = Record {
+                ref_id: 0,
+                pos: 0,
+                mapq: 60,
+                flag: 0,
+                next_ref_id: -1,
+                next_pos: -1,
+                tlen: 0,
+                read_name: Vec::new(),
+                cigar: vec![4 << 4],
+                seq: b"ACAA".to_vec(),
+                qual: vec![30; 4],
+                tags: vec![(*b"RG", Value::String(b"rg1".to_vec()))],
+            };
+            let mut raw = Vec::new();
+            for i in 0..count {
+                // Each batch has reads eligible for BQSR. The last read
+                // duplicates the previous one, exercising flag rewriting.
+                record.pos = i.min(count.saturating_sub(2)) as i32;
+                record.read_name = format!("read{i}").into_bytes();
+                raw.clear();
+                record.encode(BinRule::Htsjdk, &mut raw).unwrap();
+                write_raw_record(&mut writer, &raw).unwrap();
+            }
+            writer.finish().unwrap();
+
+            let md = nomics_markdup::Options {
+                inputs: vec![input],
+                output: stream_path(&dir, &args.prefix, "md", false),
+                metrics: dir.join("md.metrics"),
+                pg_version: "test".into(),
+                pg_command_line: String::new(),
+                threads,
+            };
+            let mut bqsr = nomics_bqsr::Options {
+                input: md.output.clone(),
+                reference: fa.clone(),
+                known_sites: Vec::new(),
+                intervals: args.targets.clone(),
+                scatter: None,
+                known_sites_cache: None,
+                output_table: dir.join("indexed.table"),
+                output_bam: None,
+                pg_command_line: String::new(),
+                threads,
+            };
+            let source = new_generation();
+            let fasta = LazyFasta::load(&fa, threads);
+            let (metrics, indexed) = std::thread::scope(|scope| {
+                let cram = cram_consumer(&fasta, &fa, &args, "md", threads, &source, 1);
+                mark_files_teed(scope, &md, Some(&bqsr), Some(cram))
+            })
+            .unwrap();
+            assert!(indexed.is_some());
+            assert_eq!(metrics.unpaired_read_duplicates, u64::from(count > 0));
+            assert!(cram_complete(&dir, &args.prefix, "md", Some(&source)));
+
+            let mut bam = nomics_io::spill::open_decoded(&md.output, threads).unwrap();
+            let header = nomics_io::bam::Header::read(&mut bam).unwrap();
+            let mut stream = Vec::new();
+            io::Read::read_to_end(&mut bam, &mut stream).unwrap();
+            let indexed = std::fs::read(&bqsr.output_table).unwrap();
+            bqsr.output_table = dir.join("scanned.table");
+            let mut scanned = nomics_bqsr::TableBuilder::new(&header, &bqsr).unwrap();
+            scanned.add_stream(&stream).unwrap();
+            assert_eq!(scanned.records(), count);
+            scanned.finish().unwrap();
+            assert_eq!(indexed, std::fs::read(&bqsr.output_table).unwrap());
+
+            // Match the BAM's absent MD and NM tags by disabling their
+            // synthesis when decoding CRAM. Compare records in file order.
+            let view = |path: &Path| {
+                std::process::Command::new("samtools")
+                    .args(["view", "--input-fmt-option", "decode_md=0", "-T"])
+                    .arg(&fa)
+                    .arg(path)
+                    .output()
+            };
+            let cram = sarek_cram_path(&dir, &args.prefix, "md");
+            match view(&cram) {
+                Ok(cram) => {
+                    let bam = view(&md.output).unwrap();
+                    for output in [&bam, &cram] {
+                        assert!(
+                            output.status.success(),
+                            "{}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                    let bam = std::str::from_utf8(&bam.stdout).unwrap();
+                    let cram = std::str::from_utf8(&cram.stdout).unwrap();
+                    assert_eq!(cram.lines().count(), count);
+                    assert_eq!(bam.lines().count(), count);
+                    for (i, (actual, expected)) in cram.lines().zip(bam.lines()).enumerate() {
+                        assert_eq!(actual, expected, "record {i}");
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    eprintln!("skipping CRAM decode check: samtools unavailable");
+                }
+                Err(error) => panic!("could not run samtools: {error}"),
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     /// A tee'd stream reaches every consumer whole, and the CRAM encoded
     /// from it equals one encoded from the same records directly.
     #[test]

@@ -3,8 +3,11 @@
 
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::bam::{Header, MAX_ALLOC, read_raw_record};
 use crate::bgzf::ParallelBgzfReader;
@@ -91,7 +94,12 @@ impl Batch {
 /// inflated on `inflate_threads` threads.
 pub struct BamStream {
     pub header: Header,
-    rx: Receiver<io::Result<Batch>>,
+    producer: BamProducer,
+}
+
+struct BamProducer {
+    rx: Option<Receiver<io::Result<Batch>>>,
+    shutdown: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -105,19 +113,24 @@ impl BamStream {
         // A BAM, or the same stream as a light spill file (`crate::spill`).
         // The BGZF EOF marker is only recommended (SAMv1 4.1.2), so any BAM
         // opens; the pipeline checks its own streams ([`check_complete`]).
+        let shutdown = Arc::new(AtomicBool::new(false));
         let mut r = BufReader::with_capacity(
             1 << 20,
-            crate::spill::open_decoded(path, inflate_threads)?,
+            crate::spill::open_decoded_cancellable(path, inflate_threads, shutdown.clone())?,
         );
         let header = Header::read(&mut r)?;
         let (tx, rx) = sync_channel(depth.max(1));
         let batch_records = batch_records.max(1);
+        let stop = shutdown.clone();
         let reader = std::thread::spawn(move || {
             let mut rec = Vec::new();
             loop {
                 let mut batch = Batch::default();
                 let mut result = Ok(());
                 while batch.len() < batch_records {
+                    if stop.load(Relaxed) {
+                        return;
+                    }
                     match read_raw_record(&mut r, &mut rec) {
                         Ok(true) => {
                             batch.data.extend_from_slice(&rec);
@@ -144,24 +157,61 @@ impl BamStream {
         });
         Ok(BamStream {
             header,
-            rx,
-            reader: Some(reader),
+            producer: BamProducer {
+                rx: Some(rx),
+                shutdown,
+                reader: Some(reader),
+            },
         })
     }
 
     /// The next non-empty batch, or `None` at the end of the file.
     pub fn next_batch(&mut self) -> io::Result<Option<Batch>> {
-        match self.rx.recv() {
-            Ok(batch) => batch.map(Some),
-            Err(_) => {
-                if let Some(reader) = self.reader.take() {
-                    reader
-                        .join()
-                        .map_err(|_| io::Error::other("BAM reader thread panicked"))?;
-                }
-                Ok(None)
+        let batch = self
+            .producer
+            .rx
+            .as_ref()
+            .expect("open BAM stream")
+            .recv()
+            .ok();
+        self.batch_result(batch)
+    }
+
+    /// Wait for a batch while allowing the caller to abandon read-ahead.
+    pub fn next_batch_cancellable(&mut self, cancelled: &AtomicBool) -> io::Result<Option<Batch>> {
+        let rx = self.producer.rx.as_ref().expect("open BAM stream");
+        while !cancelled.load(Relaxed) {
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(batch) => return self.batch_result(Some(batch)),
+                Err(RecvTimeoutError::Disconnected) => return self.batch_result(None),
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "BAM stream cancelled",
+        ))
+    }
+
+    fn batch_result(&mut self, batch: Option<io::Result<Batch>>) -> io::Result<Option<Batch>> {
+        if let Some(batch) = batch {
+            return batch.map(Some);
+        }
+        if let Some(reader) = self.producer.reader.take() {
+            reader
+                .join()
+                .map_err(|_| io::Error::other("BAM reader thread panicked"))?;
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for BamProducer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Relaxed);
+        // Release a producer blocked on a full queue. A pending read can outlive us.
+        drop(self.rx.take());
+        drop(self.reader.take());
     }
 }
 
@@ -187,8 +237,19 @@ impl RecordCursor {
 
     /// The current record, refilling from the stream as needed; `None` at the end.
     pub fn peek(&mut self) -> io::Result<Option<&[u8]>> {
+        self.peek_with(BamStream::next_batch)
+    }
+
+    pub fn peek_cancellable(&mut self, cancelled: &AtomicBool) -> io::Result<Option<&[u8]>> {
+        self.peek_with(|stream| stream.next_batch_cancellable(cancelled))
+    }
+
+    fn peek_with(
+        &mut self,
+        refill: impl FnOnce(&mut BamStream) -> io::Result<Option<Batch>>,
+    ) -> io::Result<Option<&[u8]>> {
         if self.at == self.batch.len() {
-            match self.stream.next_batch()? {
+            match refill(&mut self.stream)? {
                 Some(batch) => {
                     self.batch = batch;
                     self.at = 0;
@@ -471,6 +532,71 @@ mod tests {
                 assert!(reader.next_record().is_err());
             }
         }
+    }
+
+    #[test]
+    fn drop_does_not_wait_for_a_blocked_read() {
+        crate::read_ahead_tests::assert_drop_while_read_is_blocked(|input| {
+            let (tx, rx) = sync_channel(1);
+            let reader = std::thread::spawn(move || {
+                let mut input = BufReader::new(input);
+                let _ = read_raw_record(&mut input, &mut Vec::new());
+                drop(tx);
+            });
+            BamStream {
+                header: bam_bytes().0,
+                producer: BamProducer {
+                    rx: Some(rx),
+                    shutdown: Arc::new(AtomicBool::new(false)),
+                    reader: Some(reader),
+                },
+            }
+        });
+    }
+
+    #[test]
+    fn cancelling_read_ahead_while_another_group_fails_interrupts_the_consumer() {
+        let (tx, rx) = sync_channel(1);
+        let (reading, wait_for_reader) = std::sync::mpsc::channel();
+        let (done, wait_for_result) = std::sync::mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop_producer = shutdown.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_reader = cancelled.clone();
+        let caller = std::thread::spawn(move || {
+            let reader = std::thread::spawn(move || {
+                tx.send(Ok(Batch::default())).unwrap();
+                // Keep the channel open without delivering a second batch.
+                while !stop_producer.load(Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                drop(tx);
+            });
+            let mut stream = BamStream {
+                header: bam_bytes().0,
+                producer: BamProducer {
+                    rx: Some(rx),
+                    shutdown,
+                    reader: Some(reader),
+                },
+            };
+            assert!(stream.next_batch().unwrap().is_some());
+            reading.send(()).unwrap();
+            let result = stream.next_batch_cancellable(&cancel_reader);
+            drop(stream);
+            done.send(result.err().map(|e| e.kind())).unwrap();
+        });
+        wait_for_reader
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        cancelled.store(true, Relaxed);
+        assert_eq!(
+            wait_for_result
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap(),
+            Some(io::ErrorKind::Interrupted),
+        );
+        caller.join().unwrap();
     }
 
     #[test]

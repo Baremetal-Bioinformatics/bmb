@@ -13,6 +13,7 @@ Nextflow, no JVM, no containers, and no external bioinformatics or compression l
 |---|---:|---:|---|
 | 30× genome, DGX Spark (CUDA) | 11 h 24 min | **1 h 00 min** | 41/41 artifacts, all 4,773,797 VCF records |
 | Exome, DGX Spark (CUDA) | 1 h 08 min | **4 min 58 s** | 18/18 artifacts |
+| 30× genome, Apple M5 Ultra (Metal) | | **26 min 47 s** | 41/41 artifacts, all 4,773,797 VCF records |
 | 30× genome, Apple M4 Max (Metal) | | **1 h 17 min** | 41/41 artifacts |
 
 Great science. Less machinery. Measurements, dates and the other platforms are in

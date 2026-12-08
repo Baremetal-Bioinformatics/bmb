@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Mac-only orchestration test, NOT a sarek reference gate. Existing samtools is
-# used solely to create fixtures. Invoke under lockf -k /tmp/nomics-heavy.lock.
+# used solely to create fixtures. Invoke under lockf -k /tmp/bmb-heavy.lock.
 # No build, downloads or installs. Every fixture/output stays outside the repo.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -19,7 +19,7 @@ for sample in HCC1395BL_WES HCC1395_WES; do
 done
 printf 'patient,sex,status,sample,lane,fastq_1,fastq_2\nHCC1395,XX,0,HCC1395BL_WES,L1,%s/HCC1395BL_WES_1.fq.gz,%s/HCC1395BL_WES_2.fq.gz\nHCC1395,XX,1,HCC1395_WES,L1,%s/HCC1395_WES_1.fq.gz,%s/HCC1395_WES_2.fq.gz\n' "$D" "$D" "$D" "$D" > "$D/samplesheet.csv"
 
-BIN=${NOMICS:-$REPO/target/release/nomics}
+BIN=${BMB:-$REPO/target/release/bmb}
 REF=$HOME/omics/ref/GATK.GRCh38
 S=$HOME/omics/runs/somatic/m2-chr21
 ARGS=(--reference "$REF" --targets "$D/targets.bed" --dense-sa-cache "$HOME/omics/cache/sa4.GATK.GRCh38.nsa" --known-sites-cache "$HOME/omics/cache/known_sites.GATK.GRCh38.nks" --threads 6 --write-intermediates)

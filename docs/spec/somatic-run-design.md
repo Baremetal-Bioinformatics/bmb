@@ -1,4 +1,4 @@
-# Tumour-normal FASTQ integration into `nomics run`
+# Tumour-normal FASTQ integration into `bmb run`
 
 Implemented on `somatic/run-pair`, based on `426bdc8308cd2a219ed786e5bf4990ff3b98ced4`.
 **Experimental: local orchestration tests pass; the FASTQ-to-sarek reference gate
@@ -8,7 +8,7 @@ this new boundary. See [implementation report](somatic-run-report.md).
 ## CLI and identity
 
 ```sh
-nomics run --samplesheet samplesheet.csv --reference "$REF" --targets targets.bed \
+bmb run --samplesheet samplesheet.csv --reference "$REF" --targets targets.bed \
   --dense-sa-cache sa4.GATK.GRCh38.nsa --outdir new-pair-output \
   --germline-resource af-only-gnomad.hg38.vcf.gz \
   --panel-of-normals 1000g_pon.hg38.vcf.gz \
@@ -38,7 +38,7 @@ The parser does not silently rename or trim identifiers.
 `--resume-from`, `--hc-only`, `--emit-gvcf`, `--reports` and `--keep-bams`.
 BAM output is required (`--save-output-as-bam false` is refused). The three
 somatic resources are required with a sheet and refused without one, as are
-orientation and per-sample scatter-order options. `NOMICS_STOP_AFTER` is refused
+orientation and per-sample scatter-order options. `BMB_STOP_AFTER` is refused
 in pair mode. No HaplotypeCaller runs, matching sarek `tools: mutect2`.
 
 `--orientation-order` has the chain's comma-separated/repeated BED-stem syntax.
@@ -93,10 +93,10 @@ OUT/
   work/chain/                          # per-group caller/pileup outputs for gates
 ```
 
-`S` occurs once for each sample. `mapped/` includes the nomics ordered chunk
+`S` occurs once for each sample. `mapped/` includes the bmb ordered chunk
 manifest; it is not a sarek artifact. Preprocessing work is nested under `work/preprocessing/` so a sample named `chain`
 cannot collide with retained chain intermediates. The final output must not exist and its
-parent must exist. A sibling `.nomics-pair-PID.incomplete` staging directory is
+parent must exist. A sibling `.bmb-pair-PID.incomplete` staging directory is
 renamed to OUT only after successful filtering. Failed staging is retained for
 diagnosis, with its path printed; it is not resumable. Logs go to stderr. Timing
 peaks are cumulative process high-water marks, not individual-stage allocations.
@@ -126,7 +126,7 @@ one stale sample.
 
 ## Gate-machine results (Spark, 2026-11-15, tree `a6c33a0`, CUDA build)
 
-`NOMICS_REQUIRE_FIXTURES=1 scripts/somatic_run_gate.sh ~/omics/runs/somatic/S1-r1 OUT`, with
+`BMB_REQUIRE_FIXTURES=1 scripts/somatic_run_gate.sh ~/omics/runs/somatic/S1-r1 OUT`, with
 the single-sample exome gate's settings (20 threads, GPU seeding, dense SA interval 2, the
 three known-sites files, `--spill-prep` because a sample's FASTQs exceed 8 GB gzipped) and
 sarek's recorded orientation order.

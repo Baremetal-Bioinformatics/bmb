@@ -4,18 +4,18 @@
 # ~67 s updates). Writes UTC timestamps to $LOG; nothing is sealed with wall energy here.
 #
 # Run detached under the heavy-job lock, e.g.:
-#   nohup timeout 4h flock ${NOMICS_LOCK:-$HOME/.cache/uni-rnaseq-resource.lock} \
+#   nohup timeout 4h flock ${BMB_LOCK:-$HOME/.cache/bmb-resource.lock} \
 #     bash ~/omics/new_omics/spark_wall_batch.sh > ~/omics/logs/94-wall.out 2>&1 &
 #
 # Env (defaults are the paths used for #106's end-to-end check; set the tier1 ones):
-#   NOMICS   nomics binary            (~/omics/new_omics/target/release/nomics)
+#   BMB   bmb binary            (~/omics/new_omics/target/release/bmb)
 #   T0DIR    fetched tier0 dir        (~/omics/data/fetch-e2e)
 #   T1_FQ1, T1_FQ2, T1_REF, T1_BED    tier1 inputs (required for the tier1 batch)
 #   T1_EXTRA  the tier1 golden's --sample/--prefix/--read-group-ds flags (unquoted)
 #   WINDOW   seconds per batch        (900)   IDLE seconds of idle before/after (300)
 set -euo pipefail
 T1_EXTRA=${T1_EXTRA:-}
-NOMICS=${NOMICS:-$HOME/omics/new_omics/target/release/nomics}
+BMB=${BMB:-$HOME/omics/new_omics/target/release/bmb}
 REPO=${REPO:-$HOME/omics/new_omics}
 T0DIR=${T0DIR:-$HOME/omics/data/fetch-e2e}
 WINDOW=${WINDOW:-900}; IDLE=${IDLE:-300}
@@ -25,7 +25,7 @@ mkdir -p "$OUT"
 now() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
 mark() { printf '%s\t%s\n' "$(now)" "$*" >> "$LOG"; }
 printf 'utc\tevent\n' > "$LOG"
-mark "host $(uname -n | sha256sum | cut -c1-8) nomics $("$NOMICS" --version 2>&1 | head -1) commit $(git -C "$REPO" rev-parse --short HEAD)"
+mark "host $(uname -n | sha256sum | cut -c1-8) bmb $("$BMB" --version 2>&1 | head -1) commit $(git -C "$REPO" rev-parse --short HEAD)"
 
 batch() { # name, then the bench args
   local name=$1; shift
@@ -34,7 +34,7 @@ batch() { # name, then the bench args
   local n=0 fail=0 t0=$SECONDS
   while (( SECONDS - t0 < WINDOW )); do
     n=$((n+1)); local ev="$OUT/$name-$n.json"
-    if "$NOMICS" bench "$@" --energy --out "$ev" > "$OUT/$name-$n.log" 2>&1; then
+    if "$BMB" bench "$@" --energy --out "$ev" > "$OUT/$name-$n.log" 2>&1; then
       mark "run_ok $name $n"
     else
       mark "run_fail $name $n"; fail=$((fail+1))

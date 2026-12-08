@@ -1,5 +1,5 @@
 // Dump GATK 4.6.2.0 numeric tables/constants from the reference jar, for
-// bit-exact comparison with nomics-hc. Run in the reference container:
+// bit-exact comparison with bmb-hc. Run in the reference container:
 //   java -cp /opt/conda/share/gatk4-4.6.2.0-0/gatk-package-4.6.2.0-local.jar GatkTables.java > gatk_tables.tsv
 // Lines: "<name> <args...> <hex result>" (hex = raw double bits).
 import java.util.Random;

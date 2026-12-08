@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Gate `nomics qc bam-stats` and `nomics qc mosdepth` against every sarek run under the
+# Gate `bmb qc bam-stats` and `bmb qc mosdepth` against every sarek run under the
 # given directories (default ~/omics/runs). For each published `<sample>.{md,recal}.bam`
 # that has reports beside it:
 #   samtools  reports/samtools/<sample>/<name>.bam.stats            bytes
@@ -11,11 +11,11 @@
 # in the run's params.yaml, looked up as given and then by base name under ~/omics/data;
 # BED=path overrides it. Runs published as CRAM are skipped (CRAM input is not ported yet).
 #
-#   scripts/qc_bam_gate.sh [RUNS_DIR ...]      NOMICS=path/to/nomics to pick the binary
+#   scripts/qc_bam_gate.sh [RUNS_DIR ...]      BMB=path/to/bmb to pick the binary
 set -uo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/fixture_policy.sh"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$REPO/target/release/nomics}
+bin=${BMB:-$REPO/target/release/bmb}
 roots=("$@"); (( ${#roots[@]} )) || roots=("$HOME/omics/runs")
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/qc-bam-gate.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
 pass=0 fail=0 skip=0

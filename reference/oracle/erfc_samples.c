@@ -1,4 +1,4 @@
-/* Write (x, erfc(x)) bit pairs from the system libm for nomics' erfc port.
+/* Write (x, erfc(x)) bit pairs from the system libm for bmb' erfc port.
  * usage: erfc_samples N > out.bin   (cc -O2 erfc_samples.c -lm) */
 #include <math.h>
 #include <stdint.h>

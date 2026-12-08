@@ -2,7 +2,7 @@
 # Sweep the CPU/GPU extension split on 30x chunk 1 (scripts/wgs30_align_gate.sh),
 # timing off; each config is byte-gated against the 30x run's own chunk BAM.
 #
-#   nohup flock "${NOMICS_LOCK:-$HOME/.cache/uni-rnaseq-resource.lock}" timeout 4h scripts/extend_split_sweep.sh [out] &
+#   nohup flock "${BMB_LOCK:-$HOME/.cache/bmb-resource.lock}" timeout 4h scripts/extend_split_sweep.sh [out] &
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$HOME/omics/runs/extend-split-$(date +%Y%m%d-%H%M)}
@@ -19,14 +19,14 @@ fused cpu4 r16k
 fused cpu2 share0.3
 fused cpu2 share0.5"}
 while IFS= read -r cfg; do
-  env=(NOMICS_TIMING=0)
+  env=(BMB_TIMING=0)
   for w in $cfg; do
     case $w in
-      cpu) env+=(NOMICS_GPU_EXTEND=0) ;;
-      fused) env+=(NOMICS_GPU_EXTEND=fused) ;;
-      cpu[0-9]*) env+=(NOMICS_GPU_EXTEND_CPU_LANES=${w#cpu}) ;;
-      r16k) env+=(NOMICS_GPU_EXTEND_READS=16384) ;;
-      share*) env+=(NOMICS_GPU_EXTEND_CPU_SHARE=${w#share}) ;;
+      cpu) env+=(BMB_GPU_EXTEND=0) ;;
+      fused) env+=(BMB_GPU_EXTEND=fused) ;;
+      cpu[0-9]*) env+=(BMB_GPU_EXTEND_CPU_LANES=${w#cpu}) ;;
+      r16k) env+=(BMB_GPU_EXTEND_READS=16384) ;;
+      share*) env+=(BMB_GPU_EXTEND_CPU_SHARE=${w#share}) ;;
     esac
   done
   name=${cfg// /-}

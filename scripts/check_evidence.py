@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Validate sealed nomics community evidence JSON files.
+"""Validate sealed bmb community evidence JSON files.
 
 Checks (fail-closed):
   1. Valid JSON object with the required v2 identity fields and a recognized
-     schema (`nomics-doctor/2` or `nomics-evidence/2`).
-  2. Valid `report_sha256` seal (exact match with `crates/nomics/src/verify/report.rs`).
-  3. Explicit release build metadata (`nomics.build_profile == "release"`, unless
+     schema (`bmb-doctor/2` or `bmb-evidence/2`).
+  2. Valid `report_sha256` seal (exact match with `crates/bmb/src/verify/report.rs`).
+  3. Explicit release build metadata (`bmb.build_profile == "release"`, unless
      `--allow-debug` is passed; never defaults a missing field to `release`).
   4. Non-empty artifact evidence and exact summary agreement (`artifacts == pass == len > 0`,
      zero failures/missing/empty/unreadable, every artifact `status == "PASS"` with
-     matching non-empty `reference` and `nomics` digests and `count > 0`).
-  5. Official manifest binding: for `nomics-evidence/2`,
+     matching non-empty `reference` and `bmb` digests and `count > 0`).
+  5. Official manifest binding: for `bmb-evidence/2`,
      the referenced manifest filename and `manifest_sha256` must match
      a committed `reference/<name>` manifest, `workload.tier` must match its tier stem,
      and the `artifacts` list must cover every artifact digest and count in that manifest.
@@ -28,8 +28,10 @@ import re
 import sys
 from pathlib import Path
 
-BENCH_SCHEMA = "nomics-evidence/2"
-DOCTOR_SCHEMA = "nomics-doctor/2"
+BENCH_SCHEMA = "bmb-evidence/2"
+DOCTOR_SCHEMA = "bmb-doctor/2"
+BENCH_SCHEMAS = (BENCH_SCHEMA, "nomics-evidence/2")
+DOCTOR_SCHEMAS = (DOCTOR_SCHEMA, "nomics-doctor/2")
 PIPELINE = "sarek-3.10.0-germline"
 MIGRATED = "migrated-from-v1"
 ENERGY_CLASSES = ("wall-meter", "soc-telemetry", "package-telemetry", "gpu-only")
@@ -186,6 +188,7 @@ def load_committed_manifests(
 def _validate_artifacts_and_summary(
     data: dict,
     expected_manifest: dict[str, tuple[str, int]] | None,
+    tool_key: str = "bmb",
 ) -> list[str]:
     errors: list[str] = []
     artifacts = data.get("artifacts")
@@ -214,9 +217,9 @@ def _validate_artifacts_and_summary(
             errors.append(f"artifact {name!r} status is {item.get('status')!r}, expected 'PASS'")
             continue
         ref = item.get("reference")
-        nom = item.get("nomics")
+        nom = item.get(tool_key)
         if not isinstance(ref, dict) or not isinstance(nom, dict):
-            errors.append(f"artifact {name!r} must include both reference and nomics digests")
+            errors.append(f"artifact {name!r} must include both reference and {tool_key} digests")
             continue
         ref_sha, ref_cnt = ref.get("sha256"), ref.get("count")
         nom_sha, nom_cnt = nom.get("sha256"), nom.get("count")
@@ -231,7 +234,7 @@ def _validate_artifacts_and_summary(
             errors.append(f"artifact {name!r} has invalid or empty digest/count")
             continue
         if ref_sha != nom_sha or ref_cnt != nom_cnt:
-            errors.append(f"artifact {name!r} reference and nomics digests/counts disagree")
+            errors.append(f"artifact {name!r} reference and bmb digests/counts disagree")
             continue
         seen[name] = (nom_sha, nom_cnt)
 
@@ -301,24 +304,26 @@ def validate_text(
         errors.append("seal must match the top-level report_sha256 field")
 
     schema = data.get("schema")
-    if schema not in (BENCH_SCHEMA, DOCTOR_SCHEMA):
+    if schema not in BENCH_SCHEMAS + DOCTOR_SCHEMAS:
         errors.append(f"unrecognized schema {schema!r} (expected {BENCH_SCHEMA} or {DOCTOR_SCHEMA})")
         return errors
 
-    nomics_meta = data.get("nomics")
-    if not isinstance(nomics_meta, dict):
-        errors.append("nomics metadata object is required")
-        nomics_meta = {}
+    is_bench = schema in BENCH_SCHEMAS
+    tool_key = "bmb" if schema.startswith("bmb-") else "nomics"
+    bmb_meta = data.get(tool_key)
+    if not isinstance(bmb_meta, dict):
+        errors.append(f"{tool_key} metadata object is required")
+        bmb_meta = {}
 
-    build_profile = nomics_meta.get("build_profile")
+    build_profile = bmb_meta.get("build_profile")
     allowed_profiles = ("release", "debug") if allow_debug else ("release",)
     if build_profile not in allowed_profiles:
         errors.append(
-            f"nomics.build_profile must be 'release' (got {build_profile!r}; rebuild with --release)"
+            f"bmb.build_profile must be 'release' (got {build_profile!r}; rebuild with --release)"
         )
 
     if strict_commit:
-        commit = nomics_meta.get("commit")
+        commit = bmb_meta.get("commit")
         if not nonempty_string(commit) or commit == "unknown" or commit.endswith("-dirty"):
             errors.append(f"commit must be a clean release SHA, got {commit!r}")
 
@@ -332,8 +337,8 @@ def validate_text(
     if host.get("gpu") is not None and not nonempty_string(host["gpu"]):
         errors.append("host.gpu must be a non-empty string or null")
 
-    errors.extend(_validate_identity(data, host, schema == BENCH_SCHEMA))
-    if schema == BENCH_SCHEMA:
+    errors.extend(_validate_identity(data, host, is_bench))
+    if is_bench:
         manifests = load_committed_manifests(reference_dir)
         if data.get("verdict") != "PASS":
             errors.append(f"verdict must be PASS for community evidence, got {data.get('verdict')!r}")
@@ -402,7 +407,7 @@ def validate_text(
                     f"committed reference/{manifest_name} ({committed_sha[:12]}...)"
                 )
 
-        errors.extend(_validate_artifacts_and_summary(data, expected_entries))
+        errors.extend(_validate_artifacts_and_summary(data, expected_entries, tool_key=tool_key))
 
     else:
         checks = data.get("checks")

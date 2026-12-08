@@ -1,6 +1,6 @@
 // Test-only read-only instrumentation around the unmodified GATK genotyper.
 // The simple class name deliberately preserves the standard Mutect2 header.
-package nomics.oracle;
+package bmb.oracle;
 import java.io.*;
 import java.lang.reflect.*;
 import java.util.*;

@@ -34,7 +34,7 @@ log "$PAIR_ID: BAM-started Mutect2; $have GB free"
 (( have >= ${MIN_FREE_GB:-150} )) || { echo "::error::$have GB free, need ${MIN_FREE_GB:-150}"; exit 1; }
 export REPO ART DATA REF PATIENT SEX TUMOUR_SAMPLE NORMAL_SAMPLE TUMOUR_BAM NORMAL_BAM TUMOUR_BAI NORMAL_BAI INTERVALS DICT BUNDLE
 python3 -I "$REPO/scripts/goldens/somatic_bam_prepare.py"
-export NOMICS_SAREK_CONFIG=${NOMICS_SAREK_CONFIG:-$REPO/reference/spark.config}
+export BMB_SAREK_CONFIG=${BMB_SAREK_CONFIG:-$REPO/reference/spark.config}
 for r in $RUNS; do
   run=$RUN_ROOT/$PAIR_ID-$r
   if grep -qx 'EXIT=0' "$run/exit_status" 2>/dev/null; then log "sarek $r already done"; continue; fi

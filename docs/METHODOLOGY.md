@@ -1,6 +1,6 @@
 # Methodology
 
-nomics makes one promise: for the same input, it publishes what nf-core/sarek 3.10.0
+bmb makes one promise: for the same input, it publishes what nf-core/sarek 3.10.0
 publishes. This document describes how that promise is defined, checked and kept while the
 code gets faster. The rules came out of the work; [LEARNINGS.md](LEARNINGS.md) collects the
 evidence behind them.
@@ -50,7 +50,7 @@ exact comparison for each, is [GATES.md](GATES.md). The policy:
   and reported PASS.)
 
 Each stage is first gated on the golden's own upstream input, so a defect shows up in the
-stage that caused it rather than compounding downstream. End-to-end runs (`nomics run`, FASTQ
+stage that caused it rather than compounding downstream. End-to-end runs (`bmb run`, FASTQ
 to VCF) are then gated at every boundary at once: 18 artifacts on an exome, 41 on a 30×
 genome.
 
@@ -87,12 +87,12 @@ behaviors a reimplementation must copy, including ones that look like bugs:
 
 Where the reference never writes an intermediate, an **oracle** supplies it: the reference
 tool built from its pinned source, shown to reproduce the goldens, and instrumented to dump
-internal state (`reference/oracle/`). Oracles are test fixtures only; nothing in nomics
+internal state (`reference/oracle/`). Oracles are test fixtures only; nothing in bmb
 links or calls them.
 
 ## 5. Write it fresh, keep two implementations of every kernel
 
-- **No bioinformatics or compression libraries.** nomics has its own inflate, a deflate that
+- **No bioinformatics or compression libraries.** bmb has its own inflate, a deflate that
   reproduces zlib's output exactly, and its own BAM, CRAM, VCF and index code. General-purpose
   crates (clap, rayon, libc, mimalloc) are allowed.
 - **`unsafe` is confined** to three crates: memory management, the CUDA/Metal FFI, and NEON
@@ -101,7 +101,7 @@ links or calls them.
   produce identical results. The CPU version is the reference for the kernel's tests and the
   fallback on machines without the accelerator.
 - **The HostBuf rule.** Every large buffer, and every buffer the GPU reads, comes from
-  `nomics_mem::HostBuf`: anonymous memory, 2 MiB aligned, `MADV_HUGEPAGE` before first touch.
+  `bmb_mem::HostBuf`: anonymous memory, 2 MiB aligned, `MADV_HUGEPAGE` before first touch.
   The GPU reads these buffers in place. No `cudaHostRegister` and no large `cudaMalloc` (on
   GB10 it is system memory and fragments into small pages).
 
@@ -125,4 +125,4 @@ Every performance change follows the same loop: a hypothesis, a measurement on a
 and a decision. A change is kept only if it is faster and every gate stays identical; the
 rejected ones are recorded with the reason (`bench/`, `docs/strategy/`). The exact path is
 never traded for speed: when an optimization would need a different algorithm than the
-reference's, it is not an optimization nomics can make.
+reference's, it is not an optimization bmb can make.

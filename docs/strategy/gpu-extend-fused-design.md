@@ -4,7 +4,7 @@ Scope doc: `docs/strategy/gpu-alignment-scope.md`, option 1. This is the first h
 GPU job per seed instead of two whole-batch launches. The three-deep pipeline (seed GPU →
 chain+plan CPU → extend GPU → replay+pair CPU) waits for the Spark measurement of this half.
 
-## What BWA does per seed (`chain2aln`, `crates/nomics-align/src/extend.rs`)
+## What BWA does per seed (`chain2aln`, `crates/bmb-align/src/extend.rs`)
 
 ```
 if qbeg > 0:                                   # left, on reversed prefix and window
@@ -51,7 +51,7 @@ Seeds go to the CPU (no job) when the left query is over `EXTEND_MAX_QUERY` (256
 right's h0 depends on it. When only the right query is too long, the job runs the left only and
 the right misses to the CPU.
 
-### C ABI (`shim/nomics_gpu.h`)
+### C ABI (`shim/bmb_gpu.h`)
 
 ```c
 // Scoring shared by every job of a launch (BWA mem defaults today).
@@ -64,7 +64,7 @@ typedef struct {
     int32_t end_bonus_right;   // PEN_CLIP3
     int32_t zdrop;
     int8_t  mat[64];           // m*m used
-} nomics_fused_params;         // 104 bytes
+} bmb_fused_params;         // 104 bytes
 
 typedef struct {
     uint64_t lq_off, lt_off;   // left query (reversed prefix) and target (reversed window)
@@ -73,22 +73,22 @@ typedef struct {
     uint32_t rq_len, rt_len;   // rq_len == 0: no right on the GPU
     int32_t  h0;               // seed len * A
     int32_t  pad;
-} nomics_fused_job;            // 56 bytes
+} bmb_fused_job;            // 56 bytes
 
 typedef struct {
-    nomics_extend_result left[2], right[2];
+    bmb_extend_result left[2], right[2];
     int32_t n_left, n_right;   // calls made per side, 0..2
     int32_t right_h0;          // sc0
     int32_t pad;
-} nomics_fused_result;         // 112 bytes
+} bmb_fused_result;         // 112 bytes
 
 // Queries up to 256 bases per side; lq_len + rq_len > 0. Same stream and
-// synchronisation contract as nomics_ksw_extend2. `order`: n entries of
+// synchronisation contract as bmb_ksw_extend2. `order`: n entries of
 // caller-owned workspace (kernel v3's length-binned job order).
-int nomics_fused_extend(const uint8_t* queries, const uint8_t* targets,
-                        const nomics_fused_params* params,
-                        const nomics_fused_job* jobs, uint32_t n, uint32_t* order,
-                        nomics_fused_result* out, float* out_ms);
+int bmb_fused_extend(const uint8_t* queries, const uint8_t* targets,
+                        const bmb_fused_params* params,
+                        const bmb_fused_job* jobs, uint32_t n, uint32_t* order,
+                        bmb_fused_result* out, float* out_ms);
 ```
 
 Call i on a side used band `w << i`; left calls used h0 = `job.h0`, and right calls used
@@ -98,7 +98,7 @@ Call i on a side used band `w << i`; left calls used h0 = `job.h0`, and right ca
 
 - Reuse `extend_group<W, C>` from `extend.cu`, refactored into a device function that takes
   pointers, lengths, w, h0 and end_bonus, and returns the result in registers. Every lane
-  already holds the reduced scalars. The refactor must leave `nomics_ksw_extend2`'s behaviour
+  already holds the reduced scalars. The refactor must leave `bmb_ksw_extend2`'s behaviour
   bit-identical; the existing `extend_bench` GPU gate rechecks it.
 - One group per job. The group width (8/16/32) and the column count C are chosen from
   `max(lq_len, rq_len)`, with the same launch filters and per-warp uniform C as today.
@@ -107,23 +107,23 @@ Call i on a side used band `w << i`; left calls used h0 = `job.h0`, and right ca
 - Retries are rare: 0 of 1.96M dumped calls (exome and wgs20) used w=200. Divergence from them
   is not a concern; correctness on them is, so they get synthetic tests.
 
-## Host (`nomics-align`, `nomics-gpu`)
+## Host (`bmb-align`, `bmb-gpu`)
 
 - `plan_fused` in `extend.rs` replaces `plan_left` + `plan_right`. It makes one pass per read
   over chains and seeds, writes bases into the arena, and computes the chain window once per
   chain.
 - `FusedExtend` engine, with two implementations:
-  - `nomics_gpu::GpuFusedExtend`: HostBuf arenas, the FFI call, and a stub without `cuda`;
-  - a CPU stand-in in `nomics-align` that runs the same loop with `ksw::extend2`, in parallel.
+  - `bmb_gpu::GpuFusedExtend`: HostBuf arenas, the FFI call, and a stub without `cuda`;
+  - a CPU stand-in in `bmb-align` that runs the same loop with `ksw::extend2`, in parallel.
   The stand-in is the Mac gate and the reference for the kernel.
 - `align1_gpu_extend_tile` does one fused launch per tile: chains → plan_fused → engine →
   replay through `align1_extend`, with `Extended` built from the fused results.
 - Lookup by direct per-seed index instead of a linear scan of the read's keys, still comparing
   the full `ExtKey`.
-- Selection: `NOMICS_GPU_EXTEND=fused`. `NOMICS_GPU_EXTEND=1` keeps the current two-pass path
-  until the Spark measurement decides. `NOMICS_EXTEND_ENGINE=cpu` forces the stand-in, which is
+- Selection: `BMB_GPU_EXTEND=fused`. `BMB_GPU_EXTEND=1` keeps the current two-pass path
+  until the Spark measurement decides. `BMB_EXTEND_ENGINE=cpu` forces the stand-in, which is
   the only engine without `cuda`.
-- `NOMICS_DUMP_FUSED=<dir>` writes `fused.bin`: params, every job with its bases, and the
+- `BMB_DUMP_FUSED=<dir>` writes `fused.bin`: params, every job with its bases, and the
   results. A `fused_bench` example replays a dump through the stand-in and, with `cuda` and
   `EXTEND_GPU=1`, through the kernel, reporting mismatches field by field.
 
@@ -151,7 +151,7 @@ Call i on a side used band `w << i`; left calls used h0 = `job.h0`, and right ca
 4. `fused_bench` on gate 3's dump with the kernel: 0 mismatches. `extend_bench` with
    `EXTEND_GPU=1` on both dumps: still 0 (refactor guard).
 5. Tier1 18/18, the wgs20 chunk gate, and the 30× chunk (`scripts/wgs30_align_gate.sh`), all
-   with `NOMICS_GPU_EXTEND=fused`.
+   with `BMB_GPU_EXTEND=fused`.
 6. Measurement as in the scope doc: chunk wall time vs CPU and vs the two-pass path, GPU
    timeline, huge pages ≥ 90%, a timing-off control, and peak memory (≤ 90 GB at 30×).
 
@@ -214,7 +214,7 @@ What it means:
 
 ### Decision
 
-Keep `NOMICS_GPU_EXTEND=fused` opt-in. CPU extension stays the default.
+Keep `BMB_GPU_EXTEND=fused` opt-in. CPU extension stays the default.
 
 ### Next, in order
 
@@ -232,8 +232,8 @@ Keep `NOMICS_GPU_EXTEND=fused` opt-in. CPU extension stays the default.
 
 CPU lanes run next to the GPU lanes and align whole tiles as the default path does, so they
 are exact by construction. There are two modes:
-- `NOMICS_GPU_EXTEND_CPU_LANES=N`: work stealing from one queue;
-- adding `NOMICS_GPU_EXTEND_CPU_SHARE=f`: a fixed fraction of the tiles goes to the CPU lanes.
+- `BMB_GPU_EXTEND_CPU_LANES=N`: work stealing from one queue;
+- adding `BMB_GPU_EXTEND_CPU_SHARE=f`: a fixed fraction of the tiles goes to the CPU lanes.
 
 Sweep: `scripts/extend_split_sweep.sh` on 30× chunk 1, timing off. Run dir:
 `~/omics/runs/extend-split-20261019`. Every config gave a byte-identical BAM.
@@ -340,7 +340,7 @@ under sudo, would settle it. That is a system setting, for the owner to change.
 
 Run dir: `~/omics/runs/kernel-v3-20261019` (sweep logs, `nsys-v3.*`, `split/`,
 `pipe-*/`). Code: `shim/fused.cu` (launcher and bins), `shim/extend_v3.cuh` (the call body).
-`extend_group` and `nomics_ksw_extend2` are untouched.
+`extend_group` and `bmb_ksw_extend2` are untouched.
 
 ### What changed
 
@@ -361,7 +361,7 @@ Run dir: `~/omics/runs/kernel-v3-20261019` (sweep logs, `nsys-v3.*`, `split/`,
 - **Registers.** Scoring is copied into scalars. v2 put the 104-byte params struct on the
   stack of every thread. The job is read at each call site instead of held in registers.
   `__maxnreg__(80)` applies for C ≤ 5. Blocks are 32 threads.
-- **Highest-priority stream** for the extension launches (`NOMICS_FUSED_PRIORITY=0` turns
+- **Highest-priority stream** for the extension launches (`BMB_FUSED_PRIORITY=0` turns
   it off). This changes scheduling only. It is the change that moved the align phase; see
   below.
 
@@ -413,9 +413,9 @@ The retry fixture gained 135 synthetic jobs (255 → 390):
 
 New WGS dump: `~/omics/bench/fused/wgs30-0001.fused.bin`, 1.93 GB, 5,434,925 jobs. It was
 generated from 30× chunk 1 through the CPU stand-in:
-- `NOMICS_DUMP_FUSED_EVERY=110` writes every 110th launch, so the sample spans the whole
+- `BMB_DUMP_FUSED_EVERY=110` writes every 110th launch, so the sample spans the whole
   chunk;
-- `NOMICS_DUMP_FUSED_MAX_JOBS=5200000` caps the total.
+- `BMB_DUMP_FUSED_MAX_JOBS=5200000` caps the total.
 
 That run passed the chunk gate the same way (records identical, `@PG` differs).
 
@@ -482,7 +482,7 @@ It found four gaps for inputs BWA never produces, now closed in the launcher:
 | Score headroom: with h0 near 2^31, the F rewrite's translated maxima overflow differently from the reference | h0 must be in [1, 2^24]; gap penalties and end bonuses ≤ 2^16; w ≤ 2^20. Every score, F term and band bound stays far below 2^31 |
 | A query symbol ≥ m reads past the matrix (and the 6-bit packing differs from the reference there) | the profile is all zeros for such a symbol: memory-safe, but outside the exactness claim, as in BWA itself (its contract is 0..m-1) |
 | An end bonus near INT_MAX makes the band bound's double-to-int conversion undefined (shared with `extend_group`) | end bonuses limited to [0, 2^16] |
-| `NOMICS_FUSED_BINS` checked capacity on longs, then narrowed them | values are range-checked before narrowing |
+| `BMB_FUSED_BINS` checked capacity on longs, then narrowed them | values are range-checked before narrowing |
 
 ### Gates on master (integrated build, 2026-10-19)
 
@@ -568,7 +568,7 @@ The CPU extension path stays the default for now. Fused is ahead on the 30× chu
 
 Two full runs of `scripts/full_exome.sh wgs30`, using the bake-off's procedure: page caches
 evicted and a 60 s settle before each run, one run at a time under the lock. Run dirs:
-`~/omics/runs/nomics-full30-{default,fused}-20261020`, summary
+`~/omics/runs/bmb-full30-{default,fused}-20261020`, summary
 `~/omics/runs/full30-20261020.txt`. Both gated **41/41 identical**.
 
 | Stage | Bake-off (2026-10-17) | Default (CPU extension) | Fused GPU extension |
@@ -583,5 +583,5 @@ evicted and a 60 s settle before each run, one run at a time under the lock. Run
 
 What it means:
 - Alignment (3,578 s) is still most of the run.
-- Against sarek's 41,044 s, nomics is now 7.8× faster.
+- Against sarek's 41,044 s, bmb is now 7.8× faster.
 - Peak memory stays inside the 90 GB budget.

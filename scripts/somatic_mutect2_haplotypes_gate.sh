@@ -3,9 +3,9 @@
 set -uo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/fixture_policy.sh"
 repo=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$repo/target/release/nomics}
-root=${NOMICS_M2_ASSEMBLY_GOLDENS:-$HOME/omics/runs/somatic}
-ref=${NOMICS_M2_REFERENCE:-$HOME/omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta}
+bin=${BMB:-$repo/target/release/bmb}
+root=${BMB_M2_ASSEMBLY_GOLDENS:-$HOME/omics/runs/somatic}
+ref=${BMB_M2_REFERENCE:-$HOME/omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta}
 jar=${GATK_JAR:-$HOME/omics/oracle/gatk-4.6.2.0/gatk-package-4.6.2.0-local.jar}
 java=${JAVA:-/opt/homebrew/opt/openjdk@17/bin/java}; javac=${JAVAC:-/opt/homebrew/opt/openjdk@17/bin/javac}
 out=${1:?usage: somatic_mutect2_haplotypes_gate.sh OUTSIDE_REPO_OUTPUT_DIRECTORY [CONTIG ...]}
@@ -27,10 +27,10 @@ for c in "${contigs[@]}"; do
   grep -E '^assembly:|^real' "$out/$c.log"
   echo "$c golden artificial records: $(wc -l < "$out/$c.golden.tsv")"
 done
-if [[ -n ${NOMICS_M2_ASSEMBLY_ORACLE:-} ]]; then
-  if cmp "$out/chr21.assembly.tsv" "$NOMICS_M2_ASSEMBLY_ORACLE"; then echo 'PASS chr21 internal'; else echo 'FAIL chr21 internal'; fail=1; fi
+if [[ -n ${BMB_M2_ASSEMBLY_ORACLE:-} ]]; then
+  if cmp "$out/chr21.assembly.tsv" "$BMB_M2_ASSEMBLY_ORACLE"; then echo 'PASS chr21 internal'; else echo 'FAIL chr21 internal'; fail=1; fi
 else
-  fixture_skip 'chr21 internal: set NOMICS_M2_ASSEMBLY_ORACLE to qualified Java dump' || exit 1
+  fixture_skip 'chr21 internal: set BMB_M2_ASSEMBLY_ORACLE to qualified Java dump' || exit 1
 fi
 (( tested > 0 )) || { echo "No contig goldens found"; exit 1; }
 exit "$fail"

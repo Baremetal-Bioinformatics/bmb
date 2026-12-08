@@ -1,4 +1,4 @@
-// Oracle for nomics-hc stages 7-8 (GatkCall): as GatkLikelihoods through realignment, then
+// Oracle for bmb-hc stages 7-8 (GatkCall): as GatkLikelihoods through realignment, then
 // HaplotypeCallerGenotypingEngine.assignGenotypeLikelihoods with the HC annotation set (no dbSNP),
 // on given regions/memberships.
 //   java -cp gatk.jar GatkCall.java <recal.bam> <ref.fasta> <regions.tsv> > calls.tsv

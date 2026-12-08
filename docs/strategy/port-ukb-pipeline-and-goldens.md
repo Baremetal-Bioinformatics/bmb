@@ -61,14 +61,14 @@ Answers to the specific questions:
   - `--use-original-qualities` (Sanger only). It reads the OQ tag, but Sanger realigns from `bamtofastq` output, which has no OQ, so the flag should be a no-op (inferred) and there is nothing to port;
   - reference FASTA label.
 
-### 1b. What a nomics port must reproduce, boundary by boundary
+### 1b. What a bmb port must reproduce, boundary by boundary
 
 | Boundary | deCODE | Sanger | Have it? |
 |---|---|---|---|
-| Raw `bwa mem` SAM per RG FASTQ (no fastp; `-K` batches run over the whole RG file) | yes | yes | Port is 0.7.19, needs a 0.7.17 mode (§2). `nomics run`/`prep` assume fastp chunks (`crates/nomics/src/main.rs` `Prep`, `Run`), so we need a raw-FASTQ align entry |
+| Raw `bwa mem` SAM per RG FASTQ (no fastp; `-K` batches run over the whole RG file) | yes | yes | Port is 0.7.19, needs a 0.7.17 mode (§2). `bmb run`/`prep` assume fastp chunks (`crates/bmb/src/main.rs` `Prep`, `Run`), so we need a raw-FASTQ align entry |
 | Alt-aware alignment | yes | yes | **No.** `index.rs` L521 refuses `<prefix>.alt` |
 | samblaster mate tags | yes | no | **No** |
-| Picard MarkDuplicates, queryname mode | 2.20.3, per RG | 2.18.26, per sample | **No.** `nomics-markdup` is Picard 3.4.0, coordinate path only (`docs/spec/markdup.md` L553) |
+| Picard MarkDuplicates, queryname mode | 2.20.3, per RG | 2.18.26, per sample | **No.** `bmb-markdup` is Picard 3.4.0, coordinate path only (`docs/spec/markdup.md` L553) |
 | Coordinate sort tie order | samtools 1.9 | sambamba 0.5.9 | **No.** We have samtools 1.22.1 sort. Tie order feeds HC downsampling |
 | `samtools merge` 1.9 of RG BAMs | yes | no | Partly (1.24 behaviour is documented in REFERENCE-VARIABILITY) |
 | CRAM 3.0 output | yes | yes | **No CRAM code anywhere** in `crates/` |
@@ -129,7 +129,7 @@ deCODE records may therefore carry **two MC tags**. How Picard 2.20.3 and htsjdk
 - ALT handling in pairing (`bwamem_pair.c` L326-377).
 
 Without `.alt` all of these paths are dead, which is the case for our current reference
-(`docs/spec/bwa.md` §0.2). **nomics already has most of them in code:**
+(`docs/spec/bwa.md` §0.2). **bmb already has most of them in code:**
 - `is_alt`, `n_pri`, `alt_sc`, `has_alt`/`MAX_XA_HITS_ALT` and `pa:f` are in `chain.rs`, `extend.rs`, `pair.rs` and `sam.rs`;
 - but `Bns::load` hard-codes `is_alt: false` (`index.rs` L387) and the loader refuses `.alt` files (L521);
 - there is no `AH:*` output.
@@ -152,7 +152,7 @@ tie-breaks and `@SQ` order. Whether the 1000G analysis set and Broad's assembly3
 - Alt mode: 4–10 days, mostly oracle stage-dump gating on alt-heavy reads.
 
 For scale: the 0.7.19 port went from scaffold (2026-10-08) to gated within days (git log of
-`crates/nomics-align`).
+`crates/bmb-align`).
 
 ## 3. Goldens
 
@@ -200,12 +200,12 @@ Use HG002 30× (SRR14724532; the `wgs30` goldens) and its 1/12 slice (`wgs30s`, 
 5. **arm64 cross-check on the Spark** (under `flock`): the bioconda GATK jar on JDK 8, and the from-source 0.7.17-modified bwa. Run the slice plus the two heaviest chromosomes, compared against x86 Java mode.
 6. **Sanger profile** (`run_ukb_sanger.sh`, with sambamba) only after the interval list is in hand.
 
-**Compute and cost.** The brief's "32-vCPU box, ~4.8 h, ~$5" figure is the **nomics** CPU-only 30×
+**Compute and cost.** The brief's "32-vCPU box, ~4.8 h, ~$5" figure is the **bmb** CPU-only 30×
 run: 17,187 s, of which 13,587 s was alignment (`docs/research/x86-lane-r1/stages.tsv`). It is not a
 sarek run. No sarek 30× x86 wall time is recorded in the repo docs. That implies about $1/h for the box.
 
 Projections (**unverified**):
-- bwa 0.7.17: 6–8 h on 31 threads. This is an extrapolation. nomics CPU alignment of the same 700M reads on the same box took 13,587 s. `bench/align.md` puts nomics at ~13k reads/s/core and bwa at ~7.4k (tier0), so bwa should take about 1.76× as long, ≈ 6.6 h.
+- bwa 0.7.17: 6–8 h on 31 threads. This is an extrapolation. bmb CPU alignment of the same 700M reads on the same box took 13,587 s. `bench/align.md` puts bmb at ~13k reads/s/core and bwa at ~7.4k (tier0), so bwa should take about 1.76× as long, ≈ 6.6 h.
 - Picard queryname MarkDuplicates: 2–4 h.
 - Sort and merge: about 1 h.
 - BQSR and ApplyBQSR: about 2 h.

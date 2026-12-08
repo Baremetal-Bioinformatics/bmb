@@ -1,0 +1,8 @@
+### STAR   --runMode genomeGenerate
+### GstrandBit 32
+versionGenome	2.7.4a
+genomeSAindexNbases	5
+genomeChrBinNbits	10
+genomeSAsparseD	1
+sjdbOverhang	40
+genomeFileSizes	2129 12213

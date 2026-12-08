@@ -1,0 +1,23 @@
+# bmb hardware profile: AMD RDNA wave32 unified-memory APU (HIP / ROCm).
+# Tab-separated: key, then values. Verified against docs/HIP.md (Radeon 890M).
+format	bmb-profile/1
+id	amd-hip-igpu
+title	AMD RDNA APU (HIP / ROCm, wave32)
+backend	hip
+match_arch	x86_64
+min_memory_gib	24
+max_memory_gib	0
+status	experimental
+# Recommended runtime environment variables (CPU seeding beats random-miss GPU seeding on 890M).
+env	BMB_GPU_EXTEND	fused
+env	BMB_GPU_RESCUE	1
+# Recommended `bmb run` flags.
+flag	--dense-sa-interval	4
+flag	--spill-prep	true
+# Workload fit guidance.
+fit	quick	recommended	Synthetic mini-gate (<20 s)
+fit	tier0	recommended	Chr20 exome slice (~45 s, 15.4 GB RSS on Radeon 890M, 41/41 PASS)
+fit	exome	fits	Full HG002 exome (~23m, 23.0 GB RSS on Radeon 890M, 41/41 PASS)
+fit	wgs20	fits	Single-contig 30x slice with --spill-prep
+fit	wgs30	tight	Requires 64+ GiB RAM and GTT aperture; discrete/Strix Halo unmeasured
+evidence	docs/HIP.md

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build a seven-contig hand-off stress fixture from local chr slices.
-Run under lockf -k /tmp/nomics-heavy.lock. Uses reference samtools/bgzip/tabix
+Run under lockf -k /tmp/bmb-heavy.lock. Uses reference samtools/bgzip/tabix
 only for fixture construction, never as runtime dependencies. No input writes.
-The oracle for the resulting merged/sampled input is nomics commit 4f7031a.
+The oracle for the resulting merged/sampled input is bmb commit 4f7031a.
 """
 import argparse
 from collections import Counter

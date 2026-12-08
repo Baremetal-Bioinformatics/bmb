@@ -1,0 +1,16 @@
+[package]
+name = "bmb-somatic"
+description = "The Mutect2 tumour-normal chain as sarek 3.10.0 runs it (GATK 4.6.2.0)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bmb-io.workspace = true
+bmb-hc.workspace = true
+bmb-mem.workspace = true
+
+[lints]
+workspace = true

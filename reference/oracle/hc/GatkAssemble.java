@@ -1,4 +1,4 @@
-// Oracle for nomics-hc stage 5: GATK 4.6.2.0's AssemblyBasedCallerUtils.assembleReads
+// Oracle for bmb-hc stage 5: GATK 4.6.2.0's AssemblyBasedCallerUtils.assembleReads
 // (finalizeRegion + ReadThreadingAssembler.runLocalAssembly) on given regions/memberships.
 //   java -cp gatk-package-4.6.2.0-local.jar GatkAssemble.java <recal.bam> <ref.fasta> <regions.tsv> > assembled.tsv
 // regions.tsv as for GatkFinalize. Output per region: "R contig start end nHaplotypes" then

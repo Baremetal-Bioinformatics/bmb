@@ -1,4 +1,4 @@
-// Oracle for nomics-hc readprep: GATK 4.6.2.0's ReadLikelihoodCalculationEngine.findTandemRepeatUnits
+// Oracle for bmb-hc readprep: GATK 4.6.2.0's ReadLikelihoodCalculationEngine.findTandemRepeatUnits
 // and PairHMMLikelihoodCalculationEngine.getErrorModelAdjustedQual (CONSERVATIVE, rate 3.0).
 //   javac -cp gatk.jar -d cls GatkReadPrep.java && java -cp gatk.jar:cls org.broadinstitute.hellbender.tools.walkers.haplotypecaller.GatkReadPrep N SEED
 // Lines: "C i qual" for the PCR cache; "T bases rl0,rl1,..." per read (repeat length at every offset).

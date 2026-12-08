@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Test oracle only. Reproduce the stage goldens before trusting internal dumps.
 set -euo pipefail
-root=${NOMICS_M2_GOLDEN:-$HOME/omics/runs/somatic/m2-chr21}
-ref=${NOMICS_M2_REFERENCE:-$HOME/omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta}
+root=${BMB_M2_GOLDEN:-$HOME/omics/runs/somatic/m2-chr21}
+ref=${BMB_M2_REFERENCE:-$HOME/omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta}
 jar=${GATK_JAR:-$HOME/omics/oracle/gatk-4.6.2.0/gatk-package-4.6.2.0-local.jar}
 out=${1:?usage: run_oracle.sh OUTSIDE_REPO_OUTPUT_DIRECTORY}
 mkdir -p "$out"

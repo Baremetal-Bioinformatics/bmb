@@ -6,12 +6,12 @@ RUN=$1; SHEET=$2; PARAMS=$3
 export PATH=$HOME/.local/bin:$PATH JAVA_HOME=$HOME/.local/opt/jdk17 NXF_VER=26.04.6
 mkdir -p "$RUN" && cd "$RUN"
 envsubst < "$SHEET" > samplesheet.csv   # the samplesheets use ${HOME}
-exec 9>${NOMICS_LOCK:-$HOME/.cache/uni-rnaseq-resource.lock}
+exec 9>${BMB_LOCK:-$HOME/.cache/bmb-resource.lock}
 flock 9
 date -Is > started_at
 envsubst < "$PARAMS" > params.yaml
 /usr/bin/time -v nextflow run $HOME/omics/ref/sarek-3.10.0 -profile docker,arm64 \
-  -c ${NOMICS_SAREK_CONFIG:-$HOME/omics/new_omics/reference/spark.config} -params-file params.yaml \
+  -c ${BMB_SAREK_CONFIG:-$HOME/omics/new_omics/reference/spark.config} -params-file params.yaml \
   -with-trace -with-report report.html -with-timeline timeline.html \
   2> time.txt
 echo EXIT=$? | tee exit_status

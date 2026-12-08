@@ -3,18 +3,18 @@
 # the HCC1395 exome pair, repeat runs with peak memory, then the whole pair through the chain
 # gate (scripts/somatic_chain_gate.sh). About 100 minutes; run it under the resource lock.
 #
-#   scripts/somatic_mutect2_accept.sh [OUT_DIR]      NOMICS=path/to/nomics
-#   defaults: OUT_DIR=~/omics/runs/somatic/accept-<short SHA or "tree">, NOMICS=target/release/nomics
+#   scripts/somatic_mutect2_accept.sh [OUT_DIR]      BMB=path/to/bmb
+#   defaults: OUT_DIR=~/omics/runs/somatic/accept-<short SHA or "tree">, BMB=target/release/bmb
 #
 # The slices are ~/omics/runs/somatic/m2-<name> (scripts/somatic_mutect2_slice.sh); chr17 and
 # chr11 were held out from the port. The internal haplotype and read-tag checks on chr21 need
-# the Java oracle dumps (NOMICS_M2_ASSEMBLY_ORACLE, NOMICS_M2_LIKELIHOODS_ORACLE); without
+# the Java oracle dumps (BMB_M2_ASSEMBLY_ORACLE, BMB_M2_LIKELIHOODS_ORACLE); without
 # them those two checks print SKIP, and this script counts and reports the skips.
 # Linux (GNU time, docker for the GATK image's java). Rules: docs/GATES.md.
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd); cd "$REPO" || exit 2
-export NOMICS=${NOMICS:-${CARGO_TARGET_DIR:-$REPO/target}/release/nomics}
-[[ -x $NOMICS ]] || { echo "no nomics binary at $NOMICS (cargo build --release -p nomics)"; exit 2; }
+export BMB=${BMB:-${CARGO_TARGET_DIR:-$REPO/target}/release/bmb}
+[[ -x $BMB ]] || { echo "no bmb binary at $BMB (cargo build --release -p bmb)"; exit 2; }
 S=$HOME/omics/runs/somatic
 OUT=${1:-$S/accept-$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo tree)}
 rm -rf "$OUT"; mkdir -p "$OUT/bin"
@@ -32,9 +32,9 @@ step() { # step NAME EXIT_STATUS
 }
 f() { grep -E "records identical|header:|stats:|f1r2|priors|^real|FAIL|SKIP|\| [0-9]+ \|"; }
 
-echo "== nomics $("$NOMICS" --version 2>/dev/null | head -n 1); tree $(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo "not a git checkout"); $(date -u +%FT%TZ)"
+echo "== bmb $("$BMB" --version 2>/dev/null | head -n 1); tree $(git -C "$REPO" rev-parse HEAD 2>/dev/null || echo "not a git checkout"); $(date -u +%FT%TZ)"
 echo "== final gate, ten slices"
-NOMICS_M2_CALLS_OUT=$OUT/calls bash scripts/somatic_mutect2_gate.sh $ALL | tee "$OUT/final.log" | f; step "final gate" "${PIPESTATUS[0]}"
+BMB_M2_CALLS_OUT=$OUT/calls bash scripts/somatic_mutect2_gate.sh $ALL | tee "$OUT/final.log" | f; step "final gate" "${PIPESTATUS[0]}"
 echo "== regions gate"
 bash scripts/somatic_mutect2_regions_gate.sh $ALL | tee "$OUT/regions.log"; step "regions gate" "${PIPESTATUS[0]}"
 echo "== standalone f1r2 gate"
@@ -51,7 +51,7 @@ skips=$(cat "$OUT"/*.log | grep -c "^SKIP" || true)
 echo "== repeats and peak memory"
 for c in chr17 chr19 multi; do d=$S/m2-$c
   [[ " $ALL " == *" $c "* ]] || continue
-  /usr/bin/time -v "$NOMICS" somatic mutect2 --input "$d/HCC1395BL_WES.$c.bam" --input "$d/HCC1395_WES.$c.bam" \
+  /usr/bin/time -v "$BMB" somatic mutect2 --input "$d/HCC1395BL_WES.$c.bam" --input "$d/HCC1395_WES.$c.bam" \
     --normal-sample HCC1395_HCC1395BL_WES --reference "$FA" --intervals "$d/$c.bed" \
     --panel-of-normals "$d/1000g_pon.$c.vcf.gz" --germline-resource "$d/af-only-gnomad.$c.vcf.gz" \
     --output "$OUT/rep.$c.vcf.gz" --f1r2-tar-gz "$OUT/rep.$c.f1r2.tar.gz" 2>&1 | grep -E "Maximum resident|Elapsed" | sed "s/^/$c /"

@@ -2,7 +2,7 @@
 
 Which samples the exactness gates cover beyond HG002, where the reads come from and what each
 adds. Every row was run through sarek 3.10.0 twice on the DGX Spark (r1 and r2) and through
-nomics, gated at every stage boundary; the results are in
+bmb, gated at every stage boundary; the results are in
 [RESULTS.md](../../RESULTS.md#exactness-across-samples). The drivers are
 `scripts/goldens/exome_golden.sh` and `scripts/goldens/genome_golden.sh`, reading
 `reference/matrix/*.tsv`.
@@ -19,7 +19,7 @@ results published as hard links, and the Spark had 266 GB free, so the genomes a
 copies from Google's bucket rather than the 34x and 60x rows first planned. G2 is HG001 PCR-free
 (a female genome, native names: poly-G and optical duplicates on). G3 is HG003 with a PCR
 library. Each genome reduces each sarek run to a digest manifest as soon as it finishes, and
-nomics is gated against r1 and against r2.
+bmb is gated against r1 and against r2.
 
 ## The matrix
 
@@ -39,7 +39,7 @@ R1 / R2 `.fastq.gz`.
 | G2 | HG001 | `HG001.novaseq.pcr-free.20x.R{1,2}.fastq.gz` (Baid et al., PRJNA734598) | `gs://brain-genomics-public/research/sequencing/fastq/novaseq/wgs_pcr_free/20x/` | NovaSeq 6000, 2×151, **native read names** | WGS, PCR-free | ~230 M (est.) | 17,420,820,941 / 18,067,877,906 | aea0647f25a2aa86f5593aa303cbe728 / 32384c23dab61a296f6c1b86b4d43f00 | female genome, **poly-G and optical dups on in a genome** |
 | G3 | HG003 | `HG003.novaseq.pcr-plus.20x.R{1,2}.fastq.gz` (Baid et al., PRJNA734598) | `gs://brain-genomics-public/research/sequencing/fastq/novaseq/wgs_pcr_plus/20x/` | NovaSeq 6000, 2×151, native read names | WGS, **PCR** prep | ~230 M (est.) | 17,562,264,097 / 18,171,557,418 | 4ffc529a85ce200ea44556bfe87e541a / 06a8a800119b48707d679d59f0379436 | individual, duplicate-heavy PCR library |
 
-Spare, if a row fails for a reason outside nomics: HG007 Agilent v7 exome with native names
+Spare, if a row fails for a reason outside bmb: HG007 Agilent v7 exome with native names
 (`google-brain/fastq/novaseq/wes_agilent/100x/HG007…`, md5 5a8d5436dde7e7dfd7485afcfdb03233 /
 2fca705605776367f661a9e26eb1f6c3). G2 fallback: NovaSeq X runs SRR37356339 + SRR37356338 as two
 lanes of one sample (~85×, NIST, public domain), which loses the poly-G axis.
@@ -60,11 +60,11 @@ lanes of one sample (~85×, NIST, public domain), which loses the poly-G axis.
 ## Two things the brief assumed that the data says otherwise
 
 - **NovaSeq X from SRA does not switch poly-G on.** fastp enables poly-G trimming from the first
-  R1 name's prefix (`isTwoColorSystem`; our port in `crates/nomics-prep/src/lib.rs`). Every
+  R1 name's prefix (`isTwoColorSystem`; our port in `crates/bmb-prep/src/lib.rs`). Every
   SRA/ENA FASTQ, including the NovaSeq X runs, is renamed to `@SRR…`, so the prefix never
   matches. Our HG002 inputs are SRA-named too (`@SRR14724482.1 1/1`). The same names also
   keep MarkDuplicates' optical-duplicate detection off, since it needs tile and x/y fields
-  (`crates/nomics-markdup/src/optical.rs`). Real instrument names survive only in Google's
+  (`crates/bmb-markdup/src/optical.rs`). Real instrument names survive only in Google's
   copies of the Baid et al. data (`@A00744:…`), so E6 and G2 turn on both poly-G trimming and
   optical-duplicate detection on real reads.
 - **The SEQC2 normal is not 2×126 alone.** It is also the heaviest exome here (88.5 M pairs,
@@ -98,6 +98,6 @@ from a different person, library and instrument than HCC1395: HiSeq (2012), 2x76
 one library and many read groups per sample (22 tumour, 16 normal). The capture
 kit's GRCh38 targets are not public, so use Broad's generic
 `exome_calling_regions.v1` intervals. This does not weaken an exactness gate:
-reference and nomics receive the same intervals. Production/gating procedure:
+reference and bmb receive the same intervals. Production/gating procedure:
 `docs/GATES.md`, second somatic pair section. This records the selected fixture,
 not a claim that the second-pair numerical gate has passed.

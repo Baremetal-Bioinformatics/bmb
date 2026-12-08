@@ -84,13 +84,13 @@ with tempfile.TemporaryDirectory() as tmp:
         assert prepare().returncode != 0
     print('PASS preparation: Picard conversion, dictionary order, overlap/bounds/unknown-contig rejection, checksum cache reuse')
 
-    # Capture all nomics argv from old/new gates, using local S1 goldens only.
+    # Capture all bmb argv from old/new gates, using local S1 goldens only.
     fixture = Path.home() / 'omics/runs/somatic/S1-r1/golden'
     if fixture.is_dir():
         gate_run = root / 'gate-run'
         gate_run.mkdir()
         (gate_run / 'golden').symlink_to(fixture)
-        stub = root / 'nomics'
+        stub = root / 'bmb'
         stub.write_text('#!/usr/bin/env python3\nimport json, os, sys\nwith open(os.environ["ARGV_LOG"], "a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\nsys.exit(1)\n')
         stub.chmod(0o755)
         logs = {}
@@ -112,7 +112,7 @@ mapfile() { local line; eval "$2=()"; while IFS= read -r line; do eval "$2+=(\"\
                 log = root / f'{version}-{mode}.jsonl'
                 out = root / 'gate-out'
                 shutil.rmtree(out, ignore_errors=True)
-                env2 = dict(os.environ, NOMICS=str(stub), ARGV_LOG=str(log), CHAIN_ONE='1' if mode == 'one' else '0')
+                env2 = dict(os.environ, BMB=str(stub), ARGV_LOG=str(log), CHAIN_ONE='1' if mode == 'one' else '0')
                 for key in ('CHAIN_REUSE', 'TUMOUR_SAMPLE', 'NORMAL_SAMPLE', 'NORMAL_SM', 'TUMOUR_BAM', 'NORMAL_BAM', 'TUMOUR_DIR', 'NORMAL_DIR'):
                     env2.pop(key, None)
                 script = 'somatic_boundary1_gate.sh' if mode == 'boundary' else 'somatic_chain_gate.sh'

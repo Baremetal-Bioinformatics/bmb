@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# nf-core/sarek under Nextflow with the nomics shims on PATH in every task ("drop-in"), then
+# nf-core/sarek under Nextflow with the bmb shims on PATH in every task ("drop-in"), then
 # gated against a stock sarek run of the same input (docs/strategy/nfcore-dropin.md, phase 2).
 # On the Spark. reference/run_sarek.sh takes the resource lock itself: do not wrap this in flock.
 #
 #   scripts/nfcore/dropin_run.sh tier0|tier1 [RUN_DIR]
 #
-# 1. builds a CPU-only nomics (no CUDA in the task containers) and the shim directory
-# 2. runs sarek with reference/nomics-dropin.config
+# 1. builds a CPU-only bmb (no CUDA in the task containers) and the shim directory
+# 2. runs sarek with reference/bmb-dropin.config
 # 3. shim gate: every task of a process the shims are meant to handle logged
-#    `nomics-shim: handled`; a delegated or silent one fails
+#    `bmb-shim: handled`; a delegated or silent one fails
 # 4. output gate: reference/compare_runs.sh against the golden run (records, headers, tables),
 #    and the reports/ tree (bytes; fastp under its exempt-field rule; metrics but lines 2 and 4)
 set -uo pipefail
@@ -21,19 +21,19 @@ case $tier in
 esac
 RUN=${2:-$HOME/omics/runs/dropin-$tier-$(date +%Y%m%d-%H%M)}
 export PATH=$HOME/.cargo/bin:$PATH
-export NOMICS_SHIM_BIN=${NOMICS_SHIM_BIN:-$HOME/omics/nomics-shim/bin}
+export BMB_SHIM_BIN=${BMB_SHIM_BIN:-$HOME/omics/bmb-shim/bin}
 
-CARGO_TARGET_DIR=$HOME/omics/build/cpu-dropin cargo build --manifest-path "$REPO/Cargo.toml" --release -p nomics 2>&1 | tail -n 1
-mkdir -p "$NOMICS_SHIM_BIN"
-cp "$HOME/omics/build/cpu-dropin/release/nomics" "$NOMICS_SHIM_BIN/nomics.new" && mv "$NOMICS_SHIM_BIN/nomics.new" "$NOMICS_SHIM_BIN/nomics"
-for t in fastp bwa gatk samtools; do ln -sfn nomics "$NOMICS_SHIM_BIN/$t"; done
+CARGO_TARGET_DIR=$HOME/omics/build/cpu-dropin cargo build --manifest-path "$REPO/Cargo.toml" --release -p bmb 2>&1 | tail -n 1
+mkdir -p "$BMB_SHIM_BIN"
+cp "$HOME/omics/build/cpu-dropin/release/bmb" "$BMB_SHIM_BIN/bmb.new" && mv "$BMB_SHIM_BIN/bmb.new" "$BMB_SHIM_BIN/bmb"
+for t in fastp bwa gatk samtools; do ln -sfn bmb "$BMB_SHIM_BIN/$t"; done
 
 # DROPIN_GATE_ONLY=1 gates an existing RUN_DIR again without rerunning sarek.
-[[ -n ${DROPIN_GATE_ONLY:-} ]] || NOMICS_SAREK_CONFIG=$REPO/reference/nomics-dropin.config "$REPO/reference/run_sarek.sh" "$RUN" "$SHEET" "$REPO/reference/params.tier1.yaml" > "$RUN.log" 2>&1
+[[ -n ${DROPIN_GATE_ONLY:-} ]] || BMB_SAREK_CONFIG=$REPO/reference/bmb-dropin.config "$REPO/reference/run_sarek.sh" "$RUN" "$SHEET" "$REPO/reference/params.tier1.yaml" > "$RUN.log" 2>&1
 echo "sarek: $(cat "$RUN/exit_status" 2>/dev/null), $(grep -m1 'Elapsed (wall clock)' "$RUN/time.txt" | sed 's/^[[:space:]]*//')"
 [[ $(cat "$RUN/exit_status" 2>/dev/null) == EXIT=0 ]] || { tail -n 30 "$RUN.log"; exit 1; }
 
-# ---- shim gate: what ran as nomics, per process
+# ---- shim gate: what ran as bmb, per process
 fail=0
 python3 -I - "$RUN" <<'PY' || fail=1
 import collections, csv, os, re, sys
@@ -50,7 +50,7 @@ for r in rows:
     h = r['hash'].split('/')
     d = [x for x in os.listdir(os.path.join(run, 'work', h[0])) if x.startswith(h[1])]
     err = open(os.path.join(run, 'work', h[0], d[0], '.command.err'), errors='replace').read() if d else ''
-    lines = re.findall(r'nomics-shim: ((?:handled|delegated) [^\n]*?)(?=nomics-shim: |$)', err, flags=re.M)
+    lines = re.findall(r'bmb-shim: ((?:handled|delegated) [^\n]*?)(?=bmb-shim: |$)', err, flags=re.M)
     for l in lines:
         (handled if l.startswith('handled') else delegated)[(proc, l)] += 1
     if not lines:
@@ -101,10 +101,10 @@ while IFS= read -r g; do
     mosdepth/*.gz|mosdepth/*.csi) cmp -s <(gzip -dc "$o") <(gzip -dc "$g") ;;
     vcftools/*.TsTv.qual)
       # vcftools leaves stray values in some fields, different in every reference run (docs/GATES.md):
-      # identical, or both sides pass nomics' exempt-field comparison against the run's own VCF.
+      # identical, or both sides pass bmb' exempt-field comparison against the run's own VCF.
       cmp -s "$o" "$g" || {
         vt=$(dirname "$o"); sub=${vt#"$RUN"/results/reports/vcftools/}; base=$(basename "$o" .TsTv.qual)
-        [[ $("$NOMICS_SHIM_BIN/nomics" qc vcf-gate --vcf "$RUN/results/variant_calling/$sub/$base.vcf.gz" --vcftools "$vt" --bcftools "$RUN/results/reports/bcftools/$sub" 2>&1) == *"verdict: PASS"* ]]
+        [[ $("$BMB_SHIM_BIN/bmb" qc vcf-gate --vcf "$RUN/results/variant_calling/$sub/$base.vcf.gz" --vcftools "$vt" --bcftools "$RUN/results/reports/bcftools/$sub" 2>&1) == *"verdict: PASS"* ]]
       } ;;
     *) cmp -s "$o" "$g" ;;
   esac && rp=$((rp + 1)) || { rf=$((rf + 1)); echo "FAIL reports/$rel"; }

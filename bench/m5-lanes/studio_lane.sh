@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Short timing lane v2: resume one wgs30 stage from a frozen KEEP=1 run, on an APFS clone.
 # Usage: env <knobs> bash studio_lane.sh <stage: align|markdup|hc> <arm worktree name> <outdir>
-#   align:   NOMICS_ALIGN_CHUNKS=1,2,3 (1-based list) is required
-#   markdup: NOMICS_STOP_AFTER=bqsr gives the markdup-only lane (HC skipped)
-# Env: FROZEN (default ~/omics/runs/screen-20261202/f0-main-keep), NOMICS_THREADS (36), SA (2),
+#   align:   BMB_ALIGN_CHUNKS=1,2,3 (1-based list) is required
+#   markdup: BMB_STOP_AFTER=bqsr gives the markdup-only lane (HC skipped)
+# Env: FROZEN (default ~/omics/runs/screen-20261202/f0-main-keep), BMB_THREADS (36), SA (2),
 #      POWER=1, KEEP=1 (keep bulk outputs), FULL_DIGEST=1 (also a full --no-cache digest of the run).
 # Never builds: the arm's binary must already exist in ~/omics/build/scr-<arm>.
 #
@@ -23,14 +23,14 @@ set -euo pipefail
 stage=${1:?align|markdup|hc} arm=${2:?arm} OUT=${3:?outdir}
 O=$HOME/omics
 FROZEN=${FROZEN:-$O/runs/screen-20261202/f0-main-keep}
-REPO=$HOME/src/nomics-wt/$arm
-BIN=$O/build/scr-$arm/release/nomics
+REPO=$HOME/src/bmb-wt/$arm
+BIN=$O/build/scr-$arm/release/bmb
 REF=$O/ref/GATK.GRCh38; BUNDLE=$REF/Annotation/GATKBundle; DBSNP=$BUNDLE/dbsnp_146.hg38.vcf.gz
 P=HG002_WGS30; FQ=$O/data/wgs30/SRR14724532
 BED=$REF/Annotation/intervals/wgs_calling_regions_noseconds.hg38.bed
 GOLDEN=$REPO/reference/wgs30-x86-r1.digest.tsv
 RG_DS=/data/omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta
-SA=${SA:-2}; THREADS=${NOMICS_THREADS:-$(sysctl -n hw.ncpu)}
+SA=${SA:-2}; THREADS=${BMB_THREADS:-$(sysctl -n hw.ncpu)}
 [[ -x $BIN ]] || { echo "no binary $BIN" >&2; exit 2; }
 [[ -e $OUT ]] && { echo "$OUT exists" >&2; exit 2; }
 [[ -s $FROZEN/digests.tsv ]] || { echo "frozen run incomplete: $FROZEN" >&2; exit 2; }
@@ -40,9 +40,9 @@ now() { perl -MTime::HiRes=time -e 'printf "%.6f\n", time'; }
 outputs=() rows=() stages_expected=()
 case $stage in
   align)
-    [[ -n ${NOMICS_ALIGN_CHUNKS:-} ]] || { echo "align lane needs NOMICS_ALIGN_CHUNKS" >&2; exit 2; }
+    [[ -n ${BMB_ALIGN_CHUNKS:-} ]] || { echo "align lane needs BMB_ALIGN_CHUNKS" >&2; exit 2; }
     chunks=()
-    IFS=, read -ra cs <<< "$NOMICS_ALIGN_CHUNKS"
+    IFS=, read -ra cs <<< "$BMB_ALIGN_CHUNKS"
     for c in "${cs[@]}"; do
       n=$(printf %04d "$c"); chunks+=("$n")
       outputs+=("mapped/$P.$n.bam"); rows+=("mapped/$P.$n.bam")
@@ -52,7 +52,7 @@ case $stage in
     outputs=("$P.md.bam" "$P.md.metrics" "$P.recal.table" "$P.recal.bam")
     rows=(md_bam md_metrics recal_table recal_bam)
     stages_expected=(markdup bqsr)
-    if [[ ${NOMICS_STOP_AFTER:-} != bqsr ]]; then
+    if [[ ${BMB_STOP_AFTER:-} != bqsr ]]; then
       outputs+=("$P.haplotypecaller.vcf.gz"); rows+=(vcf); stages_expected+=(haplotypecaller)
     fi ;;
   hc)
@@ -76,7 +76,7 @@ for f in "${upstream[@]}"; do chmod a-w "$OUT/$f"; done
 snap() { for f in "${upstream[@]}"; do stat -f '%Sp %Fm %z %N' "$OUT/$f"; done; }
 snap > "$OUT/upstream.before"
 { echo "commit $(git -C "$REPO" rev-parse --short HEAD) lane $stage frozen $(basename "$FROZEN") gate v2"
-  env | grep -E '^NOMICS_' | sort || true; } > "$OUT/config.txt"
+  env | grep -E '^BMB_' | sort || true; } > "$OUT/config.txt"
 
 pm_pid=
 if [[ ${POWER:-0} == 1 ]]; then

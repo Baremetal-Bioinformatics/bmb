@@ -852,7 +852,7 @@ On all 12 tier0 r1 chunk BAMs: **28/28 pass** per chunk. Notes:
 | `R` regions (`mem_chain2aln` + `mem_sort_dedup_patch`) | 1,875,551 | IDENTICAL, all chunks |
 
 Not exercised by tier0: `mem_patch_reg` merges (no region has `n_comp > 1`), band retries (every `w` is 100),
-`mem_flt_chained_seeds` (reads < ~700 bp; nomics refuses longer reads). Re-check on tier1.
+`mem_flt_chained_seeds` (reads < ~700 bp; bmb refuses longer reads). Re-check on tier1.
 
 ## Mismatch penalty: sarek tumour alignment
 
@@ -908,13 +908,13 @@ been gated at 3. At a non-default penalty the log states:
 BWA -B 3: scoring matrix selected for CPU and GPU kernels
 ```
 
-Entry points: `nomics run --bwa-mismatch-penalty 3`, `nomics dev slice` with the
+Entry points: `bmb run --bwa-mismatch-penalty 3`, `bmb dev slice` with the
 same option, the `bwa mem` shim with `-B 3` or `-B3`, and the `align_chunk` /
 `sam_dump` oracle examples with an optional final penalty positional argument.
-There is no `nomics align` subcommand in this tree. `nomics verify --bwa-mismatch-penalty 3` passes B=3 to nomics and its
+There is no `bmb align` subcommand in this tree. `bmb verify --bwa-mismatch-penalty 3` passes B=3 to bmb and its
 contig slicer and overrides the reference BWAMEM1_MEM arguments identically.
 It remains a germline calling harness; only alignment scoring changes. Its
 shipped `--against` manifests require B=4 and refuse B=3. Tumour gates use
 the dedicated fixture gate and pair gate. Other values are rejected.
 The shim's `@PG CL` preserves argv, including `-B 3` in its original position;
-`nomics run` writes nomics provenance, adding `--bwa-mismatch-penalty 3` for B=3.
+`bmb run` writes bmb provenance, adding `--bwa-mismatch-penalty 3` for B=3.

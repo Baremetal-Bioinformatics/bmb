@@ -8,7 +8,7 @@ or (recal table) its body matches. `mapped/*.sorted.bam` is a side output whose 
 and tie order vary run to run (docs/REFERENCE-VARIABILITY.md); it is listed, not judged.
 With --scattered (sarek ran BQSR per interval group and merged), `recalibrated/*.recal.bam` is
 listed, not judged either: samtools merge gives inputs 2..n time-seeded @RG/@PG ID suffixes that
-every record carries, so two runs differ there by construction. nomics is gated on it against r1.
+every record carries, so two runs differ there by construction. bmb is gated on it against r1.
 Exits 1 when any judged file differs.
 """
 import sys

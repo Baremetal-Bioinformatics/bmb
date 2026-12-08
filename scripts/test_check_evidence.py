@@ -35,7 +35,7 @@ def valid_quick_evidence() -> dict:
             "comparator": "raw",
             "normalization": "test",
             "reference": {"sha256": d_sha, "count": cnt},
-            "nomics": {"sha256": d_sha, "count": cnt},
+            "bmb": {"sha256": d_sha, "count": cnt},
             "status": "PASS",
             "first_difference": None,
         }
@@ -53,7 +53,7 @@ def valid_quick_evidence() -> dict:
         "verdict": "PASS",
         "verdict_reason": f"{len(artifacts)}/{len(artifacts)} identical",
         "created_at": "2026-11-24T00:00:00Z",
-        "nomics": {
+        "bmb": {
             "version": "0.1.0",
             "commit": "abcdef123456",
             "build_profile": "release",
@@ -85,7 +85,7 @@ def valid_quick_evidence() -> dict:
 
 def valid_doctor_evidence() -> dict:
     bench = valid_quick_evidence()
-    keys = ("pipeline", "descriptor_sha256", "hardware_class", "machine_fingerprint", "host", "profile", "nomics")
+    keys = ("pipeline", "descriptor_sha256", "hardware_class", "machine_fingerprint", "host", "profile", "bmb")
     return {
         "schema": check_evidence.DOCTOR_SCHEMA,
         **{key: bench[key] for key in keys},
@@ -274,10 +274,10 @@ class CheckEvidenceTests(unittest.TestCase):
 
     def test_rejects_missing_or_debug_build_profile(self) -> None:
         ev = valid_quick_evidence()
-        del ev["nomics"]["build_profile"]
+        del ev["bmb"]["build_profile"]
         self.assertTrue(any("build_profile" in e for e in self._validate(ev)))
 
-        ev["nomics"]["build_profile"] = "debug"
+        ev["bmb"]["build_profile"] = "debug"
         self.assertTrue(any("build_profile" in e for e in self._validate(ev)))
         self.assertEqual(self._validate(ev, allow_debug=True), [])
 
@@ -297,7 +297,7 @@ class CheckEvidenceTests(unittest.TestCase):
     def test_rejects_tampered_artifact_digest(self) -> None:
         ev = valid_quick_evidence()
         ev["artifacts"][0]["reference"]["sha256"] = "f" * 64
-        ev["artifacts"][0]["nomics"]["sha256"] = "f" * 64
+        ev["artifacts"][0]["bmb"]["sha256"] = "f" * 64
         errs = self._validate(ev)
         self.assertTrue(any("does not match committed manifest" in e for e in errs), errs)
 

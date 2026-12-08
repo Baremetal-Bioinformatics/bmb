@@ -13,14 +13,14 @@ from pathlib import Path
 
 import check_evidence as evidence
 
-V1_SCHEMAS = {"nomics-evidence/1": evidence.BENCH_SCHEMA, "nomics-doctor/1": evidence.DOCTOR_SCHEMA}
+V1_SCHEMAS = {"bmb-evidence/1": evidence.BENCH_SCHEMA, "bmb-doctor/1": evidence.DOCTOR_SCHEMA}
 # Both binaries that produced the archived evidence embedded these same bytes.
 ARCHIVED_COMMITS = {
     "b4d48b11c4eb4606b4a0be15cc0ba0746838fd64",
     "424e861aa86970b29da6312bde8d841005e852ab",
 }
 ARCHIVED_DESCRIPTOR = "2df3fdccd07c96ee04020e902e32101b2af25c86229e4a0fafd2076f93182117"
-SCHEMA_LINE = re.compile(r'\A\{\n  "schema": "nomics-(?:evidence|doctor)/1",\n')
+SCHEMA_LINE = re.compile(r'\A\{\n  "schema": "bmb-(?:evidence|doctor)/1",\n')
 
 
 def migrate(text: str) -> str:
@@ -32,11 +32,11 @@ def migrate(text: str) -> str:
         raise ValueError("seal must match the top-level report_sha256 field")
     schema_line = SCHEMA_LINE.match(text)
     if not schema_line or old["schema"] not in V1_SCHEMAS:
-        raise ValueError("expected a canonical nomics bench or doctor v1 record")
+        raise ValueError("expected a canonical bmb bench or doctor v1 record")
 
     schema = V1_SCHEMAS[old["schema"]]
     bench = schema == evidence.BENCH_SCHEMA
-    for key in ("nomics", "host", "profile") + (("workload", "metrics") if bench else ()):
+    for key in ("bmb", "host", "profile") + (("workload", "metrics") if bench else ()):
         if not isinstance(old.get(key), dict):
             raise ValueError(f"v1 {key} must be an object")
     workload = old["workload"] if bench else {}
@@ -49,7 +49,7 @@ def migrate(text: str) -> str:
             raise ValueError("cannot classify v1 metrics.energy.source")
         energy_class = evidence.SAMPLER_CLASSES[source]
 
-    commit = old["nomics"].get("commit")
+    commit = old["bmb"].get("commit")
     descriptor = (
         ARCHIVED_DESCRIPTOR
         if isinstance(commit, str) and commit in ARCHIVED_COMMITS

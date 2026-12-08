@@ -1,6 +1,6 @@
 # M5 Ultra sprint: baselines and experiment plan (2026-11-30)
 
-Goal: the fastest exact `nomics run` on the Mac Studio M5 Ultra (`studio`), shipped as a hardware
+Goal: the fastest exact `bmb run` on the Mac Studio M5 Ultra (`studio`), shipped as a hardware
 profile with sealed evidence. Every change keeps 41/41 against sarek and zero GPU fallbacks, and
 ships only if it beats the measured baseline (docs/METHODOLOGY.md). Unlike the October sprint
 (docs/strategy/metal-sprint.md) the box is owned, so there is no 24 h clock: the constraint is
@@ -13,14 +13,14 @@ iteration speed, not rental time.
 | CPU | 36 (12 Super + 24 Performance) | 16 | 20 |
 | GPU | 80 cores, Apple10 family | 40 cores, Apple9 | GB10 |
 | Memory | 512 GB (480 GiB GPU working set, 360 GiB max buffer) | 128 GB | 128 GB |
-| In-place GPU sum (`nomics selftest`) | **805 GiB/s** | 433 GiB/s | 154 GiB/s |
+| In-place GPU sum (`bmb selftest`) | **805 GiB/s** | 433 GiB/s | 154 GiB/s |
 | OS | macOS 27.2, Xcode 27.2 Metal toolchain | macOS 15.8, prebuilt metallib | Linux |
 
-Release build of `nomics` with `--features metal`: 40 s from clean.
+Release build of `bmb` with `--features metal`: 40 s from clean.
 
 ## Exactness gates on studio (all pass)
 
-- `nomics selftest` / `doctor`; `bench --tier quick` 41/41.
+- `bmb selftest` / `doctor`; `bench --tier quick` 41/41.
 - tier0, 6 interleaved runs (CPU, Metal ×3 each): 41/41, zero fallbacks; CPU and Metal BAMs
   byte-identical.
 - Kernel oracles, dumps recorded on studio (`~/omics/oracle-studio`):
@@ -33,8 +33,8 @@ Release build of `nomics` with `--features metal`: 40 s from clean.
 
 Harness: `studio_germline.sh` (to upstream as tier1/wgs30 cases of `scripts/mac_germline.sh`).
 Persistent caches in `~/omics/cache` (dense SA interval 2, known sites), 36 threads, inputs in
-the page cache, interleaved arms, `powermetrics` at 1 s. Metal arm: `NOMICS_GPU_SEED=1
-NOMICS_GPU_EXTEND=fused` (Metal defaults: 6 extension lanes, two-pass seeding).
+the page cache, interleaved arms, `powermetrics` at 1 s. Metal arm: `BMB_GPU_SEED=1
+BMB_GPU_EXTEND=fused` (Metal defaults: 6 extension lanes, two-pass seeding).
 
 ### tier1 exome (HG002 WES), commit `f133eba`
 
@@ -60,8 +60,8 @@ stage intermediates (`--write-intermediates`), which the digest gate needs.
 
 ### wgs30 (HG002 30x, SRR14724532)
 
-Running: Metal (profile knobs `NOMICS_GPU_EXTEND_CPU_LANES=2 NOMICS_GPU_RESCUE_SHARE=0.75`),
-CPU, then Metal with `NOMICS_TIMING=1` (a profile run: timing counters cost ~12% on the M4
+Running: Metal (profile knobs `BMB_GPU_EXTEND_CPU_LANES=2 BMB_GPU_RESCUE_SHARE=0.75`),
+CPU, then Metal with `BMB_TIMING=1` (a profile run: timing counters cost ~12% on the M4
 Max, so it does not count as a timing). That leaves n = 1 clean run per arm; a second clean
 Metal run follows, and wgs30 rows are labelled single-run until then. Reference: M4 Max
 4,592 s Metal vs 10,161 s CPU; Spark 4,003 s.
@@ -102,7 +102,7 @@ must measure per-core residency directly. Two readings and what each predicts:
   (extension lanes) pay.
 Both start with the same cheap screen (S3 and S5 on wgs20), which tells them apart.
 
-### wgs30 Metal with `NOMICS_TIMING=1` (profile run, 2,242 s; counters cost ~12%)
+### wgs30 Metal with `BMB_TIMING=1` (profile run, 2,242 s; counters cost ~12%)
 
 41/41, zero GPU failures. **Align is CPU-bound:** the seeder waited 771 s on the aligner queue
 (and 154 s on the reader). GPU time: seed kernel 451 s, rescue kernel 394 s (599 M calls), fused
@@ -122,12 +122,12 @@ GPU tiles spend ~85% of their time in CPU phases, so more GPU lanes only help wh
 phases have cores to run on.
 
 **First screen, ranked** (wgs20 after the fidelity check, winners confirmed on wgs30):
-1. `NOMICS_GPU_EXTEND_CPU_LANES` 2 → 0, and `NOMICS_GPU_RESCUE_SHARE` 0.75 → 1.0: hand CPU work to
+1. `BMB_GPU_EXTEND_CPU_LANES` 2 → 0, and `BMB_GPU_RESCUE_SHARE` 0.75 → 1.0: hand CPU work to
    the GPU, which has ~35% headroom.
 2. `--dense-sa-interval` 2 → 1: chaining is the largest phase and its cost is SA lookups;
    512 GB affords the ~32 GB interval-1 cache.
-3. `NOMICS_GPU_EXTEND_LANES` 6 → 8, 10, after 1–2 free cores.
-4. Thread count and `NOMICS_ALIGN_WORKERS` (36 vs 48 oversubscribed), now that align is the
+3. `BMB_GPU_EXTEND_LANES` 6 → 8, 10, after 1–2 free cores.
+4. Thread count and `BMB_ALIGN_WORKERS` (36 vs 48 oversubscribed), now that align is the
    CPU bound.
 
 **Code levers re-ranked:** (a) the replay phase (28%): it rebuilds each read's extension on the
@@ -156,8 +156,8 @@ Rules for every experiment:
 - **Iterate on wgs20, confirm on wgs30.** wgs20 is the 30x chr20 slice (~1/12 of the genome,
   whole-genome mode, golden `reference/wgs20-20261010-r1.digest.tsv`, `scripts/mac_germline.sh
   wgs20`). Same depth as wgs30, so per-batch GPU/CPU balance should carry over, at a fraction of
-  the run time. Override the harness's M4 Pro memory defaults on studio (`NOMICS_BATCH_INFLIGHT=1`,
-  `NOMICS_GPU_EXTEND_LANES=3`, `NOMICS_GPU_EXTEND_READS=8192`, `NOMICS_RESCUE_LAUNCH_MB=64`).
+  the run time. Override the harness's M4 Pro memory defaults on studio (`BMB_BATCH_INFLIGHT=1`,
+  `BMB_GPU_EXTEND_LANES=3`, `BMB_GPU_EXTEND_READS=8192`, `BMB_RESCUE_LAUNCH_MB=64`).
   **Fidelity check first:** run wgs20 with the wgs30 baseline settings and compare stage
   fractions and GPU busy time with the wgs30 profile run. If they match, wgs20 is the screen;
   if not, screen on wgs30 directly. The exome stays the screen for CPU-stage work (prep,
@@ -191,7 +191,7 @@ larger at 30x than on wgs20 (−4.4%).
 
 **Screen 2 (wgs20, on top of B, 2 reps each, stage TOTAL in s, all 41/41)**
 
-| `NOMICS_GPU_EXTEND_LANES` | 6 | 8 | 10 | 12 | 16 |
+| `BMB_GPU_EXTEND_LANES` | 6 | 8 | 10 | 12 | 16 |
 |---|---|---|---|---|---|
 | runs | 89.9, 88.9 | 90.3, 90.2 | **86.2, 86.1** | 90.2, 85.2 | 87.1, 89.6 |
 | peak RSS | 52 GB | 52–53 GB | 62 GB | 58–62 GB | 61 GB |
@@ -223,8 +223,8 @@ larger at 30x than on wgs20 (−4.4%).
 | **B** | 1,857, 1,851, 1,854 | **1,854 (−7.3%)** | 1,202–1,207 |
 | B + lanes 10 | 1,897, 1,869 | 1,883 | 1,215–1,247 |
 
-**Current best (tuning only, no code): B = `NOMICS_GPU_SEED=1 NOMICS_GPU_EXTEND=fused
-NOMICS_GPU_EXTEND_CPU_LANES=0 NOMICS_GPU_RESCUE_SHARE=1.0`, 6 lanes, SA interval 2, 36 threads:
+**Current best (tuning only, no code): B = `BMB_GPU_SEED=1 BMB_GPU_EXTEND=fused
+BMB_GPU_EXTEND_CPU_LANES=0 BMB_GPU_RESCUE_SHARE=1.0`, 6 lanes, SA interval 2, 36 threads:
 wgs30 1,854 s (30.9 min), spread 0.3%.** Lanes 10 rejected on wgs30. Against other hardware:
 M4 Max 4,592 s (2.48×), Spark 4,003 s (2.16×). Remaining wall: align ~1,200 s (65%), HC 402 s
 (22%), markdup 174 s, prep ~190 s (overlapped), BQSR 70 s. Knob screening has reached
@@ -246,7 +246,7 @@ the next step was aimed at the wrong bound. Corrections, checked against the raw
    is the bound" is still a hypothesis until a Metal trace of B.
 2. **Align is input-starved for the first ~190 s.** Prep deals round-robin to 12 chunks and a
    whole genome follows one (`mem.rs:2449`, `docs/strategy/align-follow-chunks.md`): ~149k
-   pairs/s with 12/36 cores and 57% GPU, against ~245k after prep. `NOMICS_FOLLOW_CHUNKS=2,3` is
+   pairs/s with 12/36 cores and 57% GPU, against ~245k after prep. `BMB_FOLLOW_CHUNKS=2,3` is
    untested (estimate 75–100 s, ~+21 GB per extra chunk; Fable, derived from logs).
 3. **The S3 grid was never run.** E1 moved `CPU_LANES` and `RESCUE_SHARE` together; the
    midpoints (`CPU_LANES` 1, 2 at share 1.0; share 0.85–0.95 at 0 lanes) are untested on wgs30.
@@ -272,7 +272,7 @@ the next step was aimed at the wrong bound. Corrections, checked against the raw
 10. **The objective includes gate-only I/O**: every timed run uses `--write-intermediates`.
     Decide the headline mode and time one run without.
 
-### Profile of B on wgs30 (2026-12-01, `phase2-20261201/p0-B-profile`, NOMICS_TIMING=1)
+### Profile of B on wgs30 (2026-12-01, `phase2-20261201/p0-B-profile`, BMB_TIMING=1)
 
 2,045 s with counters on (align 1,314, markdup 195, HC 459); 41/41, gate PASS (harness v3).
 
@@ -318,7 +318,7 @@ Wall-plug energy is from PDU outlet 19 (HA, ~1 sample/min, ±5%) over the run wi
 | CPU lanes 1 | 1,842 | 191 | 1,193 | 174 | 70 | 403 | 115 GB | 133.0 |
 | CPU lanes 2 | 1,814 | 190 | 1,166 | 174 | 69 | 402 | 115 GB | 133.5 |
 | rescue share 0.9 | 1,833 | 191 | 1,184 | 174 | 71 | 401 | 114 GB | 135.2 |
-| `NOMICS_BQSR_IN_MARKDUP=0` | 1,876 | 189 | 1,204 | **137** | 127 | 406 | 115 GB | 129.9 |
+| `BMB_BQSR_IN_MARKDUP=0` | 1,876 | 189 | 1,204 | **137** | 127 | 406 | 115 GB | 129.9 |
 | no `--write-intermediates` | 1,840 | 189 | 1,190 | 175 | 71 | 401 | 115 GB | 120.2 |
 
 - **Follow chunks: −5.0% (follow 3, n = 2), flat from 3 to 6.** Align −94 s, as the review
@@ -349,16 +349,16 @@ Combo stages: prep 247–256 s (hidden), align 1,064–1,086 s, markdup 174, BQS
 peak RSS 168–173 GB. Wall energy is the same within the ±5% PDU noise for all three
 (~122–129 Wh), so the speed costs no energy.
 
-**Current best (no code): `NOMICS_GPU_SEED=1 NOMICS_GPU_EXTEND=fused NOMICS_FOLLOW_CHUNKS=3
-NOMICS_GPU_EXTEND_CPU_LANES=2 NOMICS_GPU_RESCUE_SHARE=1.0`, 6 GPU lanes, SA interval 2, 36
+**Current best (no code): `BMB_GPU_SEED=1 BMB_GPU_EXTEND=fused BMB_FOLLOW_CHUNKS=3
+BMB_GPU_EXTEND_CPU_LANES=2 BMB_GPU_RESCUE_SHARE=1.0`, 6 GPU lanes, SA interval 2, 36
 threads: wgs30 1,720 s (28.7 min), −7.2% paired vs B, −14% vs the M4 Max profile baseline (~2,000 s).
 ~125 Wh at the wall per genome (Spark: 172–176 Wh at 4,003 s).** Candidate for
 `apple-metal-ultra.tsv`.
 
 **Revised next steps** (supersede the Phase 3 order below):
-1. *(Done 2026-12-01, see "Profile of B on wgs30".)* Profile B on wgs30: `NOMICS_TIMING=1`,
+1. *(Done 2026-12-01, see "Profile of B on wgs30".)* Profile B on wgs30: `BMB_TIMING=1`,
    plus a ~30 s Metal System Trace and a CPU sample during steady-state align.
-2. *(Done 2026-12-01; the winner ships as `apple-metal-ultra`.)* No-code screens on wgs30: `NOMICS_FOLLOW_CHUNKS` 2, 3; S3 midpoints; `NOMICS_BQSR_IN_MARKDUP=0`;
+2. *(Done 2026-12-01; the winner ships as `apple-metal-ultra`.)* No-code screens on wgs30: `BMB_FOLLOW_CHUNKS` 2, 3; S3 midpoints; `BMB_BQSR_IN_MARKDUP=0`;
    one run without intermediates. Then interleaved A/B pairs to seal the new best.
 3. If the GPU bound is confirmed: GPU kernel time (A profile: seed 451 s with 96 s of retry,
    rescue 394 s, fused 679 s), with the oracle dumps re-recorded at wgs30 scale.
@@ -370,7 +370,7 @@ threads: wgs30 1,720 s (28.7 min), −7.2% paired vs B, −14% vs the M4 Max pro
 Before tuning, find where the Metal run's time goes on this machine. The M4 Max profile does not
 transfer: 36 cores and 80 GPU cores move the balance.
 
-1. `NOMICS_TIMING=1` on exome and wgs30: per-batch seed / rescue / fused GPU time vs CPU align
+1. `BMB_TIMING=1` on exome and wgs30: per-batch seed / rescue / fused GPU time vs CPU align
    time; GPU busy fraction.
 2. GPU residency and frequency from `powermetrics --samplers gpu_power` (1 s): is the GPU idle,
    partly busy, or saturated during align?
@@ -390,12 +390,12 @@ Output: a time-attribution table for exome and wgs30 that orders Phase 3.
 
 | # | Knob | Values | Hypothesis |
 |---|---|---|---|
-| S1 | `--threads` / `NOMICS_ALIGN_WORKERS` | 24, 30, 36, 48 | Oversubscription and the Super/Performance split may favour fewer or more threads |
-| S2 | `NOMICS_GPU_EXTEND_LANES` | 4, 6, 8, 12, 16 | 80 GPU cores want more tiles in flight than the 40-core M4 Max optimum (6) |
-| S3 | `NOMICS_GPU_EXTEND_CPU_LANES` × `NOMICS_GPU_RESCUE_SHARE` | 0/2/4/8 × 0.5/0.75/1.0 | Balance CPU and GPU when the GPU saturates (wgs30) |
+| S1 | `--threads` / `BMB_ALIGN_WORKERS` | 24, 30, 36, 48 | Oversubscription and the Super/Performance split may favour fewer or more threads |
+| S2 | `BMB_GPU_EXTEND_LANES` | 4, 6, 8, 12, 16 | 80 GPU cores want more tiles in flight than the 40-core M4 Max optimum (6) |
+| S3 | `BMB_GPU_EXTEND_CPU_LANES` × `BMB_GPU_RESCUE_SHARE` | 0/2/4/8 × 0.5/0.75/1.0 | Balance CPU and GPU when the GPU saturates (wgs30) |
 | S4 | `--dense-sa-interval` | 1, 2, 4 | 512 GB affords interval 1 (~32 GB): fewer BWT walks per SA lookup in chaining |
-| S5 | seed kernel mode (`NOMICS_SEED_WORK*`), `NOMICS_GPU_BATCH`, `NOMICS_BATCH_INFLIGHT`, rescue tile/lanes | per code defaults ±2× | Larger batches and more in flight for a bigger GPU |
-| S6 | `NOMICS_PREP_OVERLAP`, `NOMICS_MARKDUP_OVERLAP(_THREADS)`, `NOMICS_HC_OVERLAP`, `NOMICS_BQSR_IN_MARKDUP` | on/off, thread counts | Overlap the non-scaling stages with alignment instead of running them after it |
+| S5 | seed kernel mode (`BMB_SEED_WORK*`), `BMB_GPU_BATCH`, `BMB_BATCH_INFLIGHT`, rescue tile/lanes | per code defaults ±2× | Larger batches and more in flight for a bigger GPU |
+| S6 | `BMB_PREP_OVERLAP`, `BMB_MARKDUP_OVERLAP(_THREADS)`, `BMB_HC_OVERLAP`, `BMB_BQSR_IN_MARKDUP` | on/off, thread counts | Overlap the non-scaling stages with alignment instead of running them after it |
 
 Winners become the `apple-metal-ultra` profile candidate.
 
@@ -425,21 +425,21 @@ branch while studio runs knob screens, but timing runs never share the machine.
 
 ### Phase 4: lock in
 
-- *(Done: matches 256+ GiB, ahead of the workstation profile.)* `crates/nomics/profiles/apple-metal-ultra.tsv` with the winning knobs (match on memory and
+- *(Done: matches 256+ GiB, ahead of the workstation profile.)* `crates/bmb/profiles/apple-metal-ultra.tsv` with the winning knobs (match on memory and
   core count so the M4 Max keeps `apple-metal-workstation`).
-- Sealed `nomics-evidence/2` reports with `--energy` for quick, tier0, tier1 and wgs30.
+- Sealed `bmb-evidence/2` reports with `--energy` for quick, tier0, tier1 and wgs30.
 - `bench/metal.md`: an M5 Ultra section with the final table and the residual limits.
 
 ## Fix first (small, unblock the above)
 
-- `nomics doctor` reports "12P + 24E"; on M5 the 24 are Performance cores and the 12 Super
+- `bmb doctor` reports "12P + 24E"; on M5 the 24 are Performance cores and the 12 Super
   cores. No thread heuristic reads the split (only `doctor` and the evidence `host` block do),
   so this is an evidence-labelling fix, not a performance one: sealed M5 reports would record
   `e_cores: 24`.
 - `scripts/mac_germline.sh` now defaults `@RG DS` to `$HOME/...` (public-export scrub), so on any
-  Mac the gate fails 14/41 against the committed Spark manifests unless `NOMICS_RG_DS` is set.
+  Mac the gate fails 14/41 against the committed Spark manifests unless `BMB_RG_DS` is set.
   Store the golden's DS next to each manifest.
-- `nomics bench` puts the dense-SA cache in its workdir (a fresh temp dir unless `--workdir` is
+- `bmb bench` puts the dense-SA cache in its workdir (a fresh temp dir unless `--workdir` is
   given) and passes no known-sites cache at all, so every sealed run builds the known-sites
   cache, and the dense SA too without a reused `--workdir` (tier0: ~58 of 61 s on studio; the
   Spark's sealed tier1 432 s vs 298 s warm). Decide: a persistent `--cache-dir` for both, and
@@ -457,10 +457,10 @@ all safe to time. Merge preconditions from the reviews:
   error for every dispatched HC region on panic (pre-existing RNG-handoff hang); time the
   default two-group HC overlap.
 - #116: `.recal.table` and applied-BAM parity vs main in both BQSR modes
-  (`NOMICS_BQSR_IN_MARKDUP=0/1`) at 1 and 36 workers.
+  (`BMB_BQSR_IN_MARKDUP=0/1`) at 1 and 36 workers.
 - #117: BWA golden gate with the flag set and unset, CPU and Metal; PR-unset timing vs main.
 
-Each branch is built on studio before the queue (`~/src/nomics-wt/<arm>`, `~/omics/build/scr-<arm>`),
+Each branch is built on studio before the queue (`~/src/bmb-wt/<arm>`, `~/omics/build/scr-<arm>`),
 and every run is gated (41/41, verdict PASS, zero GPU failures).
 
 | run | commit | wall (s) | prep | align | markdup | BQSR apply | HC |
@@ -470,7 +470,7 @@ and every run is gated (41/41, verdict PASS, zero GPU failures).
 | c2-main | bc4d850 | 1,714 | 255 | 1,066 | 173 | 70 | 402 |
 | q1-bqsr (#116) | 2eb54b4 | 1,702 | 251 | 1,068 | **167** | **63** | 401 |
 | c3-main | bc4d850 | 1,725 | 251 | 1,077 | 173 | 70 | 402 |
-| u1-unpacked (#117, `NOMICS_UNPACKED_REF=1`) | d45b923 | 1,704 | 249 | **1,055** | 173 | 70 | 402 |
+| u1-unpacked (#117, `BMB_UNPACKED_REF=1`) | d45b923 | 1,704 | 249 | **1,055** | 173 | 70 | 402 |
 | u2-unpacked-off (#117, flag unset) | d45b923 | 1,748 | 253 | 1,099 | 173 | 70 | 403 |
 
 - **#118: +21 s (+1.2%) vs the flanking controls; not taken to triplets.** The M4 Pro markdup
@@ -511,7 +511,7 @@ and every run is gated (41/41, verdict PASS, zero GPU failures).
   To be settled on the align lane.
 - **#117 flag unset, second run (u3):** align 1,074 s, total 1,721 s, inside main's range
   (1,072–1,085 s), so u2's +29 s was most likely noise. **Not gated:** the queue's `timeout` killed
-  its harness (GNU `timeout` signals the whole process group) after `nomics` had started; `nomics`
+  its harness (GNU `timeout` signals the whole process group) after `bmb` had started; `bmb`
   finished, but the restarted queue saw no summary and re-ran u3 into the same directory, which
   failed (rc 1). u2 (flag unset) is 41/41. Fix for queues: one `timeout` per run, not one around
   the queue, and a queue must not reuse a directory that has a `run.log`.
@@ -530,7 +530,7 @@ BQSR apply ±0 s, HC ±4 s). So:
 - **Lanes** (all on studio, one run at a time, from one frozen `KEEP=1` main wgs30 run; each test
   works on an APFS clone of it, `cp -c`, so the frozen outputs are never overwritten):
   1. post-align: `--resume-from markdup|bqsr|hc` (~3–11 min);
-  2. align: `--resume-from align` with `NOMICS_ALIGN_CHUNKS` on a 2–3 chunk subset (each prep chunk
+  2. align: `--resume-from align` with `BMB_ALIGN_CHUNKS` on a 2–3 chunk subset (each prep chunk
      is a genome-wide 1/12 sample), after a fidelity check against the B profile (GPU ~98%
      residency, ~23 cores busy, fused-tile phase shares); not valid for prep-overlap knobs such as
      follow-chunks, which stay on wgs30;
@@ -561,10 +561,10 @@ of it is the 41-row digest re-hashing unchanged files (to trim).
   above the lane noise. The stack (#116 + #117) is identical here, as expected. Remaining before
   merge: the review's parity gate (both BQSR modes, 1 and 36 workers), running on devmac.
 
-**Align lane fidelity** (`--resume-from align`, `NOMICS_ALIGN_CHUNKS=1,2,3`, main):
+**Align lane fidelity** (`--resume-from align`, `BMB_ALIGN_CHUNKS=1,2,3`, main):
 - Chunks align one at a time: 92.3 / 91.3 / 93.1 s and 92.1 / 91.4 / 92.0 s (two runs; <1% noise);
   12 × 92 s ≈ 1,100 s vs 1,072 s in the pipeline.
-- GPU active residency 92.3% steady (B in pipeline: 98.3%). Fused-tile shares (`NOMICS_TIMING=1`,
+- GPU active residency 92.3% steady (B in pipeline: 98.3%). Fused-tile shares (`BMB_TIMING=1`,
   2,381 tiles): chains 37.1%, execute 23.7%, replay 29.0%, plan 6.2%, pack + post 4.0% (B profile:
   34 / 31 / 23 / 7 / 5).
 - **Partial fidelity:** without the pipeline's 3-chunk overlap the GPU is less contended, so the
@@ -574,10 +574,10 @@ of it is the 41-row digest re-hashing unchanged files (to trim).
 ### #116 parity gate (devmac, 2026-12-03, GPT-6.2 Sol worker; report `~/omics/runs/parity-116-20261203/REPORT.md`)
 
 **PASS, 16/16 cells.** Matrix {main bc4d850, #116 2eb54b4} × {BQSR in markdup (default),
-separate pass (`NOMICS_BQSR_IN_MARKDUP=0`)} × {`--threads 1`, `36`} on tier0 (resumed at markdup,
+separate pass (`BMB_BQSR_IN_MARKDUP=0`)} × {`--threads 1`, `36`} on tier0 (resumed at markdup,
 which selects the streamed path) and wgs20, from one full main seed run per tier. In each tier
 every cell has the same `.recal.table` SHA-256, recalibrated-BAM digest and VCF digest, and 41/41
-against the sarek golden; `cargo test -p nomics-bqsr` 22/22. Both arms were built with Rust
+against the sarek golden; `cargo test -p bmb-bqsr` 22/22. Both arms were built with Rust
 1.100.0 (pin: 1.99.1), symmetrically.
 
 **#116 status: merge-ready on evidence.** Sol review (no blockers), post-align lane −14.8 s median
@@ -609,7 +609,7 @@ in 77 s), and HC occupancy (~20/36 cores busy).
 
 ## Wave 3a (2026-12-03 08:34–09:41, `lanes-20261203`, lane gate v2/v2.1, all 41/41)
 
-Plan: [`m5-levers-plan.md`](m5-levers-plan.md) (revised after the GPT-6.2 Sol review). Lane runner
+Wave 3–4 levers plan (revised after the GPT-6.2 Sol review). Lane runner
 `bench/m5-lanes/studio_lane.sh`, gate v2.1:
 - outputs are deleted before each run and must be recreated after it;
 - the stages and chunks that ran are checked;
@@ -626,7 +626,7 @@ f-md1 passes under v2.1: 41/41, digests identical to the frozen run.
 
 | lane | run | stage s | in-pipeline (frozen run) |
 |---|---|---:|---:|
-| markdup-only (`NOMICS_STOP_AFTER=bqsr`) | f-md1 | markdup 174.7, BQSR apply 72.4 | 173.5, 69.9 |
+| markdup-only (`BMB_STOP_AFTER=bqsr`) | f-md1 | markdup 174.7, BQSR apply 72.4 | 173.5, 69.9 |
 | HC-only (`--resume-from hc`) | f-hc1 | 406.5 | 401.2 (post-align lane: 401–403) |
 | align (chunks 1–3) | f-al1 | 282.2 | (lane, 2026-12-02: 275–283) |
 
@@ -641,7 +641,7 @@ Exactness held:
 - all runs are 41/41 with byte-identical chunk BAMs.
 
 Cost is the problem:
-- **diagnostic pair (`NOMICS_TIMING=1`, 267 batches):** summed seed kernel time is 119.7 s for two-pass vs **123.7 s for cap 128**. Per batch, cap 128 takes 425–440 ms where two-pass takes 315–320 ms first + 79–102 ms retry;
+- **diagnostic pair (`BMB_TIMING=1`, 267 batches):** summed seed kernel time is 119.7 s for two-pass vs **123.7 s for cap 128**. Per batch, cap 128 takes 425–440 ms where two-pass takes 315–320 ms first + 79–102 ms retry;
 - **r ≈ 1.35** against the 1.271 break-even. On the M4 Pro it was 1.21–1.27.
 
 **Align lane, balanced pairs (align s):**
@@ -654,7 +654,7 @@ Cost is the problem:
 
 Median +7.8 s (slower in every pair). Batch buffers grow to 3.5 GB per set. Keep `perf/seed-cap128` unmerged as a record of the measurement. Next on seeding, per #115: the compact retry itself (104 s on wgs30 B, 79–102 ms per batch here), or cap 96 + compact cap 128.
 
-## Wave 3b (2026-12-03 09:41–11:04, diag `fb2b473` on #116, `NOMICS_TIMING=1`, all 41/41, gate v2.1 PASS)
+## Wave 3b (2026-12-03 09:41–11:04, diag `fb2b473` on #116, `BMB_TIMING=1`, all 41/41, gate v2.1 PASS)
 
 **A0: markdup pass 2 (markdup-only lane, wgs30, 703 M records, 10,735 batches).**
 
@@ -663,7 +663,7 @@ Median +7.8 s (slower in every pair). Batch buffers grow to 3.5 GB per set. Keep
 | in-markdup, 36 table threads | 107.3 | 107.1 | **60.4** | 45.9 | 43.5 |
 | in-markdup, 24 | 110.7 | 110.5 | 60.4 | 49.3 | 46.4 |
 | in-markdup, 18 | 114.2 | 114.1 | 60.3 | 53.0 | 49.9 |
-| separate pass (`NOMICS_BQSR_IN_MARKDUP=0`) | **77.8** | (pass: 113.5 s BQSR stage) | 0 | 35.8 | — |
+| separate pass (`BMB_BQSR_IN_MARKDUP=0`) | **77.8** | (pass: 113.5 s BQSR stage) | 0 | 35.8 | — |
 
 - The bound is the serial record-start scan in `TableBuilder::add_stream`. It costs 60 s, about 86 ns per record, on the consumer thread, before each batch.
 - Counting itself (46 s) is not the bound, and fewer threads only slow it down.
@@ -747,7 +747,7 @@ The B1 commits after `e239bd9` (`24c8317`, `4f252ef`, `f6db36d`, `f923a96`) chan
 
 ## Wave 5b: B1 final `f923a96` vs `e239bd9` (2026-12-03 19:02–20:50, `lanes-20261203`, ABBAAB, all 41/41, gate v2.1 PASS)
 
-Wave 5 (17:39–19:02) failed for every `hcfinal` run within seconds: the arm had a binary but no `~/src/nomics-wt/hcfinal` worktree. It was a harness mistake; the `hcdepth` runs in it passed. Wave 5b re-ran the full balanced set.
+Wave 5 (17:39–19:02) failed for every `hcfinal` run within seconds: the arm had a binary but no `~/src/bmb-wt/hcfinal` worktree. It was a harness mistake; the `hcdepth` runs in it passed. Wave 5b re-ran the full balanced set.
 
 | lane | pair | e239bd9 | f923a96 | Δ |
 |---|---|---:|---:|---:|

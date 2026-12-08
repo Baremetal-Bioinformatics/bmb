@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Gate `nomics somatic filter-mutect-calls` against GATK 4.6.2.0 FilterMutectCalls on the cases
+# Gate `bmb somatic filter-mutect-calls` against GATK 4.6.2.0 FilterMutectCalls on the cases
 # made by scripts/somatic_filter_cases.sh (cases.tsv: name, raw calls, contamination table).
 # Per case (docs/GATES.md): the filteringStats.tsv by bytes, every VCF record, and the header
 # but for the tool's own ##GATKCommandLine line. No reference tool is run here.
 #
-#   scripts/somatic_filter_gate.sh [CASES_DIR ...]     NOMICS=path/to/nomics to pick the binary
+#   scripts/somatic_filter_gate.sh [CASES_DIR ...]     BMB=path/to/bmb to pick the binary
 #   default: ~/omics/runs/somatic/fmc-cases; REF=reference bundle (default ~/omics/ref/GATK.GRCh38)
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$REPO/target/release/nomics}
+bin=${BMB:-$REPO/target/release/bmb}
 REF=${REF:-$HOME/omics/ref/GATK.GRCh38}/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta
 dirs=("$@"); (( ${#dirs[@]} )) || dirs=("$HOME/omics/runs/somatic/fmc-cases")
 T=$(mktemp -d "${TMPDIR:-/tmp}/somatic-filter-gate.XXXXXX"); trap 'rm -rf "$T"' EXIT

@@ -3,7 +3,7 @@
 ## Problem and scope
 
 On main `1f290d79dfe65bafce588304e20491a3fe9b497a`, the supplied gate-machine
-measurement (20 cores + GPU, HCC1395 exome pair from FASTQ, `NOMICS_TIMING=1`)
+measurement (20 cores + GPU, HCC1395 exome pair from FASTQ, `BMB_TIMING=1`)
 shows normal prep taking 54.5 s for 85.7M pairs. Alignment initially sustains
 264k reads/s and 0.3 batches in flight for about 45 s, then 1,005k reads/s
 and 2.6 batches in flight; CPU use in the first minute is 9–25%. Tumour prep
@@ -17,9 +17,9 @@ the aligner's input rate until prep finishes.
 ## Scheduling
 
 Only overlapped spilled BAM-direct runs opt in. `DEFAULT_FOLLOW_CHUNKS=4`
-for `--wes`; without `--wes` the default is 1. `NOMICS_FOLLOW_CHUNKS` overrides
+for `--wes`; without `--wes` the default is 1. `BMB_FOLLOW_CHUNKS` overrides
 this, clamped to 1..=12 (invalid/unset uses the default). An exome run without
-`--wes` can explicitly set `NOMICS_FOLLOW_CHUNKS=4`. The number of in-flight
+`--wes` can explicitly set `BMB_FOLLOW_CHUNKS=4`. The number of in-flight
 alignment jobs, `SEEDED_QUEUE`, and production `-K 100000000` are unchanged.
 
 Each admitted chunk has one blocking reader worker and a request/response
@@ -32,7 +32,7 @@ to the window limit. Admission counts chunks until their output is delivered
 to the sorter, not merely until their input reaches EOF. A completed later
 chunk cannot free a slot ahead of an earlier chunk.
 
-`FollowReader` moved unchanged into nomics-align so the slow-writer regression
+`FollowReader` moved unchanged into bmb-align so the slow-writer regression
 uses the production reader. Temporary EOF, even halfway through a FASTQ
 line or between mates, still blocks the same parser. There is no partial
 batch submission. In-memory prep, prep overlap disabled, resume-align,
@@ -124,7 +124,7 @@ names/lengths, CIGAR/tags, supplementary records, bin occupancy and batch count
 are data-dependent and are not capped by `--wes`. The formula above is the
 worst-case additional retention for the actual input, rather than assuming
 that a compressed BAM size equals its mapped in-memory size. Gate-machine
-`NOMICS_TIMING` reports chunk mapping allocations to instantiate the bound.
+`BMB_TIMING` reports chunk mapping allocations to instantiate the bound.
 
 **30x genome default L=1: zero additional chunk buffers, raw batches or reader
 workers.** With an explicit override of four, three 21 GB chunks alone would
@@ -150,21 +150,21 @@ full-exome RSS remain gate-machine work. No performance improvement is claimed
 from the Mac tests. See the PR for exact commands and results.
 
 Mac validation (Rust 1.99.1, portable CPU; every build/test/gate command was
-wrapped in `lockf -k /tmp/nomics-heavy.lock`):
+wrapped in `lockf -k /tmp/bmb-heavy.lock`):
 
-- `cargo test -p nomics-align -p nomics`: passed the default suite, including
+- `cargo test -p bmb-align -p bmb`: passed the default suite, including
   92 CLI unit tests, 35 alignment unit tests at that point, CLI integration
   fixtures and alignment C-oracle tests. Seven tests were ignored by their
   existing annotations (opt-in fixtures/platform-specific checks).
-- Final `cargo test -p nomics-align --lib`: 36 passed, 3 ignored; includes
-  both new regressions. Final `cargo test -p nomics --bin nomics`: 92 passed,
+- Final `cargo test -p bmb-align --lib`: 36 passed, 3 ignored; includes
+  both new regressions. Final `cargo test -p bmb --bin bmb`: 92 passed,
   1 ignored. No rustfmt command was run.
-- `scripts/mac_tier0.sh cpu /tmp/nomics-follow-tier0-final-normal`: 41/41
+- `scripts/mac_tier0.sh cpu /tmp/bmb-follow-tier0-final-normal`: 41/41
   digest gates passed.
 - `RUN_EXTRA='--spill-prep --wes --save-mapped true' scripts/mac_tier0.sh cpu
-  /tmp/nomics-follow-tier0-final-spill`: 41/41 digest gates passed; log confirms
+  /tmp/bmb-follow-tier0-final-spill`: 41/41 digest gates passed; log confirms
   a four-chunk limit and callbacks 0001 through 0012 in order.
-- Both gates set `NOMICS_BUILD_DIR="$PWD/target"` and `NOMICS_RG_DS` to the reference
+- Both gates set `BMB_BUILD_DIR="$PWD/target"` and `BMB_RG_DS` to the reference
   FASTA path the goldens record in their read-group DS field.
   All twelve mapped BAM files also match byte-for-byte between the two modes.
 
@@ -173,7 +173,7 @@ cancellation signal, now fixed and covered. A test initially observed worker
 start order, which is intentionally nondeterministic; it now observes ordered
 submission and separately verifies final bytes. One initial spill gate invocation
 omitted the required boolean value for `--save-mapped` and exited at argument
-parsing; the corrected invocation above passed. Existing `nomics-hc` deprecated
+parsing; the corrected invocation above passed. Existing `bmb-hc` deprecated
 `fetch_update` warnings were left unchanged. No CUDA, full HCC1395 pair, full
 30x genome, or gate-machine throughput/RSS run was attempted on this Mac.
 
@@ -206,7 +206,7 @@ With four chunks the normal sample is still
 short of input for about a minute: prep runs slower beside a busy aligner (69 to
 71 s against 54.5 s), so four of its twelve streams supply about 0.85 million reads
 a second against the 1.0 million the aligner takes. Six chunks close most of that
-for about 2 GiB more peak memory. The default stays at four; `NOMICS_FOLLOW_CHUNKS=6`
+for about 2 GiB more peak memory. The default stays at four; `BMB_FOLLOW_CHUNKS=6`
 is the faster setting on this machine. The default is keyed on `--wes` alone, not on the size
 of the input: a deep exome holds up to three more chunks than before whatever their
 size, and nothing caps that.

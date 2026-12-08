@@ -1,6 +1,6 @@
 # FastQC 0.12.1 text reports
 
-`nomics qc fastqc --fastq INPUT --outdir OUTPUT [--input-name STAGED_NAME]`
+`bmb qc fastqc --fastq INPUT --outdir OUTPUT [--input-name STAGED_NAME]`
 writes `OUTPUT/fastqc_data.txt` and `OUTPUT/summary.txt` for **one raw mate**.
 The gate is byte identity to these members of the reference `*_fastqc.zip`,
 including module status, order, tabs, number formatting and final newline.
@@ -15,11 +15,11 @@ fastqc --quiet --threads 4 --memory 1024 HG002_WES-L1_1.gz HG002_WES-L1_2.gz
 
 The implementation is fresh Rust, without new dependencies, unsafe, FFI,
 bioinformatics/compression libraries or production invocation of Java/FastQC.
-Gzip (including multiple members) goes through `nomics_io::gzip::GzReader`,
+Gzip (including multiple members) goes through `bmb_io::gzip::GzReader`,
 with its existing CRC/ISIZE checks. Plain input is also accepted (gzip magic
 is detected independently of the extension). The four reusable line buffers
-follow nomics-prep's private `Fastq` reader; that parser cannot be imported
-without an out-of-scope change to nomics-prep. No transient per-record allocation
+follow bmb-prep's private `Fastq` reader; that parser cannot be imported
+without an out-of-scope change to bmb-prep. No transient per-record allocation
 occurs in the hot loop: line/position buffers are reused, and duplication keys are stored inline in the bounded table (at most
 100,000 keys), with no per-key heap object. Allocation is limited to aggregate
 buffer/table growth on new sizes, tiles or capacity thresholds.
@@ -162,10 +162,10 @@ insufficient when a bin treeifies. Standalone Java oracle checks covered 8, 16,
 ## Verification and limits
 
 `tests/fastqc_goldens.rs` reads stored/deflated ZIP members directly through
-nomics-io's raw inflate; it checks central-directory size and CRC and handles
+bmb-io's raw inflate; it checks central-directory size and CRC and handles
 FastQC's data-descriptor entries. It compares **both mates and both files**.
 It passes with a skip message if either input/golden pair is absent.
-`NOMICS_RUNS` defaults to `~/omics/runs`; `NOMICS_FASTQC_INPUTS` defaults to
+`BMB_RUNS` defaults to `~/omics/runs`; `BMB_FASTQC_INPUTS` defaults to
 `~/omics/data/tier0`. Output is generated afresh from FASTQ; no golden statistics
 are inputs to the implementation.
 
@@ -211,27 +211,27 @@ on a tested input, and no normalization has been introduced.
 ## Recorded local verification (2026-11-12)
 
 ```sh
-cargo build --release -p nomics
-cargo test -p nomics-qc
-cargo test -p nomics-qc --lib
-cargo clippy -p nomics-qc -p nomics -- -D warnings
-cargo clippy --no-deps -p nomics-qc -p nomics -- -D warnings
-NOMICS_RUNS=/tmp/fastqc-src/absent NOMICS_FASTQC_INPUTS=/tmp/fastqc-src/absent \
-  cargo test -p nomics-qc --test fastqc_goldens -- --nocapture
+cargo build --release -p bmb
+cargo test -p bmb-qc
+cargo test -p bmb-qc --lib
+cargo clippy -p bmb-qc -p bmb -- -D warnings
+cargo clippy --no-deps -p bmb-qc -p bmb -- -D warnings
+BMB_RUNS=/tmp/fastqc-src/absent BMB_FASTQC_INPUTS=/tmp/fastqc-src/absent \
+  cargo test -p bmb-qc --test fastqc_goldens -- --nocapture
 
-/usr/bin/time -p target/release/nomics qc fastqc \
+/usr/bin/time -p target/release/bmb qc fastqc \
   --fastq ~/omics/data/tier0/tier0_1.fastq.gz \
-  --input-name HG002_WES-L1_1.gz --outdir /tmp/nomics-fastqc-1
-/usr/bin/time -p target/release/nomics qc fastqc \
+  --input-name HG002_WES-L1_1.gz --outdir /tmp/bmb-fastqc-1
+/usr/bin/time -p target/release/bmb qc fastqc \
   --fastq ~/omics/data/tier0/tier0_2.fastq.gz \
-  --input-name HG002_WES-L1_2.gz --outdir /tmp/nomics-fastqc-2
-cmp /tmp/nomics-fastqc-1/fastqc_data.txt /tmp/fastqc-goldens/tier0-wes-20261008-r1/HG002_WES-L1_1_fastqc/fastqc_data.txt
-cmp /tmp/nomics-fastqc-1/summary.txt /tmp/fastqc-goldens/tier0-wes-20261008-r1/HG002_WES-L1_1_fastqc/summary.txt
-cmp /tmp/nomics-fastqc-2/fastqc_data.txt /tmp/fastqc-goldens/tier0-wes-20261008-r1/HG002_WES-L1_2_fastqc/fastqc_data.txt
-cmp /tmp/nomics-fastqc-2/summary.txt /tmp/fastqc-goldens/tier0-wes-20261008-r1/HG002_WES-L1_2_fastqc/summary.txt
+  --input-name HG002_WES-L1_2.gz --outdir /tmp/bmb-fastqc-2
+cmp /tmp/bmb-fastqc-1/fastqc_data.txt /tmp/fastqc-goldens/tier0-wes-20261008-r1/HG002_WES-L1_1_fastqc/fastqc_data.txt
+cmp /tmp/bmb-fastqc-1/summary.txt /tmp/fastqc-goldens/tier0-wes-20261008-r1/HG002_WES-L1_1_fastqc/summary.txt
+cmp /tmp/bmb-fastqc-2/fastqc_data.txt /tmp/fastqc-goldens/tier0-wes-20261008-r1/HG002_WES-L1_2_fastqc/fastqc_data.txt
+cmp /tmp/bmb-fastqc-2/summary.txt /tmp/fastqc-goldens/tier0-wes-20261008-r1/HG002_WES-L1_2_fastqc/summary.txt
 ```
 
-Release build passed (the existing nomics-hc `fetch_update` deprecation warning
+Release build passed (the existing bmb-hc `fetch_update` deprecation warning
 remains). All four literal `cmp` commands exited **0**. Final warm-cache release
 elapsed time was **0.37 / 0.36 s**, 0.73 s total for the two 495,559-read inputs;
 user CPU time was 0.67 / 0.67 s, including the concurrent inflate worker. This is
@@ -239,13 +239,13 @@ a local wall-time measurement, not a GPU/CPU speedup claim.
 The missing-fixture golden test passed with its explicit skip message.
 
 The strict Clippy command exited 101 on existing dependency lints:
-`nomics-gpu` `too_many_arguments`, and `nomics-io` `manual_is_multiple_of`,
+`bmb-gpu` `too_many_arguments`, and `bmb-io` `manual_is_multiple_of`,
 `type_complexity`, `collapsible_if`. No unrelated files were changed to suppress
 them. The same command with `--no-deps` exited **0**, checking both requested
-packages with warnings denied; the existing nomics-hc dependency deprecation
+packages with warnings denied; the existing bmb-hc dependency deprecation
 remains a dependency warning. Unit tests: **32 passed**, including six new
 FastQC tests. The FastQC integration test passed all four byte comparisons.
-The full `cargo test -p nomics-qc` run passed **31 unit tests and four integration
+The full `cargo test -p bmb-qc` run passed **31 unit tests and four integration
 tests**, with zero failures and zero ignored tests (plus zero doc tests), including
 the existing six-BAM stats, VCF and six-BAM mosdepth integration gates. After the
 final boundary test and inline-key storage change, `--lib` passed all **32 unit

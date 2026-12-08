@@ -13,7 +13,7 @@
 
 ## Where the gap is (Spark bake-off, HG002 30×, two runs each, identical outputs every time)
 
-| Stage | nomics |
+| Stage | bmb |
 |---|---:|
 | Alignment + sort | 4,681 s (prep 521 s overlapped inside it) |
 | Duplicate marking + BQSR | 686 s |
@@ -22,12 +22,12 @@
 
 Resource use during alignment (system sampler, 5 s, first 4,700 s):
 
-| | nomics |
+| | bmb |
 |---|---:|
 | Busy CPU cores (of 20) | 18.7 |
 | GPU utilization | 53% |
 
-nomics alignment is **CPU-bound with the GPU half idle**. The lever is moving CPU work to the GPU without changing a
+bmb alignment is **CPU-bound with the GPU half idle**. The lever is moving CPU work to the GPU without changing a
 single output.
 
 ## Today's split, per read at 30×
@@ -57,7 +57,7 @@ seeding, rescue and the opt-in GPU extension:
 
 ### 1. Extension offload, done right (recommended first)
 
-The existing opt-in path (`NOMICS_GPU_EXTEND=1`) is exact (403M lookups, 0 misses) but
+The existing opt-in path (`BMB_GPU_EXTEND=1`) is exact (403M lookups, 0 misses) but
 neutral: the chunk takes 417 s on GPU, 417 s on CPU. It doesn't pay because:
 - whole-batch barriers: left launch, then right launch (right h0 = left score), then CPU replay;
 - launches queue behind the other batch's seeding and rescue;
@@ -129,7 +129,7 @@ gets its own oracle dump and gate.
 
 ### 5. Outside alignment: the ~320 s in duplicate marking and BQSR
 
-Part of this is a sarek requirement, not inefficiency. nomics' 392 s of BQSR includes
+Part of this is a sarek requirement, not inefficiency. bmb' 392 s of BQSR includes
 ApplyBQSR writing recal.bam, which sarek publishes; Parabricks never writes one, because its
 HaplotypeCaller applies the table on the fly. What is fixable: whole-genome mode streams
 md.bam and recal.bam through disk several times, and building the BQSR tables during markdup
@@ -138,8 +138,8 @@ pass 2 (board I-06) removes one full read of md.bam. CPU-side, 3–6 days.
 ## Measure before building (1 day, after sarek's 30× bake-off run frees the Spark)
 
 `scripts/wgs30_align_gate.sh` (one 30× chunk, ~7 min, byte-identical gate) with
-`NOMICS_TIMING` and a GPU timeline (`nsys`, or `nvidia-smi` at 100 ms):
-- GPU-seconds per batch for seeding, rescue and extension (with `NOMICS_GPU_EXTEND=1`);
+`BMB_TIMING` and a GPU timeline (`nsys`, or `nvidia-smi` at 100 ms):
+- GPU-seconds per batch for seeding, rescue and extension (with `BMB_GPU_EXTEND=1`);
 - CPU split after S-08 (`perf`);
 - how long each batch waits on the other's kernels.
 
@@ -155,7 +155,7 @@ kernel-v2 extension rate and today's seeding share. Both are measurable in that 
   seeding dominates; that is unmeasured.
 - **Hygiene:**
   - check that index huge-page coverage is ≥ 90% (the harness refuses below it);
-  - pair the `NOMICS_TIMING` run with a timing-off control, since that flag cost ~25% in
+  - pair the `BMB_TIMING` run with a timing-off control, since that flag cost ~25% in
     HaplotypeCaller;
   - run under the resource lock with nothing else on the box.
 
@@ -163,7 +163,7 @@ kernel-v2 extension rate and today's seeding share. Both are measurable in that 
 
 - With options 1 and 2, alignment ~2,700–3,300 s gives a 30× total of ~4,350–4,950 s, with
   every output identical to sarek's.
-- nomics runs fastp semantics because sarek does, and prep's CPU competes with alignment.
+- bmb runs fastp semantics because sarek does, and prep's CPU competes with alignment.
 
 ## Profile on the fused default (2026-10-26, `scripts/profile_chunk.sh`, 30× chunk 1)
 
@@ -196,7 +196,7 @@ What this changes:
   - the cap-128 retry costs 16 GPU-s, about what the CPU spends re-seeding the same overflow
     reads, so it can move back to the CPU at no loss;
   - mate rescue can be split between the CPU and GPU with work stealing, as the extension
-    split did (`NOMICS_GPU_EXTEND_CPU_LANES`).
+    split did (`BMB_GPU_EXTEND_CPU_LANES`).
 - **A stale binary first produced a misleading profile:** the CPU-extension path, align 266 s
   and 43% GPU busy. The repo sync to the Spark kept the Mac's mtimes and cargo skipped the rebuild; it now
   syncs by checksum.
@@ -204,7 +204,7 @@ What this changes:
 ## Mate rescue: the kernel and a CPU/GPU split (2026-10-26, branch `perf/rescue`)
 
 Run dirs: `~/omics/runs/rescuek-*`. The real-shape replay is the first rescue batch of
-30× chunk 1, written with `NOMICS_DUMP_RESCUE` (`rescuek-dump/batch0.bin`, 744,199 calls, 1.2 GB,
+30× chunk 1, written with `BMB_DUMP_RESCUE` (`rescuek-dump/batch0.bin`, 744,199 calls, 1.2 GB,
 `align2.bin` format): `ksw_bench batch0.bin 20 1000000`. Every call there has a 151-bp query and
 99.3% have a 1,334-base window, so length binning is not a lever.
 
@@ -253,7 +253,7 @@ the kernel was taken apart with ptxas, SASS, occupancy padding and clock64 phase
 | + two calls per warp | 0.313 s | 1.68× |
 | + warp second-best | 0.239 s | 2.2× |
 | + F from vp (shipped) | 0.232-0.240 s | 2.2× |
-| shipped, one call per warp (`NOMICS_KSW_PAIR=0`) | 0.383 s | 1.38× |
+| shipped, one call per warp (`BMB_KSW_PAIR=0`) | 0.383 s | 1.38× |
 
 Per step the pair loop runs ~117 instructions for 10 cells (~12 per cell). Phases after:
 load 3%, forward 77%, scan 5%, reverse 16% (a third of the pairs run their reverse passes one by
@@ -276,11 +276,11 @@ with the GPU at 70% the CPU is now the limit, and perf's sampling costs CPU.
 
 ### The CPU/GPU split
 
-`NOMICS_RESCUE_CPU_THREADS=N` lets N CPU workers (from the batch's own) take calls from the
+`BMB_RESCUE_CPU_THREADS=N` lets N CPU workers (from the batch's own) take calls from the
 long end of the length-sorted batch while GPU lanes launch from the short end
-(`NOMICS_RESCUE_GPU_GUIDED`, default 3/4 of what is left per launch, at least
-`NOMICS_RESCUE_GPU_TILE`, default 16,384; `NOMICS_RESCUE_GPU_LANES`, default 2).
-`NOMICS_RESCUE_CPU_SHARE=f` fixes the longest f of the calls to the CPU instead (1 = all on the
+(`BMB_RESCUE_GPU_GUIDED`, default 3/4 of what is left per launch, at least
+`BMB_RESCUE_GPU_TILE`, default 16,384; `BMB_RESCUE_GPU_LANES`, default 2).
+`BMB_RESCUE_CPU_SHARE=f` fixes the longest f of the calls to the CPU instead (1 = all on the
 CPU) and runs the GPU part as one launch. Results are stored by call index, so who computes what
 cannot change them (`rescue_split_matches_cpu_whatever_the_split`; on the chunk, the
 share-0.25 batch dump recomputed on the CPU).
@@ -297,7 +297,7 @@ computed by CPU workers) found 0 mismatches in 744,199 calls.
 | 20 CPU workers stealing | 198.1 s | 49% | 93.8% | 1.25 s |
 | fixed CPU share 0.25 (+ batch dump) | 224.2 s | 46% | 75.0% | 1.62 s |
 | fixed CPU share 1 (all planned calls on CPU workers) | 351.1 s | 26% | 0% | 5.92 s |
-| `NOMICS_GPU_RESCUE=0` (rescue inside pairing, CPU) | 337.9 s | 25% | — | — |
+| `BMB_GPU_RESCUE=0` (rescue inside pairing, CPU) | 337.9 s | 25% | — | — |
 
 A first sweep with the first kernel change (sweep1, partly overlapped by builds and tests, so
 not used above) agreed: 4 and 8 CPU workers with fixed 64k tiles lost 11-22 s.
@@ -310,11 +310,11 @@ at 70% busy the CPU is the tighter side. The default stays all on the GPU in one
 
 - Replays: the 30× batch dump and `bench/ksw/align2.bin`, 0 mismatches, paired and unpaired;
   `ksw_align2_gpu` (new: paired calls, a match score that reaches 255, unequal gaps) passes on
-  CUDA with and without `NOMICS_KSW_PAIR=0`, and on Metal (`--features metal`, Mac).
+  CUDA with and without `BMB_KSW_PAIR=0`, and on Metal (`--features metal`, Mac).
 - 30× chunk 1 byte gate: every sweep config above, identical.
-- `NOMICS_DIAG=1` on the chunk: identical, 197.2 s, 1,148 canary sweeps with no damage.
+- `BMB_DIAG=1` on the chunk: identical, 197.2 s, 1,148 canary sweeps with no damage.
 - `scripts/full_exome.sh tier1`: 18/18 PASS (total 300.8 s, align 209.1 s).
-- CPU-extension path (`NOMICS_GPU_EXTEND=0`), chunk 1, three runs each: 275.2, 262.0, 272.4 s
+- CPU-extension path (`BMB_GPU_EXTEND=0`), chunk 1, three runs each: 275.2, 262.0, 272.4 s
   against base 270.7, 281.4, 271.1 s (means 269.9 vs 274.4 s), all identical. No regression;
   its rescue tail drops from 1.30 to 0.97 s per batch.
 
@@ -388,7 +388,7 @@ byte-identical to the base build's):
 | Seed kernel, nsys | 85.2 GPU-s | 82.6 GPU-s |
 | GPU busy | 81% | 85% |
 
-`NOMICS_SEED_TABLE=<cache>` (opt-in) adds the k-mer table: 81.9 GPU-s, align 192.9 s, the
+`BMB_SEED_TABLE=<cache>` (opt-in) adds the k-mer table: 81.9 GPU-s, align 192.9 s, the
 same BAM. That is within noise of the branch, so it stays off.
 
 **What would move seeding further:** fewer BWT requests per read, not more parallelism. That

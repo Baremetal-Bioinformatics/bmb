@@ -1,4 +1,4 @@
-// Oracle for nomics-hc's PairHMM: GATK 4.6.2.0 LoglessPairHMM on generated cases.
+// Oracle for bmb-hc's PairHMM: GATK 4.6.2.0 LoglessPairHMM on generated cases.
 //   java -cp gatk-package-4.6.2.0-local.jar GatkPairHmm.java N SEED > pairhmm.tsv
 // Lines: "hap read quals ins del gcp hexResult" (quals as comma-separated ints).
 // Cases mimic HC: haplotypes are mutated random sequences, reads are noisy substrings,

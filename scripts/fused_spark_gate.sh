@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Gate and measure the fused GPU extension (NOMICS_GPU_EXTEND=fused) on the Spark.
+# Gate and measure the fused GPU extension (BMB_GPU_EXTEND=fused) on the Spark.
 # Steps, each logged to $OUT/summary.txt:
-#   1. build nomics + benches with cuda
+#   1. build bmb + benches with cuda
 #   2. kernel gates: extend_bench EXTEND_GPU=1 on the ksw dumps (refactor guard),
 #      fused_bench EXTEND_GPU=1 on the retry fixture and a tier0 chunk dump
 #   3. end-to-end gates with fused: tier1 (18/18) and wgs20
 #   4. 30x chunk 1: CPU extension, two-pass, fused (timing off), fused (timing on)
 #
-#   nohup flock "${NOMICS_LOCK:-$HOME/.cache/uni-rnaseq-resource.lock}" timeout 8h scripts/fused_spark_gate.sh [out] &
+#   nohup flock "${BMB_LOCK:-$HOME/.cache/bmb-resource.lock}" timeout 8h scripts/fused_spark_gate.sh [out] &
 # Needs $FUSED_DUMP (default ~/omics/bench/fused/tier0-0001.fused.bin, copied from the Mac) and
 # $FUSED_WGS_DUMP (default ~/omics/bench/fused/wgs30-0001.fused.bin: every 110th launch of 30x chunk 1).
 set -uo pipefail
@@ -21,8 +21,8 @@ export PATH=$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH
 cd "$REPO"
 
 say "build"
-cargo build --release --features cuda -p nomics > "$OUT/build.log" 2>&1 &&
-cargo build --release --features nomics-align/cuda -p nomics-align --example extend_bench --example fused_bench >> "$OUT/build.log" 2>&1 ||
+cargo build --release --features cuda -p bmb > "$OUT/build.log" 2>&1 &&
+cargo build --release --features bmb-align/cuda -p bmb-align --example extend_bench --example fused_bench >> "$OUT/build.log" 2>&1 ||
   { say "BUILD FAILED (see build.log)"; tail -30 "$OUT/build.log" >> "$S"; exit 1; }
 EX=$REPO/target/release/examples
 
@@ -36,7 +36,7 @@ for d in "$HOME"/omics/bench/ksw*/extend2.bin; do
   [ $rc -eq 0 ] && grep -q "; 0 mismatches of" "$log" || fail=1
   say "extend_bench $d: rc=$rc $(grep -iE 'gpu|mismatch' "$log" | tail -2 | tr '\n' ' ')"
 done
-for f in "$REPO/crates/nomics-align/tests/fixtures/fused-retry.bin" "$DUMP" "${FUSED_WGS_DUMP:-$HOME/omics/bench/fused/wgs30-0001.fused.bin}"; do
+for f in "$REPO/crates/bmb-align/tests/fixtures/fused-retry.bin" "$DUMP" "${FUSED_WGS_DUMP:-$HOME/omics/bench/fused/wgs30-0001.fused.bin}"; do
   [ -f "$f" ] || { say "MISSING $f"; fail=1; continue; }
   log=$OUT/fused_bench.$(basename "$f").log
   EXTEND_GPU=1 "$EX/fused_bench" "$f" 20 > "$log" 2>&1; rc=$?
@@ -47,17 +47,17 @@ done
 
 for tier in tier1 wgs20; do
   say "full_exome $tier fused"
-  NOMICS_GPU_EXTEND=fused "$REPO/scripts/full_exome.sh" "$tier" "$OUT/$tier-fused" > "$OUT/$tier-fused.log" 2>&1
+  BMB_GPU_EXTEND=fused "$REPO/scripts/full_exome.sh" "$tier" "$OUT/$tier-fused" > "$OUT/$tier-fused.log" 2>&1
   say "$tier fused rc=$?: $(grep -cE '^PASS|PASS ' "$OUT/$tier-fused.log") PASS, $(grep -cE 'FAIL' "$OUT/$tier-fused.log") FAIL; $(grep -iE 'total|wall' "$OUT/$tier-fused.log" | tail -1)"
 done
 
 # 30x chunk 1 four ways; nvidia-smi at 1 s alongside each.
 for mode in cpu twopass fused fused-timing; do
   case $mode in
-    cpu) env=(NOMICS_GPU_EXTEND=0 NOMICS_TIMING=0) ;;
-    twopass) env=(NOMICS_GPU_EXTEND=1 NOMICS_TIMING=0) ;;
-    fused) env=(NOMICS_GPU_EXTEND=fused NOMICS_TIMING=0) ;;
-    fused-timing) env=(NOMICS_GPU_EXTEND=fused NOMICS_TIMING=1) ;;
+    cpu) env=(BMB_GPU_EXTEND=0 BMB_TIMING=0) ;;
+    twopass) env=(BMB_GPU_EXTEND=1 BMB_TIMING=0) ;;
+    fused) env=(BMB_GPU_EXTEND=fused BMB_TIMING=0) ;;
+    fused-timing) env=(BMB_GPU_EXTEND=fused BMB_TIMING=1) ;;
   esac
   d=$OUT/wgs30-chunk1-$mode
   nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used --format=csv,noheader -l 1 > "$OUT/smi-$mode.csv" 2>/dev/null &

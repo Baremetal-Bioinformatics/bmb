@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Gate `nomics somatic mutect2` against the slice goldens (scripts/somatic_mutect2_slice.sh).
+# Gate `bmb somatic mutect2` against the slice goldens (scripts/somatic_mutect2_slice.sh).
 # Per contig, from one run of the command (rules in docs/GATES.md): every VCF record by
 # bytes, the header except ##GATKCommandLine, the stats file by bytes, the f1r2 archive
 # under its rule (scripts/somatic_f1r2_cmp.py), and the orientation priors learned from our
@@ -7,13 +7,13 @@
 # Shell and python3 only.
 #
 #   scripts/somatic_mutect2_gate.sh [CONTIG ...]   default: chr21 chr22 chr19 chr20 chr13 chr16 chr12
-#   NOMICS=path/to/nomics; NOMICS_M2_CALLS_GOLDENS (~/omics/runs/somatic); NOMICS_M2_CALLS_OUT keeps outputs
+#   BMB=path/to/bmb; BMB_M2_CALLS_GOLDENS (~/omics/runs/somatic); BMB_M2_CALLS_OUT keeps outputs
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$repo/target/release/nomics}
-root=${NOMICS_M2_CALLS_GOLDENS:-$HOME/omics/runs/somatic}
-ref=${NOMICS_M2_REFERENCE:-$HOME/omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta}
-out=${NOMICS_M2_CALLS_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/nomics-m2-calls.XXXXXX")}
+bin=${BMB:-$repo/target/release/bmb}
+root=${BMB_M2_CALLS_GOLDENS:-$HOME/omics/runs/somatic}
+ref=${BMB_M2_REFERENCE:-$HOME/omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta}
+out=${BMB_M2_CALLS_OUT:-$(mktemp -d "${TMPDIR:-/tmp}/bmb-m2-calls.XXXXXX")}
 contigs=("$@"); (( ${#contigs[@]} )) || contigs=(chr21 chr22 chr19 chr20 chr13 chr16 chr12)
 mkdir -p "$out"
 echo "Outputs: $out"

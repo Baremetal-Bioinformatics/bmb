@@ -4,8 +4,8 @@ on:
     paths:
       - ".github/workflows/community-evidence.yml"
       - "community/**"
-      - "crates/nomics/descriptors/**"
-      - "crates/nomics/profiles/**"
+      - "crates/bmb/descriptors/**"
+      - "crates/bmb/profiles/**"
       - "scripts/build_board.py"
       - "scripts/check_evidence.py"
       - "scripts/migrate_evidence.py"

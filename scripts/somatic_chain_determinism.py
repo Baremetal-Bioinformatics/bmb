@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exact chain regression: baseline plus six runs, including compressed bytes.
-Run under lockf -k /tmp/nomics-heavy.lock on macOS. Fresh output root required.
+Run under lockf -k /tmp/bmb-heavy.lock on macOS. Fresh output root required.
 The sole excluded file is the new, deliberately variable chain-timings.tsv.
 """
 import argparse
@@ -40,8 +40,8 @@ def main():
     thread_counts = args.threads or [1, 4, os.cpu_count() or 1]
     if args.repeats < 1 or any(t < 1 for t in thread_counts):
         p.error('thread counts and repeats must be positive')
-    fixture = Path(os.environ.get('NOMICS_CHAIN_FIXTURE', Path.home() / 'omics/runs/somatic/m2-multi'))
-    ref = Path(os.environ.get('NOMICS_CHAIN_REFERENCE', Path.home() / 'omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta'))
+    fixture = Path(os.environ.get('BMB_CHAIN_FIXTURE', Path.home() / 'omics/runs/somatic/m2-multi'))
+    ref = Path(os.environ.get('BMB_CHAIN_REFERENCE', Path.home() / 'omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta'))
     args.out.mkdir(exist_ok=args.resume)
     beds = args.out / 'beds'
     if not args.resume:
@@ -66,9 +66,9 @@ def main():
             cmd += ['--threads', str(threads)]
         print(f'RUN {name}', flush=True)
         env = dict(os.environ)
-        env.pop('NOMICS_CONTIG_SELF_CHECK', None)
+        env.pop('BMB_CONTIG_SELF_CHECK', None)
         if self_check:
-            env['NOMICS_CONTIG_SELF_CHECK'] = '1'
+            env['BMB_CONTIG_SELF_CHECK'] = '1'
         with (args.out / f'{name}.log').open('w') as log:
             subprocess.run(list(map(str, cmd)), stdout=log, stderr=log, check=True, env=env)
 

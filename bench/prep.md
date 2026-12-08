@@ -1,8 +1,8 @@
 # Read prep stage (fastp 1.1.0 equivalent)
 
-Gate: `nomics dev gate-chunks` compares the 24 chunk FASTQs (`NNNN.HG002_WES-L1_R{1,2}.fastp.fastq.gz`) from the reference run's fastp work dir by decompressed content. The filter counts are also compared with fastp's JSON `filtering_result`.
+Gate: `bmb dev gate-chunks` compares the 24 chunk FASTQs (`NNNN.HG002_WES-L1_R{1,2}.fastp.fastq.gz`) from the reference run's fastp work dir by decompressed content. The filter counts are also compared with fastp's JSON `filtering_result`.
 
-| Run | Chunks | Filter counts vs fastp JSON | nomics wall | fastp wall (trace) |
+| Run | Chunks | Filter counts vs fastp JSON | bmb wall | fastp wall (trace) |
 |---|---|---|---|---|
 | tier0 (2026-10-08) | **24/24 IDENTICAL** | identical (975,636 passed, 15,172 low quality, 310 N) | 0.78 s | — |
 | tier1 (2026-10-08) | **24/24 IDENTICAL** (~3.37M pairs each) | identical (80,987,784 / 750,384 / 16,388) | 51.2 s (filter 29.1 s + chunk write 22 s) | 44.9 s (12 threads) |

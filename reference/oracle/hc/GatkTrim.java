@@ -1,4 +1,4 @@
-// Oracle for nomics-hc stage 6: GATK 4.6.2.0 region trimming after assembly, as callRegion does it
+// Oracle for bmb-hc stage 6: GATK 4.6.2.0 region trimming after assembly, as callRegion does it
 // (getVariationEvents(0) -> AssemblyRegionTrimmer.trim -> AssemblyResultSet.trimTo -> read stubs and
 // filterNonPassingReads), on given regions/memberships.
 //   java -cp gatk.jar GatkTrim.java <recal.bam> <ref.fasta> <regions.tsv> > trimmed.tsv

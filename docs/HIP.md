@@ -1,6 +1,6 @@
 # HIP backend (AMD GPUs, ROCm): experimental
 
-`--features hip` builds nomics' existing CUDA kernels for AMD GPUs with hipcc.
+`--features hip` builds bmb' existing CUDA kernels for AMD GPUs with hipcc.
 It was first tested on 2026-11-19 on a Radeon 890M iGPU: Ryzen AI 9 HX PRO 370,
 gfx1150, ROCm 7.2.4. The test box was an Ubuntu 24.04 LXC container on a Linux host,
 using the host kernel's amdgpu driver.
@@ -8,8 +8,8 @@ using the host kernel's amdgpu driver.
 ## Build
 
 ```sh
-cargo build --release -p nomics --features hip    # implies `cuda`
-# NOMICS_HIPCC (default /opt/rocm/bin/hipcc), NOMICS_HIP_ARCH (default gfx1150)
+cargo build --release -p bmb --features hip    # implies `cuda`
+# BMB_HIPCC (default /opt/rocm/bin/hipcc), BMB_HIP_ARCH (default gfx1150)
 ```
 
 ROCm needs these packages:
@@ -32,7 +32,7 @@ Only wave32 targets (RDNA, gfx10+) are accepted, because the kernels assume
     wave kernels rely on;
   - make `__maxnreg__` / `__grid_constant__` / the shared-memory carveout no-ops.
 - **Inline PTX.** The wave kernels' inline PTX (`prmt`, `ld.shared`/`st.shared`,
-  the opaque `mov`) has `#ifdef NOMICS_HIP` alternatives in `ksw.cu`, using LDS
+  the opaque `mov`) has `#ifdef BMB_HIP` alternatives in `ksw.cu`, using LDS
   address-space pointers.
 - **`-ffp-contract=off`** matches nvcc's `--fmad=false`.
 - **`hip` implies `cuda`**, so every Rust path is shared. The Rust side only calls
@@ -68,7 +68,7 @@ tested:
 | **Memory freed and then reallocated at the same address** | **not mapped**: GPU page fault |
 
 Because of that last case, `nm_map` never caches by address and maps on every
-launch. Ranges held by `nomics_host_register` (`GpuHostBuf`) are mapped once
+launch. Ranges held by `bmb_host_register` (`GpuHostBuf`) are mapped once
 and skipped until they are unregistered, which happens before they are freed.
 Everything mapped at once must fit in the GTT aperture: 46 GiB on the test box,
 reported as `max_buffer_bytes`.
@@ -77,10 +77,10 @@ reported as `max_buffer_bytes`.
 
 | Stage | Where | Override |
 |---|---|---|
-| Seeding | **CPU** (`verify --device cuda` does not set `NOMICS_GPU_SEED`) | `NOMICS_GPU_SEED=1` |
-| Fused extend | GPU | `NOMICS_GPU_EXTEND=0` |
-| Mate rescue | **GPU, even with CPU seeding** (on CUDA it only runs with GPU seeding) | `NOMICS_GPU_RESCUE=0`; `=1` forces it on any GPU build |
-| PairHMM (HaplotypeCaller) | **CPU**: exact on the GPU but slower | `NOMICS_GPU=1` |
+| Seeding | **CPU** (`verify --device cuda` does not set `BMB_GPU_SEED`) | `BMB_GPU_SEED=1` |
+| Fused extend | GPU | `BMB_GPU_EXTEND=0` |
+| Mate rescue | **GPU, even with CPU seeding** (on CUDA it only runs with GPU seeding) | `BMB_GPU_RESCUE=0`; `=1` forces it on any GPU build |
+| PairHMM (HaplotypeCaller) | **CPU**: exact on the GPU but slower | `BMB_GPU=1` |
 
 The striped `ksw_align2` kernel is not ported. It returns Unavailable and the
 wavefront kernel is used instead, as on Metal.
@@ -90,9 +90,9 @@ wavefront kernel is used instead, as on Metal.
 ### Uninstrumented alternating `tier1` A/B (`1fb177f`, 2026-11-25)
 
 Six uninstrumented alternating launches (`cpu, hip, hip, cpu, cpu, hip`, 20
-threads, `--spill-prep`, dense SA interval 4, no `NOMICS_TIMING=1`) ran back to
+threads, `--spill-prep`, dense SA interval 4, no `BMB_TIMING=1`) ran back to
 back on the idle Radeon 890M container (`91 GiB` physical RAM probed by
-`nomics doctor`, `66.89 GiB/s` 256 MiB GPU sum; `quick-synthetic-v1` `41/41` in
+`bmb doctor`, `66.89 GiB/s` 256 MiB GPU sum; `quick-synthetic-v1` `41/41` in
 `0.42 s`, `0.004 Wh`). All six runs passed `41/41` against
 `reference/tier1-wes-20261008-r1.digest.tsv` (`42,358` VCF records each):
 
@@ -122,9 +122,9 @@ HIP defaults only; it did not run GPU seeding or extend without rescue.
 
 | Run | Wall | Peak RSS | Digests |
 |---|---|---|---|
-| tier0, `NOMICS_DIAG=1 NOMICS_GPU_SEED=1` | 45 s | 15.4 GB | **41/41 PASS** |
+| tier0, `BMB_DIAG=1 BMB_GPU_SEED=1` | 45 s | 15.4 GB | **41/41 PASS** |
 | tier1 exome, `--spill-prep`, CPU-only build | 1,944 s | 32.3 GB | 41/41 PASS |
-| tier1, `--spill-prep`, `NOMICS_DIAG=1 NOMICS_GPU_SEED=1` (GPU seed + extend + rescue) | 1,795 s | 33.1 GB | **41/41 PASS** |
+| tier1, `--spill-prep`, `BMB_DIAG=1 BMB_GPU_SEED=1` (GPU seed + extend + rescue) | 1,795 s | 33.1 GB | **41/41 PASS** |
 | tier1, `--spill-prep`, CPU seeding, GPU fused extend only | 1,436 s | 32.9 GB | **41/41 PASS** |
 | tier1, `--spill-prep`, CPU seeding, GPU extend + rescue (the HIP defaults) | 1,274 s | 32.9 GB | **41/41 PASS** |
 
@@ -133,15 +133,15 @@ machine was not confirmed idle during the runs. The digests are firm; the wall
 times are indicative only and are superseded by the A/B above. The gap between
 extend only and extend + rescue is within what one run per configuration can
 resolve, and it has not been repeated. The GPU seeding row also ran with
-`NOMICS_DIAG=1` (guard pages and canaries), so its time is not comparable with
+`BMB_DIAG=1` (guard pages and canaries), so its time is not comparable with
 the others.
 
 In these tier1 GPU runs, all 507 M fused-extend jobs ran on the GPU with 0 CPU
 fallbacks and 0 band retries. Tests that pass:
 
-- `nomics-gpu` unit tests, `nomics selftest`, and `ksw_align2_gpu` (GPU vs CPU
+- `bmb-gpu` unit tests, `bmb selftest`, and `ksw_align2_gpu` (GPU vs CPU
   at every kernel width).
-- The CUDA build of the same branch still builds and passes the `nomics-gpu`
+- The CUDA build of the same branch still builds and passes the `bmb-gpu`
   and `ksw_align2_gpu` tests on the Spark.
 
 **Don't use GPU seeding on this class of GPU.** The seed kernel took ~13 s per
@@ -181,7 +181,7 @@ Ported (buffer mapping only; the recurrence is explicit `__dadd_rn`/`__dmul_rn`)
 | CPU prefix trie, 20 threads | 6.76 G pair-cells/s |
 
 FP64 on consumer RDNA is too slow to help, so the GPU path is opt-in
-(`NOMICS_GPU=1`). tier0 with it still passes 41/41, but HaplotypeCaller took
+(`BMB_GPU=1`). tier0 with it still passes 41/41, but HaplotypeCaller took
 9.6 s against 7.0 s without it.
 
 ## Next

@@ -1,4 +1,4 @@
-# Porting nomics from GATK 4.6.2.0 to 4.0.12.0: source diff and effort
+# Porting bmb from GATK 4.6.2.0 to 4.0.12.0: source diff and effort
 
 **Scope:** what changes when our exact GATK 4.6.2.0 port (MarkDuplicates, BaseRecalibrator + ApplyBQSR, `HaplotypeCaller -ERC GVCF`, GenotypeGVCFs) is re-pinned to **GATK 4.0.12.0**, the version used for the UK Biobank 500k WGS GATK release. This page covers GATK, Picard, htsjdk and GKL internals only. The pipeline side (BWA, samtools, CRAM, goldens) is in `port-ukb-pipeline-and-goldens.md`.
 

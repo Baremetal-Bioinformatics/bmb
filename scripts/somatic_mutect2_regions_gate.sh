@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Gate `nomics somatic mutect2-regions` (Mutect2's traversal, read filters, activity and
+# Gate `bmb somatic mutect2-regions` (Mutect2's traversal, read filters, activity and
 # assembly regions) against the slice goldens made by scripts/somatic_mutect2_slice.sh.
 # Per contig (docs/GATES.md): the assembly-region file by bytes, the stats file by bytes, and
 # the read-filter summary (every per-filter count, in order, and the totals) against GATK's log.
 #
 #   scripts/somatic_mutect2_regions_gate.sh [CONTIG ...]     default: chr21 chr22 chr19 chr20 chr13 chr16 chr12
-#   NOMICS=path/to/nomics; goldens under ${M2_GOLDENS:-~/omics/runs/somatic}/m2-CONTIG
+#   BMB=path/to/bmb; goldens under ${M2_GOLDENS:-~/omics/runs/somatic}/m2-CONTIG
 set -uo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/fixture_policy.sh"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$REPO/target/release/nomics}
+bin=${BMB:-$REPO/target/release/bmb}
 root=${M2_GOLDENS:-$HOME/omics/runs/somatic}
 ref=${REF:-$HOME/omics/ref/GATK.GRCh38}/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta
 contigs=("$@"); (( ${#contigs[@]} )) || contigs=(chr21 chr22 chr19 chr20 chr13 chr16 chr12)

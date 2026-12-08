@@ -16,7 +16,7 @@ with full function return between them; the chain consumes their published BAMs.
 
 ## Local validation
 
-All heavy work used `lockf -k /tmp/nomics-heavy.lock`; no concurrent/background
+All heavy work used `lockf -k /tmp/bmb-heavy.lock`; no concurrent/background
 heavy jobs, no workspace-wide test invocation. Builds used this checkout's
 `target/`. `/usr/bin/time -l` required sandbox escalation because the sandbox
 blocked `sysctl kern.clockrate`; the first sandboxed test run passed its tests
@@ -26,12 +26,12 @@ successful measurements with that restriction lifted.
 Commands were run from the checkout root:
 
 ```sh
-lockf -k /tmp/nomics-heavy.lock /usr/bin/time -l cargo build --release -p nomics
-lockf -k /tmp/nomics-heavy.lock bash /tmp/nomics-pair-fixture.sh
-lockf -k /tmp/nomics-heavy.lock bash /tmp/nomics-pair-plumbing/run.sh
-lockf -k /tmp/nomics-heavy.lock bash /tmp/nomics-pair-plumbing/chain.sh
-lockf -k /tmp/nomics-heavy.lock bash /tmp/nomics-pair-tests.sh
-lockf -k /tmp/nomics-heavy.lock python3 /tmp/nomics-pair-plumbing/gate-selftest.py
+lockf -k /tmp/bmb-heavy.lock /usr/bin/time -l cargo build --release -p bmb
+lockf -k /tmp/bmb-heavy.lock bash /tmp/bmb-pair-fixture.sh
+lockf -k /tmp/bmb-heavy.lock bash /tmp/bmb-pair-plumbing/run.sh
+lockf -k /tmp/bmb-heavy.lock bash /tmp/bmb-pair-plumbing/chain.sh
+lockf -k /tmp/bmb-heavy.lock bash /tmp/bmb-pair-tests.sh
+lockf -k /tmp/bmb-heavy.lock python3 /tmp/bmb-pair-plumbing/gate-selftest.py
 ```
 
 The fixture and pipeline commands are now preserved in
@@ -39,13 +39,13 @@ The fixture and pipeline commands are now preserved in
 To repeat exactly that recipe with fresh artifact paths:
 
 ```sh
-lockf -k /tmp/nomics-heavy.lock bash scripts/somatic_run_plumbing.sh /tmp/nomics-pair-repeat
+lockf -k /tmp/bmb-heavy.lock bash scripts/somatic_run_plumbing.sh /tmp/bmb-pair-repeat
 ```
 
 They use installed samtools (`view`, `collate`, `fastq`) on the existing
 `~/omics/runs/somatic/m2-chr21/{HCC1395BL_WES,HCC1395_WES}.chr21.bam`, retain the
 first 2,000 complete pairs from chr21:10400001-10500000, and gzip paired FASTQs.
-All fixtures and outputs are external to git, under `/tmp/nomics-pair-plumbing`.
+All fixtures and outputs are external to git, under `/tmp/bmb-pair-plumbing`.
 The three command scripts and their full stderr/time files remain there.
 Reference, dense-SA and known-sites cache are the existing `~/omics` copies;
 somatic resources are the slice's indexed chr21 VCFs. Six CPU threads, no GPU.
@@ -82,10 +82,10 @@ inside the outer lock):
 ```sh
 for filter in somatic_run::tests somatic_chain::tests tests::pair_cli_constraints \
   tests::run_requires_sample_and_prefix pipeline::identity_tests; do
-  /usr/bin/time -l cargo test -p nomics --bin nomics "$filter"
+  /usr/bin/time -l cargo test -p bmb --bin bmb "$filter"
 done
-NOMICS_SOMATIC_INTERVALS="$HOME/omics/runs/somatic/S1-r1/golden/intervals" \
-  /usr/bin/time -l cargo test -p nomics --bin nomics \
+BMB_SOMATIC_INTERVALS="$HOME/omics/runs/somatic/S1-r1/golden/intervals" \
+  /usr/bin/time -l cargo test -p bmb --bin bmb \
   scatter::tests::somatic_reference_groups -- --ignored
 ```
 
@@ -104,9 +104,9 @@ running the actual Rust scatter implementation reproduced **296,453 records**,
 full target BED is absent locally; equivalence from that input remains for the
 gate machine. The self-test of `CHAIN_PRODUCED` compared reference output copies
 to the goldens: 16/16 pass; removing one produced stats file gave a failure.
-Those 16 are a comparator-harness self-test, **not nomics reference results**.
+Those 16 are a comparator-harness self-test, **not bmb reference results**.
 
-`cargo check -q -p nomics`, shell syntax checks, Python compilation and
+`cargo check -q -p bmb`, shell syntax checks, Python compilation and
 `git diff --check` pass. Clippy completes; it reports the pre-existing HC
 `fetch_update` deprecation and a large CLI enum warning (the new run flags enlarge
 that one startup allocation). The new module's manual-flatten suggestion was fixed.
@@ -114,8 +114,8 @@ that one startup allocation). The new module's manual-flatten suggestion was fix
 The final work layout was also rerun through the checked-in script:
 
 ```sh
-lockf -k /tmp/nomics-heavy.lock /usr/bin/time -l cargo build --release -p nomics
-lockf -k /tmp/nomics-heavy.lock bash scripts/somatic_run_plumbing.sh /tmp/nomics-pair-final
+lockf -k /tmp/bmb-heavy.lock /usr/bin/time -l cargo build --release -p bmb
+lockf -k /tmp/bmb-heavy.lock bash scripts/somatic_run_plumbing.sh /tmp/bmb-pair-final
 ```
 
 Again 90 byte comparisons, four BAM gates and two metrics comparisons passed.
@@ -124,10 +124,10 @@ those paths prevent a sample named `chain` from aliasing chain work by construct
 normal boundary high-water 13,733,773,312 bytes, tumour boundary 14,208,516,096.
 Final independent normal/tumour runs: 5.66/5.49 s and
 13,738,033,152/13,738,786,816 bytes; standalone chain: 0.35 s and 108,019,712 bytes.
-Final artifacts: `/tmp/nomics-pair-final`; full comparison log:
-`/tmp/nomics-pair-final.log`. The work naming fix changes only pair staging paths.
+Final artifacts: `/tmp/bmb-pair-final`; full comparison log:
+`/tmp/bmb-pair-final.log`. The work naming fix changes only pair staging paths.
 Fixture-policy checks also passed: absent fixtures return 77 by default and 1
-with `NOMICS_REQUIRE_FIXTURES=1`, without creating the output.
+with `BMB_REQUIRE_FIXTURES=1`, without creating the output.
 
 ## Mac tier0 germline regression
 
@@ -135,14 +135,14 @@ Run **once**, with the pinned DS (the subsequent pair-only work-directory naming
 fix does not enter this single-sample path):
 
 ```sh
-lockf -k /tmp/nomics-heavy.lock env NOMICS_BUILD_DIR="$PWD/target" \
-  NOMICS_RG_DS="<the gate machine's absolute path to Homo_sapiens_assembly38.fasta, as in the golden read groups>" \
-  NOMICS_THREADS=6 bash scripts/mac_tier0.sh cpu /tmp/nomics-pair-tier0
+lockf -k /tmp/bmb-heavy.lock env BMB_BUILD_DIR="$PWD/target" \
+  BMB_RG_DS="<the gate machine's absolute path to Homo_sapiens_assembly38.fasta, as in the golden read groups>" \
+  BMB_THREADS=6 bash scripts/mac_tier0.sh cpu /tmp/bmb-pair-tier0
 ```
 
 **PASS, all 41 digests**, including 1,047 HC records. `/usr/bin/time -l`:
 16.54 s; peak RSS **14,929,084,416 bytes**. Full evidence:
-`/tmp/nomics-pair-tier0/{time.txt,stages.tsv,digest-compare.txt,run.log}`.
+`/tmp/bmb-pair-tier0/{time.txt,stages.tsv,digest-compare.txt,run.log}`.
 This checks the single-sample path against its existing golden, not the new pair
 against the somatic reference.
 
@@ -151,12 +151,12 @@ against the somatic reference.
 Build the branch on the gate machine first, then run under its resource lock:
 
 ```sh
-flock "$NOMICS_LOCK" env \
-  NOMICS="$PWD/target/release/nomics" NOMICS_REQUIRE_FIXTURES=1 \
-  NOMICS_THREADS=20 TMPDIR=/tmp \
+flock "$BMB_LOCK" env \
+  BMB="$PWD/target/release/bmb" BMB_REQUIRE_FIXTURES=1 \
+  BMB_THREADS=20 TMPDIR=/tmp \
   bash scripts/somatic_run_gate.sh \
   "$HOME/omics/runs/somatic/S1-r1" \
-  "$HOME/omics/runs/somatic/nomics-run-pair-426bdc8"
+  "$HOME/omics/runs/somatic/bmb-run-pair-426bdc8"
 ```
 
 Use a fresh output path. The script prints all preprocessing stage timings,

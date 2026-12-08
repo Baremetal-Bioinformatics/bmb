@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Parabricks 4.7.1 bake-off on the Spark, same inputs as sarek/nomics tier1.
+# Parabricks 4.7.1 bake-off on the Spark, same inputs as sarek/bmb tier1.
 #
 #   scripts/bakeoff/parabricks.sh <outdir>      (under the resource lock, nohup)
 #

@@ -1,0 +1,4 @@
+chr1	TEST	exon	101	200	.	+	.	gene_id "G1"; transcript_id "T_PLUS"; gene_name "G1"; gene_type "protein_coding";
+chr1	TEST	exon	401	500	.	+	.	gene_id "G1"; transcript_id "T_PLUS"; gene_name "G1"; gene_type "protein_coding";
+chr1	TEST	exon	501	550	.	-	.	gene_id "G2"; transcript_id "T_MINUS"; gene_name "G2"; gene_type "protein_coding";
+chr1	TEST	exon	751	850	.	-	.	gene_id "G2"; transcript_id "T_MINUS"; gene_name "G2"; gene_type "protein_coding";

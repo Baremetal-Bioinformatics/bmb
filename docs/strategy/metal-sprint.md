@@ -2,7 +2,7 @@
 
 *The cloud and kit scripts this document names (`scripts/cloud/`, `scripts/kit/`) drive one owner's AWS account and are not part of the public repository; the measurements and code changes they produced are.*
 
-Goal: an exact `nomics run` (FASTQ → VCF, every gate identical to sarek) on Apple Silicon.
+Goal: an exact `bmb run` (FASTQ → VCF, every gate identical to sarek) on Apple Silicon.
 It needs a measured CPU control arm, and a Metal path that ships only if it beats that arm
 (docs/METHODOLOGY.md). The rented box is for full-scale runs. Everything that fits in 24 GB is done
 on the local M4 Pro first, before the 24 h clock starts.
@@ -14,17 +14,17 @@ on the local M4 Pro first, before the 24 h clock starts.
   bit-exact on macOS) and HC uses its own fdlibm. The workspace builds with the GPU stub on
   the Mac. A full run has never been done on macOS.
 - **GPU code is CUDA-only.** About 2.5 k lines of `.cu` sit behind a C ABI
-  (`crates/nomics-gpu/shim/nomics_gpu.h`), and Rust only sees that header. A Metal backend
-  can implement the same ABI, which leaves the callers in `nomics-align` and `nomics-hc`
+  (`crates/bmb-gpu/shim/bmb_gpu.h`), and Rust only sees that header. A Metal backend
+  can implement the same ABI, which leaves the callers in `bmb-align` and `bmb-hc`
   untouched.
 - **Memory.** The tier1 exome in memory peaks at 57.6 GB (`bench/full.md`). The FM-index
   is 5.6 GB and the dense SA 8.0 GB. Whole-genome mode peaked at 22.6 GB on wgs20 and
   74.5–80 GB at 30×.
-- **Exactness gate without shipping goldens.** `scripts/kit/` + `nomics dev digest` checks
+- **Exactness gate without shipping goldens.** `scripts/kit/` + `bmb dev digest` checks
   41 normalized artifact digests. `run.sh` is Linux/CUDA-specific: it uses `stat -c`,
   GNU time, numactl and nvidia-smi.
-- **Kernel oracles.** `crates/nomics-align/examples/{ksw_bench,extend_bench}.rs` replay
-  dumped calls (`NOMICS_DUMP_KSW`, `extend2.bin`) and compare the GPU against the dump with
+- **Kernel oracles.** `crates/bmb-align/examples/{ksw_bench,extend_bench}.rs` replay
+  dumped calls (`BMB_DUMP_KSW`, `extend2.bin`) and compare the GPU against the dump with
   0 mismatches. The dumps live on the Spark.
 
 ## Metal vs CUDA, what matters for our kernels
@@ -35,7 +35,7 @@ on the local M4 Pro first, before the 24 h clock starts.
 | Warp ops | `__shfl*` (ksw, extend, pairhmm), `__syncwarp`, `__popc` | `simd_shuffle*`, `simdgroup_barrier`, `popcount` | Direct map. Check `threadExecutionWidth == 32` at runtime instead of assuming it. |
 | Atomics + spin | `atomicCAS` slot claim + `__nanosleep` spin (`seed.cu:429`) | 32-bit atomics; no sleep; no forward-progress guarantee for spin-waits | **Redesign, don't translate.** Fetch-add slot claiming or a two-pass count/scan. |
 | Streams/priority | `cudaStreamCreateWithPriority`, 3 streams | `MTLCommandQueue` per stream; no priorities | Seed/rescue/extend each get their own queue. Seeding's priority over rescue becomes an ordering question. |
-| Async tickets | `cudaEvent` (`ticket.cuh`, `stream.cu`) | `MTLSharedEvent` or `addCompletedHandler` | Same ticket ABI; `nomics_ticket_wait` blocks on the event value. |
+| Async tickets | `cudaEvent` (`ticket.cuh`, `stream.cu`) | `MTLSharedEvent` or `addCompletedHandler` | Same ticket ABI; `bmb_ticket_wait` blocks on the event value. |
 | Zero-copy host memory | GPU reads HostBuf in place (2 MiB THP) | `newBufferWithBytesNoCopy` (page-aligned ptr and length) | HostBuf is already 2 MiB aligned and rounded. Watch `maxBufferLength` (index + SA = 13.6 GB; may need splitting). |
 | Page size | 4 K + THP 2 MiB, `MADV_HUGEPAGE` | 16 K pages, no THP advice | HostBuf degrades gracefully. The huge-page warnings must not fire as false alarms on macOS. |
 | Shared mem | `__shared__` (fused, ksw, seed) | `threadgroup` memory, 32 KB | Check ksw/fused tile sizes fit. |
@@ -76,13 +76,13 @@ errors. Check with:
 ### Progress
 
 - **A1 done (2026-10-21).** `cargo test --workspace --release` passes on macOS (M4 Pro). The
-  only failure was `nomics-hc/tests/annotate.rs`, whose fixture lived in an old session's
+  only failure was `bmb-hc/tests/annotate.rs`, whose fixture lived in an old session's
   scratch dir; it is now `#[ignore]` like the other local-oracle tests. HostBuf's huge-page
   warnings already stay quiet off Linux.
-- **A3 done (2026-10-21).** `--features metal` (on `nomics-gpu` and `nomics`): ObjC shim
-  `shim/metal/nomics_metal.m` implements `nomics_device_info_get` and
-  `nomics_sum_u64_in_place` from `nomics_gpu.h`. Kernels are compiled with
-  `-fno-fast-math` into one metallib, embedded in the static lib. `nomics selftest` on
+- **A3 done (2026-10-21).** `--features metal` (on `bmb-gpu` and `bmb`): ObjC shim
+  `shim/metal/bmb_metal.m` implements `bmb_device_info_get` and
+  `bmb_sum_u64_in_place` from `bmb_gpu.h`. Kernels are compiled with
+  `-fno-fast-math` into one metallib, embedded in the static lib. `bmb selftest` on
   the local M4 Pro (Apple9 family, 20 GPU cores):
   - in-place GPU sum of a HostBuf: **231–236 GiB/s** (1–12 GiB; Spark 154 GiB/s), exact;
   - `recommendedMaxWorkingSetSize` 17.8 GiB, **`maxBufferLength` 13.3 GiB**: the FM-index
@@ -91,10 +91,10 @@ errors. Check with:
     time). Resident buffers (index, SA, scratch pools) must be wrapped once. That needs a
     register/unregister ABI tied to HostBuf's lifetime, not a transparent cache: a freed
     and remapped address would leave a stale wrapper. Design it before A5/A6.
-  - `nomics_gpu.h` gained `max_buffer_bytes` (CUDA sets `SIZE_MAX`; not yet compiled on
+  - `bmb_gpu.h` gained `max_buffer_bytes` (CUDA sets `SIZE_MAX`; not yet compiled on
     the Spark).
-- **Register-once ABI done (2026-10-21).** `nomics_host_register/unregister` in
-  `nomics_gpu.h` (CUDA: no-ops in `stream.cu`). The Metal shim wraps a registered range
+- **Register-once ABI done (2026-10-21).** `bmb_host_register/unregister` in
+  `bmb_gpu.h` (CUDA: no-ops in `stream.cu`). The Metal shim wraps a registered range
   once and binds it for any launch pointer inside it. Rust owns registration through
   `RegBuf` (a HostBuf registered for its whole life; dropped only after its launches are
   waited). The same Rust backend module now builds for `cuda` or `metal`. Kernels the
@@ -126,7 +126,7 @@ errors. Check with:
   - `ksw_bench` exome `align2.bin`: **0 mismatches / 62,000 calls**. Kernel 0.157 s vs
     0.176 s on 14 CPU threads (M4 Pro).
   - `ksw_bench` wgs20 `align2.bin`: **0 / 70,248**. Kernel 0.274 s vs CPU 0.305 s.
-  - `nomics-align/tests/ksw_align2_gpu.rs` matches the CPU port on synthetic calls:
+  - `bmb-align/tests/ksw_align2_gpu.rs` matches the CPU port on synthetic calls:
     - windows up to the 4,000-base GPU cap (two alignments per threadgroup);
     - reads of 100–512 bp, so **all five kernel widths** run. The dumps' 151 bp reads use
       only the 4- and 5-column kernels;
@@ -136,18 +136,18 @@ errors. Check with:
     mutant (`rev.gmax == score` → `>= score - 1`) is equivalent in practice, because the
     reverse pass re-scores the same alignment.
   - Every width's pipeline allows 1,024 threads per threadgroup on the M4 Pro
-    (`NOMICS_METAL_INFO=1` prints this). The launcher still clamps simdgroups to that
+    (`BMB_METAL_INFO=1` prints this). The launcher still clamps simdgroups to that
     limit, because dispatching past it would fail a whole batch back to the CPU.
-  - In `nomics run`, rescue goes to the GPU only when GPU seeding succeeded; with A6 below,
-    `NOMICS_GPU_SEED=1` turns on both under Metal.
+  - In `bmb run`, rescue goes to the GPU only when GPU seeding succeeded; with A6 below,
+    `BMB_GPU_SEED=1` turns on both under Metal.
 - **Cross-model review (gpt-6.1-sol, 2026-10-21) of the shim: three findings, all fixed.**
   - A nil compute encoder is now an error. Before, an empty command buffer would "succeed"
     with stale results.
   - Rescue threadgroup sizing is computed in `size_t` and bounded before narrowing. A
     huge target could wrap it. `ksw.cu` has the same pattern; it was left alone because
     targets above 4,000 never reach it.
-  - A failed ticket drains its queue, as `nomics_gpu.h` requires, and
-    `nomics_stream_destroy` reports a failed drain.
+  - A failed ticket drains its queue, as `bmb_gpu.h` requires, and
+    `bmb_stream_destroy` reports a failed drain.
   - The review found no issue in the registry or ARC lifetimes, the Rust ticket ownership,
     or the kernel-vs-CUDA semantics.
 - **A6 done (2026-10-21): seed search on Metal, exact.** `shim/metal/seed.metal` ports
@@ -160,16 +160,16 @@ errors. Check with:
   `RegBuf`s, and there is no local-memory kernel: no scratch means CPU fallback.
   - `seed_gate` on **all of tier0 (991,118 reads)**: every read the GPU finishes is
     identical to the CPU. This holds for cap64 (3,421 overflow to the CPU), two-pass (473),
-    two-pass with the k = 12 table (473), and plain lists (`NOMICS_SEED_PACK=0`, same
+    two-pass with the k = 12 table (473), and plain lists (`BMB_SEED_PACK=0`, same
     counts).
   - Speed on the M4 Pro: two-pass, 662k-read batch in 658 ms (~1.0 µs/read). The Spark
     did tier0 at ~0.73 µs/read.
   - Still to do: register the 3.2 GB BWT words once. Today each launch wraps them, which
     costs only first-touch mapping per batch.
 - **A8 done (2026-10-21): tier0 FASTQ → VCF on the local M4 Pro, both arms exact.**
-  `scripts/mac_tier0.sh cpu|metal` runs `nomics run` and digests every artifact. It
+  `scripts/mac_tier0.sh cpu|metal` runs `bmb run` and digests every artifact. It
   compares them with `reference/tier0-wes-20261008-r1.digest.tsv` (41 artifacts, made on
-  the Spark from the sarek tier0 golden with `nomics dev digest`), so no goldens ship.
+  the Spark from the sarek tier0 golden with `bmb dev digest`), so no goldens ship.
 
   | tier0, 14 threads | total | align | peak RSS | digests |
   |---|---:|---:|---:|---|
@@ -196,8 +196,8 @@ exactness-critical ports: `gpt-6.1-sol` at high/max, lead reviews diffs and gate
 2. **Kit on macOS.** Port `scripts/kit/run.sh` (BSD `stat`, `/usr/bin/time -l`,
    `sysctl hw.ncpu`, no numactl, a Metal device check instead of nvidia-smi). Done when
    `--digest-only` works on macOS against a Spark run dir.
-3. **Metal backend skeleton.** Add the `metal` feature in `nomics-gpu`: `shim/*.metal`,
-   an ObjC shim implementing `nomics_gpu.h`, and `build.rs` compiling the metallib. Queues
+3. **Metal backend skeleton.** Add the `metal` feature in `bmb-gpu`: `shim/*.metal`,
+   an ObjC shim implementing `bmb_gpu.h`, and `build.rs` compiling the metallib. Queues
    act as streams and `MTLSharedEvent` as tickets. Smoke test: `sum_u64_in_place` on a
    HostBuf via no-copy, with bandwidth printed (Spark: 154 GiB/s; M4 Pro peak ~273 GB/s).
    **Record `maxBufferLength` and `recommendedMaxWorkingSetSize`.** If 13.6 GB cannot be one
@@ -255,7 +255,7 @@ and is standard. Mac instances are bare metal, so CloudWatch shows no CPU and it
 counters are not a boot signal. The hour budget counts from 10:20.
 
 **Box:** Apple M4 Max, 16 cores, 128 GiB, macOS **15.8**, Command Line Tools only, **no Metal
-compiler** (the kit's prebuilt kernels are used). `nomics selftest`: Apple9, 40 GPU
+compiler** (the kit's prebuilt kernels are used). `bmb selftest`: Apple9, 40 GPU
 cores, 96 GiB GPU working set, 72 GiB largest buffer. **In-place GPU sum: 433 GiB/s**
 (Spark 154 GiB/s), exact.
 
@@ -283,12 +283,12 @@ cores, 96 GiB GPU working set, 72 GiB largest buffer. **In-place GPU sum: 433 Gi
 | + fused GPU extension (`4fa728d`) | 409.9 s | 20.0 | 314.4 | 32.6 | 20.2 | 22.6 | 115 GB | PASS |
 
 \* includes building the known-sites cache. The CPU arm's 132 "GPU seed search failed"
-fallbacks came from `run.sh` setting `NOMICS_GPU_SEED` for both arms; fixed (`7a7daa2`).
+fallbacks came from `run.sh` setting `BMB_GPU_SEED` for both arms; fixed (`7a7daa2`).
 
 **Go/no-go (12:00): GO.** The Metal arm is 1.83–1.86× the CPU arm end to end (align
 2.04×), exact on every run, with zero GPU fallbacks.
 
-**Profile of the Metal arm** (`NOMICS_TIMING=1`, 132 batches of 662k reads):
+**Profile of the Metal arm** (`BMB_TIMING=1`, 132 batches of 662k reads):
 - seeding: ~0.55 s of GPU per batch (~70–82 GPU-s), fully overlapped;
 - rescue: 46 s;
 - CPU align (chaining, `ksw_extend2`, CPU seeding of overflow reads): **7,550 CPU-s**,
@@ -309,8 +309,8 @@ kernels 219 s + rescue 52 s of GPU time in a 309 s batch timeline. The fused ker
 is ~2× its isolated rate, because seeding, rescue and extension contend for one GPU, and
 Metal has no queue priorities (CUDA runs extension at the highest priority).
 
-**More tiles in flight fixes it** (`NOMICS_GPU_EXTEND_LANES`; two-pass seeding, fused
-extension, `NOMICS_TIMING=1`; every run PASS):
+**More tiles in flight fixes it** (`BMB_GPU_EXTEND_LANES`; two-pass seeding, fused
+extension, `BMB_TIMING=1`; every run PASS):
 
 | GPU extension lanes | 2 | 4 | 5 | 6 | 7 | 8 | 4 + 2 CPU lanes | 2 + 2 CPU (steal) | 2 + 2 CPU (50%) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -322,8 +322,8 @@ default on every backend again (`3f3cd6d`). End-to-end totals in this sweep vary
 the page cache, so prep re-reads them from EBS. There is no swapping. Align is the
 like-for-like column.
 
-**Final configuration** (branch head, defaults + `NOMICS_GPU_EXTEND=fused`, no
-`NOMICS_TIMING`), two runs:
+**Final configuration** (branch head, defaults + `BMB_GPU_EXTEND=fused`, no
+`BMB_TIMING`), two runs:
 
 | tier1, M4 Max (macOS 15.8) | total | prep | align | markdup | BQSR | HC | peak RSS | digests |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -341,7 +341,7 @@ gated by the committed `reference/wgs30-x86-r1.digest.tsv`):
 | HG002 30×, FASTQ → VCF | wall | prep | align | markdup | BQSR | HC | peak RSS | digests |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | **M4 Max, Metal (seeds + rescue + fused extension), clean** | **4,973 s (1 h 23 m)** | 502 | 3,465 | 284 | 214 | 997 | 105 GB | **41/41** |
-| M4 Max, Metal, same, with `NOMICS_TIMING=1` | 5,592 s | 444 | 4,072 | 284 | 215 | 1,009 | 105 GB | 41/41 |
+| M4 Max, Metal, same, with `BMB_TIMING=1` | 5,592 s | 444 | 4,072 | 284 | 215 | 1,009 | 105 GB | 41/41 |
 | M4 Max, **CPU arm** (same box, same source) | 10,421 s (2 h 54 m) | 487 | 8,903 | 283 | 212 | 1,010 | 90 GB | 41/41 |
 | Spark GB10, fused, for scale (other hardware and OS) | 4,003 s | | | | | | 80 GB | 41/41 |
 | sarek on the Spark | 41,044 s | | | | | | | — |
@@ -367,7 +367,7 @@ M4 Max (macOS 15.8), every run is 41/41 against sarek:
   (2.21×, align 2.81×)**.
 
 At 30× the GPU is saturated (94–100% active). The two levers that pay both move work back
-to idle cores: CPU extension lanes and `NOMICS_GPU_RESCUE_SHARE`. Dense SA 2 and `global2`
+to idle cores: CPU extension lanes and `BMB_GPU_RESCUE_SHARE`. Dense SA 2 and `global2`
 do not matter there. Cost: one host for 24 h (~$150). About 3 h of it was lost to an AMI
 that never booted on this host (macOS 27.0 and 26.7; 15.8 booted).
 
@@ -396,7 +396,7 @@ Times are hours from host allocation.
 | 0–1 | Launch instance (10–20 min boot). Bootstrap: APFS resize, toolchains, S3 pull, `cargo build --release --features metal`. Start a timer for host release at 23:30. | box ready |
 | 1–3 | **CPU control arm**: tier1 FASTQ → VCF, in memory, twice; kit digests. The first run builds the dense-SA and known-sites caches. | "sarek-identical exome on a Mac in N min" |
 | 3–4 | On M4 Max: Metal smoke, bandwidth (peak ~546 GB/s), dependent-lookup bench, buffer limits; seed gate if A6 was memory-blocked. | numbers for the doc |
-| 4–12 | **Metal arm**: seeds + rescue in `nomics run`. Gate every tier1 run by digest. Profile with xctrace; tune threadgroup sizes, queue layout and the CPU thread count. macOS has no core pinning; P/E-core balance goes through QoS. | exact Metal runs, timings |
+| 4–12 | **Metal arm**: seeds + rescue in `bmb run`. Gate every tier1 run by digest. Profile with xctrace; tune threadgroup sizes, queue layout and the CPU thread count. macOS has no core pinning; P/E-core balance goes through QoS. | exact Metal runs, timings |
 | **12** | **Go/no-go.** Does the Metal arm beat the Mac CPU arm on tier1 wall time? | decision |
 | 12–20 | Go: tune further, stretch to fused extension, run the 1/12 genome (wgs20) in whole-genome mode. No-go: profile why, and spend the time on CPU-arm wins and the wgs20 run. | |
 | 20–23 | Final runs: each arm twice, identical digests. Write `bench/metal.md`. Update the status page (Apple Silicon row). | results |

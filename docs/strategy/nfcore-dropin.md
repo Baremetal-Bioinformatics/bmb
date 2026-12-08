@@ -1,6 +1,6 @@
-# nf-core drop-in: sarek with nomics inside it (design, 2026-10-17)
+# nf-core drop-in: sarek with bmb inside it (design, 2026-10-17)
 
-Goal: `nextflow run nf-core/sarek -r 3.10.0 -profile docker,arm64,nomics …` produces the
+Goal: `nextflow run nf-core/sarek -r 3.10.0 -profile docker,arm64,bmb …` produces the
 same published outputs as stock sarek, faster, with no change to the user's samplesheet,
 params, reports or downstream tooling.
 
@@ -11,21 +11,21 @@ B3): one binary, no Nextflow, no containers, no Wave.
 
 ## Mechanism: argv-compatible shims, "exact or delegate"
 
-- `nomics` is a multi-call binary. When it is invoked as `fastp`, `bwa`, `samtools` or
+- `bmb` is a multi-call binary. When it is invoked as `fastp`, `bwa`, `samtools` or
   `gatk` (symlinks in a shim `bin/`), it parses argv exactly as that tool would.
-- **Exact or delegate.** If every flag and subcommand is in the supported set, nomics runs
+- **Exact or delegate.** If every flag and subcommand is in the supported set, bmb runs
   its own implementation, whose outputs are gated identical to the real tool's. Otherwise it
   `exec`s the real tool with the untouched argv. It never approximates.
-- Every invocation logs one line to stderr: `nomics-shim: handled gatk HaplotypeCaller`, or
-  `nomics-shim: delegated gatk VariantFiltration (unsupported: --filter-expression)`.
+- Every invocation logs one line to stderr: `bmb-shim: handled gatk HaplotypeCaller`, or
+  `bmb-shim: delegated gatk VariantFiltration (unsupported: --filter-expression)`.
 - The real tools stay in the image (the profile extends the stock Wave image), so delegation
   always works.
 - Precedent: the RNA-seq gate replayed nf-core's Salmon and featureCounts `.command.sh`
-  unchanged with nomics first on `PATH`; `nomics salmon-quant` accepts Salmon's flags.
+  unchanged with bmb first on `PATH`; `bmb salmon-quant` accepts Salmon's flags.
 
 ### sarek germline tasks (tier0/tier1 command lines, from the golden work dirs)
 
-| Process | Command | nomics | Notes |
+| Process | Command | bmb | Notes |
 |---|---|---|---|
 | FASTP | `fastp --in1 --in2 --out1 --out2 --json --html --thread --detect_adapter_for_pe --disable_adapter_trimming --split_by_lines N --length_required 15` | `prep` | Chunk files are gated on decompressed content; the gzip bytes differ (fastp's own compressor). JSON/HTML are QC side outputs: delegate or emit compatible JSON. |
 | BWAMEM1_MEM | `bwa mem -K 100000000 -Y -R RG -t N $INDEX r1 r2 \| samtools sort --threads N -o out.bam -` | align | v1: the `bwa` shim emits bwa 0.7.19's exact SAM on stdout and `samtools sort` is delegated. v2: the samtools shim recognizes the pattern. The mapped-BAM gate is on records (libdeflate bytes are not reproduced). |
@@ -38,7 +38,7 @@ B3): one binary, no Nextflow, no containers, no Wave.
 
 Per-task shims keep nf-core's orchestration: separate tasks, intermediate files, and
 container start-ups. So the drop-in speedup is the kernel share only. That split is useful
-evidence in itself. Stock sarek vs sarek + nomics profile vs `nomics run` separates "faster
+evidence in itself. Stock sarek vs sarek + bmb profile vs `bmb run` separates "faster
 kernels" from "no orchestration".
 
 ## Gates
@@ -49,7 +49,7 @@ kernels" from "no orchestration".
    golden task's output using the existing comparators (`gate-chunks`, `gate-bam`,
    `gate-report`, `gate-vcf`, metrics diff). Report "handled/delegated" per task. Runs on
    the Mac against `~/omics-fixtures/sarek-tier0/r1`.
-2. **Full drop-in run.** `nextflow run sarek -profile docker,arm64,nomics` on tier0, then
+2. **Full drop-in run.** `nextflow run sarek -profile docker,arm64,bmb` on tier0, then
    tier1, gated against the goldens with `full_exome.sh`'s gate list.
 
 ## Hackability (northstar, unproven)
@@ -76,19 +76,19 @@ of it. That is why both exist.
 
 ## Phase 1 status (2026-10-17): shims + task replay, no Nextflow
 
-`nomics` is multi-call: `crates/nomics/src/shim/` dispatches on `argv[0]` (`fastp`, `bwa`,
+`bmb` is multi-call: `crates/bmb/src/shim/` dispatches on `argv[0]` (`fastp`, `bwa`,
 `gatk`, `samtools`). Each tool has an explicit supported-set table; anything outside it
 (flag, value, subcommand, repeated scalar, abbreviation, non-BAM/non-BED input) is delegated
-with the untouched argv to the real tool (`NOMICS_SHIM_REAL_PATH`, else `PATH` minus every
-directory whose tool name resolves to `nomics`).
+with the untouched argv to the real tool (`BMB_SHIM_REAL_PATH`, else `PATH` minus every
+directory whose tool name resolves to `bmb`).
 
 | Process | Shim | Notes |
 |---|---|---|
-| FASTP | handled (`nomics_prep`) | `--split_by_lines 200000000` only; chunk names `<dir of out1>/NNNN.<basename>`. JSON/HTML come from the real fastp run alongside in report-only mode (not reproduced). A chunk over the line limit delegates. |
+| FASTP | handled (`bmb_prep`) | `--split_by_lines 200000000` only; chunk names `<dir of out1>/NNNN.<basename>`. JSON/HTML come from the real fastp run alongside in report-only mode (not reproduced). A chunk over the line limit delegates. |
 | BWAMEM1_MEM | `bwa mem` handled, `samtools sort` delegated | bwa 0.7.19's header (`@HD`, `@SQ`, unescaped `-R`, `@PG ID:bwa ... CL:<argv>`) and SAM, streamed per `-K` batch. Plain `Index::load` (no dense-SA cache). |
 | GATK4_MARKDUPLICATES | handled | `.md.bai` written with htsjdk's layout. |
 | GATK4_BASERECALIBRATOR | handled | |
-| GATK4_APPLYBQSR | handled | Table parsed back as `RecalibrationReport` does (`nomics_bqsr::apply_from_report`); a table with other `Arguments` delegates. `.recal.bai` htsjdk layout. |
+| GATK4_APPLYBQSR | handled | Table parsed back as `RecalibrationReport` does (`bmb_bqsr::apply_from_report`); a table with other `Arguments` delegates. `.recal.bai` htsjdk layout. |
 | GATK4_HAPLOTYPECALLER | handled, VCF and `-ERC GVCF` | `.tbi` htsjdk layout. |
 | GENOMICSDBIMPORT / GENOTYPEGVCFS | delegated (`tool ...`) | Not yet: no golden work dir with these tasks is local. |
 | samtools *, mosdepth, bcftools, vcftools, FastQC, MultiQC | delegated / untouched | |
@@ -101,14 +101,14 @@ ApplyBQSR, HC VCF, HC GVCF). FASTP, FastQC and MultiQC inputs are not on the Mac
 ## Phase 2 status (2026-11-12): sarek under Nextflow with the shims
 
 `scripts/nfcore/dropin_run.sh tier0|tier1` runs the pinned sarek 3.10.0 with
-`reference/nomics-dropin.config`, which does one thing: it puts the shim directory first on
+`reference/bmb-dropin.config`, which does one thing: it puts the shim directory first on
 `PATH` inside every task container (Nextflow's `env` scope; the directory is under the volume
-Nextflow already mounts, so no image is built). The binary is a CPU-only nomics; it runs in
+Nextflow already mounts, so no image is built). The binary is a CPU-only bmb; it runs in
 all six task images as they are. Three gates, all in the script:
 
 1. **Shim gate.** From the trace and each task's stderr: every task of FASTP, BWAMEM1_MEM,
    MARKDUPLICATES, BASERECALIBRATOR, APPLYBQSR and HAPLOTYPECALLER must have logged
-   `nomics-shim: handled`. A run where tasks quietly delegate would pass the other two gates
+   `bmb-shim: handled`. A run where tasks quietly delegate would pass the other two gates
    and prove nothing.
 2. **Output gate.** `reference/compare_runs.sh` against the stock run: records and headers
    for BAMs and VCFs, table bodies; `mapped/*.sorted.bam` is not gated, as in `docs/GATES.md`.
@@ -116,12 +116,12 @@ all six task images as they are. Three gates, all in the script:
 
 | | tier0 | tier1 exome |
 |---|---|---|
-| Expected tasks handled by nomics | 17 of 17 | 17 of 17 (HaplotypeCaller twice: see below) |
+| Expected tasks handled by bmb | 17 of 17 | 17 of 17 (HaplotypeCaller twice: see below) |
 | Main outputs | 17 of 17 | 17 of 17 |
 | Report files | 28 of 28 | 28 of 28 |
 | Wall time, stock sarek (two runs) | 2 min 14 s, 2 min 16 s | 68 min 00 s, 68 min 26 s |
 | Wall time, sarek with the shims | 2 min 04 s | 25 min 54 s |
-| `nomics run`, same input, GPU | 37 s, QC reports included | 4 min 38 s |
+| `bmb run`, same input, GPU | 37 s, QC reports included | 4 min 38 s |
 
 At tier1 the three arms are 4,080 to 4,106 s, 1,554 s and 278 s: the kernels alone take sarek from 68 to
 26 minutes, and removing the orchestration and adding the GPU takes it from 26 to under 5. The
@@ -141,7 +141,7 @@ Task time by process at tier1, stock against drop-in (seconds, completed attempt
 | FASTP | 45 | 175 | handled, and slower: the report statistics are collected on one thread |
 | MERGE_BAM, FASTQC, SAMTOOLS_STATS, MOSDEPTH, INDEX_MERGE_BAM | 621 | 622 | real tools |
 
-What the first tier1 runs found, all from sarek's per-task memory limits, which `nomics run`
+What the first tier1 runs found, all from sarek's per-task memory limits, which `bmb run`
 never meets:
 
 - **MarkDuplicates** held the whole record set and was killed at 60 GB (exit 137). The shim now
@@ -151,11 +151,11 @@ never meets:
   the run finished but could not be compared with the stock run. The shim now writes chunks
   through disk and fits in 4 GB.
 - **HaplotypeCaller** is killed at 12 GB on its first attempt and passes on sarek's automatic
-  retry at 24 GB (about two minutes lost). nomics loads one interval group's reads at a time,
+  retry at 24 GB (about two minutes lost). bmb loads one interval group's reads at a time,
   and an exome is one group. Bounding that is a change to the caller, not the shim; it would
-  also lower `nomics run`'s own peak. Until then the drop-in costs one retry here.
+  also lower `bmb run`'s own peak. Until then the drop-in costs one retry here.
 - Two shims in one pipeline (`bwa mem | samtools sort`) share stderr, and their log lines
   interleaved; the shim now writes its line in one piece.
 
 Not done: the QC tools (samtools stats, mosdepth, bcftools, vcftools, FastQC) are still the
-real ones under the drop-in, although nomics reproduces them; a whole genome; a GPU arm.
+real ones under the drop-in, although bmb reproduces them; a whole genome; a GPU arm.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record a sarek WGS run's scatter as nomics `--scatter-order` input.
+"""Record a sarek WGS run's scatter as bmb `--scatter-order` input.
 
     scripts/scatter_order.py <sarek run dir> <sample> > reference/<run>.scatter-order.txt
 

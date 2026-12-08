@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Gate the reports/ tree of a `nomics run --reports` output against a sarek run's.
+# Gate the reports/ tree of a `bmb run --reports` output against a sarek run's.
 # Every file under the golden's results/reports is accounted for: compared under its rule in
 # docs/GATES.md, or listed as out of scope (FastQC's HTML; of its zip, only the two text
 # members are compared), or reported MISSING. A file of ours with no golden counterpart is
@@ -15,10 +15,10 @@
 #                                          golden index, and ours is the builder on our file
 #   vcftools/**, bcftools/**               bytes; TsTv.qual under its exempt-field rule
 #
-#   scripts/qc_run_gate.sh GOLDEN_RUN OUR_OUTDIR     NOMICS=path/to/nomics, ARCH=aarch64|x86_64
+#   scripts/qc_run_gate.sh GOLDEN_RUN OUR_OUTDIR     BMB=path/to/bmb, ARCH=aarch64|x86_64
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$REPO/target/release/nomics}
+bin=${BMB:-$REPO/target/release/bmb}
 G=${1:?usage: qc_run_gate.sh GOLDEN_RUN OUR_OUTDIR}/results/reports; O=${2:?usage: qc_run_gate.sh GOLDEN_RUN OUR_OUTDIR}/reports
 [[ -d $G ]] || { echo "no $G"; exit 2; }
 [[ -d $O ]] || { echo "no $O"; exit 2; }

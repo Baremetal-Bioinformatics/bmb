@@ -10,7 +10,7 @@ import sys
 
 repo = Path(__file__).resolve().parent.parent
 run, out = map(lambda p: Path(p).resolve(), sys.argv[1:])
-bin = str(Path(os.environ['NOMICS']).resolve())
+bin = str(Path(os.environ['BMB']).resolve())
 ref = Path(os.environ.get('REF', str(Path.home() / 'omics/ref/GATK.GRCh38')))
 rows = list(csv.DictReader((run / 'samplesheet.csv').open()))
 # The Rust parser remains authoritative; reject ambiguity here before using labels in paths.
@@ -42,7 +42,7 @@ assert orientation and set(orientation) == {p.stem for p in (run / 'golden/inter
 # The run settings of scripts/full_exome.sh, so a pair is preprocessed as a gated single sample is:
 # the same known sites, dense SA cache and interval, thread count and GPU seeding.
 bundle = ref / 'Annotation/GATKBundle'
-sa = os.environ.get('NOMICS_SA_INTERVAL', '2')
+sa = os.environ.get('BMB_SA_INTERVAL', '2')
 args = [bin, 'run', '--samplesheet', str(run / 'samplesheet.csv'), '--outdir', str(out / 'pair'),
         '--reference', str(ref), '--targets', str(bed), '--write-intermediates', '--wes',
         '--known-sites', str(bundle / 'dbsnp_146.hg38.vcf.gz'),
@@ -51,7 +51,7 @@ args = [bin, 'run', '--samplesheet', str(run / 'samplesheet.csv'), '--outdir', s
         '--dense-sa-cache', os.environ.get('DENSE_SA_CACHE', str(Path.home() / f'omics/cache/sa{sa}.GRCh38.nsa')),
         '--dense-sa-interval', sa,
         '--known-sites-cache', str(Path.home() / 'omics/cache/known_sites.GATK.GRCh38.nks'),
-        '--threads', os.environ.get('NOMICS_THREADS', '20'),
+        '--threads', os.environ.get('BMB_THREADS', '20'),
         '--read-group-ds', params['fasta'].strip().strip('\'"'),
         '--normal-scatter-order', str(orders[0]), '--tumour-scatter-order', str(orders[1]),
         '--orientation-order', ','.join(orientation)]
@@ -64,10 +64,10 @@ for r in rows:
     fq_gz[r['sample']] = fq_gz.get(r['sample'], 0) + sum(Path(os.path.expandvars(r[k])).stat().st_size for k in ('fastq_1', 'fastq_2'))
 if max(fq_gz.values()) > 8_000_000_000:
     args.append('--spill-prep')
-args += shlex.split(os.environ.get('NOMICS_RUN_EXTRA', ''))
+args += shlex.split(os.environ.get('BMB_RUN_EXTRA', ''))
 run_env = dict(os.environ)
-if not os.environ.get('NOMICS_CPU_ONLY'):
-    run_env['NOMICS_GPU_SEED'] = '1'
+if not os.environ.get('BMB_CPU_ONLY'):
+    run_env['BMB_GPU_SEED'] = '1'
 (out / 'command.txt').write_text(shlex.join(args) + '\n')
 with (out / 'run.log').open('w') as log:
     sp.run(['/usr/bin/time', '-v', '-o', str(out / 'time.txt'), *args], stdout=log, stderr=sp.STDOUT, check=True, env=run_env)
@@ -108,14 +108,14 @@ for sample in (normal, tumour):
     assert len(metrics) == 1, 'missing or ambiguous reference metrics'
     env = dict(os.environ, REPO=str(repo), OUT=str(view), GOLD=str(run), P=sample,
                G=str(view / 'gates.txt'), BIN=str(Path(bin).parent), GOLD_METRICS=str(metrics[0]),
-               PREP_TASK_COMMANDS='\n'.join(map(str, tasks)), NOMICS=bin)
-    # BIN/nomics is the legacy helper spelling; use a local link to honor arbitrary NOMICS names.
-    bindir = view / 'bin'; bindir.mkdir(); (bindir / 'nomics').symlink_to(bin); env['BIN'] = str(bindir)
+               PREP_TASK_COMMANDS='\n'.join(map(str, tasks)), BMB=bin)
+    # BIN/bmb is the legacy helper spelling; use a local link to honor arbitrary BMB names.
+    bindir = view / 'bin'; bindir.mkdir(); (bindir / 'bmb').symlink_to(bin); env['BIN'] = str(bindir)
     sp.run(['bash', '-euo', 'pipefail', '-c', 'source "$REPO/scripts/preprocessing_gates.sh"; preprocessing_gates'], env=env, check=True)
     verdicts = (view / 'gates.txt').read_text().splitlines()
     print('\n'.join(verdicts), flush=True)
     assert len(verdicts) == lanes + 12 * lanes + 4 and all(v.startswith('PASS ') for v in verdicts), 'missing/failed preprocessing comparison'
-env = dict(os.environ, NOMICS=bin, REF=str(ref), TUMOUR_SAMPLE=tumour, NORMAL_SAMPLE=normal,
+env = dict(os.environ, BMB=bin, REF=str(ref), TUMOUR_SAMPLE=tumour, NORMAL_SAMPLE=normal,
            NORMAL_SM=f"{rows[0]['patient']}_{normal}", CHAIN_PRODUCED=str(out / 'pair/results'),
            CHAIN_WORK=str(out / 'pair/work/chain'), CHAIN_LOG=str(out / 'run.log'))
 sp.run(['bash', str(repo / 'scripts/somatic_chain_gate.sh'), str(run), str(out / 'chain-gate')], env=env, check=True)

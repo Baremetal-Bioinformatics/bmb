@@ -3,7 +3,7 @@
 
 Every INTERVAL seconds appends one TSV line:
   epoch  cpu_busy_jiffies  cpu_total_jiffies  mem_used_kb  gpu_util_pct  gpu_mem_mb
-The same instrument covers sarek (docker + JVM), nomics and Parabricks (docker),
+The same instrument covers sarek (docker + JVM), bmb and Parabricks (docker),
 so CPU-seconds, peak memory and GPU use are comparable across tools.
 Usage: sampler.py OUT.tsv [interval_s]
 """

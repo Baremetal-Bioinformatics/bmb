@@ -1,6 +1,6 @@
 # BAM QC: samtools stats 1.24
 
-Status: implemented in `nomics-qc::samtools_stats`. The gate is **all bytes**, with
+Status: implemented in `bmb-qc::samtools_stats`. The gate is **all bytes**, with
 no normalization, including comments, section order, command names, numeric
 formatting and final newline. BAM input only. This is the command sarek 3.10.0
 publishes as `reports/samtools/<sample>/<sample>.{md,recal}.bam.stats`:
@@ -12,7 +12,7 @@ samtools stats --threads 1 --reference Homo_sapiens_assembly38.fasta HG002_WES.m
 CLI:
 
 ```sh
-nomics qc bam-stats --bam X.bam --reference ref.fasta --out X.bam.stats
+bmb qc bam-stats --bam X.bam --reference ref.fasta --out X.bam.stats
 ```
 
 `--input-name` and `--reference-name` override only the two command-line names;
@@ -20,7 +20,7 @@ the defaults are the supplied paths' basenames. The header says
 `1.24+htslib-1.24`, with two spaces before `stats`. Statistics and report rendering
 are independent of file framing: public `Stats::add(&Record)` takes a borrowed
 record, and `Stats::render` consumes it. The BAM adapter streams through
-`nomics_io::bgzf::ParallelBgzfReader` and `bam::{Header,read_raw_record,RecordView}`.
+`bmb_io::bgzf::ParallelBgzfReader` and `bam::{Header,read_raw_record,RecordView}`.
 There are no new dependencies, upstream executables, FFI or unsafe code.
 
 ## Source pins and entry points
@@ -65,7 +65,7 @@ loads `info->fai`. That branch activates `read_ref_seq`, `fai_gc_content` and
 other reference characters to zero, fetching bounded intervals through
 [htslib faidx.c `faidx_fetch_seq64`](https://github.com/samtools/htslib/blob/1.24/faidx.c),
 and computing reference GC excluding unknown bases. That mode is outside this
-CLI's contract. A future implementation of it must use `nomics_io::fasta` and
+CLI's contract. A future implementation of it must use `bmb_io::fasta` and
 port those buffer/skip/quality rules separately. Reading that FASTA now would
 change the requested tool's behavior rather than reproduce it.
 
@@ -228,7 +228,7 @@ round/sort/output ranges, are preserved without normalization.
 ## Validation
 
 `tests/bam_stats_goldens.rs` follows the VCF release-gate convention:
-`NOMICS_RUNS` defaults to `~/omics/runs`, `NOMICS_QC_BIN` selects an alternate
+`BMB_RUNS` defaults to `~/omics/runs`, `BMB_QC_BIN` selects an alternate
 release binary, absent BAM/goldens explicitly skip, and present fixtures must
 have the supplied exact sizes before use. It invokes the CLI and literal `cmp`
 for each file; failure reports the first differing line. Inputs remain read-only.
@@ -243,7 +243,7 @@ flush. The six fixture results and wall times are recorded below.
 CRAM input is out of scope. A CRAM adapter must supply this same record boundary,
 matching htslib 1.24's reference-backed reconstruction of packed sequence and
 qualities, exact read names/flags/coordinates/CIGAR/NM/tags, and odd-length packed
-sequence padding for CHK. Use `nomics_io::fasta` for required reference access;
+sequence padding for CHK. Use `bmb_io::fasta` for required reference access;
 confirm CRAM decoder behavior against htslib before claiming checksum identity.
 Do not activate stats' `-r` calculations merely because a CRAM decoder uses a
 reference. New CRAM goldens (both stages) and source audit are required; renaming
@@ -267,12 +267,12 @@ section and writing the report. The 5,047,709,513-byte tier1 markduplicates BAM
 completed in under one minute. These are local single-pass wall times, not a
 speedup comparison or a saturated-CPU benchmark.
 
-Validation passed: `cargo build --release -p nomics`, `cargo test -p nomics-qc`
+Validation passed: `cargo build --release -p bmb`, `cargo test -p bmb-qc`
 (21 unit tests, all six BAM comparisons, the existing eight VCF comparisons, and
-doc tests), `cargo clippy -p nomics-qc -p nomics` with no new warnings, and
-`cargo clippy -p nomics-qc --all-targets --no-deps -- -D warnings`. The broader
+doc tests), `cargo clippy -p bmb-qc -p bmb` with no new warnings, and
+`cargo clippy -p bmb-qc --all-targets --no-deps -- -D warnings`. The broader
 clippy command still reports existing warnings in other crates, and the release
-build retains the existing `nomics-hc` deprecated `fetch_update` warning.
+build retains the existing `bmb-hc` deprecated `fetch_update` warning.
 `git diff --check` passes. No golden, BAM, reference or other file under
 `~/omics` was changed.
 

@@ -2,18 +2,18 @@
 # Sweep the CPU/GPU mate-rescue split on 30x chunk 1 (scripts/wgs30_align_gate.sh,
 # timing on for the per-batch rescue lines); each config is byte-gated against
 # the 30x run's own chunk BAM. Words of a config:
-#   tileN / lanesN   NOMICS_RESCUE_GPU_TILE / NOMICS_RESCUE_GPU_LANES
-#   cpuN / shareF    NOMICS_RESCUE_CPU_THREADS / NOMICS_RESCUE_CPU_SHARE
-#   off              NOMICS_GPU_RESCUE=0 (rescue inside pairing, on the CPU)
-#   ext0             NOMICS_GPU_EXTEND=0 (the CPU-extension path)
-#   dump             NOMICS_DUMP_RESCUE: the first batch's calls and results, for ksw_bench
+#   tileN / lanesN   BMB_RESCUE_GPU_TILE / BMB_RESCUE_GPU_LANES
+#   cpuN / shareF    BMB_RESCUE_CPU_THREADS / BMB_RESCUE_CPU_SHARE
+#   off              BMB_GPU_RESCUE=0 (rescue inside pairing, on the CPU)
+#   ext0             BMB_GPU_EXTEND=0 (the CPU-extension path)
+#   dump             BMB_DUMP_RESCUE: the first batch's calls and results, for ksw_bench
 #   gpu              no override (the default)
 #
 #   nohup timeout 6h scripts/rescue_split_sweep.sh [out] &
 # Each config takes the resource lock for its own run only, so a box shared
 # with another worker interleaves between configs.
 set -uo pipefail
-LOCK=${NOMICS_LOCK:-$HOME/.cache/uni-rnaseq-resource.lock}
+LOCK=${BMB_LOCK:-$HOME/.cache/bmb-resource.lock}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$HOME/omics/runs/rescuek-sweep-$(date +%Y%m%d-%H%M)}
 mkdir -p "$OUT"
@@ -32,13 +32,13 @@ while IFS= read -r cfg; do
   env=()
   for w in $cfg; do
     case $w in
-      tile*) env+=(NOMICS_RESCUE_GPU_TILE=${w#tile}) ;;
-      lanes*) env+=(NOMICS_RESCUE_GPU_LANES=${w#lanes}) ;;
-      cpu*) env+=(NOMICS_RESCUE_CPU_THREADS=${w#cpu}) ;;
-      share*) env+=(NOMICS_RESCUE_CPU_SHARE=${w#share}) ;;
-      off) env+=(NOMICS_GPU_RESCUE=0) ;;
-      ext0) env+=(NOMICS_GPU_EXTEND=0) ;;
-      dump) env+=(NOMICS_DUMP_RESCUE=$OUT/${cfg// /-}.rescue.bin) ;;
+      tile*) env+=(BMB_RESCUE_GPU_TILE=${w#tile}) ;;
+      lanes*) env+=(BMB_RESCUE_GPU_LANES=${w#lanes}) ;;
+      cpu*) env+=(BMB_RESCUE_CPU_THREADS=${w#cpu}) ;;
+      share*) env+=(BMB_RESCUE_CPU_SHARE=${w#share}) ;;
+      off) env+=(BMB_GPU_RESCUE=0) ;;
+      ext0) env+=(BMB_GPU_EXTEND=0) ;;
+      dump) env+=(BMB_DUMP_RESCUE=$OUT/${cfg// /-}.rescue.bin) ;;
       gpu) ;;
     esac
   done

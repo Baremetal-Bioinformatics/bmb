@@ -159,7 +159,8 @@ steps 2-8 across the 12 file tails (each tail kept in its file's internal order)
    first, then attributes in stored order), `@PG` (L472-478: `ID` first, then attributes in stored order), `@CO`. Lines are
    tab-joined, `\n`-terminated. Decoding (L142-148 `transferAttributes`, L150-158 `parsePGLine`, L219-243 `parseHDLine`,
    `ParsedHeaderLine.mKeyValuePairs` is a `LinkedHashMap`) preserves attribute order (with the ID/SN/LN removed from the map and
-   stored separately). Net effect: clone preserves order; `@HD` becomes `VN:1.6 GO:none SO:coordinate`.
+   stored separately). A single input retains its own header attributes and program order. The multi-input Sarek tier0 golden
+   carries `VN:1.6 GO:none SO:coordinate` and the merged program groups from 12 input BAMs.
 2. `COMMENT` is empty -> nothing added (L305).
 3. `getChainedPgIds(outputHeader)` (`AbstractMarkDuplicatesCommandLineProgram.java` L132-158): for every distinct value in
    `pgIdsSeen` (the set of `PG:Z` values seen on records in pass 1, including `null` for records without a PG tag;

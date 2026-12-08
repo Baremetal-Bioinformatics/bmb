@@ -2,7 +2,7 @@
 # Qualify an Apple Silicon germline run against its independent Sarek manifest.
 #   scripts/mac_germline.sh tier0|wgs20 cpu|metal [output-dir]
 # Each WGS20 arm streams the original chromosome-20 slice on a 24 GiB Mac.
-# NOMICS_FASTQ_DIR / NOMICS_BED override the tier's standard fixture paths.
+# BMB_FASTQ_DIR / BMB_BED override the tier's standard fixture paths.
 set -euo pipefail
 tier=${1:?expected tier0 or wgs20}
 shift
@@ -20,7 +20,7 @@ case $tier in
     fqdir=$HOME/omics/data/tier0
     bed=$HOME/omics/data/Agilent_v7.bed
     golden=$REPO/reference/tier0-wes-20261008-r1.digest.tsv
-    sarek=${NOMICS_FIXTURES:-$HOME/omics-fixtures}/sarek-tier0/r1
+    sarek=${BMB_FIXTURES:-$HOME/omics-fixtures}/sarek-tier0/r1
     ;;
   wgs20)
     P=HG002_WGS20
@@ -32,34 +32,34 @@ case $tier in
     sarek=$HOME/omics/runs/wgs20-20261010-r1
     extra=(--spill-prep --scatter-order "$REPO/reference/wgs20-20261010-r1.scatter-order.txt")
     if [[ $arm == metal ]]; then
-      export NOMICS_BATCH_INFLIGHT=${NOMICS_BATCH_INFLIGHT:-1}
-      export NOMICS_GPU_EXTEND_LANES=${NOMICS_GPU_EXTEND_LANES:-3}
-      export NOMICS_GPU_EXTEND_READS=${NOMICS_GPU_EXTEND_READS:-8192}
-      export NOMICS_RESCUE_LAUNCH_MB=${NOMICS_RESCUE_LAUNCH_MB:-64}
+      export BMB_BATCH_INFLIGHT=${BMB_BATCH_INFLIGHT:-1}
+      export BMB_GPU_EXTEND_LANES=${BMB_GPU_EXTEND_LANES:-3}
+      export BMB_GPU_EXTEND_READS=${BMB_GPU_EXTEND_READS:-8192}
+      export BMB_RESCUE_LAUNCH_MB=${BMB_RESCUE_LAUNCH_MB:-64}
     fi
     ;;
   *) echo "expected tier0 or wgs20" >&2; exit 2 ;;
 esac
-fqdir=${NOMICS_FASTQ_DIR:-$fqdir}
-bed=${NOMICS_BED:-$bed}
-# bwa's @RG DS is the reference path as the golden run saw it; set NOMICS_RG_DS
+fqdir=${BMB_FASTQ_DIR:-$fqdir}
+bed=${BMB_BED:-$bed}
+# bwa's @RG DS is the reference path as the golden run saw it; set BMB_RG_DS
 # when gating against a manifest generated on another host.
-RG_DS=${NOMICS_RG_DS:-${NOMICS_REF:-$HOME/omics/ref/GATK.GRCh38}/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta}
+RG_DS=${BMB_RG_DS:-${BMB_REF:-$HOME/omics/ref/GATK.GRCh38}/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta}
 case $arm in
-  cpu) FEATURES=(); GPU_ENV=(-u NOMICS_GPU_SEED NOMICS_GPU_EXTEND=0) ;;
-  metal) FEATURES=(--features metal); GPU_ENV=(NOMICS_GPU_SEED=1 NOMICS_GPU_EXTEND="${NOMICS_GPU_EXTEND:-fused}") ;;
+  cpu) FEATURES=(); GPU_ENV=(-u BMB_GPU_SEED BMB_GPU_EXTEND=0) ;;
+  metal) FEATURES=(--features metal); GPU_ENV=(BMB_GPU_SEED=1 BMB_GPU_EXTEND="${BMB_GPU_EXTEND:-fused}") ;;
   *) echo "arm must be cpu or metal, not $arm" >&2; exit 2 ;;
 esac
 OUT=${2:-$HOME/omics/runs/mac-$tier-$arm-$(date +%Y%m%d-%H%M)}
-THREADS=${NOMICS_THREADS:-$(sysctl -n hw.ncpu)}
+THREADS=${BMB_THREADS:-$(sysctl -n hw.ncpu)}
 SAVE_OUTPUT_AS_BAM=${SAVE_OUTPUT_AS_BAM:-true}
 CACHE=$HOME/omics/cache
-SA_INTERVAL=${NOMICS_DENSE_SA_INTERVAL:-$interval}
+SA_INTERVAL=${BMB_DENSE_SA_INTERVAL:-$interval}
 mkdir -p "$OUT" "$CACHE"
 
-export CARGO_TARGET_DIR=${NOMICS_BUILD_DIR:-$HOME/omics/build/$arm}
-cargo build --manifest-path "$REPO/Cargo.toml" --release -q -p nomics ${FEATURES[@]+"${FEATURES[@]}"}
-BIN=$CARGO_TARGET_DIR/release/nomics
+export CARGO_TARGET_DIR=${BMB_BUILD_DIR:-$HOME/omics/build/$arm}
+cargo build --manifest-path "$REPO/Cargo.toml" --release -q -p bmb ${FEATURES[@]+"${FEATURES[@]}"}
+BIN=$CARGO_TARGET_DIR/release/bmb
 
 echo "== $arm: $tier FASTQ -> VCF, $THREADS threads -> $OUT" >&2
 start=$(date +%s)
@@ -92,7 +92,7 @@ if [[ $SAVE_OUTPUT_AS_BAM == false ]]; then
   G=${GOLDEN:-$sarek}/results/preprocessing
   for kind in md recal; do
     sub=$([[ $kind == md ]] && echo markduplicates || echo recalibrated)
-    OURS=$OUT/preprocessing/$sub/$P/$P.$kind.cram BASELINE=0 NOMICS=$BIN \
+    OURS=$OUT/preprocessing/$sub/$P/$P.$kind.cram BASELINE=0 BMB=$BIN \
       "$REPO/scripts/cram_gate.sh" "$G/$sub/$P/$P.$kind.bam" "$REF/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta" \
       "$RC/$P.$kind.cram" "sarek-$kind" "$OUT/cram-gate-$kind" | tee "$OUT/cram-gate-$kind.txt" | grep -E '^(PASS|FAIL|==)'
   done

@@ -1,0 +1,720 @@
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, BufRead, BufReader};
+use std::num::NonZeroUsize;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use clap::{Args as ClapArgs, ValueEnum};
+use bmb_io::gzip::GzReader;
+use bmb_quant::{GeneMap, GeneMapSource, InMemoryOptions, LibraryType};
+use bmb_rnaseq_qc::{ref_prep, tximport};
+use bmb_star::index::StarIndex;
+use bmb_star::params::{StarParams, TwoPassMode};
+use bmb_star::runner::{MappingOptions, run_alignment_with_options};
+use bmb_star::seed::{GpuSeedBatcher, WaveSeedBatcher};
+
+mod align;
+mod postalign;
+mod samplesheet;
+mod trim;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Strandedness {
+    Auto,
+    Unstranded,
+    Forward,
+    Reverse,
+}
+
+impl Strandedness {
+    fn parse_csv(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "unstranded" => Ok(Self::Unstranded),
+            "forward" => Ok(Self::Forward),
+            "reverse" => Ok(Self::Reverse),
+            other => Err(format!(
+                "invalid strandedness {other:?} (expected auto, unstranded, forward, or reverse)"
+            )),
+        }
+    }
+
+    fn salmon_type(self) -> LibraryType {
+        match self {
+            Self::Auto => LibraryType::Auto,
+            Self::Unstranded => LibraryType::Iu,
+            Self::Forward => LibraryType::Isf,
+            Self::Reverse => LibraryType::Isr,
+        }
+    }
+
+    fn qc_strand(format: LibraryType) -> u8 {
+        match format {
+            LibraryType::Isf | LibraryType::Osf | LibraryType::Msf | LibraryType::Sf => 1,
+            LibraryType::Isr | LibraryType::Osr | LibraryType::Msr | LibraryType::Sr => 2,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(ClapArgs)]
+pub struct Args {
+    /// nf-core/rnaseq CSV samplesheet (`sample,fastq_1,fastq_2,strandedness`).
+    #[arg(long, conflicts_with_all = ["sample", "r1", "r2"])]
+    samplesheet: Option<PathBuf>,
+    /// Sample identifier used in filenames and the STAR read group.
+    #[arg(long, value_parser = sample_id, required_unless_present = "samplesheet")]
+    sample: Option<String>,
+    #[arg(long, required_unless_present = "samplesheet")]
+    r1: Option<PathBuf>,
+    #[arg(long, required_unless_present = "samplesheet")]
+    r2: Option<PathBuf>,
+    /// Directory containing the STAR 2.7.11b genome index.
+    #[arg(long)]
+    genome_dir: PathBuf,
+    #[arg(long)]
+    fasta: PathBuf,
+    #[arg(long)]
+    gtf: PathBuf,
+    #[arg(long)]
+    outdir: PathBuf,
+    /// Strand protocol for single-sample mode (samplesheet rows provide their own strandedness).
+    #[arg(
+        long,
+        value_enum,
+        default_value = "auto",
+        conflicts_with = "samplesheet"
+    )]
+    strandedness: Strandedness,
+    /// Worker threads (defaults to available parallelism).
+    #[arg(long)]
+    threads: Option<NonZeroUsize>,
+    /// Use CUDA STAR wavefront seeding (also enabled by default in CUDA builds).
+    #[arg(long, conflicts_with = "no_gpu")]
+    gpu: bool,
+    /// Use CPU STAR seeding even in a CUDA build.
+    #[arg(long)]
+    no_gpu: bool,
+    /// Read pairs per STAR batch (default: 16384 CPU, 65536 GPU).
+    #[arg(long)]
+    batch_size: Option<NonZeroUsize>,
+    /// Skip FastQC, featureCounts, bigWig, RSeQC and dupRadar.
+    #[arg(long)]
+    skip_qc: bool,
+    /// Publish the unsorted genomic and transcriptome STAR BAMs for gating.
+    #[arg(long)]
+    emit_star_bams: bool,
+    /// Force disk spill (automatic when a sample's FASTQs exceed 4 GiB).
+    #[arg(long, conflicts_with = "no_spill")]
+    spill: bool,
+    /// Keep trimmed pairs and genomic records in memory.
+    #[arg(long)]
+    no_spill: bool,
+}
+
+fn sample_id(value: &str) -> Result<String, String> {
+    crate::pipeline::check_identifier("--sample", value).map_err(|error| error.to_string())?;
+    Ok(value.to_owned())
+}
+
+impl Args {
+    fn resolve_samples(&self) -> io::Result<Vec<samplesheet::SampleInput>> {
+        if let Some(path) = &self.samplesheet {
+            samplesheet::load(path)
+        } else {
+            let name = self
+                .sample
+                .clone()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing --sample"))?;
+            let r1 = self
+                .r1
+                .clone()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing --r1"))?;
+            let r2 = self
+                .r2
+                .clone()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing --r2"))?;
+            Ok(vec![samplesheet::SampleInput {
+                name,
+                r1: vec![r1],
+                r2: vec![r2],
+                strandedness: self.strandedness,
+            }])
+        }
+    }
+
+    fn use_spill(&self, sample: &samplesheet::SampleInput) -> io::Result<bool> {
+        if self.spill || self.no_spill {
+            return Ok(self.spill);
+        }
+        let bytes = sample
+            .r1
+            .iter()
+            .chain(&sample.r2)
+            .try_fold(0_u64, |total, path| {
+                Ok::<_, io::Error>(total.saturating_add(fs::metadata(path)?.len()))
+            })?;
+        Ok(bytes > 4 * (1 << 30))
+    }
+
+    pub fn run(&self) -> io::Result<()> {
+        self.run_with_shard_limit(1 << 30)
+    }
+
+    fn run_with_shard_limit(&self, shard_limit: usize) -> io::Result<()> {
+        let samples = self.resolve_samples()?;
+        let multi_sample = samples.len() > 1;
+        let mut timing = Timing::new();
+        let threads = self
+            .threads
+            .unwrap_or_else(|| std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
+            .get();
+        // HIP inherits the workspace cuda feature, but STAR's GPU path targets CUDA.
+        let use_gpu =
+            self.gpu || (cfg!(all(feature = "cuda", not(feature = "hip"))) && !self.no_gpu);
+        if self.gpu && cfg!(feature = "hip") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "RNA-seq GPU seeding requires the CUDA build",
+            ));
+        }
+        let backend = use_gpu.then(GpuSeedBatcher::new).transpose()?;
+        let options = MappingOptions {
+            batch_size: self
+                .batch_size
+                .unwrap_or_else(|| NonZeroUsize::new(if use_gpu { 65536 } else { 16384 }).unwrap()),
+            wavefront: backend.as_ref().map(|gpu| gpu as &dyn WaveSeedBatcher),
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(io::Error::other)?;
+
+        let root = self.outdir.join("star_salmon");
+        let log_dir = root.join("log");
+        fs::create_dir_all(&log_dir)?;
+        let scratch = ScratchDir::new()?;
+        let gtf_name = uncompressed_basename(&self.gtf)?;
+        let annotation_stem = gtf_name.strip_suffix(".gtf").unwrap_or(gtf_name);
+        let filtered = scratch.0.join(format!("{annotation_stem}.filtered.gtf"));
+        let bed = filtered.with_extension("bed");
+        let bed_records = pool.install(|| self.prepare_annotation(&filtered, &bed))?;
+        let tx2gene = tximport::build_tx2gene(BufReader::new(File::open(&filtered)?))?;
+        let gene_map = GeneMap::load(&filtered)?;
+        let qc_ref = (!self.skip_qc)
+            .then(|| pool.install(|| postalign::QcReference::load(&filtered, &bed, bed_records)))
+            .transpose()?;
+        timing.lap("reference preparation");
+
+        for (idx, sample) in samples.iter().enumerate() {
+            if multi_sample {
+                eprintln!(
+                    "=== [{}/{}] sample {} ({} lane{}) ===",
+                    idx + 1,
+                    samples.len(),
+                    sample.name,
+                    sample.r1.len(),
+                    if sample.r1.len() == 1 { "" } else { "s" },
+                );
+            }
+            let lap_label = |stage: &str| {
+                if multi_sample {
+                    format!("[{}] {stage}", sample.name)
+                } else {
+                    stage.to_owned()
+                }
+            };
+
+            let spill = self.use_spill(sample)?;
+            let mut reads = trim::run(
+                sample,
+                &self.outdir,
+                self.skip_qc,
+                threads,
+                &scratch.0,
+                spill,
+            )?;
+            timing.lap(lap_label("Trim Galore + FastQC"));
+
+            let prefix = log_dir.join(format!("{}.", sample.name));
+            let mut params = StarParams {
+                genome_dir: self.genome_dir.clone(),
+                sjdb_gtf_file: Some(filtered.clone()),
+                out_file_name_prefix: path_str(&prefix)?.to_owned(),
+                run_thread_n: threads,
+                twopass_mode: TwoPassMode::Basic,
+                quant_tr_sam: true,
+                ..StarParams::rnaseq_preset()
+            };
+            params.set_rg_line(&[format!("ID:{}", sample.name), format!("SM:{}", sample.name)]);
+            params.finalize_sam_attributes();
+            let mut index = StarIndex::load(&self.genome_dir, &mut params)?;
+            timing.lap(lap_label("STAR index load"));
+
+            let mut sink = align::Sink::new(&pool, &root, &sample.name, self.emit_star_bams);
+            if spill {
+                sink = sink.with_spill(postalign::Shards::new(&scratch.0, shard_limit));
+            }
+            let alignment = run_alignment_with_options(
+                &mut index,
+                &mut params,
+                &mut reads,
+                &mut sink,
+                true,
+                options,
+            )?;
+            timing.lap(lap_label("STAR two-pass alignment"));
+            drop(index);
+            drop(reads);
+            if let Some(pass) = alignment.pass1_timing {
+                eprintln!(
+                    "STAR pass 1 {:.3}s, junction insertion {:.3}s, pass 2 {:.3}s",
+                    pass.wall.as_secs_f64(),
+                    alignment.sjdb_insert_time.as_secs_f64(),
+                    alignment.final_pass_timing.wall.as_secs_f64()
+                );
+            }
+
+            let (transcripts, fragments, genomic) = sink.into_parts()?;
+            let strand = pool.install(|| {
+                run_salmon(sample, threads, &gene_map, &root, &transcripts, fragments)
+            })?;
+            timing.lap(lap_label("Salmon"));
+
+            let postalign = postalign::Pipeline::new(&root, &sample.name, &self.fasta, threads)?;
+            match genomic {
+                align::Genomic::Memory(genomic) => {
+                    let sorted = postalign.sort(genomic, &pool)?;
+                    timing.lap(lap_label("coordinate sort + pre-markdup stats"));
+                    let marked = postalign.mark(sorted)?;
+                    timing.lap(lap_label("Picard MarkDuplicates"));
+                    postalign.write(marked, qc_ref.as_ref(), strand)?;
+                    timing.lap(lap_label(if self.skip_qc {
+                        "BAM + BAI + samtools stats"
+                    } else {
+                        "BAM + BAI + samtools stats + RNA-seq BAM QC + featureCounts"
+                    }));
+                }
+                align::Genomic::Spill(header, shards) => {
+                    let sorted = postalign.sort_spill(header, shards)?;
+                    timing.lap(lap_label("coordinate sort + pre-markdup stats"));
+                    postalign.mark_and_write_spill(sorted, qc_ref.as_ref(), strand)?;
+                    timing.lap(lap_label("streamed Picard MarkDuplicates + BAM outputs"));
+                }
+            }
+        }
+
+        drop(scratch);
+        drop(qc_ref);
+        drop(gene_map);
+
+        let mut sample_quants: Vec<tximport::SampleQuant> = samples
+            .iter()
+            .map(|sample| {
+                tximport::SampleQuant::read_file(
+                    &sample.name,
+                    &root.join(&sample.name).join("quant.sf"),
+                )
+            })
+            .collect::<io::Result<_>>()?;
+        samplesheet::sort_quants_nfcore_order(&mut sample_quants);
+        tximport::merge_salmon(tx2gene, &sample_quants)?.write_all(&root)?;
+        timing.lap("tximport");
+
+        timing.print();
+        Ok(())
+    }
+
+    fn prepare_annotation(&self, filtered: &Path, bed: &Path) -> io::Result<Option<usize>> {
+        if !self.skip_qc {
+            let result = ref_prep::prepare_reference_parallel(
+                open_reference(&self.gtf)?,
+                open_reference(&self.fasta)?,
+                File::create(filtered)?,
+                File::create(bed)?,
+                io::sink(),
+            );
+            match result {
+                Ok(counts) => return Ok(Some(counts.filtered_bed)),
+                // The combined helper also validates transcript FASTA input.
+                // Keep the GTF/BED-only path for inputs it accepted previously.
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
+                Err(error) => return Err(error),
+            }
+        }
+        ref_prep::filter_gtf(
+            open_reference(&self.gtf)?,
+            open_reference(&self.fasta)?,
+            File::create(filtered)?,
+        )?;
+        Ok(None)
+    }
+}
+
+fn run_salmon(
+    sample: &samplesheet::SampleInput,
+    threads: usize,
+    gene_map: &GeneMap,
+    root: &Path,
+    transcripts: &[bmb_quant::TranscriptInfo],
+    fragments: bmb_quant::FragmentSink,
+) -> io::Result<u8> {
+    let quant = bmb_quant::run_in_memory(
+        transcripts,
+        fragments,
+        &InMemoryOptions {
+            output: root.join(&sample.name),
+            lib_type: sample.strandedness.salmon_type().as_str().to_owned(),
+            incompat_prior: 0.0,
+            threads,
+        },
+        Some(GeneMapSource::Loaded(gene_map)),
+    )?;
+    let format = quant.expected_format.parse()?;
+    let strand = Strandedness::qc_strand(format);
+    eprintln!(
+        "Salmon library format {} (QC strand {strand})",
+        quant.expected_format
+    );
+    Ok(strand)
+}
+
+fn open_reference(path: &Path) -> io::Result<Box<dyn BufRead>> {
+    if path.extension().is_some_and(|ext| ext == "gz") {
+        Ok(Box::new(BufReader::new(GzReader::open(path)?)))
+    } else {
+        Ok(Box::new(BufReader::new(File::open(path)?)))
+    }
+}
+
+fn path_str(path: &Path) -> io::Result<&str> {
+    path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path is not UTF-8: {}", path.display()),
+        )
+    })
+}
+
+fn basename(path: &Path) -> io::Result<&str> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("expected a UTF-8 filename: {}", path.display()),
+            )
+        })
+}
+
+fn uncompressed_basename(path: &Path) -> io::Result<&str> {
+    let name = basename(path)?;
+    Ok(name.strip_suffix(".gz").unwrap_or(name))
+}
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("bmb-rnaseq-{}-{serial}", std::process::id()));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(super) struct Timing {
+    start: Instant,
+    last: Instant,
+    rows: Vec<(String, Duration, Option<u64>)>,
+}
+
+impl Timing {
+    pub(super) fn new() -> Self {
+        let start = Instant::now();
+        Self {
+            start,
+            last: start,
+            rows: Vec::new(),
+        }
+    }
+
+    pub(super) fn lap(&mut self, stage: impl Into<String>) {
+        let now = Instant::now();
+        self.rows
+            .push((stage.into(), now - self.last, bmb_mem::peak_rss_bytes()));
+        self.last = now;
+    }
+
+    pub(super) fn print(mut self) {
+        self.rows.push((
+            "total".to_owned(),
+            self.start.elapsed(),
+            bmb_mem::peak_rss_bytes(),
+        ));
+        eprintln!("stage\twall_s\tprocess_peak_rss_gib");
+        for (stage, elapsed, rss) in self.rows {
+            let rss = rss.map_or_else(
+                || "n/a".to_owned(),
+                |bytes| format!("{:.3}", bytes as f64 / (1u64 << 30) as f64),
+            );
+            eprintln!("{stage}\t{:.3}\t{rss}", elapsed.as_secs_f64());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    fn parse_cli(extra: &[&str]) -> Result<Args, clap::Error> {
+        let mut argv = vec![
+            "rnaseq",
+            "--genome-dir",
+            "/ref/star",
+            "--fasta",
+            "/ref/genome.fa",
+            "--gtf",
+            "/ref/genes.gtf",
+            "--outdir",
+            "/out",
+        ];
+        argv.extend_from_slice(extra);
+        TestCli::try_parse_from(argv).map(|cli| cli.args)
+    }
+
+    #[test]
+    fn auto_spill_uses_total_fastq_bytes_across_lanes() {
+        let scratch = ScratchDir::new().unwrap();
+        let lane = |name: &str, bytes| {
+            let path = scratch.0.join(name);
+            File::create(&path).unwrap().set_len(bytes).unwrap();
+            path
+        };
+        let gib = 1_u64 << 30;
+        let mut sample = samplesheet::SampleInput {
+            name: "TINY".to_owned(),
+            r1: vec![lane("a1", gib), lane("b1", gib)],
+            r2: vec![lane("a2", gib), lane("b2", gib)],
+            strandedness: Strandedness::Auto,
+        };
+        let mut args = parse_cli(&["--sample", "TINY", "--r1", "r1", "--r2", "r2"]).unwrap();
+        assert!(!args.use_spill(&sample).unwrap());
+        sample.r2[1] = lane("b2", gib + 1);
+        assert!(args.use_spill(&sample).unwrap());
+        args.no_spill = true;
+        assert!(!args.use_spill(&sample).unwrap());
+        args.no_spill = false;
+        args.spill = true;
+        sample.r2[1] = lane("b2", gib);
+        assert!(args.use_spill(&sample).unwrap());
+    }
+
+    #[test]
+    fn spill_matches_in_memory_rnaseq() {
+        use std::collections::BTreeMap;
+
+        fn outputs(root: &Path, dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    outputs(root, &path, files);
+                } else {
+                    let mut bytes = fs::read(&path).unwrap();
+                    if path.ends_with("TINY.Log.final.out") {
+                        // Keep every byte except the wall-clock-derived mapping rate.
+                        const FIELD: &[u8] = b"Mapping speed, Million of reads per hour |\t";
+                        let start = bytes.windows(FIELD.len()).position(|w| w == FIELD).unwrap()
+                            + FIELD.len();
+                        let end = start + bytes[start..].iter().position(|&b| b == b'\n').unwrap();
+                        bytes.splice(start..end, b"<rate>".iter().copied());
+                    }
+                    files.insert(path.strip_prefix(root).unwrap().to_owned(), bytes);
+                }
+            }
+        }
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rnaseq-spill");
+        let temp = ScratchDir::new().unwrap();
+        let out = temp.0.join("out");
+        let paths =
+            ["index", "tiny.fa", "tiny.gtf", "r1.fq.gz", "r2.fq.gz"].map(|name| fixture.join(name));
+        let [index, fasta, gtf, r1, r2] = paths.each_ref().map(|path| path.to_str().unwrap());
+        let argv = [
+            "rnaseq",
+            "--sample",
+            "TINY",
+            "--threads",
+            "2",
+            "--no-gpu",
+            "--batch-size",
+            "1",
+            "--strandedness",
+            "forward",
+            "--emit-star-bams",
+            "--genome-dir",
+            index,
+            "--fasta",
+            fasta,
+            "--gtf",
+            gtf,
+            "--r1",
+            r1,
+            "--r2",
+            r2,
+            "--outdir",
+            out.to_str().unwrap(),
+        ];
+        let both = argv.into_iter().chain(["--spill", "--no-spill"]);
+        assert!(TestCli::try_parse_from(both).is_err());
+
+        let mut results = Vec::new();
+        for flag in ["--no-spill", "--spill"] {
+            let args = TestCli::try_parse_from(argv.into_iter().chain([flag]))
+                .unwrap()
+                .args;
+            // One-pair STAR batches and a 1 KiB limit create multiple shards,
+            // including equal-coordinate records from different shards.
+            args.run_with_shard_limit(1 << 10).unwrap();
+            let bam = out.join("star_salmon/TINY.markdup.sorted.bam");
+            let records = bmb_io::bam::RecordSet::load(&bam, 1).unwrap();
+            assert_eq!(records.len(), 84);
+            assert_eq!(
+                records.header.text.split(|&b| b == b'\n').next().unwrap(),
+                b"@HD\tVN:1.6\tSO:coordinate"
+            );
+            let mut files = BTreeMap::new();
+            outputs(&out, &out, &mut files);
+            let featurecounts = &files[Path::new("star_salmon/featurecounts/TINY.featureCounts.tsv")];
+            let command = featurecounts.split(|&b| b == b'\n').next().unwrap();
+            let stock_threads = b"\"-T\" \"6\"";
+            assert!(command.windows(stock_threads.len()).any(|w| w == stock_threads));
+            let curve = &files[Path::new(
+                "star_salmon/rseqc/junction_saturation/TINY.junctionSaturation_summary.txt",
+            )];
+            assert_eq!(curve.iter().filter(|&&b| b == b'\n').count(), 21);
+            results.push(files);
+            fs::remove_dir_all(&out).unwrap();
+        }
+        let [memory, spill] = results.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!(memory.len(), 69);
+        assert_eq!(
+            memory.keys().collect::<Vec<_>>(),
+            spill.keys().collect::<Vec<_>>()
+        );
+        for (path, bytes) in memory {
+            assert!(bytes == &spill[path], "output differs: {}", path.display());
+        }
+    }
+
+    #[test]
+    fn cli_single_sample_mode_backward_compatible() {
+        let args = parse_cli(&[
+            "--sample",
+            "SAMPLE_A",
+            "--r1",
+            "/data/a_1.fastq.gz",
+            "--r2",
+            "/data/a_2.fastq.gz",
+        ])
+        .unwrap();
+        let resolved = args.resolve_samples().unwrap();
+        assert_eq!(
+            resolved,
+            vec![samplesheet::SampleInput {
+                name: "SAMPLE_A".to_owned(),
+                r1: vec![PathBuf::from("/data/a_1.fastq.gz")],
+                r2: vec![PathBuf::from("/data/a_2.fastq.gz")],
+                strandedness: Strandedness::Auto,
+            }]
+        );
+
+        let rev = parse_cli(&[
+            "--sample",
+            "SAMPLE_A",
+            "--r1",
+            "/data/a_1.fastq.gz",
+            "--r2",
+            "/data/a_2.fastq.gz",
+            "--strandedness",
+            "reverse",
+        ])
+        .unwrap();
+        assert_eq!(
+            rev.resolve_samples().unwrap()[0].strandedness,
+            Strandedness::Reverse
+        );
+    }
+
+    #[test]
+    fn cli_samplesheet_mode_and_mutual_exclusion() {
+        let scratch = ScratchDir::new().unwrap();
+        let sheet = scratch.0.join("samplesheet.csv");
+        fs::write(
+            &sheet,
+            concat!(
+                "sample,fastq_1,fastq_2,strandedness\n",
+                "SAMPLE_A,/data/a_1.fastq.gz,/data/a_2.fastq.gz,auto\n",
+                "SAMPLE_B,/data/b_1.fastq.gz,/data/b_2.fastq.gz,reverse\n",
+            ),
+        )
+        .unwrap();
+        let sheet_str = sheet.to_str().unwrap();
+
+        let args = parse_cli(&["--samplesheet", sheet_str]).unwrap();
+        let resolved = args.resolve_samples().unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].name, "SAMPLE_A");
+        assert_eq!(resolved[1].name, "SAMPLE_B");
+        assert_eq!(resolved[1].strandedness, Strandedness::Reverse);
+
+        // Mutual exclusion with --sample, --r1, --r2, and --strandedness.
+        for conflict in [
+            vec!["--samplesheet", sheet_str, "--sample", "S1"],
+            vec!["--samplesheet", sheet_str, "--r1", "/data/a_1.fastq.gz"],
+            vec!["--samplesheet", sheet_str, "--r2", "/data/a_2.fastq.gz"],
+            vec!["--samplesheet", sheet_str, "--strandedness", "reverse"],
+        ] {
+            assert!(
+                parse_cli(&conflict).is_err(),
+                "expected CLI conflict for {conflict:?}"
+            );
+        }
+
+        // Neither --samplesheet nor complete single-sample args.
+        for incomplete in [
+            vec![],
+            vec!["--sample", "S1"],
+            vec!["--sample", "S1", "--r1", "/data/a_1.fastq.gz"],
+        ] {
+            assert!(
+                parse_cli(&incomplete).is_err(),
+                "expected missing-argument error for {incomplete:?}"
+            );
+        }
+    }
+}

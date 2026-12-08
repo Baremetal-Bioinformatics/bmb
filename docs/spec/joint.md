@@ -6,8 +6,8 @@ Scope: sarek 3.10.0 `--joint_germline` on **one** diploid sample, i.e. the chain
 `StandardAnnotation` group, VQSR skipped with `haplotypecaller_filter`) →
 `BCFTOOLS_SORT` (bcftools/htslib 1.23.1, `--output-type z`) →
 `MERGE_GENOTYPEGVCFS` (GATK `MergeVcfs`) → `joint_germline.vcf.gz`.
-`nomics joint-genotype --gvcf <g.vcf.gz> --dbsnp <dbsnp.vcf.gz> -o joint_germline.vcf.gz`
-reproduces that file from the HaplotypeCaller gVCF (`crates/nomics-joint`).
+`bmb joint-genotype --gvcf <g.vcf.gz> --dbsnp <dbsnp.vcf.gz> -o joint_germline.vcf.gz`
+reproduces that file from the HaplotypeCaller gVCF (`crates/bmb-joint`).
 
 ## Source contract
 
@@ -42,7 +42,7 @@ sarek `modules/nf-core/gatk4/genotypegvcfs`, `conf/modules/joint_germline.config
   the record's INFO DP as a string. `AC, AF, AN, MLEAC, MLEAF, END` are removed.
 - **Regenotype** (`GenotypeGVCFsEngine.regenotypeVC`, `GenotypingEngine.calculateGenotypes`):
   only records with DP > 0. Same AF calculator as HaplotypeCaller in VCF mode
-  (`nomics_hc::genotype::GenotypingEngine::new`: standard confidence 30,
+  (`bmb_hc::genotype::GenotypingEngine::new`: standard confidence 30,
   `EMIT_VARIANTS_ONLY`, upstream-deletion bookkeeping for `*`). `PREFER_PLS`
   equals `USE_PLS_TO_ASSIGN` when PLs exist. The phasing flag of GT is kept.
   The engine returning nothing covers `isProperlyPolymorphic` and
@@ -55,7 +55,7 @@ sarek `modules/nf-core/gatk4/genotypegvcfs`, `conf/modules/joint_germline.config
   - `ChromosomeCounts`: AC/AF/AN over called alleles.
   - `ExcessHet`: `"0.0000"`. With one diploid sample the exact test's p-value is 1.
   - `FisherStrand`/`StrandOddsRatio` from the genotype's SB via
-    `getTableFromSamples`, with minimum counts 2 and 0 (`nomics_hc::annotate::{fisher_strand, strand_odds_ratio}`).
+    `getTableFromSamples`, with minimum counts 2 and 0 (`bmb_hc::annotate::{fisher_strand, strand_odds_ratio}`).
   - `QualByDepth`: `getDepth` over het/hom-var genotypes, with the AD sum and the
     AD-restricted depth when alt reads > 1. QD ≥ 35 is replaced by
     `30 + 3·nextGaussian()` from the tool-wide `Random(47382911)`.
@@ -64,7 +64,7 @@ sarek `modules/nf-core/gatk4/genotypegvcfs`, `conf/modules/joint_germline.config
 - **dbSNP** (`utils/variant/VariantOverlapAnnotator`): `getRsID` uses dbSNP
   records starting at POS whose split, trimmed events match the final alleles.
   IDs are joined with `;`, and `DB` is set when any match
-  (`nomics_hc::dbsnp::DbsnpSlice::id_for`).
+  (`bmb_hc::dbsnp::DbsnpSlice::id_for`).
 - **Genotype cleanup** (`cleanupGenotypeAnnotations`, `keepSB = false`): SB is
   dropped, MIN_DP moves to DP, and PGT becomes `1|1` for hom-var.
 - **Text** (`htsfmt.rs`): GATK formats values (htsjdk `formatVCFDouble` for
@@ -86,7 +86,7 @@ sarek `modules/nf-core/gatk4/genotypegvcfs`, `conf/modules/joint_germline.config
 Tier1 HG002 WES, x86 golden pair (`reference/run_tier1_joint_cloud_pair.sh`,
 r1 == r2): **42,362 / 42,362 records identical**, and the header is identical
 apart from `##GATKCommandLine`. The result is the same from the golden gVCF and
-from nomics' own HaplotypeCaller gVCF (`hcgate2-20261015`), so FASTQ → joint
+from bmb' own HaplotypeCaller gVCF (`hcgate2-20261015`), so FASTQ → joint
 VCF is exact. The arm64 gVCF golden equals the x86 gVCF golden record for
 record. Exercised in that data: 1,869 records with dropped alleles, 1,043
 reverse-trimmed, 146 with `*` alleles, 2,036 with multiple dbSNP IDs, 6,241

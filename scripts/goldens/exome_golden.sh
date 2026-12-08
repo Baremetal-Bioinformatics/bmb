@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One sample-matrix exome on the Spark: fetch, two sarek 3.10.0 reference runs (r1, r2),
-# compare r1 with r2, then a full nomics run gated at every stage boundary against r1.
+# compare r1 with r2, then a full bmb run gated at every stage boundary against r1.
 #
 #   scripts/goldens/exome_golden.sh ID ARTIFACT_DIR
 #
@@ -9,7 +9,7 @@
 # windows the reads came from).
 #
 # Resumable: verified inputs and finished sarek runs (exit_status EXIT=0) are kept and reused.
-# Exit 0 only when r1 == r2 in content and every nomics gate passes.
+# Exit 0 only when r1 == r2 in content and every bmb gate passes.
 set -euo pipefail
 
 id=$1 art=$2
@@ -19,7 +19,7 @@ OMICS=$HOME/omics
 REF=$OMICS/ref/GATK.GRCh38
 DATA=$OMICS/data/matrix/$id
 RUNS=$OMICS/runs/matrix
-CI=${NOMICS_CI_HOME:-$OMICS/ci}
+CI=${BMB_CI_HOME:-$OMICS/ci}
 mkdir -p "$DATA" "$RUNS" "$art"
 . "$REPO/scripts/goldens/lib.sh"
 
@@ -50,7 +50,7 @@ for r in r1 r2; do
   fi
 done
 # Disk: a whole exome needs about 220 GB (fuzz rows set 40 above). Once
-# r1 is done, r2 needs about r1's work tree (r2 publishes by hard link), and nomics runs after r2's
+# r1 is done, r2 needs about r1's work tree (r2 publishes by hard link), and bmb runs after r2's
 # work tree is dropped.
 if [[ -n ${MIN_FREE_GB:-} ]]; then
   need=$MIN_FREE_GB
@@ -115,7 +115,7 @@ sed "s|\${HOME}/omics/data/Agilent_v7.bed|$BED|" "$REPO/reference/params.tier1.y
 # Hard links instead of copies: the published files are the same bytes, at about half the disk.
 echo 'publish_dir_mode: link' >> "$params"
 grep -q "^intervals: $BED\$" "$params" || { echo "::error::params: intervals not set"; exit 2; }
-export NOMICS_SAREK_CONFIG=$REPO/reference/spark.config
+export BMB_SAREK_CONFIG=$REPO/reference/spark.config
 saved_compare=$RUNS/$id-compare_r1_r2.tsv compared=$RUNS/$id-r2/compared_with_r1
 for r in r1 r2; do
   run=$RUNS/$id-$r
@@ -159,30 +159,30 @@ fi
 
 repro=PASS
 # A scattered run's recal.bam carries samtools merge's time-seeded @RG/@PG ID suffixes on every
-# record (docs/REFERENCE-VARIABILITY.md), so r1 and r2 cannot match there; nomics is gated on it
+# record (docs/REFERENCE-VARIABILITY.md), so r1 and r2 cannot match there; bmb is gated on it
 # against r1 with r1's recovered seed instead.
 python3 "$REPO/scripts/goldens/compare_summary.py" ${scatter:+--scattered} "$art/compare_r1_r2.tsv" > "$art/compare_summary.txt" || repro=FAIL
 cat "$art/compare_summary.txt"
 # r2 has served its purpose; keep its report and VCF, drop its work and BAMs.
 rm -rf "$RUNS/$id-r2/work"; find "$RUNS/$id-r2/results" -name '*.bam' -delete
 
-# ---- nomics, gated against r1 ----
+# ---- bmb, gated against r1 ----
 target=$CI/target-cuda
-cargo build --release --locked -p nomics --features cuda --target-dir "$target" 2>&1 | tail -n 5
-out=$RUNS/$id-nomics
+cargo build --release --locked -p bmb --features cuda --target-dir "$target" 2>&1 | tail -n 5
+out=$RUNS/$id-bmb
 rm -rf "$out"
-log "nomics run + gates"
-# nomics holds every chunk in memory below 16 GiB of gzipped FASTQ and streams above it. In memory,
+log "bmb run + gates"
+# bmb holds every chunk in memory below 16 GiB of gzipped FASTQ and streams above it. In memory,
 # markdup's merge needs about 7x the gzipped FASTQ plus the 22 GB index: an 88M-pair exome needs
 # more than the Spark's 121 GB, and earlyoom stops the run. Stream anything above 8 GB.
 fq_gz=$(( $(stat -c %s "$FQ1") + $(stat -c %s "$FQ2") ))
-extra=${NOMICS_RUN_EXTRA:-}
+extra=${BMB_RUN_EXTRA:-}
 if (( fq_gz > 8000000000 )); then extra="$extra --spill-prep"; log "FASTQs $((fq_gz / 1000000000)) GB gzipped: streaming (--spill-prep)"; fi
-NOMICS_RUN_EXTRA=$extra MATRIX_FQ1=$FQ1 MATRIX_FQ2=$FQ2 MATRIX_GOLD=$RUNS/$id-r1 MATRIX_BED=$BED MATRIX_PREFIX=$sample \
-MATRIX_SAMPLE=${patient}_${sample} MATRIX_SCATTER_ORDER=$scatter NOMICS_BIN_DIR=$target/release \
-  "$REPO/scripts/full_exome.sh" matrix "$out" > "$art/nomics.log" 2>&1 || { echo "::error::nomics run failed"; tail -n 60 "$art/nomics.log"; tail -n 60 "$out/run.log" 2>/dev/null; exit 1; }
+BMB_RUN_EXTRA=$extra MATRIX_FQ1=$FQ1 MATRIX_FQ2=$FQ2 MATRIX_GOLD=$RUNS/$id-r1 MATRIX_BED=$BED MATRIX_PREFIX=$sample \
+MATRIX_SAMPLE=${patient}_${sample} MATRIX_SCATTER_ORDER=$scatter BMB_BIN_DIR=$target/release \
+  "$REPO/scripts/full_exome.sh" matrix "$out" > "$art/bmb.log" 2>&1 || { echo "::error::bmb run failed"; tail -n 60 "$art/bmb.log"; tail -n 60 "$out/run.log" 2>/dev/null; exit 1; }
 cp "$out/gates.txt" "$out/stages.tsv" "$art/" 2>/dev/null || true
-log "disk: nomics output $(du -sh "$out" | cut -f1), $(df -BG --output=avail "$OMICS" | tail -n 1 | tr -d ' ') free"
+log "disk: bmb output $(du -sh "$out" | cut -f1), $(df -BG --output=avail "$OMICS" | tail -n 1 | tr -d ' ') free"
 grep -q '^FAIL' "$out/gates.txt" 2>/dev/null && cp "$out"/gate_*.log "$art/" 2>/dev/null || true
 # The artifact may not be readable where the result is read, so the job log carries each failed gate's report.
 for g in $(awk '/^FAIL/ {print $2}' "$out/gates.txt" 2>/dev/null); do
@@ -193,7 +193,7 @@ records=$(zcat "$out/$sample.haplotypecaller.vcf.gz" 2>/dev/null | grep -vc '^#'
 gates=FAIL; [[ $n_all -gt 0 && $n_pass == "$n_all" ]] && gates=PASS
 # A VCF gate over a nearly empty VCF proves nothing about HaplotypeCaller: nine of the first
 # fuzz goldens passed 18/18 with 0 records (2026-11-10). Fewer than the minimum fails the golden.
-min_records=${NOMICS_MIN_VCF_RECORDS:-100}
+min_records=${BMB_MIN_VCF_RECORDS:-100}
 if (( ${records:-0} < min_records )); then
   echo "::error::$id: the VCF has ${records:-0} records, fewer than $min_records; its gate compared too little"
   gates=FAIL
@@ -208,7 +208,7 @@ if [[ $gates == PASS && $repro == PASS && $fuzz == false && -x $mover ]]; then
   "$mover" "$id" || log "the move did not finish; $id stays on this machine"
 fi
 
-printf 'id\tpatient\tsarek_r1_r2\tnomics_gates\tpassed\ttotal\tvcf_records\tscattered\n%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+printf 'id\tpatient\tsarek_r1_r2\tbmb_gates\tpassed\ttotal\tvcf_records\tscattered\n%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
   "$id" "$patient" "$repro" "$gates" "$n_pass" "$n_all" "$records" "$([[ -n $scatter ]] && echo yes || echo no)" | tee "$art/outcome.tsv"
 cat "$out/gates.txt"
 [[ $repro == PASS && $gates == PASS ]]

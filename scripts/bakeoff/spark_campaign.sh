@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Like-for-like bake-off on the Spark: sarek 3.10.0, nomics and Parabricks 4.7.1,
+# Like-for-like bake-off on the Spark: sarek 3.10.0, bmb and Parabricks 4.7.1,
 # raw FASTQ pair -> VCF, same box, one job at a time, page cache evicted first.
 #
 #   scripts/bakeoff/spark_campaign.sh CAMPAIGN_DIR [phase ...]   (nohup; takes the lock per run)
@@ -16,8 +16,8 @@ set -uo pipefail
 CAMP=${1:?campaign dir}; shift
 PHASES=${*:-tier1 wgs30s wgs30}
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-LOCK=${NOMICS_LOCK:-$HOME/.cache/uni-rnaseq-resource.lock}
-ARCHIVE=${BAKEOFF_ARCHIVE:-${NOMICS_ARCHIVE:-$HOME/omics/runs-archive}/bakeoff-20261017}
+LOCK=${BMB_LOCK:-$HOME/.cache/bmb-resource.lock}
+ARCHIVE=${BAKEOFF_ARCHIVE:-${BMB_ARCHIVE:-$HOME/omics/runs-archive}/bakeoff-20261017}
 REF=$HOME/omics/ref/GATK.GRCh38
 FASTA=$REF/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta
 BWA=$REF/Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64
@@ -102,14 +102,14 @@ run_sarek() { # tier rep
   cd "$CAMP" && archive_run "$d"
 }
 
-run_nomics() { # tier rep
-  local d=$HOME/omics/runs/bakeoff-nomics-$1-r$2
-  rm -rf "$d"; prepare_run; local s; s=$(date +%s.%N); log "nomics $1 r$2 start"
+run_bmb() { # tier rep
+  local d=$HOME/omics/runs/bakeoff-bmb-$1-r$2
+  rm -rf "$d"; prepare_run; local s; s=$(date +%s.%N); log "bmb $1 r$2 start"
   # full_exome.sh times the run (stages.tsv, written when the run ends), then gates it.
-  timeout 6h "$REPO/scripts/full_exome.sh" "$1" "$d" > "$CAMP/nomics-$1-r$2.log" 2>&1
+  timeout 6h "$REPO/scripts/full_exome.sh" "$1" "$d" > "$CAMP/bmb-$1-r$2.log" 2>&1
   local rc=$? e
   e=$(stat -c %.9Y "$d/stages.tsv" 2>/dev/null || date +%s.%N)
-  record nomics "$1" "$2" "$s" "$e" "$rc" "$d"; log "nomics $1 r$2 exit $rc ($(echo "$e - $s" | bc) s); gates: $(grep -c PASS "$d/gates.txt" 2>/dev/null) PASS lines, $(grep -c FAIL "$d/gates.txt" 2>/dev/null) FAIL"
+  record bmb "$1" "$2" "$s" "$e" "$rc" "$d"; log "bmb $1 r$2 exit $rc ($(echo "$e - $s" | bc) s); gates: $(grep -c PASS "$d/gates.txt" 2>/dev/null) PASS lines, $(grep -c FAIL "$d/gates.txt" 2>/dev/null) FAIL"
   archive_run "$d"
 }
 
@@ -163,7 +163,7 @@ save_fastp_chunks() { # tier: join sarek r1's 12 fastp chunk pairs (same reads a
 }
 
 locked() { flock "$LOCK" "$@"; }
-export -f run_sarek run_nomics run_pb tier_inputs evict prepare_run record archive_run pb_ref log save_fastp_chunks
+export -f run_sarek run_bmb run_pb tier_inputs evict prepare_run record archive_run pb_ref log save_fastp_chunks
 export CAMP REPO RUNS ARCHIVE REF FASTA BWA B WGS_BED PB_IMG
 
 for phase in $PHASES; do
@@ -171,7 +171,7 @@ for phase in $PHASES; do
   case $phase in
     tier1|wgs30s)
       for rep in 1 2; do
-        locked bash -c "run_nomics $phase $rep"
+        locked bash -c "run_bmb $phase $rep"
         locked bash -c "run_pb $phase $rep"
         locked bash -c "run_sarek $phase $rep"
       done
@@ -182,7 +182,7 @@ for phase in $PHASES; do
       locked bash -c "run_pb tier1 1 fastp"
       for rep in 1 2; do locked bash -c "run_pb wgs30 $rep"; done ;;
     wgs30)
-      for rep in 1 2; do locked bash -c "run_pb wgs30 $rep"; locked bash -c "run_nomics wgs30 $rep"; done
+      for rep in 1 2; do locked bash -c "run_pb wgs30 $rep"; locked bash -c "run_bmb wgs30 $rep"; done
       # sarek's 30x work dir may need ~1 TB: move the previous final-run reference to the NAS first.
       [ -d "$HOME/omics/runs/sprint2-full-wgs30-G" ] && locked bash -c "archive_run $HOME/omics/runs/sprint2-full-wgs30-G"
       locked bash -c "run_sarek wgs30 1" ;;

@@ -1,6 +1,6 @@
 # Structural costs of matching sarek's outputs (2026-10-20)
 
-nomics: 5,240 s FASTQ → VCF at 30×, fused GPU extension, 41/41 identical to sarek.
+bmb: 5,240 s FASTQ → VCF at 30×, fused GPU extension, 41/41 identical to sarek.
 Part of that time is work a pipeline that only needs the VCF would skip:
 - trimming;
 - writing the chunk BAMs, md.bam and recal.bam.
@@ -9,7 +9,7 @@ This note measures what that work costs us, and what sarek actually requires.
 
 ## What each pipeline writes
 
-| Artifact | sarek default | Our golden config (`save_mapped`, `save_output_as_bam`) | nomics today | Parabricks |
+| Artifact | sarek default | Our golden config (`save_mapped`, `save_output_as_bam`) | bmb today | Parabricks |
 |---|---|---|---|---|
 | fastp chunk FASTQs | work dir only (`save_split_fastqs = false`) | work dir only | written only with `--write-intermediates` (gate) | no trimming |
 | 12 per-chunk sorted BAMs | work dir only (`save_mapped = false`) | **published** | written; in whole-genome mode they are also markdup's spill | none (sorts on the GPU) |
@@ -18,7 +18,7 @@ This note measures what that work costs us, and what sarek actually requires.
 | BQSR table, VCF | published | published | written | written |
 
 Two consequences:
-1. A lab on default sarek gets CRAMs, which nomics cannot produce yet. CRAM output is an
+1. A lab on default sarek gets CRAMs, which bmb cannot produce yet. CRAM output is an
    adoption gap, separate from speed.
 2. Without `save_mapped`, the chunk BAMs are never published, so in that configuration we
    write them only as our own spill.
@@ -26,7 +26,7 @@ Two consequences:
 ## What it costs us (Spark, 30×)
 
 **fastp chunk FASTQs (gate-only).** A full fused run without `--write-intermediates`
-(`NOMICS_NO_INTERMEDIATES=1`) took 5,179 s against 5,240 s: **−61 s (1.2%)**, almost all
+(`BMB_NO_INTERMEDIATES=1`) took 5,179 s against 5,240 s: **−61 s (1.2%)**, almost all
 inside alignment (3,518 vs 3,578 s). The 17 artifacts that run wrote are gated separately
 (see below).
 
@@ -117,7 +117,7 @@ These add two cheap, exact levers to the list in the alignment-gap scope:
 
 A from-scratch single-probe DEFLATE encoder now writes md.bam, recal.bam and the chunk BAMs.
 It keeps the same BGZF block cuts as htsjdk and adds an ARMv8 CRC32. The byte-exact htsjdk
-mode is kept behind `NOMICS_BAM_COMPRESSION=htsjdk`.
+mode is kept behind `BMB_BAM_COMPRESSION=htsjdk`.
 
 | 30× | htsjdk level 2 (exact) | fast |
 |---|---:|---:|

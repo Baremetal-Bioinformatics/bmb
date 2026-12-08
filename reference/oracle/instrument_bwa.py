@@ -30,7 +30,7 @@ def patch(old, new, count=1):
 
 
 HELPERS = r'''
-/* ---- nomics oracle dump ---- */
+/* ---- bmb oracle dump ---- */
 static __thread FILE *nd_fp;
 __thread long nd_id = -1;
 static FILE *nd_file(void)

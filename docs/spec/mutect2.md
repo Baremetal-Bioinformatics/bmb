@@ -2,7 +2,7 @@
 
 Target: the two-scatter SEQC2 HCC1395 / HCC1395BL exome run of sarek 3.10.0,
 `tools: mutect2`. This is a specification for a fresh implementation, not a claim
-that nomics implements somatic calling. Filtering and auxiliary tools are in
+that bmb implements somatic calling. Filtering and auxiliary tools are in
 [mutect2-filtering.md](mutect2-filtering.md).
 
 ## 0. Sources, evidence and boundaries
@@ -761,10 +761,10 @@ an exception for arbitrary somatic fields or tar contents. **[project rule]**
 
 This assessment is based on inspected Rust files, not just package names.
 
-* Reuse arithmetic kernels in `crates/nomics-hc/src/pairhmm.rs`,
+* Reuse arithmetic kernels in `crates/bmb-hc/src/pairhmm.rs`,
   `pairhmm_trie.rs`, `assembly/sw.rs`, `assembly/cigar.rs`; Java-compatible
   `jmath.rs`, `javafmt.rs`, `jrandom.rs`, `tables.rs` provide existing numerical
-  machinery. Reuse BGZF/VCF numeric formatting and index primitives in nomics-io
+  machinery. Reuse BGZF/VCF numeric formatting and index primitives in bmb-io
   and `vcf.rs`, with a generalized record schema. **[local source]**
 * Reuse smoothing/cutting from `activity.rs`, region/read clipping operations in
   `finalize.rs`, haplotype trimming in `trim.rs`, haplotype alignment and event
@@ -845,7 +845,7 @@ genotype-column identity; 6,351 total and 2,024 PASS; DP=sum(AD) for every sampl
 genotype; 64 prior contexts with probability sums within 1e-12 for the inspection
 check (this tolerance is **not a port gate**). The tables, headers, field presence,
 phasing and hashes recorded above were inspected directly. No reference tool
-was rerun and no executable nomics code was changed. **[golden inspection]**
+was rerun and no executable bmb code was changed. **[golden inspection]**
 
 ## 10. Not confirmed
 
@@ -882,7 +882,7 @@ internal calculations. Published output observations above are confirmed.
 
 ## 11. Implemented first-stage boundary (2026-11-12)
 
-`nomics somatic mutect2-regions` implements the default sarek tumour-normal
+`bmb somatic mutect2-regions` implements the default sarek tumour-normal
 traversal described in §§1–3, plus callable-stat serialization from §8.1.
 `--input` is repeated twice, with `--normal-sample`, `--reference`, `--intervals`
 (BED), `--panel-of-normals`, `--germline-resource`, `--assembly-region-out`
@@ -937,7 +937,7 @@ Reuse: HC's `Intervals`, `HcRead`, `JavaRandom`, hard clipping and the exact
 existing band-pass profile/cuts. `BinaryActivityProfile` is a new public wrapper
 around the unchanged private HC implementation, never invoked by HC;
 `hard_clip_bases` only changes visibility. No HC numerical/filter behavior is
-changed. Large reference-byte buffers use `nomics_mem::HostBuf`; only contigs in the
+changed. Large reference-byte buffers use `bmb_mem::HostBuf`; only contigs in the
 traversal are loaded. The somatic filter helpers are local, derived from the same small HC
 helpers but corrected to the upstream rules above. Traversal orchestration,
 activity evidence and Mutect downsampling are separate somatic code because
@@ -960,7 +960,7 @@ skipping assembly. Its regions and stats also match the unmodified full run.
 `MutectNumerics.java` independently supplies 42 exact LLR bit fixtures, a
 143-read cross-sample downsampling fixture (63 retained, including the
 low-MQ no-refill case), and a 1,000-locus two-impulse smoothing/cutting fixture. No oracle is linked into or
-called by nomics.
+called by bmb.
 
 The chr21 results supersede the earlier §2 and §10 statements that recal BAM
 traversal/activities could not be checked locally: 7,167 regions (699 active),
@@ -983,7 +983,7 @@ reads; it must preserve callback order. No speedup or GPU claim is made.
 
 ## 12. Stage-two implementation and source confirmations (2026-11-12)
 
-`nomics somatic mutect2-haplotypes` consumes the ordered stage-one callbacks.
+`bmb somatic mutect2-haplotypes` consumes the ordered stage-one callbacks.
 It emits an internal assembly dump (`--output`) and the stage-determined
 artificial-BAM projection (`--artificial-records`). These are proposed gates,
 awaiting the lead's acceptance, not a somatic variant caller. No PairHMM,
@@ -1042,7 +1042,7 @@ parameter with its existing entry point still passing true. Assembly gained
 an optional chain-removal callback and sample IDs; its existing entry point
 passes neither, retaining fixed pruning/dangling cutoff 2 and one read sample.
 The callback receives graph-owned maximal chains in traversal order, so the
-adaptive LLR implementation stays in nomics-somatic without a dependency cycle.
+adaptive LLR implementation stays in bmb-somatic without a dependency cycle.
 The new mode passes dangling cutoff 0. The SW, CIGAR, threading, simplification,
 k-best code and k-mer retry schedule are shared. The existing trimming entry
 point still uses MNP distance 0; a new entry point accepts distance 1. Mutect2
@@ -1077,7 +1077,7 @@ HC fixture tests remain ignored unless the independent fixtures are supplied.
 
 ## 13. Stage-three likelihood boundary (2026-11-12)
 
-`nomics somatic mutect2-likelihoods` runs the existing ordered traversal and
+`bmb somatic mutect2-likelihoods` runs the existing ordered traversal and
 assembly followed by Java-mode PairHMM, likelihood capping/disqualification,
 natural-log conversion and best-haplotype realignment. `--output` is an ordered
 internal diagnostic dump; `--realigned-records` is the biological BAM projection,
@@ -1149,7 +1149,7 @@ The following additional details matter at this boundary:
 ### 13.2 Reuse and validation contract
 
 HC's portable Rust prefix-sharing PairHMM is called directly with prepared
-read arrays. It contains no nomics-simd/NEON call. The complete chr21 raw-matrix
+read arrays. It contains no bmb-simd/NEON call. The complete chr21 raw-matrix
 bit dump is the evidence that this path matches Mutect2's Java settings.
 HC's original preparation entry point keeps its allocation count and behavior;
 a new entry point accepts BI/BD and uses Java signed-byte flooring. The PCR
@@ -1188,15 +1188,15 @@ projection supports those value types, but independent evidence is still needed.
 ## 14. Partial stage-four implementation (2026-11-12)
 
 Note (lead, 2026-11-13): this section records the port as it stood when the section was
-written. The caller is complete: `nomics somatic mutect2` writes the VCF, stats and f1r2
+written. The caller is complete: `bmb somatic mutect2` writes the VCF, stats and f1r2
 archive (§16), and the gates are adopted in `docs/GATES.md`. Statements below that the
 caller, the VCF or the f1r2 collector is missing, or that a gate is a proposal, are history.
 
-**This is not the final Mutect2 caller.** `nomics somatic mutect2-genotyping`
+**This is not the final Mutect2 caller.** `bmb somatic mutect2-genotyping`
 is a diagnostic command for capped read/fragment likelihoods, event merging,
 fragment marginalization, default tumour/normal/artifact LODs and the strict
 emission tests. It writes no VCF, f1r2 archive or genotyping-dependent XA tags.
-`nomics somatic mutect2` is not implemented. Consequently the required final
+`bmb somatic mutect2` is not implemented. Consequently the required final
 caller gate fails; counts of passing events are not record parity.
 
 ### 14.1 Confirmed source details and corrections
@@ -1265,7 +1265,7 @@ as raw bits. There is no Rust annotation dump or annotation parity claim yet.
 
 `mutect2_calls_goldens.rs` runs all seven available contigs, compares stats by
 bytes and checks passing-event counts. Qualified internal dumps are compared
-by bytes when NOMICS_M2_CALLS_ORACLE points to their directory. Missing goldens
+by bytes when BMB_M2_CALLS_ORACLE points to their directory. Missing goldens
 or missing internal dumps are explicitly reported. Neither passing counts nor
 stats imply VCF/annotation/f1r2/XA parity. The pure-shell/Python final gate
 `scripts/somatic_mutect2_gate.sh [CONTIG ...]` is provided now and deliberately
@@ -1306,7 +1306,7 @@ incomplete Rust output implementation.
 ## 15. Read/fragment annotation continuation (partial)
 
 Note (lead, 2026-11-13): this section records the port as it stood when the section was
-written. The caller is complete: `nomics somatic mutect2` writes the VCF, stats and f1r2
+written. The caller is complete: `bmb somatic mutect2` writes the VCF, stats and f1r2
 archive (§16), and the gates are adopted in `docs/GATES.md`. Statements below that the
 caller, the VCF or the f1r2 collector is missing, or that a gate is a proposal, are history.
 
@@ -1320,13 +1320,13 @@ region-wide phasing. The annotation subset is exactly INFO
 AS_SB_TABLE/DP/MBQ/MFRL/MMQ/MPOS and genotype AD/DP/AF/F1R2/F2R1/FAD/SB.
 The integration test compares coordinates, emitted alleles, sample order and
 every value of those fields against available raw goldens, and compares the
-raw subset with the qualified jar dump when NOMICS_M2_CALLS_ORACLE is supplied.
+raw subset with the qualified jar dump when BMB_M2_CALLS_ORACLE is supplied.
 The complete post-annotation gate remains incomplete.
 
 ### 15.1 Source refinements and independent fixtures
 
 Pinned GATK/htsjdk source revisions remain those in §0, inspected outside the
-repository. No source or reference tool is linked or called by nomics.
+repository. No source or reference tool is linked or called by bmb.
 
 * `trimmedToUntrimmedAlleleMap` and the AD/DP marginalization maps are ordinary
   HashMaps collected in call-allele order. Matrix rows follow key iteration,
@@ -1394,7 +1394,7 @@ member **sets**, while retaining exact member content and the alt-histogram
 column-label rule. Source LearnReadOrientationModel.doWork extracts inputs
 separately and discovers each type by suffix; one member per type cannot
 inherit tar enumeration order. A permutation of the chr21 golden gives the
-same nomics prior bytes. This does not reorder the input archive list and
+same bmb prior bytes. This does not reorder the input archive list and
 does not qualify a Rust collector. Intended fixed write order for a future
 collector is ref_histogram, alt_histogram, alt_table. `docs/GATES.md` records
 both proposed normalizations awaiting the lead.
@@ -1408,7 +1408,7 @@ No full-output gate or arbitrary-input parity is claimed for this subset.
 
 ## 16. Raw caller and supported-allele tags (record-gate continuation)
 
-`nomics somatic mutect2` accepts the two-BAM sarek tumour-normal contract and
+`bmb somatic mutect2` accepts the two-BAM sarek tumour-normal contract and
 writes BGZF VCF plus `<output>.stats`. With `--f1r2-tar-gz` the collector of §8.2
 (`mutect2_f1r2`) is the traversal's locus sink, so the archive comes from the same pass
 over the reads as the calls. No index is written. Other modes remain unsupported as listed above. The default header
@@ -1555,7 +1555,7 @@ as it is in GATK.
 
 ## Single-process BAM chain
 
-`nomics somatic chain` calls the existing library entry points, serially. Required:
+`bmb somatic chain` calls the existing library entry points, serially. Required:
 `--tumour`, `--normal`, `--reference`, `--panel-of-normals`, `--germline-resource`,
 `--pileup-resource`, `--outdir`, and either repeated `--intervals` or
 `--intervals-dir` (nonrecursive, lexicographic `.bed` path order). GetPileupSummaries uses
@@ -1579,7 +1579,7 @@ pileups live in `<S>/<S>.mutect2.pileups.table`. No `.tbi` is generated.
 Per-group outputs live in `outdir/work` only with `--keep-intermediates`.
 
 Validation precedes directory creation. The output must not exist and its
-parent must exist. Work occurs in a sibling `.nomics-chain-<pid>.incomplete`
+parent must exist. Work occurs in a sibling `.bmb-chain-<pid>.incomplete`
 directory; errors remove it, success renames it into place. A killed process
 can leave that explicitly incomplete directory, never a completed outdir.
 CRAM by case-insensitive extension or magic is rejected with the BAM requirement
@@ -1685,7 +1685,7 @@ state surviving the serial loop in `mutect2_regions::run_with_sinks` is:
 | Optional traversal/assembly/likelihood diagnostic lists and writers | Ordered serial streams; these commands retain the serial path. |
 | PairHMM, quality/log and Java-format powers tables; Java-format thread-local conversion cache | Immutable lookup data or pure memoization keyed by exact input bits and formatting mode. Replication/reset cannot alter computed values. |
 | Smith–Waterman thread-local wavefront buffers | Scratch capacity only; all logical state is initialized by each call before use. |
-| Process-wide SW dump sink/remaining record limit; assembly and graph debug output | Ordered diagnostic stream plus integer limit. With `NOMICS_DUMP_SW`, `NOMICS_DEBUG_ASSEMBLY` or `NOMICS_DEBUG_GRAPH_DUMP`, use one call worker in group/contig order. The shared plan/call queue also uses one worker in this diagnostic mode. |
+| Process-wide SW dump sink/remaining record limit; assembly and graph debug output | Ordered diagnostic stream plus integer limit. With `BMB_DUMP_SW`, `BMB_DEBUG_ASSEMBLY` or `BMB_DEBUG_GRAPH_DUMP`, use one call worker in group/contig order. The shared plan/call queue also uses one worker in this diagnostic mode. |
 | Timing counters | Diagnostics only, no scientific consumer; contig phase times are separately labelled. |
 | Pileup processed/filter/row counters and site counts | Integer sums; site state resets per contig. |
 | Pileup rows and AF warnings/errors | Concatenate rows in dictionary order with one header. Retain the first missing-AF warning in order and reduce AF-presence flags as integer/Boolean counts at group scope; a contig lacking AF cannot independently trigger the group-level error. |
@@ -1712,7 +1712,7 @@ are spooled to disk, not retained as run-wide read or record vectors. Scratch
 files are removed before publishing, including with `--keep-intermediates`.
 
 Every contig call checks its final RNG snapshot, request count and read ordinal
-against the plan. `NOMICS_CONTIG_SELF_CHECK=1` additionally executes the serial
+against the plan. `BMB_CONTIG_SELF_CHECK=1` additionally executes the serial
 caller, asserts each starting boundary state, and compares compressed VCF,
 Mutect2 stats, F1R2 archive and both pileup tables byte for byte against the
 ordered merge. It adds verification work, so leave it unset for timings.
@@ -1807,7 +1807,7 @@ The distance bounds that would be necessary are not an eligibility proof:
   end (`run_planned`, `pending.pop_front_if`). The shared profile has minimum
   region size 50, maximum 300, maximum kernel
   radius 50, sigma 17, and propagation allowance `50 + filter_size` (see
-  `nomics-hc/src/activity.rs`, `Profile::new/find_end/pop_ready`). Forced
+  `bmb-hc/src/activity.rs`, `Profile::new/find_end/pop_ready`). Forced
   conversion truncates the probability tail to the visited interval end.
   This separates profile probabilities across a discontinuity, but does not
   clear pending/ready regions. Adding 300, padding and kernel widths to a

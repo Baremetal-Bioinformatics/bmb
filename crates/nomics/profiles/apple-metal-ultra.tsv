@@ -22,7 +22,7 @@ flag	--dense-sa-interval	2
 # Workload fit guidance.
 fit	quick	recommended	Synthetic mini-gate (<10 s)
 fit	tier0	recommended	Chr20 exome slice (41/41 PASS)
-fit	exome	recommended	Full HG002 exome (41/41 PASS)
-fit	wgs20	recommended	Full 30x chr20 slice
-fit	wgs30	recommended	Full 30x WGS (28m40s median of 3, ~170 GB RSS on 512 GiB M5 Ultra, 41/41 PASS)
+fit	exome	recommended	Full HG002 exome (2m31s fused / 2m44s 41/41 diagnostic, ~126 GB RSS on 512 GiB M5 Ultra)
+fit	wgs20	recommended	Full 30x chr20 slice (79s fused, ~65 GB RSS on 512 GiB M5 Ultra)
+fit	wgs30	recommended	Full 30x WGS (25m34s fused default / 26m47s 41/41 diagnostic median of 3, ~169 GB RSS on 512 GiB M5 Ultra)
 evidence	bench/metal.md

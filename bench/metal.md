@@ -195,6 +195,45 @@ The same build's other sealed records are `-doctor`, `-quick` and `-tier0` in
   time (28.6 s, inside BQSR) is the uncached known-sites parse, which a short exome cannot
   hide. tier0 on this record measures setup cost, not throughput.
 
+### Default fused hot path (`--alignments none`, 2026-12-08, `09f3d3e`)
+
+With the default fused VCF-only germline hot path (`--alignments none`: no chunk FASTQs, no
+chunk BAMs, no `md.bam`, no `recal.bam`; transient `.nspill` streams deleted on completion;
+`ApplyBQSR` streamed on the fly into HaplotypeCaller at overlap depth 4 on 512 GiB), the same
+Mac Studio M5 Ultra (macOS 27.2.1, `apple-metal-ultra` settings, 36 threads, warm caches) ran
+one clean run per tier and passed final-VCF exactness (`nomics dev digest --final-only`) and
+zero GPU fallbacks on every run:
+
+| Workload (fused default, `--alignments none`) | wall (s) | prep | align | markdup | BQSR | HC | peak RSS (`/usr/bin/time` / counter) | output on disk | gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **HG002 30× WGS** (350M pairs) | **1,534.5** (25m 34s) | 262.9 | 1,044.1 | 140.3 | 0.045 | 347.4 | 168.8 GB (157.2 GiB) | 231 MB | `PASS vcf` (4,773,797 records) |
+| **HG002 full exome (`tier1`)** (40.9M pairs) | **151.4** (2m 31s) | 22.2 | 82.0 | 29.1 | 8.8 | 9.4 | 125.8 GB (117.1 GiB) | 2.3 MB | `PASS vcf` (42,358 records) |
+| **HG002 30× chr20 (`wgs20`)** (8.29M pairs) | **79.4** (1m 19s) | 8.6 | 50.1 | 3.3 | 0.004 | 23.9 | 65.0 GB (60.6 GiB) | 6.2 MB | `PASS vcf` (125,153 records) |
+| **HG002 `tier0` + `--reports --wes`** (495k pairs) | **16.0** | 1.0 | 4.1 | 0.3 | 5.8 | 4.9 | 24.8 GiB counter | 15 MB (incl. reports) | `PASS vcf` (1,047) + **26/26** `qc_run_gate` |
+
+Notes on the 2026-12-08 fused runs:
+- **30× WGS:** `stages.tsv` `TOTAL` is **1,534.5 s** (process wall `1,535 s`), **−72.7 s (−4.5%)**
+  below the `8424b87` 41/41 diagnostic median (`1,607.2 s`). `bqsr` drops from `62.9 s` to
+  `0.045 s` (stream setup): `open_recalibrated_stream` processed `703,470,853` reads and emitted
+  `676,643,121` across 8 apply threads (`141.8 s` busy), completely hidden behind HaplotypeCaller
+  (`347.4 s`, overlap depth 4, `+15.9 s` vs reading `recal.bam`, net `−47 s` across BQSR + HC).
+  Alignment dropped `−30.4 s` (`1,074.5 → 1,044.1 s`). Only the final `231 MB` VCF and
+  `stages.tsv` remain on disk. `powermetrics` SoC telemetry (CPU + GPU + ANE, `soc-telemetry`
+  class, separate from wall-meter readings), integrated over each sample's reported elapsed
+  duration (`1,461` samples covering `1,534.6 s` elapsed), measured **`78.1 Wh`** (`183.3 W`
+  avg, `329.4 W` peak), compared with **`82.9–83.0 Wh`** (`82.96 / 82.92 / 83.03 Wh`) on the
+  three `8424b87` diagnostic runs under the same elapsed-time integration (the `79.0–79.1 Wh`
+  column above used a fixed 1 s/sample sum; the fourth `8424b87` sealed record reported
+  `82.9 Wh`). Wall-meter PDU readings were not recorded for this single run; the `129 Wh`
+  wall-meter figure remains tied to the 2026-12-04 41/41 batch above.
+- **Exome (`tier1`):** `151.4 s` (2 min 31 s), down from `164 s` diagnostic median at `f133eba`
+  (`−7.7%`). In-memory exome runs still record `bqsr` separately (`8.8 s`, no BAM written).
+- **Fused `--reports --wes`:** `reports` post-stage tail was `0.002 s` on `tier0` with zero BAMs
+  written, passing all 26 `qc_run_gate` checks (`2` FastQC HTML pages out of scope).
+- **Single-run scope:** Each 2026-12-08 row is one clean run (no wall-meter batch, no repeated
+  median yet), gating final VCF (plus 26/26 QC reports on `tier0`). Full 41/41 stage-boundary
+  verification on this hardware remains the 2026-12-04 3-run median + sealed evidence record above.
+
 ## M4 Pro on macOS 27.3
 
 The local machine has 14 CPU cores, 20 GPU cores and 24 GiB of unified memory.
@@ -455,6 +494,23 @@ At the medians (`528.58 s` CPU vs `544.22 s` Metal; `stages.tsv` `TOTAL` medians
 Each Metal log recorded GPU warm-up and no `GPU FALLBACK` line, so the Metal arm ran on the GPU throughout. It used about a third of the CPU arm's processor time (`1,952–2,003` against `5,723–6,033` user + system seconds), so under this one-batch recipe it leaves cores idle and does not finish sooner.
 
 The campaign measured the `wgs20` recipe, which selects dense SA interval 4. The `apple-metal-compact` profile recommends the original SA (interval 0), which has no repeat measurement on this fixture. Metal stays exact (`41/41`) on `wgs20`; on this host, its repeatable end-to-end win is on `tier0` (`1.20×` at the medians, `12.56 → 10.48 s`).
+
+### Default fused hot path on the M4 Pro (`--alignments none`, 2026-12-08, `09f3d3e`)
+
+Single clean runs of the default fused VCF-only path on the same 24 GiB M4 Pro (14 threads,
+`nomics dev digest --final-only`, zero GPU fallbacks):
+
+| Workload (fused default, `--alignments none`) | wall (s) | prep | align | markdup | BQSR | HC | peak RSS (`/usr/bin/time` / counter) | output on disk | gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **`wgs20`** (30× chr20, SA4, bounded Metal) | **345.1** (5m 45s; 345.51 s process wall) | 12.0 | 261.4 | 6.6 | 0.009 | 72.4 | 18.67 GB (17.39 GiB) | 6.2 MB | `PASS vcf` (125,153 records) |
+| **`tier0`** (original SA) | **11.9** | 0.9 | 6.2 | 0.4 | 2.1 | 2.3 | 8.70 GB (8.11 GiB) | 104 KB | `PASS vcf` (1,047 records) |
+| **`tier0` + `--reports --wes`** (original SA) | **17.9** | 1.2 | 3.8 | 0.4 | 6.8 | 5.7 | 10.35 GiB counter | — | `PASS vcf` (1,047) + **26/26** `qc_run_gate` (`reports` `0.003 s`) |
+
+Across revisions (`1fb177f` → `09f3d3e`) and run modes (diagnostic 41/41 → default fused
+`--alignments none` with `ApplyBQSR` streamed on the fly into HaplotypeCaller at overlap
+depth 2), M4 Pro `wgs20` was observed at **`345.1 s` stage total / `345.51 s` process wall**,
+**36.5% lower (−198.7 s)** than the prior `1fb177f` diagnostic Metal median (`543.83 s` stage
+total / `544.22 s` process wall; single run, no matched CPU fused repeat on the M4 Pro).
 
 ### Spark check of the shared caller changes (2026-11-19)
 

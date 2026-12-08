@@ -146,15 +146,24 @@ the same day, then 459/462 s (10-17/18 bake-off), 379 s (10-19), 298 s (10-23, d
 | Platform | 30× FASTQ → VCF | Exome |
 |---|---:|---:|
 | DGX Spark, CUDA (default fused) | **51 min 43 s (3,103 s)** *(diagnostic 41/41: 1 h 00 min)* | **4 min 08 s (248 s)** *(diagnostic 18/18: 4 min 58 s)* |
-| Apple M5 Ultra (36 cores, 80-core GPU, 512 GB), Metal | 26 min 47 s (1,607 s, median of 3; 129 Wh at the wall) | |
-| Apple M5 Ultra, CPU only | 1 h 11 min (4,288 s, one run; 223 Wh at the wall) | |
-| Apple M4 Max (16 cores, 40-core GPU), Metal | 1 h 17 min (4,592 s) | 5 min 20 s (320 s) |
-| Apple M4 Max, CPU only | 2 h 49 min (10,161 s) | 11 min 33 s (693 s) |
+| Apple M5 Ultra (36 cores, 80-core GPU, 512 GB), Metal (default fused) | **25 min 34 s (1,534 s)** *(diagnostic 41/41: 26 min 47 s, median of 3; 129 Wh at the wall)* | **2 min 31 s (151 s)** *(diagnostic 41/41: 2 min 44 s)* |
+| Apple M5 Ultra, CPU only | 1 h 11 min (4,288 s, diagnostic 41/41, one run; 223 Wh at the wall) | |
+| Apple M4 Max (16 cores, 40-core GPU), Metal | 1 h 17 min (4,592 s, diagnostic 41/41) | 5 min 20 s (320 s, diagnostic 41/41) |
+| Apple M4 Max, CPU only | 2 h 49 min (10,161 s, diagnostic 41/41) | 11 min 33 s (693 s, diagnostic 41/41) |
 
-Every run on every platform is identical to the same sarek goldens. The M5 Ultra figures are
-from 2026-12-04 at `8424b87`, with a sealed evidence record in
+Every run on every platform matched the same sarek goldens at its mode's gate — final VCF
+(plus 26/26 QC reports where `--reports` ran) in default fused mode, and all 41 or 18
+stage-boundary artifacts in `--write-intermediates` diagnostic mode. The M5 Ultra default fused
+runs are from 2026-12-08 at `09f3d3e` (single clean run per tier, zero GPU fallbacks: 30× WGS
+`1,534.5 s` / `231 MB` final VCF, `168.8 GB` RSS, `4,773,797/4,773,797` VCF records identical,
+`78.1 Wh` elapsed-integrated SoC telemetry across 1,461 samples / 1,534.6 s vs `82.9–83.0 Wh`
+on the three `8424b87` diagnostic runs under the same elapsed-time integration; full exome `151.4 s` / `2.3 MB` final VCF, `42,358/42,358` VCF records
+identical; fused `--reports --wes` on `tier0` 26/26 PASS with `0.002 s` post-stage tail). The
+M5 Ultra diagnostic 41/41 median (`1,607 s`, `129 Wh` wall meter vs `4,288 s` / `223 Wh`
+CPU-only) is from 2026-12-04 at `8424b87`, with a sealed evidence record in
 [community/evidence](community/evidence/2026-12-04-apple-m5-ultra-512g-metal-wgs30-wall.json);
-method and per-run numbers in [bench/metal.md](bench/metal.md).
+method, per-run numbers, and 24 GiB M4 Pro fused runs (`wgs20` in `345.1 s`, `tier0 --reports`
+26/26 PASS) are in [bench/metal.md](bench/metal.md).
 
 Metal is experimental: seed search, mate rescue and seed extension run on the GPU;
 PairHMM stays on the CPU, since Metal has no double precision

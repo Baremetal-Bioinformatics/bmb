@@ -14,7 +14,8 @@ containers, and no external bioinformatics or compression libraries.
 |---|---:|---:|---|
 | 30× genome, DGX Spark (CUDA, fused default) | 11 h 24 min | **51 min 43 s** | All 4,773,797 VCF records (232 MB output; 41/41 diagnostic in 1 h 00 min) |
 | Exome, DGX Spark (CUDA, fused default) | 1 h 08 min | **4 min 08 s** | All 42,358 VCF records (2.3 MB output; 18/18 diagnostic in 4 min 58 s) |
-| 30× genome, Apple M5 Ultra (Metal) | | **26 min 47 s** | 41/41 artifacts, all 4,773,797 VCF records |
+| 30× genome, Apple M5 Ultra (Metal, fused default) | | **25 min 34 s** | All 4,773,797 VCF records (231 MB output; 41/41 diagnostic in 26 min 47 s) |
+| Exome, Apple M5 Ultra (Metal, fused default) | | **2 min 31 s** | All 42,358 VCF records (2.3 MB output; 41/41 diagnostic in 2 min 44 s) |
 | 30× genome, Apple M4 Max (Metal) | | **1 h 17 min** | 41/41 artifacts |
 
 Great science. Less machinery. Measurements, dates and the other platforms are in

@@ -31,6 +31,17 @@ What "identical to the reference" means at each stage boundary. A normalization 
 | `*.vcf.gz.tbi`, `*.g.vcf.gz.tbi` | htsjdk `TabixIndexCreator` (GATK `--create-output-variant-index`, default true) | **htsjdk layout, two-sided**, as for `.bai` | Same two-sided gate. (1) holds for tier0 `haplotypecaller.vcf.gz.tbi`, tier0 and tier1 `g.vcf.gz.tbi` (548,349 B and 585,150 B, the latter over all contigs). TBI payload BGZF-compressed with htsjdk's level-2 deflater. Differs from `BAMIndexer` in one place: GATK's VCF writer flushes the stream before `finalizeIndex`, so the last feature ends at the next block address. `tabix -p vcf` of the same file differs. |
 | `*.artifactprior.tar.gz` (somatic orientation model, S1-r1 tumour sample) | GATK 4.6.2.0 LearnReadOrientationModel | **ordered archive member names + exact member bytes**; both original scatter inputs, chr17 then chr1, pass | Decode tar/gzip envelope only: timestamps, ownership and compressor bytes are incidental and excluded. No prior-table normalization. One `./HCC1395_HCC1395_WES.orientation_priors` leaf, 15,642 bytes / 64 rows. Reversed input order changes floating low bits and is tested separately, never sorted away. Single-output-sample collector layout; unsupported filesystem-dependent multi-sample/member orders fail explicitly. See `docs/spec/mutect2-filtering.md` §1.5. |
 
+## RNA-seq spill parity
+
+Compare every output file from `nomics rnaseq --spill` and `--no-spill` byte for byte,
+including the compressed BAM and its index. In `star_salmon/log/<sample>.Log.final.out`,
+replace only the value of `Mapping speed, Million of reads per hour` with a fixed token
+before comparing. It depends on measured wall time. Preserve every other byte.
+Gated on the 42-pair synthetic fixture (68/69 byte-exact + `Log.final.out` 0 diffs) and on
+`NA12716_20M` (GRCh38, 20M pairs, Spark CUDA build: **63/63 files byte-exact** including the
+2.7 GB compressed `markdup.sorted.bam` and 2.7 MB `.bai`, plus `Log.final.out` 0 diffs; peak
+RSS 43.1 GiB vs 64.0 GiB in-memory).
+
 ## Malformed input
 
 The gates above are for well-formed input. On malformed input nomics may stop where the reference does not. Each such case is listed here, with what the reference does. Behaviour was checked against the pinned binaries and source on 2026-11-13.
@@ -70,9 +81,7 @@ VCF nomics matches (`docs/REFERENCE-VARIABILITY.md`), so they cannot be compared
 sarek's own vcftools 0.1.17 and bcftools 1.23.1 containers were run on the Java-mode reference
 VCF: the reports of the nomics run's VCF are identical to theirs in every byte, all four.
 
-Not covered: CRAM output (`--reports` refuses it: the samtools and mosdepth ports read BAM
-only) and `--resume-from` (refused: the read reports come from the FASTQ pass). In GVCF mode
-no bcftools or vcftools report is written, as in sarek.
+`--reports` now runs fused in-flight across `--alignments none`, `--alignments bam`, and `--alignments cram` (in CRAM mode emitting `.cram.stats` and `.md.cram.metrics` with htslib CRAM-decoded `NM`/padding semantics); `--resume-from` and `NOMICS_STOP_AFTER=bqsr` are refused (they skip FASTQ or HaplotypeCaller and would leave reports incomplete). The Spark golden table above was run in BAM mode; full-tier CRAM golden gating on Spark is not yet recorded here. In GVCF mode no bcftools or vcftools report is written, as in sarek.
 
 ## Somatic pileup gathering and contamination (sarek 3.10.0, GATK 4.6.2.0)
 
@@ -853,3 +862,204 @@ tree `42fb5d3`), the HCC1395 tumour exome alone to BQSR, gated against sarek's r
 `scripts/preprocessing_gates.sh`: fused extension twice, two-pass extension once and the
 CPU route once (`NOMICS_GPU_EXTEND=0 NOMICS_GPU_RESCUE=0`), each 17 of 17, no fallback.
 At the default penalty tier0nv 31 of 31 and tier1 18 of 18.
+
+## RNA-seq end-to-end (`nf-core/rnaseq 3.27.0`, `--aligner star_salmon`)
+
+Single-process `nomics rnaseq` (`--sample` single-sample or `--samplesheet` multi-sample cohort,
+`--gpu`/`--no-gpu`, `--spill`/`--no-spill`, auto-spill above 4 GiB total gzipped input FASTQ).
+Authoritative source specs: `docs/spec/{star,trimgalore,rnaseq-postalign,rnaseq-qc-and-merge}.md`,
+`docs/research/pipelines/nomics-quant.md`, `docs/FEATURECOUNTS.md`. See
+[RNA golden provenance](../reference/RNA-GOLDENS.md) for the inputs and images.
+
+| Boundary | Reference | Gate | Normalization and evidence |
+|---|---|---|---|
+| `trimgalore/*_val_{1,2}.fq.gz`, `*_trimming_report.txt` | Trim Galore 2.3.0 (Rust), `--cores 4 --paired` | **decompressed FASTQ bytes + report text bytes** | Decompress gzip only for `val_1`/`val_2` (in-memory during fused `nomics rnaseq`). `NA12716_20M` (20M pairs): 100% byte-exact on decompressed trimmed reads and both `.txt` reports. |
+| `fastqc/{raw,trim}/*_fastqc/{fastqc_data.txt,summary.txt}` | FastQC 0.12.1 (raw), Trim Galore 2.3.0 with fastqc-rust 1.0.1 (trim) | **decoded member bytes** | Compare both members, including duplication levels and module statuses. Residual variation is confined to printed percentages in the trimmed `Sequence Duplication Levels` module. Across ten tier0 references the total ends in `…182`, `…183` or `…184`. On `na11832` the port differs by the last digit in nine table rows and the stock default-thread run differs in five of those rows from `t1a`. The new audit found up to 4 ULP in the tier0 and perturbation group, and 28 ULP (2e-13 percentage points) on NA12716 versus 12 ULP between its stock repeats. The strict comparison reports these differences. [Trim Galore dependency lock](https://github.com/FelixKrueger/TrimGalore/blob/v2.3.0/Cargo.lock#L504-L508), [upstream determinism fix](https://github.com/ewels/FastQC-Rust/releases/tag/v1.1.0). The pinned 1.0.1 residual is accepted. The separate `fastqc-dup-v1.1.0` check compares both trimmed mates' complete duplication modules and their per-module `summary.txt` lines byte for byte. [Oracle provenance and commands](../reference/RNA-GOLDENS.md#trimmed-fastqc-duplication-oracle). |
+| Reference prep (`filtered.gtf`, `genome.transcripts.fa`, `filtered.bed`) | `CUSTOM_GTFFILTER`, `MAKE_TRANSCRIPTS_FASTA`, `EAUTILS_GTF2BED` | **bytes: 3/3** | None. GENCODE v49 GRCh38 and `chr20_22` both byte-exact (serial and Rayon-parallel `prepare_reference_parallel`). |
+| `star_salmon/log/<sample>.SJ.out.tab`, `<sample>.Log.final.out` | STAR 2.7.11b `--twopassMode Basic --quantMode TranscriptomeSAM` | **`SJ.out.tab` bytes; `Log.final.out` bytes except timestamps and `Mapping speed`** | `rnaseq-tier0/t1` (single-thread STAR oracle): pass-1 and final `SJ.out.tab` byte-exact, `Log.final.out` 0 diffs. `NA12716_20M` (`star_full`, 215,926 SJs): `SJ.out.tab` byte-exact, `Log.final.out` 0 diffs. GB10 GPU wavefront seeding verified 0 per-hit mismatches vs CPU across 9.07M `tier0` queries (`--verify-gpu`). |
+| STAR genomic & transcriptome BAMs (`Aligned.out.bam`, `Aligned.toTranscriptome.out.bam`) | STAR 2.7.11b | **records + tags identical** (exact record order against `STAR --runThreadN 1`) | `rnaseq-tier0/t1`: 2,088,581/2,088,581 genomic records and 7,010,812/7,010,812 transcriptome records identical (including every `0x100` `mt19937(0)` primary bit). On multi-threaded `rnaseq-r1` (`NA12716_20M`), STAR's multi-threaded RNG tie-breaks multi-mappers by worker completion order (`r1 != r2`), while nomics CPU == GPU is record-for-record identical across all 53,855,380 records. |
+| `star_salmon/<sample>/quant.sf`, `quant.genes.sf`, `lib_format_counts.json`, `aux_info/*` | Salmon 2.7.0 `-a` | **bytes** (`fld.gz` decompressed bytes) | Same rule as the alignment-quantification table above; holds identically via zero-BAM in-memory `nomics-quant::intake` on `tier0`, `NA12716_20M`, and the 2-sample cohort. |
+| `star_salmon/salmon.merged.*.tsv` (all 10 gene + transcript tables) | `tximport` (R 4.3.3 on aarch64) | **bytes: 10/10** | None. Reproduces R aarch64 `LDOUBLE` (`DoubleDouble`) accumulation and `formatReal` formatting. Verified 10/10 byte-exact on `tier0`, `NA12716_20M`, and the 2-sample cohort (`TIER0` + `NA11832`, nf-core sample column order). |
+| `star_salmon/<sample>.markdup.sorted.bam`, `picard_metrics/<sample>.markdup.sorted.metrics.txt` | Picard 3.5.0 MarkDuplicates (`MarkdupCompat::Picard350`) | **records and header identical after command-line normalization. Metrics bytes except command-line/timestamp lines** | Remove only the `CL:` fields from `@PG` and STAR’s command-line `@CO`. Compare all remaining header bytes, including `@HD` without `GO:none`, `@SQ`, `@RG`, and the `samtools` and `samtools.1` IDs, parents, versions and order. Reject a primary mapped alignment with a mapped mate if its `RG` is missing or unresolved. This profile is used by both RNA-seq markdup paths. |
+| `star_salmon/<sample>.markdup.sorted.bam.bai` | `samtools 1.24 index` (htslib 1.24 `BAI\x01`) | **htslib 1.24 layout, two-sided** | `nomics dev samtools-bai` on golden `NA12716_20M.markdup.sorted.bam` reproduces the golden 2,722,680-byte `.bai` byte-for-byte; streaming `StreamBaiBuilder` matches `build_from_bam` byte-for-byte. |
+| `star_salmon/samtools_stats/*.{stats,flagstat,idxstats}` | `samtools 1.24` | **bytes** | None. Verified byte-exact on both `.sorted.bam` and `.markdup.sorted.bam` (with exact match against `t1` and golden BAMs). |
+| `star_salmon/bigwig/<sample>.bigWig` | UCSC `bedGraphToBigWig` v4 (Kent) | **bytes** | None. Reproduces Kent `f32` `sum_squares` widening and exact `bbiCalcResScalesAndSizes` / `bbiWriteZoomLevels` zoom-level selection. Verified byte-exact on `NA12716_20M.bigWig` (91.8 MB), `TIER0.bigWig` (3.1 MB), and sparse `NA11832.bigWig` (1.1 MB). |
+| Deterministic `star_salmon/rseqc/**` outputs | RSeQC 5.0.4 | **bytes** | Compare BAM-dependent files against the matching single-thread STAR golden or the same input BAM. |
+| `junction_saturation/*junctionSaturation_summary.txt` and `rscript/*junctionSaturation_plot.r` | RSeQC 5.0.4 | **all 20 points against seeded reference replay and the 100% endpoint against the unseeded golden** | RSeQC 5.0.4 `junction_saturation.py:82–83` calls `ParseBAM.saturation_junction`. `qcmodule/SAM.py:3949–3973` appends occurrences in BAM record and CIGAR order and calls module-level `random.shuffle`. The port uses CPython 3.13.15 integer seeding, MT19937 and the `getrandbits` rejection sampler, with seed 0 by default. The stock script runs unmodified after a wrapper calls `random.seed(k)`. The full plot and all 20 TSV rows matched on tier0, NA12716_20M, odd pairs, reverse stranded, trunc75 and NA11832 at seeds 0 and −4294967297, with the same nomics markdup BAM on both sides. [Spark results and commands](validation/rnaseq-final-spark.md) The 19 partial-depth points remain subject to the stock run’s unseeded shuffle. Strict comparison reports their differences and verifies the exact 100% endpoint independently. |
+| `star_salmon/dupradar/**` | dupRadar 1.38.0, R 4.4.3 with OpenBLAS 0.3.34 | **bytes, including both printed coefficients** | The constant-RPK oracle keeps the intercept and emits `NA` for the slope. The port now computes its starting mean with the inverse link and pins `libm` to 0.2.16. The strict gate still reports the coefficient residuals. The first divergence and the isolated backend experiment are recorded below. |
+| `star_salmon/featurecounts/*.featureCounts.{tsv,tsv.summary}`, `*.biotype_counts*_mqc.tsv` | Subread featureCounts 2.1.1 and nf-core biotype script | **bytes with path-only normalization of the command line** | The fused report records the stock module’s six-CPU `process_medium` command (`-T 6`) independently of the nomics worker count. All other command fields, rows, counts and summary remain in the gate. |
+
+### RNA-seq exactness diagnostics
+
+The FastQC-Rust v1.1.0 source build uses Java HashMap bucket order for the
+floating-point accumulation of corrected duplication counts. The stock v1.0.1
+build iterates a process-randomized Rust HashMap, which changes summation order.
+On the stock trimmed FASTQs for tier0, odd, reverse-stranded, trunc75, NA11832
+and NA12716_20M, all 12 duplication modules and their 12 `summary.txt` status
+lines match v1.1.0 byte for byte.
+The full v1.1.0 data members differ in the FastQC version and Basic Statistics
+fields, and on tier0 and odd in the formatting of overrepresented-sequence
+percentages. The strict golden comparison remains against v1.0.1 and reports
+the changing percentages. Reproduce the audit with
+`scripts/rnaseq_fastqc_audit.py STOCK_TRIM_REPORTS NOMICS_FASTQC_TRIM`.
+[FastQC-Rust 1.1.0](https://github.com/ewels/FastQC-Rust/releases/tag/v1.1.0)
+
+The dupRadar scripts rebuild the exact fit inputs from integer counts and
+lengths, then trace the actual R 4.4.3 `glm.fit` using `sprintf("%a")` and the
+Rust implementation using the corresponding IEEE-754 bits. Raw RPK and
+response vectors agree. The first portable divergence is `log10(RPK)`, with
+19 of 1,346 tier0 values changed (first at row 14, R `3fea7ce8371601e8`, Rust
+`3fea7ce8371601e9`). The counts for odd, reverse, NA11832 and NA12716_20M are
+32, 33, 34 and 547 respectively. Matching Spark's glibc in the diagnostic
+removed every difference through `w` at iteration one after the initial mean
+fix. Before that fix, even with glibc, 85 initial tier0 means differed.
+
+The first tier0 QR intercept is `c00396e1683ec5bf` with the golden OpenBLAS
+and `c00396e1683ec614` with reference Netlib BLAS. The glibc diagnostic with
+the Rust QR also gives `c00396e1683ec614`. On NA12716_20M, changing only
+`OPENBLAS_NUM_THREADS` from the image default to 1 changes the first QR
+intercept from `c003a5873fae3dcc` to `c003a5873fae3cb7` and the printed
+slope from `3.90407472609461` to `3.90407472609462`. Matching the stock
+coefficient bytes requires the golden math and the selected OpenBLAS
+reduction order, including the threaded large-input path. The remaining
+portable-math and QR differences are reported as strict residuals, with no
+tolerance. [Probe commands and trace digests](../reference/RNA-GOLDENS.md#dupradar-fit-probe)
+
+The portable Rust traces were byte-identical across Linux and macOS at all
+five inputs under Rust 1.99.1. Both coefficient lines still differ from the
+stock output for tier0 and NA12716_20M. The NA12716_20M golden gives
+`0.00148134262264021`, `3.90407472609461` and the port gives
+`0.00148134262264022`, `3.90407472609463`.
+
+Salmon quantification in `nomics-quant` calls the system implementation of
+`exp`, `ln` and `ln_1p` in fragment weighting and inference. The tximport
+length correction in `tximport.rs:340,350` calls system `ln` and `exp`
+around `DoubleDouble` accumulation. This is a platform dependency of the
+byte comparisons. The gate compares the resulting files byte for byte.
+
+The [per-input residual lists](validation/rnaseq-residuals/) contain only
+the measured dupRadar coefficients and FastQC-Rust 1.0.1 duplication lines.
+Each tab-separated row carries the golden relative path (with
+`!fastqc_data.txt` for a ZIP member), one positive, 1-based line number, and
+the exact nomics bytes in hex, including the line ending. The gate prints
+`ACCEPTED RESIDUAL` for differences that match those pins and fails on
+changed pins or other gated differences. It checks the trimmed FastQC reports
+and the RSeQC plot structure and 100% endpoints even when the originals
+differ between stock repeats. The seeded gate checks every saturation point.
+
+The standalone `rnaseq_qc_dev bam-qc --golden-star-salmon DIR` gate is strict
+by default. Its optional `--accepted-residuals FILE.tsv` uses the same line
+and bytes columns with paths relative to `star_salmon`, and its exact
+saturation endpoint check is always enforced.
+
+The [Spark RNA-seq validation](validation/rnaseq-final-spark.md)
+found 53/57 matching tier0 files before these fixes, plus a two-sided BAI pass.
+The rerun matches 54/58 directly, including 2,088,581 markdup records and the
+header after command-line normalization. The BAI is a 55th match under its two-sided gate. The
+remaining strict file differences are FastQC, dupRadar, and the unseeded plot.
+The independent validation found 41/43 matching stable NA12716 files. The
+review-fix rerun matches 42/43, with the dupRadar fit as the remaining stable
+difference. The tightened NA12716 header comparison passes. The unseeded
+partial saturation points differ in both samples and the 100% endpoint matches
+in both. The prior CPU and GPU runs match on 64 output files by bytes, including
+the 53,855,380-record markdup BAM, and on the normalized STAR log. The 12-thread
+cohort reference was run once, with 77/104 matching files and all ten merged
+tables matching. Multi-threaded STAR order and primary-alignment variability
+limits comparisons against that cohort run.
+
+## Single-cell end-to-end (`nf-core/scrnaseq 4.2.0`, STARsolo)
+
+Single-process `nomics scrnaseq` (multi-lane 10x v3 `--cdna`/`--cb-umi` FASTQs → STAR 2.7.11b two-pass alignment → zero-BAM in-memory `nomics-solo::SoloStream` counting + CellRanger2.2 cell calling).
+
+| Boundary | Reference | Gate | Normalization and evidence |
+|---|---|---|---|
+| `Barcodes.stats`, `Gene/{Features.stats,Summary.csv,UMIperCellSorted.txt}`, `Gene/{raw,filtered}/{matrix.mtx,barcodes.tsv,features.tsv}` | STARsolo **2.7.10b** arm64 source build, PBMC 1k v3 (66,601,887 reads, 2 lanes, GRCh38) | **bytes: 10/10** | The `solo/s1` and `s2` oracles use the nf-core STAR_ALIGN command and a STAR 2.7.11b index. Both nomics CPU and GPU matched all ten files in the independent validation (1,119 cells, 10,473,444 UMIs, 34,520,418 counted reads). |
+| `SJ.out.tab`, `Log.final.out` | Same | **`SJ.out.tab` bytes; `Log.final.out` bytes except timestamps and `Mapping speed`** | **126,092/126,092 junctions byte-exact** and **0 diffs** in `Log.final.out` on both CPU and GB10 GPU runs. |
+
+## RNA-seq variant preprocessing with standalone `SplitNCigarReads`
+
+The reference is standalone GATK 4.6.2.0. The golden inputs, maker and images
+are recorded in [Golden provenance](spec/rnavar.md#4-golden-provenance).
+
+| Boundary | Reference | Gate | Evidence |
+|---|---|---|---|
+| Split BAM | GATK 4.6.2.0 `SplitNCigarReads` | **SAM text in file order. Header except `@PG`.** | Tier0 has 2,237,688 records, and NA12716_20M has 64,956,240. Tier0 reference repeats agree. The reference writes two SplitNCigarReads `@PG` lines. Nomics writes one. |
+| Standalone split BAI | htsjdk 4.2.0 `BAMIndexer` | **htsjdk layout, two-sided** | `nomics dev htsjdk-index` reproduces the golden BAI for its own BAM (200,488 B tier0, 3,957,608 B NA12716_20M) and the nomics BAI for its own BAM. |
+
+## RNA-seq variant calling with `nomics rnavar`
+
+The oracle is a hand-run STAR 2.7.11b, samtools and GATK 4.6.2.0 chain.
+Its interval traversal corresponds to nf-core/rnavar 1.3.0 with `--skip_intervallisttools`, an exon BED, BQSR enabled and ordinary VCF output. A stock Nextflow run remains outstanding. [Golden provenance and commands](spec/rnavar.md#4-golden-provenance).
+
+| Boundary | Reference | Gate | Evidence |
+|---|---|---|---|
+| MarkDuplicates BAM from FASTQs | STAR 2.7.11b one-thread output, samtools sort and GATK 4.6.2.0 MarkDuplicates | **SAM text in file order. Header compared except `@PG` and the FASTQ comment below.** | Both tier0 STAR arms match 2,006,846 records. The `@HD` line agrees. The FASTQ `@CO` residual is listed below. |
+| Saved split BAM | GATK 4.6.2.0 `SplitNCigarReads --intervals` | **SAM text in file order. Header compared except `@PG` and the FASTQ comment below.** | Tier0 `--bam` and both FASTQ arms match all 1,232,291 records. The earlier unrestricted split produced 2,147,733 records on the same inputs. The FASTQ `@CO` residual carries forward. |
+| Recalibration table | GATK 4.6.2.0 `BaseRecalibrator --use-original-qualities` | **Bytes** | Tier0 `--split-bam`, `--bam` and both FASTQ arms match. The separate OQ gate adds distinct OQ tags to 37,259 of 2,237,688 split records. Its table matches by bytes and differs from the GATK QUAL-only control. The ApplyBQSR arm matches all 1,256,062 raw recalibrated records. [Spark results and commands](validation/rnavar-final-spark.md) |
+| Recalibrated BAM | GATK 4.6.2.0 `ApplyBQSR --use-original-qualities` | **Raw BAM record bytes in file order. Header compared except `@PG` and the FASTQ comment below.** | Tier0 `--split-bam` matches all 1,256,062 records and `@RG` placement. Tier0 `--bam` and both FASTQ arms match all 1,217,496 records. The FASTQ `@CO` residual carries forward. |
+| Published `*.bam.bai` | samtools 1.24 `index` | **Bytes against samtools indexing the same BAM** | Tier0 checks the published MarkDuplicates, saved split and recalibrated BAM indexes. Index offsets depend on that BAM's BGZF layout. |
+| HaplotypeCaller and filtered VCFs | GATK 4.6.2.0 HC with `--dont-use-soft-clipped-bases --standard-min-confidence-threshold-for-calling 20`, then VariantFiltration at SNP cluster 3/35, FS > 30 and QD < 2 | **Records and headers except `##GATKCommandLine`.** | Both tier0 VCFs match all 2,208 records from `--split-bam` or all 2,200 from `--bam` and from each FASTQ arm against its matching STAR oracle. |
+| Whole-input `rnavar --bam` | Unrestricted GATK 4.6.2.0 SplitNCigarReads on the same tier0 MarkDuplicates input | **SAM text in file order, header except `@PG`, and same-BAM BAI** | All 2,147,733 saved split records match with neither `--intervals` nor `--gtf`. |
+| Full-depth NA12716_20M chr20 | GATK 4.6.2.0 on the same chr20 MarkDuplicates slice and exon BED throughout | **Split and recalibrated BAMs, same-BAM BAIs, recalibration table, HC and filtered VCFs under the rules above** | 892,067 split records, 888,961 raw recalibrated records and both 1,110-record VCFs match, with 989 filtered VCF records marked PASS. |
+| Full GRCh38 NA12716_20M FASTQ chain | Nomics CPU and GPU STAR runs | **Bytes across both backends.** | All six runs agree on markdup and recalibrated BAMs, BAIs and recalibration tables. Round-two verification also hashed the retained compressed VCFs and TBI files directly. All four hashes agree across the six runs. The filtered VCF has 44,070 records and 38,269 PASS. |
+
+**Residuals.** The FASTQ BAM header gate requires exactly one STAR
+`@CO user command line: STAR ...` line in the reference and zero such lines
+in nomics. It then compares every other line and the binary reference
+dictionary, with the stated `@PG` exception. The repeat oracle gate requires
+the STAR comments to differ only in `--outFileNamePrefix`. The original eight
+failures are available as [header diffs](spec/rnavar-header-diffs.txt).
+The one-thread STAR oracle fixes input order for the end-to-end comparison.
+The earlier 20-thread FASTQ oracle differed at `chr22:39318485` after STAR
+changed the order of tied alignments before duplicate marking.
+
+Stock rnavar 1.3.0 feeds STAR's coordinate-sorted BAM through samtools sort
+before Picard MarkDuplicates. In the isolated STAR 2.7.11b sorter experiment,
+the direct STAR BAM differed from the oracle at 1,340,657 of 2,006,846 tier0
+positions. The stock re-sort then matched all tier0 records in order, before
+and after MarkDuplicates. On NA12716_20M chr20, direct STAR differed at
+247,584 of 736,938 positions. The stock re-sort still differed at 101,305 of
+those positions both before and after MarkDuplicates. Both STAR-sorted arms
+changed four duplicate flags relative to the oracle. This order and
+duplicate-selection difference remains a stock-parity residual.
+
+The `star_chr20_22` index was generated with `sjdbOverhang=100`. Stock's
+default `read_length=150` supplies `--sjdbOverhang 149` to STAR. STAR rejects
+that value with the prebuilt index. The sorter comparison used the index
+value so both sorters received the same alignments.
+[Sorter counts and reproduction commands](validation/rnavar-final-spark.md)
+
+MarkDuplicates and SplitNCigarReads record comparisons use SAM text, which
+does not encode widths of BAM scalar integers or the BAM bin field. The
+ApplyBQSR gate hashes the uncompressed record stream, including record lengths,
+bins, auxiliary types and integer widths. BAI equality is checked against the
+same BAM and VCF equality against decompressed VCF with GATK command lines omitted.
+
+The RNA entry points validate the entire FASTA during load. GATK validates
+only the indexed reference windows it fetches, so an invalid base outside
+every fetched window can trigger an earlier error in nomics. ApplyBQSR
+preserves legacy BAM `H` tags. htsjdk decodes those tags as byte arrays and
+would serialize them as `B` tags. The RNA fixture comparisons do not cover
+that tag conversion.
+Nomics also rejects a nonempty `OQ` whose length differs from the read length.
+GATK 4.6.2.0's original-quality accessor decodes the tag without this length
+check. The OQ parity fixture uses valid, length-matched qualities.
+
+Stock interval scatter is a residual. The v1.3.0 default is 25
+(`nextflow.config:87`). SplitNCigarReads runs per shard before SAMTOOLS_MERGE
+(`subworkflows/local/splitncigar/main.nf:20–47`), and HaplotypeCaller runs per
+shard before MergeVcfs (`workflows/rnavar.nf:187–208,228–235`). Nomics and the
+hand-run oracle traverse one unsplit exon BED. Stock scatter and its downstream
+merge/index outputs are outside this gate. [Tagged source and configuration](spec/rnavar.md#4-golden-provenance).
+
+The previous FASTQ perturbation oracle split the whole input. Its two arms
+differed in recalibrated BAM records, including mate positions affected by
+off-target splitting, while the recalibration table and VCFs agreed. The
+committed maker now uses the same interval-aware split traversal as the gate.
+
+On Spark with Rust 1.99.1, the regenerated oracles passed
+`scripts/rnavar_gate.sh` with `TIER0-RESULT 0` and `GATES-RESULT 0`. The
+germline digest check returned 41/41. The separate
+`scripts/rnavar_perturb_gate.sh` passed eight altered inputs and two
+unaltered tier0 FASTQ arms (CPU and GPU). The interval-filtered half-template
+BAM produced 651,383 saved split records.

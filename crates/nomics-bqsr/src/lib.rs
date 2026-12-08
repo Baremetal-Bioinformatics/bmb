@@ -12,12 +12,15 @@ mod reads;
 mod stats;
 mod tables;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant};
 
-use nomics_io::bam::{Header, RecordSet};
+use nomics_io::bam::{Header, IntType, RecordSet, aux_value_len, htsjdk_ordered_header};
 use nomics_io::bamstream::{BamStream, Batch};
 use nomics_io::fasta::Fasta;
 use nomics_io::vcf::for_each_record;
@@ -464,6 +467,7 @@ pub fn run_streaming_with(
         Input::File(&opts.input),
         opts,
         true,
+        true,
         TableSource::Build,
         &mut sink,
     )
@@ -492,6 +496,7 @@ pub fn apply_from_report(opts: &Options, report: &Path) -> io::Result<()> {
         Input::File(&opts.input),
         opts,
         true,
+        true,
         TableSource::Report(&text),
         &mut |_| Ok(()),
     )
@@ -511,7 +516,7 @@ pub fn run(opts: &Options) -> io::Result<()> {
 
 /// BaseRecalibrator + ApplyBQSR over records already in memory (`opts.input` unused).
 pub fn run_on(bam: &RecordSet, opts: &Options) -> io::Result<()> {
-    run_on_impl(Input::Set(bam), opts, true, TableSource::Build, &mut |_| {
+    run_on_impl(Input::Set(bam), opts, true, true, TableSource::Build, &mut |_| {
         Ok(())
     })
     .map(|_| ())
@@ -520,11 +525,34 @@ pub fn run_on(bam: &RecordSet, opts: &Options) -> io::Result<()> {
 /// BaseRecalibrator + ApplyBQSR in memory. The recalibration table is written,
 /// but `output_bam` is left for the caller to write concurrently with its next stage.
 pub fn run_on_set(bam: &RecordSet, opts: &Options) -> io::Result<RecordSet> {
+    run_on_set_impl(bam, opts, true, TableSource::Build)
+}
+
+/// BaseRecalibrator + ApplyBQSR in memory for direct consumption by HaplotypeCaller:
+/// skips `samtools merge` `@RG`/`@PG` ID rewriting while keeping exact interval
+/// filtering, recalibration, multi-group multiplicity and merge tie-break order.
+pub fn run_on_set_fused(bam: &RecordSet, opts: &Options) -> io::Result<RecordSet> {
+    run_on_set_impl(bam, opts, false, TableSource::Build)
+}
+
+/// RNA-seq BaseRecalibrator and ApplyBQSR with GATK's original-quality and
+/// tag serialization rules on resumed BAMs.
+pub fn run_on_rnavar_set(bam: &RecordSet, opts: &Options) -> io::Result<RecordSet> {
+    run_on_set_impl(bam, opts, true, TableSource::BuildRnavar)
+}
+
+fn run_on_set_impl(
+    bam: &RecordSet,
+    opts: &Options,
+    translate_ids: bool,
+    source: TableSource<'_>,
+) -> io::Result<RecordSet> {
     run_on_impl(
         Input::Set(bam),
         opts,
         false,
-        TableSource::Build,
+        translate_ids,
+        source,
         &mut |_| Ok(()),
     )?
     .ok_or_else(|| {
@@ -656,6 +684,7 @@ pub struct TableBuilder {
     failed: bool,
     pool: rayon::ThreadPool,
     output_table: PathBuf,
+    use_original_qualities: bool,
     timing: Option<BatchTiming>,
 }
 
@@ -698,6 +727,14 @@ impl Records for StreamRecords<'_> {
 impl TableBuilder {
     /// Load the known sites and the reference for a BAM with header `header`.
     pub fn new(header: &Header, opts: &Options) -> io::Result<TableBuilder> {
+        Self::new_with_quality_source(header, opts, false)
+    }
+
+    fn new_with_quality_source(
+        header: &Header,
+        opts: &Options,
+        use_original_qualities: bool,
+    ) -> io::Result<TableBuilder> {
         let threads = opts.threads.max(1);
         let mut t = Instant::now();
         let setup = Setup::new(header, opts)?;
@@ -742,6 +779,7 @@ impl TableBuilder {
             failed: false,
             pool,
             output_table: opts.output_table.clone(),
+            use_original_qualities,
             timing: std::env::var_os("NOMICS_TIMING")
                 .is_some()
                 .then(BatchTiming::default),
@@ -823,6 +861,7 @@ impl TableBuilder {
         let per = n.div_ceil(self.accumulators.len()).max(1);
         let accumulators = &mut self.accumulators[..n.div_ceil(per)];
         let n_rg = setup.rg_names.len();
+        let use_original_qualities = self.use_original_qualities;
         let count = |(shard, acc): (usize, &mut TableShard)| -> io::Result<()> {
             let TableShard {
                 tables,
@@ -830,8 +869,10 @@ impl TableBuilder {
                 context,
             } = acc;
             let start = shard * per;
+            let mut oq = Vec::new();
             for i in start..(start + per).min(n) {
-                let Some(r) = Read::decode(bam.record(i)) else {
+                let raw = bam.record(i);
+                let Some(r) = Read::decode(raw, use_original_qualities) else {
                     return Err(invalid(format!("record {} undecodable", first + i)));
                 };
                 let groups_visiting = setup.visiting(&r);
@@ -850,7 +891,12 @@ impl TableBuilder {
                         invalid(format!("contig {} missing from reference", r.ref_id))
                     })?;
                 let bases = &r.bases[c.lo..c.hi];
-                let quals = &r.quals[c.lo..c.hi];
+                let quals = if use_original_qualities {
+                    r.original_qualities(raw, &mut oq)?
+                } else {
+                    r.quals
+                };
+                let quals = &quals[c.lo..c.hi];
                 let snp = snp_errors(bases, &c, refseq);
                 let mask = known_site_mask(
                     &c,
@@ -949,7 +995,9 @@ impl TableBuilder {
             ));
         }
         let report = build_report(&tables);
-        std::fs::write(&self.output_table, &report.text)?;
+        if !self.output_table.as_os_str().is_empty() {
+            std::fs::write(&self.output_table, &report.text)?;
+        }
         lap("report", &mut t);
         Ok(BuiltTables {
             tables,
@@ -967,6 +1015,8 @@ fn lap(what: &str, t: &mut Instant) {
 enum TableSource<'a> {
     /// BaseRecalibrator over the input first.
     Build,
+    /// BaseRecalibrator and ApplyBQSR as used by rnavar.
+    BuildRnavar,
     /// A report, parsed back as GATK's `RecalibrationReport` does.
     Report(&'a str),
     /// Built from the same records as they were written ([`TableBuilder`]).
@@ -997,10 +1047,475 @@ pub fn apply_streaming_with(
         Input::File(&opts.input),
         opts,
         true,
+        true,
         TableSource::Built(built),
         &mut sink,
     )
     .map(|_| ())
+}
+
+/// Merges records sharing one `(ref_id, pos1)` across `n_groups` in exact
+/// `samtools 1.24 merge` order: each group emits its records in input order,
+/// and among non-empty group heads the minimum by `(is_rev, merge_pos[g])` is
+/// emitted next.
+///
+/// Fast path: when every record in the bucket belongs to a single group (the
+/// common case away from scatter-group split boundaries), records are emitted
+/// straight from the arena in input order.
+struct CoordMerger {
+    coord: u64,
+    arena: Vec<u8>,
+    entries: Vec<(usize, bool, usize, usize)>,
+    queues: Vec<VecDeque<usize>>,
+}
+
+impl CoordMerger {
+    fn new(n_groups: usize) -> Self {
+        Self {
+            coord: u64::MAX,
+            arena: Vec::new(),
+            entries: Vec::new(),
+            queues: (0..n_groups).map(|_| VecDeque::new()).collect(),
+        }
+    }
+
+    fn push_and_flush(
+        &mut self,
+        coord: u64,
+        group_pos: usize,
+        is_rev: bool,
+        rec: &[u8],
+        emit: &mut impl FnMut(&[u8]),
+    ) {
+        if coord != self.coord {
+            self.flush(emit);
+            self.coord = coord;
+        }
+        let start = self.arena.len();
+        self.arena.extend_from_slice(rec);
+        self.entries
+            .push((group_pos, is_rev, start, self.arena.len()));
+    }
+
+    fn flush(&mut self, emit: &mut impl FnMut(&[u8])) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let first_k = self.entries[0].0;
+        if self.entries.iter().all(|&(k, _, _, _)| k == first_k) {
+            for &(_, _, a, b) in &self.entries {
+                emit(&self.arena[a..b]);
+            }
+        } else {
+            for q in &mut self.queues {
+                q.clear();
+            }
+            for (idx, &(k, _, _, _)) in self.entries.iter().enumerate() {
+                self.queues[k].push_back(idx);
+            }
+            let mut remaining = self.entries.len();
+            while remaining > 0 {
+                let mut best_k = None;
+                let mut best_rev = true;
+                for (k, q) in self.queues.iter().enumerate() {
+                    let Some(&idx) = q.front() else { continue };
+                    let rev = self.entries[idx].1;
+                    if best_k.is_none() || (!rev && best_rev) {
+                        best_k = Some(k);
+                        best_rev = rev;
+                        if !rev {
+                            break;
+                        }
+                    }
+                }
+                let k = best_k.expect("remaining > 0 guarantees a non-empty queue");
+                let idx = self.queues[k].pop_front().unwrap();
+                let (_, _, a, b) = self.entries[idx];
+                emit(&self.arena[a..b]);
+                remaining -= 1;
+            }
+        }
+        self.entries.clear();
+        self.arena.clear();
+    }
+}
+
+/// Events delivered to an observer attached to [`open_recalibrated_stream_with`].
+pub enum RecalEvent<'a> {
+    /// The stream header, emitted once before any recalibrated records.
+    Header(&'a Header),
+    /// A non-empty batch of recalibrated records in final merge order.
+    Batch(&'a Batch),
+    /// Normal end of stream (not emitted if the stream is cancelled or dropped early).
+    Eof,
+}
+
+/// Stream `input` (a duplicate-marked BAM or `.nspill`) through ApplyBQSR on
+/// the fly, yielding recalibrated [`Batch`]es directly to HaplotypeCaller
+/// without writing a `recal.bam` or `recal.nspill` to disk.
+///
+/// Preserves exact ApplyBQSR `--intervals` filtering, base quality
+/// recalibration, multi-group overlap duplication and `samtools 1.24 merge`
+/// `(contig, pos, strand)` tie-break ordering, while skipping `@RG`/`@PG`
+/// suffix rewriting (which HaplotypeCaller never reads).
+///
+/// When `built` is `None`, runs the `BaseRecalibrator` table pass over `input`
+/// first.
+pub fn open_recalibrated_stream(
+    input: &Path,
+    opts: &Options,
+    built: Option<BuiltTables>,
+    recal_threads: usize,
+) -> io::Result<BamStream> {
+    open_recalibrated_stream_with(input, opts, built, recal_threads, |_| Ok(()))
+}
+
+/// [`open_recalibrated_stream`], also handing `on_stream` the stream header,
+/// each recalibrated [`Batch`] as it is produced, and [`RecalEvent::Eof`] on
+/// clean completion (for in-flight QC consumers).
+pub fn open_recalibrated_stream_with(
+    input: &Path,
+    opts: &Options,
+    built: Option<BuiltTables>,
+    recal_threads: usize,
+    on_stream: impl FnMut(RecalEvent<'_>) -> io::Result<()> + Send + 'static,
+) -> io::Result<BamStream> {
+    open_recalibrated_stream_with_batch_and_observer(
+        input,
+        opts,
+        built,
+        recal_threads,
+        STREAM_BATCH,
+        on_stream,
+    )
+}
+
+#[cfg(test)]
+fn open_recalibrated_stream_with_batch(
+    input: &Path,
+    opts: &Options,
+    built: Option<BuiltTables>,
+    recal_threads: usize,
+    batch_records: usize,
+) -> io::Result<BamStream> {
+    open_recalibrated_stream_with_batch_and_observer(
+        input,
+        opts,
+        built,
+        recal_threads,
+        batch_records,
+        |_| Ok(()),
+    )
+}
+
+fn open_recalibrated_stream_with_batch_and_observer(
+    input: &Path,
+    opts: &Options,
+    built: Option<BuiltTables>,
+    recal_threads: usize,
+    batch_records: usize,
+    mut on_stream: impl FnMut(RecalEvent<'_>) -> io::Result<()> + Send + 'static,
+) -> io::Result<BamStream> {
+    let built = match built {
+        Some(b) => b,
+        None => {
+            let mut t = Instant::now();
+            let src = Input::File(input);
+            let in_header = src.header()?;
+            let mut builder = TableBuilder::new(&in_header, opts)?;
+            src.batches(batch_records, |_, bam| builder.add(bam))?;
+            lap("recalibrator pass", &mut t);
+            builder.finish()?
+        }
+    };
+    let workers = recal_threads.max(1);
+    let inflate_threads = workers.min(8);
+    let mut input_stream = BamStream::open(input, batch_records, 2, inflate_threads)?;
+    let header = input_stream.header.clone();
+    let observer_header = header.clone();
+    let setup = Setup::new(&header, opts)?;
+    let n_groups = setup.groups.len();
+    let mut merge_pos = vec![0usize; n_groups];
+    for (k, &g) in setup.merge_order.iter().enumerate() {
+        merge_pos[g] = k;
+    }
+    let recal = Recalibration::new(&built.tables, &built.quantized);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .thread_name(|i| format!("bqsr-apply-{i}"))
+        .build()
+        .map_err(io::Error::other)?;
+    let (tx, rx) = sync_channel::<io::Result<Batch>>(2);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let stop = shutdown.clone();
+    let reader = std::thread::Builder::new()
+        .name("bqsr-recal-stream".into())
+        .spawn(move || {
+            let result = (|| -> io::Result<()> {
+                on_stream(RecalEvent::Header(&observer_header))?;
+                let mut start = 0usize;
+                let mut emitted = 0usize;
+                let mut busy = Duration::ZERO;
+                let mut merger = (n_groups > 1).then(|| CoordMerger::new(n_groups));
+                let max_batch_bytes = 16usize << 20;
+                loop {
+                    if stop.load(Relaxed) {
+                        return Ok(());
+                    }
+                    let in_batch = match input_stream.next_batch_cancellable(&stop) {
+                        Ok(Some(batch)) => batch,
+                        Ok(None) => break,
+                        Err(_) if stop.load(Relaxed) => return Ok(()),
+                        Err(e) => return Err(e),
+                    };
+                    let batch_started = Instant::now();
+                    let n = in_batch.len();
+                    let chunk_len = n.div_ceil(workers).max(1);
+                    let chunk_ranges: Vec<(usize, usize)> = (0..n)
+                        .step_by(chunk_len)
+                        .map(|a| (a, (a + chunk_len).min(n)))
+                        .collect();
+                    type Part = (Vec<u8>, Vec<(u64, usize, bool, usize, usize)>);
+                    let parts: Vec<Part> = pool.install(|| {
+                        chunk_ranges
+                            .into_par_iter()
+                            .map(|(a, b)| -> io::Result<Part> {
+                                let mut out = Vec::new();
+                                let mut meta = Vec::new();
+                                let mut rec = Vec::new();
+                                let mut ctx = Vec::new();
+                                for i in a..b {
+                                    if (i - a).is_multiple_of(2048) && stop.load(Relaxed) {
+                                        return Ok((Vec::new(), Vec::new()));
+                                    }
+                                    let raw = in_batch.record(i);
+                                    let Some(r) = Read::decode(raw, false) else {
+                                        return Err(invalid(format!(
+                                            "record {} undecodable",
+                                            start + i
+                                        )));
+                                    };
+                                    let mask = setup.visiting(&r);
+                                    if mask == 0 {
+                                        continue;
+                                    }
+                                    let rg = r
+                                        .rg
+                                        .and_then(|g| setup.rg_by_id.get(g))
+                                        .copied()
+                                        .ok_or_else(|| {
+                                            invalid(format!(
+                                                "record {}: unknown read group",
+                                                start + i
+                                            ))
+                                        })?;
+                                    context_keys_into(
+                                        &r.bases,
+                                        r.quals,
+                                        r.reverse(),
+                                        LOW_QUAL_TAIL,
+                                        &mut ctx,
+                                    );
+                                    let len = r.bases.len();
+                                    rec.clear();
+                                    rec.extend_from_slice(raw);
+                                    for k in 0..len {
+                                        let q = r.quals[k];
+                                        if q < PRESERVE_QSCORES_LESS_THAN {
+                                            continue;
+                                        }
+                                        if let Some(nq) = recal.recalibrate(
+                                            rg,
+                                            q as usize,
+                                            ctx[k],
+                                            cycle_key(k, len, r.flag),
+                                        ) {
+                                            rec[r.qual_offset + k] = nq;
+                                        }
+                                    }
+                                    let coord = (r.ref_id as u64) << 32 | (r.pos1 as u64);
+                                    let is_rev = r.reverse();
+                                    let at = out.len();
+                                    out.extend_from_slice(&rec);
+                                    let end = out.len();
+                                    if n_groups == 1 {
+                                        meta.push((coord, 0, is_rev, at, end));
+                                    } else {
+                                        let mut bits = mask;
+                                        while bits != 0 {
+                                            let g = bits.trailing_zeros() as usize;
+                                            bits &= bits - 1;
+                                            meta.push((coord, merge_pos[g], is_rev, at, end));
+                                        }
+                                    }
+                                }
+                                Ok((out, meta))
+                            })
+                            .collect::<io::Result<Vec<_>>>()
+                    })?;
+                    if stop.load(Relaxed) {
+                        return Ok(());
+                    }
+                    start += n;
+                    let total_records: usize = parts.iter().map(|(_, m)| m.len()).sum();
+                    let total_bytes: usize = parts.iter().map(|(b, _)| b.len()).sum();
+                    struct BatchEmitter<'a, F> {
+                        batch: Batch,
+                        bytes: usize,
+                        max_bytes: usize,
+                        hint_bytes: usize,
+                        emitted: &'a mut usize,
+                        send_wait: std::time::Duration,
+                        tx: &'a std::sync::mpsc::SyncSender<io::Result<Batch>>,
+                        on_stream: &'a mut F,
+                        send_failed: bool,
+                        observer_err: Option<io::Error>,
+                    }
+                    impl<F: FnMut(RecalEvent<'_>) -> io::Result<()>> BatchEmitter<'_, F> {
+                        fn push(&mut self, rec: &[u8]) {
+                            if self.send_failed || self.observer_err.is_some() {
+                                return;
+                            }
+                            if !self.batch.is_empty() && self.bytes + rec.len() > self.max_bytes {
+                                let full = std::mem::replace(
+                                    &mut self.batch,
+                                    Batch::with_capacity(self.hint_bytes, 4096),
+                                );
+                                self.bytes = 0;
+                                if let Err(e) = (self.on_stream)(RecalEvent::Batch(&full)) {
+                                    self.observer_err = Some(e);
+                                    return;
+                                }
+                                let send_started = std::time::Instant::now();
+                                let res = self.tx.send(Ok(full));
+                                self.send_wait += send_started.elapsed();
+                                if res.is_err() {
+                                    self.send_failed = true;
+                                    return;
+                                }
+                            }
+                            self.batch.push(rec);
+                            self.bytes += rec.len();
+                            *self.emitted += 1;
+                        }
+                        fn finish(self) -> io::Result<bool> {
+                            if let Some(e) = self.observer_err {
+                                return Err(e);
+                            }
+                            if self.send_failed {
+                                return Ok(false);
+                            }
+                            if !self.batch.is_empty() {
+                                (self.on_stream)(RecalEvent::Batch(&self.batch))?;
+                                if self.tx.send(Ok(self.batch)).is_err() {
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(true)
+                        }
+                    }
+                    let mut emitter = BatchEmitter {
+                        batch: Batch::with_capacity(total_bytes.min(max_batch_bytes), total_records),
+                        bytes: 0,
+                        max_bytes: max_batch_bytes,
+                        hint_bytes: max_batch_bytes.min(total_bytes),
+                        emitted: &mut emitted,
+                        send_wait: std::time::Duration::ZERO,
+                        tx: &tx,
+                        on_stream: &mut on_stream,
+                        send_failed: false,
+                        observer_err: None,
+                    };
+                    if let Some(m) = &mut merger {
+                        for (buf, meta) in &parts {
+                            for &(coord, k, is_rev, a, b) in meta {
+                                m.push_and_flush(coord, k, is_rev, &buf[a..b], &mut |rec| {
+                                    emitter.push(rec);
+                                });
+                                if let Some(e) = emitter.observer_err.take() {
+                                    return Err(e);
+                                }
+                                if emitter.send_failed {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    } else {
+                        for (buf, meta) in &parts {
+                            for &(_, _, _, a, b) in meta {
+                                emitter.push(&buf[a..b]);
+                                if let Some(e) = emitter.observer_err.take() {
+                                    return Err(e);
+                                }
+                                if emitter.send_failed {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                    busy += batch_started.elapsed().saturating_sub(emitter.send_wait);
+                    if !emitter.finish()? {
+                        return Ok(());
+                    }
+                }
+                if let Some(m) = &mut merger {
+                    let tail_started = std::time::Instant::now();
+                    let mut tail_send_wait = std::time::Duration::ZERO;
+                    let mut out_batch = Batch::default();
+                    let mut out_bytes = 0usize;
+                    let mut send_failed = false;
+                    let mut observer_err: Option<io::Error> = None;
+                    m.flush(&mut |rec| {
+                        if send_failed || observer_err.is_some() {
+                            return;
+                        }
+                        if !out_batch.is_empty() && out_bytes + rec.len() > max_batch_bytes {
+                            let full = std::mem::take(&mut out_batch);
+                            out_bytes = 0;
+                            if let Err(e) = on_stream(RecalEvent::Batch(&full)) {
+                                observer_err = Some(e);
+                                return;
+                            }
+                            let send_started = std::time::Instant::now();
+                            let res = tx.send(Ok(full));
+                            tail_send_wait += send_started.elapsed();
+                            if res.is_err() {
+                                send_failed = true;
+                                return;
+                            }
+                        }
+                        out_batch.push(rec);
+                        out_bytes += rec.len();
+                        emitted += 1;
+                    });
+                    busy += tail_started.elapsed().saturating_sub(tail_send_wait);
+                    if let Some(e) = observer_err {
+                        return Err(e);
+                    }
+                    if send_failed {
+                        return Ok(());
+                    }
+                    if !out_batch.is_empty() {
+                        on_stream(RecalEvent::Batch(&out_batch))?;
+                        if tx.send(Ok(out_batch)).is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+                if !stop.load(Relaxed) {
+                    on_stream(RecalEvent::Eof)?;
+                }
+                eprintln!(
+                    "bqsr fused apply: {start} read, {emitted} emitted ({workers} threads, busy {:.1}s)",
+                    busy.as_secs_f64()
+                );
+                Ok(())
+            })();
+            if let Err(e) = result {
+                let _ = tx.send(Err(e));
+            }
+        })?;
+    Ok(BamStream::from_producer(header, rx, shutdown, reader))
 }
 
 /// With `write_output`, `output_bam` is written and no set is returned for an
@@ -1010,6 +1525,7 @@ fn run_on_impl(
     input: Input,
     opts: &Options,
     write_output: bool,
+    translate_ids: bool,
     source: TableSource,
     sink: &mut dyn FnMut(&mut Vec<u8>) -> io::Result<()>,
 ) -> io::Result<Option<RecordSet>> {
@@ -1021,6 +1537,7 @@ fn run_on_impl(
     let (merge_order, merge_seed) = (&setup.merge_order, setup.merge_seed);
     let rg_by_id = &setup.rg_by_id;
     let visiting = |r: &Read| setup.visiting(r);
+    let rnavar = matches!(source, TableSource::BuildRnavar);
     let (tables, quantized) = match source {
         TableSource::Report(text) => {
             let parsed = tables::parse_report(text, setup.rg_names.clone()).map_err(invalid)?;
@@ -1028,8 +1545,8 @@ fn run_on_impl(
             parsed
         }
         TableSource::Built(b) => (b.tables, b.quantized),
-        TableSource::Build => {
-            let mut builder = TableBuilder::new(&in_header, opts)?;
+        TableSource::Build | TableSource::BuildRnavar => {
+            let mut builder = TableBuilder::new_with_quality_source(&in_header, opts, rnavar)?;
             t = Instant::now();
             // In memory the whole set is one batch.
             let pass1_batch = match input {
@@ -1045,27 +1562,37 @@ fn run_on_impl(
     };
 
     // --- ApplyBQSR
-    let Some(output_bam) = &opts.output_bam else {
-        return Ok(None);
+    let output_bam = match (&opts.output_bam, write_output, translate_ids) {
+        (Some(p), _, _) => Some(p),
+        (None, false, false) => None,
+        (None, _, _) => return Ok(None),
     };
     let recal = Recalibration::new(&tables, &quantized);
     let mut header = in_header.clone();
-    let mut text = String::from_utf8_lossy(&header.text)
-        .trim_end_matches('\0')
-        .to_owned();
-    if !text.ends_with('\n') && !text.is_empty() {
-        text.push('\n');
-    }
-    text.push_str(&format!(
-        "@PG\tID:GATK ApplyBQSR\tVN:4.6.2.0\tCL:{}\tPN:GATK ApplyBQSR\n",
-        opts.pg_command_line
-    ));
-    // Every group's BAM has this header; merging translates their IDs.
-    let merged =
-        (n_groups > 1).then(|| merge::merge_headers(&vec![text.clone(); n_groups], merge_seed));
-    header.text = match &merged {
-        Some(m) => m.header_text.clone().into_bytes(),
-        None => text.into_bytes(),
+    let merged = if translate_ids {
+        let mut text = String::from_utf8_lossy(&header.text)
+            .trim_end_matches('\0')
+            .to_owned();
+        if !text.ends_with('\n') && !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "@PG\tID:GATK ApplyBQSR\tVN:4.6.2.0\tCL:{}\tPN:GATK ApplyBQSR\n",
+            opts.pg_command_line
+        ));
+        if rnavar {
+            text = htsjdk_ordered_header(&text);
+        }
+        // Every group's BAM has this header; merging translates their IDs.
+        let merged =
+            (n_groups > 1).then(|| merge::merge_headers(&vec![text.clone(); n_groups], merge_seed));
+        header.text = match &merged {
+            Some(m) => m.header_text.clone().into_bytes(),
+            None => text.into_bytes(),
+        };
+        merged
+    } else {
+        None
     };
     let mut stream = Vec::new();
     header.write(&mut stream)?;
@@ -1073,7 +1600,8 @@ fn run_on_impl(
     let mut writer = match input {
         // recal.bam, or the same stream as a light spill file.
         Input::File(_) if write_output => Some(nomics_io::bamstream::StreamWriter::create(
-            output_bam, threads,
+            output_bam.expect("write_output requires output_bam"),
+            threads,
         )?),
         Input::File(_) => {
             return Err(invalid("streaming BQSR must write output_bam".into()));
@@ -1093,26 +1621,20 @@ fn run_on_impl(
     for (k, &g) in merge_order.iter().enumerate() {
         merge_pos[g] = k;
     }
-    let mut carry: Vec<(usize, Vec<u8>)> = Vec::new();
-    let mut carry_key = u64::MAX;
-    let flush = |run: &mut Vec<(usize, &[u8])>, stream: &mut Vec<u8>| {
-        run.sort_by_key(|&(k, _)| k);
-        for (_, rec) in run.iter() {
-            stream.extend_from_slice(rec);
-        }
-        run.clear();
-    };
+    let mut merger = (n_groups > 1).then(|| CoordMerger::new(n_groups));
     const BATCH: usize = 1 << 17;
     input.batches(BATCH, |start, bam| {
         let end = start + bam.len();
-        type Part = (Vec<u8>, Vec<(u64, usize, usize, usize)>);
+        type Part = (Vec<u8>, Vec<(u64, usize, bool, usize, usize)>);
         let parts = par_chunks(end - start, threads, |_, range| -> io::Result<Part> {
             let mut out = Vec::new();
             let mut meta = Vec::new();
             let mut rec = Vec::new();
+            let mut oq = Vec::new();
+            let mut tags = Vec::new();
             for i in range {
                 let raw = bam.record(i);
-                let Some(r) = Read::decode(raw) else {
+                let Some(r) = Read::decode(raw, rnavar) else {
                     return Err(invalid(format!("record {} undecodable", start + i)));
                 };
                 let mask = visiting(&r);
@@ -1123,12 +1645,24 @@ fn run_on_impl(
                     r.rg.and_then(|g| rg_by_id.get(g)).copied().ok_or_else(|| {
                         invalid(format!("record {}: unknown read group", start + i))
                     })?;
-                let ctx = context_keys(&r.bases, r.quals, r.reverse(), LOW_QUAL_TAIL);
+                let quals = if rnavar {
+                    r.original_qualities(raw, &mut oq)?
+                } else {
+                    r.quals
+                };
+                let ctx = context_keys(&r.bases, quals, r.reverse(), LOW_QUAL_TAIL);
                 let len = r.bases.len();
                 rec.clear();
-                rec.extend_from_slice(raw);
+                if rnavar {
+                    let aux_offset = r.qual_offset + len;
+                    rec.extend_from_slice(&raw[..r.qual_offset]);
+                    rec.extend_from_slice(quals);
+                    canonical_apply_tags(&raw[aux_offset..], &mut tags, &mut rec)?;
+                } else {
+                    rec.extend_from_slice(raw);
+                }
                 for k in 0..len {
-                    let q = r.quals[k];
+                    let q = quals[k];
                     if q < PRESERVE_QSCORES_LESS_THAN {
                         continue;
                     }
@@ -1138,14 +1672,26 @@ fn run_on_impl(
                         rec[r.qual_offset + k] = nq;
                     }
                 }
-                // samtools' merge key: contig, 1-based position, strand.
-                let key = (r.ref_id as u64) << 32 | (r.pos1 as u64) << 1 | r.reverse() as u64;
+                let coord = (r.ref_id as u64) << 32 | (r.pos1 as u64);
+                let is_rev = r.reverse();
                 match &merged {
+                    None if n_groups == 1 => {
+                        let at = out.len();
+                        out.extend_from_slice(&(rec.len() as i32).to_le_bytes());
+                        out.extend_from_slice(&rec);
+                        meta.push((coord, 0, is_rev, at, out.len()));
+                    }
                     None => {
                         let at = out.len();
                         out.extend_from_slice(&(rec.len() as i32).to_le_bytes());
                         out.extend_from_slice(&rec);
-                        meta.push((key, 0, at, out.len()));
+                        let end = out.len();
+                        let mut bits = mask;
+                        while bits != 0 {
+                            let g = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            meta.push((coord, merge_pos[g], is_rev, at, end));
+                        }
                     }
                     Some(m) => {
                         let mut bits = mask;
@@ -1155,28 +1701,27 @@ fn run_on_impl(
                             let k = merge_pos[g];
                             let at = out.len();
                             merge::translate_record(&rec, &m.rg[k], &m.pg[k], &mut out);
-                            meta.push((key, k, at, out.len()));
+                            meta.push((coord, k, is_rev, at, out.len()));
                         }
                     }
                 }
             }
             Ok((out, meta))
         })?;
-        let mut run: Vec<(usize, &[u8])> = carry.iter().map(|(k, b)| (*k, &b[..])).collect();
-        let mut run_key = carry_key;
-        for (buf, meta) in &parts {
-            for &(key, k, a, b) in meta {
-                if key != run_key {
-                    flush(&mut run, &mut stream);
-                    run_key = key;
+        let mut emit = |rec: &[u8]| stream.extend_from_slice(rec);
+        if let Some(m) = &mut merger {
+            for (buf, meta) in &parts {
+                for &(coord, k, is_rev, a, b) in meta {
+                    m.push_and_flush(coord, k, is_rev, &buf[a..b], &mut emit);
                 }
-                run.push((k, &buf[a..b]));
+            }
+        } else {
+            for (buf, meta) in &parts {
+                for &(_, _, _, a, b) in meta {
+                    emit(&buf[a..b]);
+                }
             }
         }
-        let open: Vec<(usize, Vec<u8>)> = run.iter().map(|(k, b)| (*k, b.to_vec())).collect();
-        drop(run);
-        carry = open;
-        carry_key = run_key;
         if let Some(w) = &mut writer {
             w.write_all(&stream)?;
             sink(&mut stream)?;
@@ -1184,8 +1729,10 @@ fn run_on_impl(
         }
         Ok(())
     })?;
-    let mut run: Vec<(usize, &[u8])> = carry.iter().map(|(k, b)| (*k, &b[..])).collect();
-    flush(&mut run, &mut stream);
+    if let Some(m) = &mut merger {
+        let mut emit = |rec: &[u8]| stream.extend_from_slice(rec);
+        m.flush(&mut emit);
+    }
     if let Some(mut w) = writer {
         w.write_all(&stream)?;
         sink(&mut stream)?;
@@ -1195,16 +1742,49 @@ fn run_on_impl(
     }
     let set = RecordSet::from_stream(stream)?;
     if write_output {
-        set.write(output_bam, threads)?;
+        set.write(output_bam.expect("write_output requires output_bam"), threads)?;
     }
     lap("apply pass", &mut t);
     Ok(Some(set))
 }
 
+/// ApplyBQSR removes BI/BD and rewrites the remaining attributes in htsjdk
+/// binary tag order (second byte first). Duplicate tags resolve to the last
+/// value and scalar integer types are chosen by value.
+fn canonical_apply_tags<'a>(
+    mut aux: &'a [u8],
+    tags: &mut Vec<(u16, &'a [u8])>,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    tags.clear();
+    while !aux.is_empty() {
+        let Some(&[a, b, ty]) = aux.first_chunk::<3>() else {
+            return Err(invalid("truncated BAM auxiliary tag".into()));
+        };
+        let len = aux_value_len(ty, &aux[3..])
+            .filter(|&len| len <= aux.len() - 3)
+            .ok_or_else(|| invalid("invalid BAM auxiliary tag".into()))?;
+        let (tag, rest) = aux.split_at(len + 3);
+        if !matches!([a, b], [b'B', b'I' | b'D']) {
+            tags.push((u16::from_le_bytes([a, b]), tag));
+        }
+        aux = rest;
+    }
+    tags.sort_by_key(|entry| entry.0);
+    for run in tags.chunk_by(|a, b| a.0 == b.0) {
+        let (_, tag) = run.last().unwrap();
+        IntType::write_htsjdk_aux(tag, out);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Options, TableBuilder, publish_atomically};
-    use nomics_io::bam::{BinRule, Header, Record, Reference, Value};
+    use super::{
+        Options, RecalEvent, Scatter, TableBuilder, open_recalibrated_stream_with,
+        publish_atomically, run_on_rnavar_set, run_on_set, run_on_set_fused,
+    };
+    use nomics_io::bam::{BinRule, Header, IntType, Record, RecordSet, RecordView, Reference, Value};
 
     fn table_fixture(test: &str) -> (Header, Options) {
         let dir = std::env::temp_dir().join(format!("nomics-bqsr-{test}-{}", std::process::id()));
@@ -1232,6 +1812,67 @@ mod tests {
             threads: 2,
         };
         (header, opts)
+    }
+
+    #[test]
+    fn rnavar_restores_oq_in_both_passes_and_writes_htsjdk_aux_order() {
+        let (mut header, mut opts) = table_fixture("rnavar-oq");
+        header.text = b"@PG\tID:markdup\n@RG\tID:rg1\tSM:s\n".to_vec();
+        let mut record = Record {
+            ref_id: 0,
+            pos: 0,
+            flag: 0,
+            mapq: 60,
+            cigar: vec![8 << 4],
+            next_ref_id: -1,
+            next_pos: -1,
+            tlen: 0,
+            read_name: b"original-qualities".to_vec(),
+            seq: b"ACGTACGT".to_vec(),
+            qual: vec![12; 8],
+            tags: vec![
+                (*b"PG", Value::String(b"markdup".to_vec())),
+                (*b"HI", Value::Int(IntType::U32, 255)),
+                (*b"AS", Value::Int(IntType::I32, -128)),
+                (*b"RG", Value::String(b"rg1".to_vec())),
+                (*b"OQ", Value::String(b"IIIIIIII".to_vec())),
+                (*b"OQ", Value::String(b"$IIIIIII".to_vec())),
+                (*b"BI", Value::String(b"IIIIIIII".to_vec())),
+                (*b"BD", Value::String(b"IIIIIIII".to_vec())),
+            ],
+        };
+        let encode = |read: &Record| {
+            let mut stream = Vec::new();
+            header.write(&mut stream).unwrap();
+            let mut raw = Vec::new();
+            read.encode(BinRule::Htsjdk, &mut raw).unwrap();
+            nomics_io::bam::write_raw_record(&mut stream, &raw).unwrap();
+            RecordSet::from_stream(stream).unwrap()
+        };
+        opts.output_bam = Some(opts.output_table.with_extension("bam"));
+        let ordinary = run_on_set(&encode(&record), &opts).unwrap();
+        let ordinary_table = std::fs::read(&opts.output_table).unwrap();
+        let rna = run_on_rnavar_set(&encode(&record), &opts).unwrap();
+        let rna_table = std::fs::read(&opts.output_table).unwrap();
+
+        // A QUAL-only input carrying the OQ values is an independent control
+        // for both stages, including an original quality below the preserve threshold.
+        record.qual = vec![3, 40, 40, 40, 40, 40, 40, 40];
+        let control = run_on_set(&encode(&record), &opts).unwrap();
+        assert_eq!(rna_table, std::fs::read(&opts.output_table).unwrap());
+        assert_ne!(rna_table, ordinary_table);
+        let output = Record::decode(rna.record(0)).unwrap();
+        assert_eq!(output.qual, Record::decode(control.record(0)).unwrap().qual);
+        assert_eq!(output.qual[0], 3);
+        assert_eq!(Record::decode(ordinary.record(0)).unwrap().tags, record.tags);
+        assert_eq!(
+            output.tags.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+            [*b"PG", *b"RG", *b"HI", *b"OQ", *b"AS"]
+        );
+        assert_eq!(output.tags[2], (*b"HI", Value::Int(IntType::U8, 255)));
+        assert_eq!(output.tags[4], (*b"AS", Value::Int(IntType::I8, -128)));
+        assert!(rna.header.text.starts_with(b"@RG\tID:rg1\tSM:s\n@PG\tID:markdup\n"));
+        std::fs::remove_dir_all(opts.output_table.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1353,6 +1994,274 @@ mod tests {
             .filter(|n| n != "known_sites.cache")
             .collect();
         assert!(left.is_empty(), "left behind: {left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Fused in-memory and streaming ApplyBQSR match standard ApplyBQSR in record
+    /// order, multiplicity and recalibrated base qualities across both single-group
+    /// and multi-group overlapping scatter layouts, without writing recal.bam or
+    /// recal.table when omitted.
+    #[test]
+    fn fused_apply_matches_standard_single_and_multi_group() {
+        let (header, mut opts) = table_fixture("fused-apply");
+        let dir = opts.output_table.parent().unwrap().to_path_buf();
+        std::fs::write(dir.join("g0.bed"), "chr1\t0\t4\n").unwrap();
+        std::fs::write(dir.join("g1.bed"), "chr1\t2\t6\n").unwrap();
+        let make_read = |name: &[u8], pos: i32, flag: u16, seq: &[u8]| Record {
+            ref_id: 0,
+            pos,
+            flag,
+            mapq: 60,
+            cigar: vec![(seq.len() as u32) << 4],
+            next_ref_id: -1,
+            next_pos: -1,
+            tlen: 0,
+            read_name: name.to_vec(),
+            seq: seq.to_vec(),
+            qual: vec![30; seq.len()],
+            tags: vec![(*b"RG", Value::String(b"rg1".to_vec()))],
+        };
+        // Read 0 overlaps g0 only; read 1 overlaps g0+g1 (forward); read 2 overlaps g0+g1 (reverse);
+        // read 3 overlaps g1 only; read 4 is outside both intervals (dropped by ApplyBQSR).
+        let reads = [
+            make_read(b"r0", 0, 0, b"AC"),
+            make_read(b"r1", 1, 0, b"CGTA"),
+            make_read(b"r2", 1, 0x10, b"CGTA"),
+            make_read(b"r3", 4, 0, b"AC"),
+            make_read(b"r4", 6, 0, b"GT"),
+        ];
+        let mut raw_stream = Vec::new();
+        header.write(&mut raw_stream).unwrap();
+        let mut raw = Vec::new();
+        for r in &reads {
+            raw.clear();
+            r.encode(BinRule::Htsjdk, &mut raw).unwrap();
+            nomics_io::bam::write_raw_record(&mut raw_stream, &raw).unwrap();
+        }
+        let set = RecordSet::from_stream(raw_stream).unwrap();
+        let md_spill = dir.join("md.nspill");
+        nomics_io::bamstream::write_set(&set, &md_spill, 2).unwrap();
+
+        let project = |records: &[Vec<u8>]| -> Vec<(Vec<u8>, i32, i32, u16, Vec<u8>)> {
+            records
+                .iter()
+                .map(|r| {
+                    let v = RecordView::new(r).unwrap();
+                    (
+                        v.read_name().to_vec(),
+                        v.ref_id(),
+                        v.pos(),
+                        v.flag(),
+                        v.quals().unwrap().to_vec(),
+                    )
+                })
+                .collect()
+        };
+
+        for multi in [false, true] {
+            opts.scatter = multi.then(|| Scatter {
+                groups: vec![dir.join("g0.bed"), dir.join("g1.bed")],
+                gather_order: vec![1, 0],
+                merge_order: vec![1, 0],
+                merge_seed: 42,
+            });
+            opts.intervals = if multi {
+                dir.join("t.bed")
+            } else {
+                dir.join("g0.bed")
+            };
+            opts.output_bam = Some(dir.join(format!("recal-{multi}.bam")));
+            opts.output_table = dir.join(format!("recal-{multi}.table"));
+            let standard = run_on_set(&set, &opts).unwrap();
+            let std_recs: Vec<Vec<u8>> = (0..standard.len())
+                .map(|i| standard.record(i).to_vec())
+                .collect();
+
+            // Fused in-memory (no output_bam, no output_table)
+            let mut fused_opts = Options {
+                input: md_spill.clone(),
+                reference: opts.reference.clone(),
+                known_sites: Vec::new(),
+                intervals: opts.intervals.clone(),
+                scatter: opts.scatter.as_ref().map(|s| Scatter {
+                    groups: s.groups.clone(),
+                    gather_order: s.gather_order.clone(),
+                    merge_order: s.merge_order.clone(),
+                    merge_seed: s.merge_seed,
+                }),
+                known_sites_cache: None,
+                output_table: std::path::PathBuf::new(),
+                output_bam: None,
+                pg_command_line: String::new(),
+                threads: 2,
+            };
+            let fused_mem = run_on_set_fused(&set, &fused_opts).unwrap();
+            let mem_recs: Vec<Vec<u8>> = (0..fused_mem.len())
+                .map(|i| fused_mem.record(i).to_vec())
+                .collect();
+            assert_eq!(project(&mem_recs), project(&std_recs));
+
+            // Fused streaming from md.nspill, both with built=None and pre-built tables.
+            for prebuilt in [false, true] {
+                let built = if prebuilt {
+                    let mut tb = TableBuilder::new(&header, &fused_opts).unwrap();
+                    tb.add(&super::SetSlice(&set, 0, set.len())).unwrap();
+                    Some(tb.finish().unwrap())
+                } else {
+                    None
+                };
+                let observed = std::sync::Arc::new(std::sync::Mutex::new((
+                    0usize,
+                    Vec::<Vec<u8>>::new(),
+                    0usize,
+                )));
+                let obs = observed.clone();
+                let mut stream =
+                    open_recalibrated_stream_with(&md_spill, &fused_opts, built, 2, move |event| {
+                        let mut g = obs.lock().unwrap();
+                        match event {
+                            RecalEvent::Header(h) => {
+                                assert_eq!(h.refs.len(), 1);
+                                g.0 += 1;
+                            }
+                            RecalEvent::Batch(b) => {
+                                for i in 0..b.len() {
+                                    g.1.push(b.record(i).to_vec());
+                                }
+                            }
+                            RecalEvent::Eof => g.2 += 1,
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                let mut got = Vec::new();
+                while let Some(batch) = stream.next_batch().unwrap() {
+                    for i in 0..batch.len() {
+                        got.push(batch.record(i).to_vec());
+                    }
+                }
+                assert_eq!(project(&got), project(&std_recs));
+                let obs = observed.lock().unwrap();
+                assert_eq!(obs.0, 1);
+                assert_eq!(obs.2, 1);
+                assert_eq!(obs.1, got);
+            }
+            fused_opts.output_table = dir.join(format!("never-{multi}.table"));
+            assert!(!fused_opts.output_table.exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Exact `samtools 1.24 merge` order on interleaved-strand coordinate-sorted
+    /// inputs (`F1, R, F2` at one coordinate across two overlapping groups split
+    /// across a batch seam), plus placed unmapped, unplaced, and unknown-RG error
+    /// propagation.
+    #[test]
+    fn fused_stream_matches_samtools_merge_across_batch_seams_and_edge_cases() {
+        let (header, mut opts) = table_fixture("fused-seam");
+        let dir = opts.output_table.parent().unwrap().to_path_buf();
+        std::fs::write(dir.join("g0.bed"), "chr1\t0\t6\n").unwrap();
+        std::fs::write(dir.join("g1.bed"), "chr1\t1\t6\n").unwrap();
+        let make = |name: &[u8], ref_id: i32, pos: i32, flag: u16, rg: &[u8]| Record {
+            ref_id,
+            pos,
+            flag,
+            mapq: 60,
+            cigar: if flag & 0x4 != 0 {
+                Vec::new()
+            } else {
+                vec![4 << 4]
+            },
+            next_ref_id: -1,
+            next_pos: -1,
+            tlen: 0,
+            read_name: name.to_vec(),
+            seq: b"ACGT".to_vec(),
+            qual: vec![30; 4],
+            tags: vec![(*b"RG", Value::String(rg.to_vec()))],
+        };
+        let reads = [
+            make(b"F1", 0, 1, 0, b"rg1"),
+            make(b"R", 0, 1, 0x10, b"rg1"),
+            make(b"F2", 0, 1, 0, b"rg1"),
+            make(b"placed_unmapped", 0, 1, 0x4, b"rg1"),
+            make(b"unplaced", -1, -1, 0x4, b"rg1"),
+        ];
+        let mut raw_stream = Vec::new();
+        header.write(&mut raw_stream).unwrap();
+        let mut raw = Vec::new();
+        for r in &reads {
+            raw.clear();
+            r.encode(BinRule::Htsjdk, &mut raw).unwrap();
+            nomics_io::bam::write_raw_record(&mut raw_stream, &raw).unwrap();
+        }
+        let set = RecordSet::from_stream(raw_stream).unwrap();
+        let md_spill = dir.join("md.nspill");
+        nomics_io::bamstream::write_set(&set, &md_spill, 2).unwrap();
+
+        opts.scatter = Some(Scatter {
+            groups: vec![dir.join("g0.bed"), dir.join("g1.bed")],
+            gather_order: vec![0, 1],
+            merge_order: vec![0, 1],
+            merge_seed: 7,
+        });
+        opts.output_table = std::path::PathBuf::new();
+        opts.output_bam = None;
+
+        let mut stream =
+            super::open_recalibrated_stream_with_batch(&md_spill, &opts, None, 2, 2).unwrap();
+        let mut names = Vec::new();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            for i in 0..batch.len() {
+                let v = RecordView::new(batch.record(i)).unwrap();
+                names.push(String::from_utf8_lossy(v.read_name()).into_owned());
+            }
+        }
+        assert_eq!(
+            names,
+            vec![
+                "F1",
+                "F1",
+                "R",
+                "F2",
+                "placed_unmapped",
+                "R",
+                "F2",
+                "placed_unmapped",
+            ]
+        );
+        opts.output_bam = Some(dir.join("staged.bam"));
+        let staged = run_on_set(&set, &opts).unwrap();
+        let staged_names: Vec<String> = (0..staged.len())
+            .map(|i| {
+                String::from_utf8_lossy(RecordView::new(staged.record(i)).unwrap().read_name())
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, staged_names);
+
+        let bad = make(b"bad_rg", 0, 1, 0, b"unknown");
+        let mut bad_stream = Vec::new();
+        header.write(&mut bad_stream).unwrap();
+        raw.clear();
+        bad.encode(BinRule::Htsjdk, &mut raw).unwrap();
+        nomics_io::bam::write_raw_record(&mut bad_stream, &raw).unwrap();
+        let bad_set = RecordSet::from_stream(bad_stream).unwrap();
+        let bad_spill = dir.join("bad.nspill");
+        nomics_io::bamstream::write_set(&bad_set, &bad_spill, 1).unwrap();
+        let mut tb = TableBuilder::new(&header, &opts).unwrap();
+        tb.add(&super::SetSlice(&set, 0, set.len())).unwrap();
+        let built = tb.finish().unwrap();
+        let mut err_stream =
+            super::open_recalibrated_stream_with_batch(&bad_spill, &opts, Some(built), 1, 2)
+                .unwrap();
+        let err = err_stream
+            .next_batch()
+            .err()
+            .expect("unknown read group should return an error");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("unknown read group"), "{err}");
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -212,3 +212,26 @@ through a `PrintStream` (`AssemblyRegionWalker`), which does not raise write err
 like this. The lesson for goldens: a reference file that fails a gate is checked against a
 second reference run before the port is changed. The damaged file is kept beside the golden
 as `~/omics/runs/somatic/m2-chr17/oracle/regions.igv.damaged-20261112`.
+
+
+## Bulk RNA-seq, nf-core/rnaseq 3.27.0
+
+The [tier0 and perturbation controls](validation/rnaseq-final-spark.md)
+showed that STAR on 12 threads can change multimapper primaries and record order.
+This changes the markdup BAM and its BAI, samtools stats, and RSeQC
+`inner_distance`, `read_distribution` and `infer_experiment` results. Tier0
+uses the single-thread `t1` oracle for these comparisons. For NA12716 the stock
+runs both used 12 threads, so their reference-vs-reference stability listing
+sets the strict file denominator. The full input and image ledger is in
+[RNA golden provenance](../reference/RNA-GOLDENS.md).
+
+RSeQC 5.0.4 shuffles junction occurrences with Python's unseeded RNG, so the
+19 partial-depth saturation points can differ even on the same BAM. The
+100% counts match independently of the permutation. The seeded oracle
+supplies a CPython integer seed and compares the exact plot and table.
+
+dupRadar 1.38.0 uses R 4.4.3 with OpenBLAS 0.3.34 in the oracle image. On
+NA12716_20M, setting `OPENBLAS_NUM_THREADS=1` changes the first QR intercept
+and the printed slope from `3.90407472609461` to `3.90407472609462`. Both
+measurements use the same fit inputs. The probe and trace comparison are
+documented in [RNA golden provenance](../reference/RNA-GOLDENS.md#dupradar-fit-probe).

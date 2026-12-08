@@ -123,6 +123,54 @@ int nomics_seed_collect_launch(nomics_stream stream, const nomics_bwt* bwt,
                                uint32_t work_mode, nomics_intv* out, uint32_t* out_n,
                                const nomics_seed_scratch* scratch, nomics_ticket* ticket);
 
+// ---- STAR MMP seed search (shim/star_seed.cu) ----
+
+typedef struct {
+    const uint8_t* genome;  // includes the 200-byte guards at both ends
+    const uint8_t* sa_data;  // first byte of the active PackedArray, even after a tail rebind
+    const uint8_t* sai_data;
+    const uint64_t* sai_start;
+    uint64_t n_genome;      // excludes guards
+    uint64_t n_sa;
+    uint64_t sa_word_bits;
+    uint64_t sa_bit_mask;
+    uint64_t sai_word_bits;
+    uint64_t sai_bit_mask;
+    uint64_t sai_nbases;
+    uint64_t sai_n_mask;    // clears the N flag
+    size_t sai_length_byte;
+    uint64_t g_strand_bit;
+    uint64_t g_strand_mask; // clears the strand flag
+    uint64_t seed_multimap_nmax;
+} nomics_star_index;
+
+typedef struct {
+    uint64_t read_offset;
+    uint16_t piece_start;
+    uint16_t piece_len;
+    uint16_t l_start;  // seed schedule stride, already reflected in piece_start
+    uint8_t dir_r;     // 1: forward; 0: reverse complement, walking left from piece_start
+} nomics_star_seed_query;
+
+typedef struct {
+    uint64_t sa_start;
+    uint64_t sa_end;   // inclusive
+    uint16_t max_len;
+    uint8_t mult_overflow;  // interval cardinality exceeds seed_multimap_nmax
+} nomics_star_seed_hit;
+
+#define NOMICS_STAR_SEED_INVALID UINT64_MAX
+
+// One wave, one thread per query. reads is flat Read1[0] data (one STAR base
+// code per byte). The launcher copies index; its pointed-to storage, reads,
+// queries and out must remain live until the ticket is waited. Supply valid
+// STAR index metadata and backing extents. A query that cannot be evaluated
+// safely returns NOMICS_STAR_SEED_INVALID in its hit's sa_start.
+int nomics_star_seed_search_launch(nomics_stream stream, const nomics_star_index* index,
+                                  const uint8_t* reads, size_t reads_len,
+                                  const nomics_star_seed_query* queries, uint32_t n,
+                                  nomics_star_seed_hit* out, nomics_ticket* ticket);
+
 // ---- PairHMM experiment (shim/pairhmm.cu) ----
 
 #define NOMICS_PAIRHMM_ROW_PARAMS 7

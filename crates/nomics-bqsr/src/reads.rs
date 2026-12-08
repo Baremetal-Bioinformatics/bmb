@@ -68,12 +68,13 @@ pub struct Read<'a> {
     /// 1-based mate POS; 0 when unplaced.
     pub mate_pos1: i64,
     pub rg: Option<&'a [u8]>,
+    oq: Option<&'a [u8]>,
     /// Byte offset of the QUAL field inside `raw`.
     pub qual_offset: usize,
 }
 
 impl<'a> Read<'a> {
-    pub fn decode(raw: &'a [u8]) -> Option<Read<'a>> {
+    pub fn decode(raw: &'a [u8], htsjdk_tags: bool) -> Option<Read<'a>> {
         let v = RecordView::new(raw).ok()?;
         let cigar: Vec<(u32, u8)> = v.cigar().map(|c| (c >> 4, (c & 0xf) as u8)).collect();
         let l_seq = u32::from_le_bytes(raw[16..20].try_into().ok()?) as usize;
@@ -83,6 +84,11 @@ impl<'a> Read<'a> {
             .map(|i| SEQ_CODES[((packed[i / 2] >> (4 * (1 - i % 2))) & 0xf) as usize])
             .collect();
         let qual_offset = seq_start + l_seq.div_ceil(2);
+        let [rg, oq] = if htsjdk_tags {
+            v.last_string_tags([b"RG", b"OQ"])
+        } else {
+            [v.string_tag(b"RG"), None]
+        };
         Some(Read {
             flag: v.flag(),
             ref_id: v.ref_id(),
@@ -94,13 +100,36 @@ impl<'a> Read<'a> {
             tlen: i32::from_le_bytes(raw[28..32].try_into().ok()?),
             mate_ref: v.mate_ref_id(),
             mate_pos1: i32::from_le_bytes(raw[24..28].try_into().ok()?) as i64 + 1,
-            rg: v.string_tag(b"RG"),
+            rg,
+            oq,
             qual_offset,
         })
     }
 
     pub fn reverse(&self) -> bool {
         self.flag & 0x10 != 0
+    }
+
+    /// GATK ReadUtils.resetOriginalBaseQualities uses nonempty OQ, in Phred+33
+    /// encoding, and falls back to QUAL when OQ is missing or empty.
+    pub(crate) fn original_qualities<'b>(
+        &'b self,
+        raw: &[u8],
+        scratch: &'b mut Vec<u8>,
+    ) -> std::io::Result<&'b [u8]> {
+        let Some(oq) = self.oq.filter(|oq| !oq.is_empty()) else {
+            return Ok(self.quals);
+        };
+        if oq.len() != self.bases.len() || !oq.iter().all(|&b| (33..=126).contains(&b)) {
+            let view = RecordView::new(raw)?;
+            return Err(crate::invalid(format!(
+                "invalid OQ on read {}",
+                String::from_utf8_lossy(view.read_name())
+            )));
+        }
+        scratch.clear();
+        scratch.extend(oq.iter().map(|&b| b - 33));
+        Ok(scratch)
     }
 
     /// GATK `isUnmapped`: flag 0x4, no contig, or POS 0.
@@ -634,6 +663,7 @@ mod tests {
             mate_ref: 0,
             mate_pos1: mate,
             rg: Some(b"x"),
+            oq: None,
             qual_offset: 0,
         };
         let r = read(raw_cigar.clone(), 0x1 | 0x20, 1000, 1100, 140);

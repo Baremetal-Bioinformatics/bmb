@@ -5,18 +5,28 @@
 //! Supported scope: name-grouped transcriptome BAM, all Salmon library types, deterministic
 //! AS-score weights (missing AS = 0), VBEM, default fragment model, no bias flags.
 //! Unsupported options are rejected by the CLI rather than silently ignored.
+//!
+//! Two intakes feed the same weighting, VBEM and writers: the BAM file
+//! ([`quantify`], [`run`]) and, with no BAM at all, transcriptome alignments
+//! pushed in memory by a fused aligner ([`FragmentSink`], [`quantify_in_memory`],
+//! [`run_in_memory`]). Both give bit-identical results for the same records.
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod fld;
 mod fragment;
+mod fxhash;
 mod inference;
 mod input;
+mod intake;
 mod library;
+pub use intake::{FragmentBatch, FragmentSink, TranscriptAlignment};
 pub use library::LibraryType;
 mod output;
+pub use output::GeneMap;
 
 use fragment::{Hit, Status};
+pub use fragment::fragment_name;
 use nomics_mem::HostArray;
 
 /// The nf-core alignment quantification inputs. `threads` controls inference
@@ -35,7 +45,37 @@ pub struct Options {
     pub threads: usize,
 }
 
-/// Unrounded transcript estimates, in BAM `@SQ` order.
+/// One transcriptome reference, in the order transcript ids index (BAM `@SQ`
+/// order; STAR's `transcriptInfo.tab` order for its transcriptome BAM).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptInfo {
+    pub name: String,
+    pub len: u32,
+}
+
+/// Quantification settings for the in-memory intake: [`Options`] without the
+/// BAM and FASTA paths. `lib_type` is the raw `--libType` string (its exact
+/// spelling matters, as it does for Salmon: lowercase `a` stays unresolved).
+#[derive(Clone, Debug)]
+pub struct InMemoryOptions {
+    pub output: PathBuf,
+    pub lib_type: String,
+    /// Incompatible placements are dropped when <= 0; otherwise weighted by this prior.
+    pub incompat_prior: f64,
+    pub threads: usize,
+}
+
+/// Where [`run_in_memory`] gets transcript-to-gene mappings for `quant.genes.sf`.
+#[derive(Clone, Copy, Debug)]
+pub enum GeneMapSource<'a> {
+    /// A GTF/GFF or two-column TSV (optionally gzipped), parsed during inference
+    /// exactly as `-g` is.
+    Path(&'a Path),
+    /// A map already loaded once (for example while STAR ran) and shared.
+    Loaded(&'a GeneMap),
+}
+
+/// Unrounded transcript estimates, in BAM `@SQ` (transcript id) order.
 #[derive(Debug)]
 pub struct Quantification {
     pub names: Vec<String>,
@@ -67,13 +107,42 @@ fn invalid(message: impl Into<String>) -> io::Error {
 /// retains compact placements in HostBuf-backed chunks; no BAM records, FASTA
 /// sequences, or intermediate RAD need to stay in memory.
 pub fn quantify(options: &Options) -> io::Result<Quantification> {
-    let requested: LibraryType = options.lib_type.parse()?;
-    if options.threads == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "threads must be positive",
-        ));
+    let (q, ()) = quantify_inner(options, || Ok(()))?;
+    Ok(q)
+}
+
+/// The quantification inputs both intakes share.
+struct Settings<'a> {
+    lib_type: &'a str,
+    requested: LibraryType,
+    incompat_prior: f64,
+    threads: usize,
+}
+
+impl<'a> Settings<'a> {
+    fn new(lib_type: &'a str, incompat_prior: f64, threads: usize) -> io::Result<Self> {
+        let requested: LibraryType = lib_type.parse()?;
+        if threads == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "threads must be positive",
+            ));
+        }
+        Ok(Self {
+            lib_type,
+            requested,
+            incompat_prior,
+            threads,
+        })
     }
+}
+
+fn quantify_inner<T, F>(options: &Options, during_inference: F) -> io::Result<(Quantification, T)>
+where
+    T: Send,
+    F: FnOnce() -> io::Result<T> + Send,
+{
+    let settings = Settings::new(&options.lib_type, options.incompat_prior, options.threads)?;
     // NOMICS_QUANT_INFERENCE_TIMING also prints input and output phase times.
     let mut clock =
         std::env::var_os("NOMICS_QUANT_INFERENCE_TIMING").map(|_| std::time::Instant::now());
@@ -86,23 +155,164 @@ pub fn quantify(options: &Options) -> io::Result<Quantification> {
             *t = std::time::Instant::now();
         }
     };
-    let (header, fragments, tally) = fragment::scan(&options.alignments)?;
+    let (header, fragments, tally) = fragment::scan_with_header_hook(&options.alignments, |h| {
+        input::validate_fasta(&options.transcripts, h)
+    })?;
+    phase("input scan + validate fasta", &mut clock);
+    let lengths = HostArray::collect_exact(header.refs.iter().map(|r| r.len))?;
+    let names = header
+        .refs
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.name).into_owned())
+        .collect();
+    quantify_fragments(
+        &settings,
+        names,
+        lengths,
+        fragments,
+        tally,
+        &mut clock,
+        during_inference,
+    )
+}
+
+/// Quantify fragments pushed in memory, without writing files. `transcripts`
+/// are indexed by the pushed transcript ids; `options.output` is not used.
+pub fn quantify_in_memory(
+    transcripts: &[TranscriptInfo],
+    sink: FragmentSink,
+    options: &InMemoryOptions,
+) -> io::Result<Quantification> {
+    let (q, ()) = quantify_in_memory_inner(transcripts, sink, options, || Ok(()))?;
+    Ok(q)
+}
+
+/// Quantify fragments pushed in memory and write the same files as [`run`]:
+/// `quant.sf`, optional `quant.genes.sf`, `lib_format_counts.json` and `aux_info`.
+pub fn run_in_memory(
+    transcripts: &[TranscriptInfo],
+    sink: FragmentSink,
+    options: &InMemoryOptions,
+    gene_map: Option<GeneMapSource<'_>>,
+) -> io::Result<Quantification> {
+    if let Some(GeneMapSource::Loaded(map)) = gene_map {
+        map.check_nonempty()?;
+    }
+    let path = match gene_map {
+        Some(GeneMapSource::Path(path)) => Some(path),
+        _ => None,
+    };
+    let (quantification, parsed) =
+        quantify_in_memory_inner(transcripts, sink, options, move || {
+            path.map(GeneMap::load).transpose()
+        })?;
+    let map = match gene_map {
+        Some(GeneMapSource::Loaded(map)) => Some(map),
+        _ => parsed.as_ref(),
+    };
+    write_outputs(&options.output, &quantification, map)?;
+    Ok(quantification)
+}
+
+fn quantify_in_memory_inner<T, F>(
+    transcripts: &[TranscriptInfo],
+    sink: FragmentSink,
+    options: &InMemoryOptions,
+    during_inference: F,
+) -> io::Result<(Quantification, T)>
+where
+    T: Send,
+    F: FnOnce() -> io::Result<T> + Send,
+{
+    let settings = Settings::new(&options.lib_type, options.incompat_prior, options.threads)?;
+    if transcripts.is_empty() {
+        return Err(invalid("transcriptome has no transcripts"));
+    }
+    if sink.num_transcripts() != transcripts.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "fragment sink built for {} transcripts, given {}",
+                sink.num_transcripts(),
+                transcripts.len()
+            ),
+        ));
+    }
+    let mut clock =
+        std::env::var_os("NOMICS_QUANT_INFERENCE_TIMING").map(|_| std::time::Instant::now());
+    let lengths = HostArray::collect_exact(transcripts.iter().map(|t| t.len))?;
+    let names = transcripts.iter().map(|t| t.name.clone()).collect();
+    let (fragments, tally) = sink.into_parts();
+    quantify_fragments(
+        &settings,
+        names,
+        lengths,
+        fragments,
+        tally,
+        &mut clock,
+        during_inference,
+    )
+}
+
+/// Check that every transcript appears in the transcriptome FASTA, as the BAM
+/// path checks every `@SQ` name. Run it alongside alignment; it scans the file once.
+pub fn validate_transcripts_fasta(fasta: &Path, transcripts: &[TranscriptInfo]) -> io::Result<()> {
+    let names: Vec<&[u8]> = transcripts.iter().map(|t| t.name.as_bytes()).collect();
+    input::validate_fasta_names(fasta, &names, "transcript")
+}
+
+/// Write `quant.sf`, optional `quant.genes.sf`, `lib_format_counts.json` and
+/// the `aux_info` files for a finished quantification into `output`.
+pub fn write_outputs(
+    output: &Path,
+    q: &Quantification,
+    gene_map: Option<&GeneMap>,
+) -> io::Result<()> {
+    if let Some(map) = gene_map {
+        map.check_nonempty()?;
+    }
+    output::write_with_gene_map(output, q, gene_map)
+}
+
+/// Core quantification from transcript names and lengths, the compact
+/// fragment store, and pre-RAD tallies. Both intakes (the BAM scanner and the
+/// in-memory sink) end here, so weighting, equivalence classes, VBEM and the
+/// outputs cannot differ between them.
+fn quantify_fragments<T, F>(
+    settings: &Settings<'_>,
+    names: Vec<String>,
+    lengths: HostArray<u32>,
+    fragments: fragment::Fragments,
+    tally: fragment::Tally,
+    clock: &mut Option<std::time::Instant>,
+    during_inference: F,
+) -> io::Result<(Quantification, T)>
+where
+    T: Send,
+    F: FnOnce() -> io::Result<T> + Send,
+{
+    let phase = |label: &str, start: &mut Option<std::time::Instant>| {
+        if let Some(t) = start {
+            eprintln!(
+                "salmon-quant timing: {label} {:.3}s",
+                t.elapsed().as_secs_f64()
+            );
+            *t = std::time::Instant::now();
+        }
+    };
     let fragment::Tally {
         num_processed,
         opposite,
         same,
         detection: detection_counts,
     } = tally;
-    phase("input scan (decode+placements+store)", &mut clock);
-    input::validate_fasta(&options.transcripts, &header)?;
-    phase("validate fasta", &mut clock);
     let distribution =
         fld::Distribution::new(if opposite.iter().sum::<u64>() >= same.iter().sum() {
             &opposite
         } else {
             &same
         });
-    let lengths = HostArray::collect_exact(header.refs.iter().map(|r| r.len))?;
+    let requested = settings.requested;
     let effective_lengths = HostArray::collect_exact(
         lengths
             .iter()
@@ -110,9 +320,9 @@ pub fn quantify(options: &Options) -> io::Result<Quantification> {
     )?;
     // Keep the upstream raw-string mode decisions (including lowercase A's
     // unresolved behavior), separately from its case-insensitive format parser.
-    let paired = !matches!(options.lib_type.as_str(), "U" | "SF" | "SR" | "S");
+    let paired = !matches!(settings.lib_type, "U" | "SF" | "SR" | "S");
     let detected = library::detect(&detection_counts);
-    let expected = if options.lib_type == "A" {
+    let expected = if settings.lib_type == "A" {
         detected
     } else if requested == LibraryType::Auto {
         None
@@ -122,48 +332,88 @@ pub fn quantify(options: &Options) -> io::Result<Quantification> {
     let expected_format = if requested == LibraryType::Auto {
         expected
             .map(|f| f.as_str().to_owned())
-            .unwrap_or_else(|| options.lib_type.clone())
+            .unwrap_or_else(|| settings.lib_type.to_owned())
     } else {
         requested.as_str().to_owned()
     };
     // Each fragment's weights are a pure function of the frozen model; every
     // accumulator is an integer (or a key-ordered integer class map), so
-    // fragment ranges are processed in parallel and merged exactly.
+    // fragment ranges are processed in parallel by a fixed per-core worker pool
+    // (avoiding excess partial hash tables) and merged exactly.
     let second = Second {
         expected,
-        incompat_prior: options.incompat_prior,
+        incompat_prior: settings.incompat_prior,
+        incompat_prior_ln: if settings.incompat_prior > 0.0 {
+            settings.incompat_prior.ln()
+        } else {
+            0.0
+        },
         lengths: &lengths,
         distribution: &distribution,
         paired,
     };
-    let Visited {
-        builder,
-        format_counts,
-        num_mapped,
-        num_compatible,
-        num_incompatible,
-    } = {
-        use rayon::prelude::*;
-        fragments
-            .ranges()
-            .into_par_iter()
-            .fold(Visited::default, |mut acc, range| {
-                fragments.visit_range(range, |hits| second.visit(hits, &mut acc));
-                acc
+    let ranges = fragments.ranges();
+    let num_workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(ranges.len().max(1));
+    let next_range = std::sync::atomic::AtomicUsize::new(0);
+    let partials: Vec<Visited> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..num_workers)
+            .map(|_| {
+                let fragments = &fragments;
+                let ranges = &ranges;
+                let second = &second;
+                let next_range = &next_range;
+                s.spawn(move || {
+                    let mut acc = Visited::default();
+                    loop {
+                        let idx = next_range.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= ranges.len() {
+                            break;
+                        }
+                        fragments
+                            .visit_range(ranges[idx].clone(), |hits| second.visit(hits, &mut acc));
+                    }
+                    acc
+                })
             })
-            .reduce(Visited::default, Visited::merge)
-    };
-    phase("placement weights + eq-class build", &mut clock);
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("second-pass worker panicked"))
+            .collect()
+    });
+    phase("placement weights + eq-class build", clock);
     drop(fragments);
-    let classes = builder.finish(&effective_lengths);
-    phase("eq-class finish", &mut clock);
+    let mut format_counts = [0u64; 12];
+    let mut num_mapped = 0u64;
+    let mut num_compatible = 0u64;
+    let mut num_incompatible = 0u64;
+    let mut builders = Vec::with_capacity(partials.len());
+    for part in partials {
+        for (a, b) in format_counts.iter_mut().zip(part.format_counts) {
+            *a += b;
+        }
+        num_mapped += part.num_mapped;
+        num_compatible += part.num_compatible;
+        num_incompatible += part.num_incompatible;
+        builders.push(part.builder);
+    }
+    let classes = inference::Builder::merge_and_finish(builders, &effective_lengths);
+    phase("eq-class finish", clock);
     let n = lengths.len();
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(options.threads)
+        .num_threads(settings.threads)
         .build()
         .map_err(io::Error::other)?;
-    let (counts, iterations, converged) = pool.install(|| inference::optimize(&classes, n))?;
-    phase("inference", &mut clock);
+    let (infer_res, side_res) = std::thread::scope(|s| {
+        let side = s.spawn(during_inference);
+        let infer = pool.install(|| inference::optimize(&classes, n));
+        (infer, side.join().expect("inference side task panicked"))
+    });
+    let (counts, iterations, converged) = infer_res?;
+    let side_val = side_res?;
+    phase("inference", clock);
     let mut unique = HostArray::<u32>::zeroed(n)?;
     let mut ambiguous = HostArray::<u32>::zeroed(n)?;
     for c in &classes {
@@ -188,60 +438,76 @@ pub fn quantify(options: &Options) -> io::Result<Quantification> {
             .iter()
             .map(|r| if total > 0.0 { r / total * 1e6 } else { 0.0 }),
     )?;
-    Ok(Quantification {
-        names: header
-            .refs
-            .iter()
-            .map(|r| String::from_utf8_lossy(&r.name).into_owned())
-            .collect(),
-        lengths,
-        effective_lengths,
-        counts,
-        tpm,
-        num_processed,
-        num_mapped,
-        num_compatible,
-        num_incompatible,
-        format_counts,
-        expected_format,
-        num_eq_classes: classes.len(),
-        iterations,
-        converged,
-        unique,
-        ambiguous,
-        fragment_pmf: distribution.pmf.iter().map(|p| p.exp()).collect(),
-    })
+    Ok((
+        Quantification {
+            names,
+            lengths,
+            effective_lengths,
+            counts,
+            tpm,
+            num_processed,
+            num_mapped,
+            num_compatible,
+            num_incompatible,
+            format_counts,
+            expected_format,
+            num_eq_classes: classes.len(),
+            iterations,
+            converged,
+            unique,
+            ambiguous,
+            fragment_pmf: distribution.pmf.iter().map(|p| p.exp()).collect(),
+        },
+        side_val,
+    ))
 }
 
 /// The frozen inputs of the second (placement-weight) pass.
 struct Second<'a> {
     expected: Option<LibraryType>,
     incompat_prior: f64,
+    incompat_prior_ln: f64,
     lengths: &'a [u32],
     distribution: &'a fld::Distribution,
     paired: bool,
+}
+
+/// Reusable per-worker scratch buffers so `Second::visit` performs zero
+/// per-fragment heap allocations.
+#[derive(Default)]
+struct SecondScratch {
+    raw_weights: Vec<(usize, f64)>,
+    tids: Vec<usize>,
+    logs: Vec<f64>,
+    norm_weights: Vec<f64>,
 }
 
 /// Second-pass accumulators: all integer, merged exactly in any grouping.
 #[derive(Default)]
 struct Visited {
     builder: inference::Builder,
+    scratch: SecondScratch,
     format_counts: [u64; 12],
     num_mapped: u64,
     num_compatible: u64,
     num_incompatible: u64,
 }
 
-impl Visited {
-    fn merge(mut self, other: Visited) -> Visited {
-        self.builder = self.builder.merge(other.builder);
-        for (a, b) in self.format_counts.iter_mut().zip(other.format_counts) {
-            *a += b;
+#[inline]
+fn stable_sort_by_tid(weights: &mut [(usize, f64)]) {
+    if weights.len() <= 1 || weights.is_sorted_by_key(|w| w.0) {
+        return;
+    }
+    if weights.len() <= 24 {
+        for i in 1..weights.len() {
+            let mut j = i;
+            while j > 0 && weights[j - 1].0 > weights[j].0 {
+                weights.swap(j - 1, j);
+                j -= 1;
+            }
         }
-        self.num_mapped += other.num_mapped;
-        self.num_compatible += other.num_compatible;
-        self.num_incompatible += other.num_incompatible;
-        self
+    } else {
+        weights.sort_by_key(|w| w.0);
     }
 }
 
@@ -253,12 +519,18 @@ impl Second<'_> {
         }
         let mut mask = 0u16;
         let mut compatible = false;
+        let mut best = i32::MIN;
         for hit in hits {
             mask |= 1 << hit.format();
             compatible |= expected.is_some_and(|f| f.compatible(hit));
+            if hit.score > best {
+                best = hit.score;
+            }
         }
-        for (i, count) in acc.format_counts.iter_mut().enumerate() {
-            *count += u64::from(mask & (1 << i) != 0);
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            acc.format_counts[i] += 1;
+            mask &= mask - 1;
         }
         if expected.is_some() {
             if compatible {
@@ -267,47 +539,76 @@ impl Second<'_> {
                 acc.num_incompatible += 1;
             }
         }
-        let best = hits.iter().map(|h| h.score).max().unwrap_or(0);
-        let mut weights: Vec<(usize, f64)> = hits
-            .iter()
-            .filter_map(|hit| {
-                let incompatible = expected.is_some_and(|f| !f.compatible(hit));
-                if incompatible && self.incompat_prior <= 0.0 {
-                    return None;
-                }
-                let mut weight =
-                    placement_log_weight(hit, best, self.lengths, self.distribution, self.paired);
-                if incompatible {
-                    weight += self.incompat_prior.ln();
-                }
-                Some((hit.tid, weight))
-            })
-            .collect();
-        if weights.is_empty() {
+        let scratch = &mut acc.scratch;
+        scratch.raw_weights.clear();
+        for hit in hits {
+            let incompatible = expected.is_some_and(|f| !f.compatible(hit));
+            if incompatible && self.incompat_prior <= 0.0 {
+                continue;
+            }
+            let mut weight =
+                placement_log_weight(hit, best, self.lengths, self.distribution, self.paired);
+            if incompatible {
+                weight += self.incompat_prior_ln;
+            }
+            scratch.raw_weights.push((hit.tid, weight));
+        }
+        if scratch.raw_weights.is_empty() {
             return;
         }
         acc.num_mapped += 1;
-        weights.sort_by_key(|w| w.0);
-        let mut tids = Vec::new();
-        let mut logs = Vec::new();
-        for run in weights.chunk_by(|a, b| a.0 == b.0) {
-            tids.push(run[0].0);
-            let max = run.iter().map(|w| w.1).fold(f64::NEG_INFINITY, f64::max);
-            logs.push(if max == f64::NEG_INFINITY {
-                max
-            } else {
-                max + run.iter().map(|w| (w.1 - max).exp()).sum::<f64>().ln()
-            });
+        if scratch.raw_weights.len() == 1 {
+            let (tid, w) = scratch.raw_weights[0];
+            if w.is_finite() {
+                acc.builder.add_singleton_unit(tid);
+                return;
+            }
         }
-        let max = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let mut weights: Vec<f64> = logs.iter().map(|l| (l - max).exp()).collect();
-        let total: f64 = weights.iter().sum();
+        stable_sort_by_tid(&mut scratch.raw_weights);
+        scratch.tids.clear();
+        scratch.logs.clear();
+        for run in scratch.raw_weights.chunk_by(|a, b| a.0 == b.0) {
+            scratch.tids.push(run[0].0);
+            if run.len() == 1 {
+                let w = run[0].1;
+                scratch.logs.push(if w.is_finite() {
+                    w + 0.0
+                } else if w == f64::NEG_INFINITY {
+                    w
+                } else {
+                    f64::NAN
+                });
+            } else {
+                let max = run.iter().map(|w| w.1).fold(f64::NEG_INFINITY, f64::max);
+                scratch.logs.push(if max == f64::NEG_INFINITY {
+                    max
+                } else {
+                    max + run.iter().map(|w| (w.1 - max).exp()).sum::<f64>().ln()
+                });
+            }
+        }
+        if scratch.logs.len() == 1 && scratch.logs[0].is_finite() {
+            acc.builder.add_singleton_unit(scratch.tids[0]);
+            return;
+        }
+        let max = scratch
+            .logs
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        scratch.norm_weights.clear();
+        let mut total = 0.0f64;
+        for &l in &scratch.logs {
+            let e = (l - max).exp();
+            scratch.norm_weights.push(e);
+            total += e;
+        }
         if total > 0.0 {
-            for w in &mut weights {
+            for w in &mut scratch.norm_weights {
                 *w /= total;
             }
         }
-        acc.builder.add(tids, weights);
+        acc.builder.add_slice(&scratch.tids, &scratch.norm_weights);
     }
 }
 
@@ -348,10 +649,13 @@ fn placement_log_weight(
 
 /// Quantify and write quant.sf, optional quant.genes.sf, and auxiliary files.
 pub fn run(options: &Options) -> io::Result<Quantification> {
-    let quantification = quantify(options)?;
+    let gene_map_path = options.gene_map.as_deref();
+    let (quantification, gene_map) = quantify_inner(options, move || {
+        gene_map_path.map(GeneMap::load).transpose()
+    })?;
     let start =
         std::env::var_os("NOMICS_QUANT_INFERENCE_TIMING").map(|_| std::time::Instant::now());
-    output::write(options, &quantification)?;
+    output::write_with_gene_map(&options.output, &quantification, gene_map.as_ref())?;
     if let Some(t) = start {
         eprintln!(
             "salmon-quant timing: output {:.3}s",

@@ -4,7 +4,7 @@
 # ~67 s updates). Writes UTC timestamps to $LOG; nothing is sealed with wall energy here.
 #
 # Run detached under the heavy-job lock, e.g.:
-#   nohup timeout 4h flock ${NOMICS_LOCK:-$HOME/.cache/uni-rnaseq-resource.lock} \
+#   nohup timeout 4h flock ${NOMICS_LOCK:-$HOME/.cache/nomics-resource.lock} \
 #     bash ~/omics/new_omics/spark_wall_batch.sh > ~/omics/logs/94-wall.out 2>&1 &
 #
 # Env (defaults are the paths used for #106's end-to-end check; set the tier1 ones):

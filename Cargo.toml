@@ -26,6 +26,9 @@ nomics-solo = { path = "crates/nomics-solo" }
 nomics-joint = { path = "crates/nomics-joint" }
 nomics-qc = { path = "crates/nomics-qc" }
 nomics-somatic = { path = "crates/nomics-somatic" }
+nomics-star = { path = "crates/nomics-star" }
+nomics-rnaseq-qc = { path = "crates/nomics-rnaseq-qc" }
+nomics-splitncigar = { path = "crates/nomics-splitncigar" }
 clap = { version = "4.5", features = ["derive"] }
 libc = "0.2"
 rayon = "1.12"

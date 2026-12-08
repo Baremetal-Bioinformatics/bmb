@@ -6,7 +6,7 @@ RUN=$1; SHEET=$2; PARAMS=$3
 export PATH=$HOME/.local/bin:$PATH JAVA_HOME=$HOME/.local/opt/jdk17 NXF_VER=26.04.6
 mkdir -p "$RUN" && cd "$RUN"
 envsubst < "$SHEET" > samplesheet.csv   # the samplesheets use ${HOME}
-exec 9>${NOMICS_LOCK:-$HOME/.cache/uni-rnaseq-resource.lock}
+exec 9>${NOMICS_LOCK:-$HOME/.cache/nomics-resource.lock}
 flock 9
 date -Is > started_at
 envsubst < "$PARAMS" > params.yaml

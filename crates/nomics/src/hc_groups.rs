@@ -72,12 +72,39 @@ fn worker_result<T>(
 
 /// Collect in input order with one group of read-ahead. Calls refill slots
 /// as they finish, and records are appended in input order.
+#[cfg(test)]
 pub(crate) fn call_file_groups<I: Send, R: Send>(
     count: usize,
     depth: usize,
     measure: bool,
     records: &mut Vec<R>,
     mut collect: impl FnMut(usize, &AtomicBool) -> io::Result<I> + Send,
+    call: impl Fn(usize, I, Duration, &AtomicBool) -> io::Result<Vec<R>> + Sync,
+) -> io::Result<()> {
+    call_file_groups_with_tail(
+        count,
+        depth,
+        measure,
+        records,
+        (),
+        move |(), index, cancelled| collect(index, cancelled),
+        |(), _| Ok(()),
+        call,
+    )
+}
+
+/// Like [`call_file_groups`], running `finish_reader` on the reader thread
+/// after the last group has been dispatched to a calling worker (so tail work
+/// overlaps with the final group's calling and never delays its dispatch).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn call_file_groups_with_tail<S: Send, I: Send, R: Send>(
+    count: usize,
+    depth: usize,
+    measure: bool,
+    records: &mut Vec<R>,
+    mut state: S,
+    mut collect: impl FnMut(&mut S, usize, &AtomicBool) -> io::Result<I> + Send,
+    finish_reader: impl FnOnce(&mut S, &AtomicBool) -> io::Result<()> + Send,
     call: impl Fn(usize, I, Duration, &AtomicBool) -> io::Result<Vec<R>> + Sync,
 ) -> io::Result<()> {
     if depth == 0 {
@@ -87,24 +114,26 @@ pub(crate) fn call_file_groups<I: Send, R: Send>(
         ));
     }
     if count == 0 {
-        return Ok(());
+        return finish_reader(&mut state, &AtomicBool::new(false));
     }
     let cancelled = AtomicBool::new(false);
     let (events, received) = mpsc::channel();
     let (request, requested) = mpsc::channel::<()>();
+    let (start_tail, wait_for_tail) = mpsc::sync_channel::<()>(1);
     thread::scope(|scope| {
         let cancelled = &cancelled;
         let reader_events = events.clone();
         let reader = thread::Builder::new()
             .name("hc-group-reader".into())
-            .spawn_scoped(scope, move || {
+            .spawn_scoped(scope, move || -> io::Result<()> {
+                let mut reader_failed = false;
                 for index in 0..count {
                     if requested.recv().is_err() || cancelled.load(Relaxed) {
-                        break;
+                        return Ok(());
                     }
                     let result = worker_result("interval group reader", index, || {
                         let started = measure.then(Instant::now);
-                        let input = collect(index, cancelled)?;
+                        let input = collect(&mut state, index, cancelled)?;
                         Ok(Event::Collected(
                             input,
                             started.map_or(Duration::ZERO, |t| t.elapsed()),
@@ -112,9 +141,23 @@ pub(crate) fn call_file_groups<I: Send, R: Send>(
                     });
                     let failed = result.is_err();
                     if reader_events.send(result).is_err() || failed {
+                        reader_failed = true;
                         break;
                     }
                 }
+                if !reader_failed
+                    && wait_for_tail.recv().is_ok()
+                    && !cancelled.load(Relaxed)
+                {
+                    let tail = worker_result("interval group reader tail", count, || {
+                        finish_reader(&mut state, cancelled)
+                    });
+                    if let Err(e) = tail {
+                        let _ = reader_events.send(Err(io::Error::new(e.kind(), e.to_string())));
+                        return Err(e);
+                    }
+                }
+                Ok(())
             })?;
 
         let mut ready = None;
@@ -144,6 +187,8 @@ pub(crate) fn call_file_groups<I: Send, R: Send>(
                     next_call += 1;
                     if next_call < count {
                         let _ = request.send(());
+                    } else {
+                        let _ = start_tail.send(());
                     }
                 }
                 match received.recv().expect("scheduler holds an event sender")? {
@@ -173,12 +218,14 @@ pub(crate) fn call_file_groups<I: Send, R: Send>(
             cancelled.store(true, Relaxed);
         }
         drop(request);
+        drop(start_tail);
         drop(received);
         drop(ready);
         drop(finished);
-        let reader_result = reader
-            .join()
-            .map_err(|_| io::Error::other("interval group reader thread panicked"));
+        let reader_result = match reader.join() {
+            Ok(res) => res,
+            Err(_) => Err(io::Error::other("interval group reader thread panicked")),
+        };
         for (_, worker) in workers {
             // The initiating error takes precedence over cancellation errors.
             let _ = worker.join();
@@ -493,5 +540,126 @@ mod tests {
             }
             scheduler.join().unwrap();
         }
+    }
+
+    #[test]
+    fn tail_runs_after_last_group_dispatch_and_propagates_errors() {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+
+        // At depth 1, group 1 is collected while group 0 still occupies the sole
+        // worker slot; tail must NOT begin until group 0 finishes and group 1 is
+        // actually dispatched, and then must overlap with group 1's calling.
+        let (group1_collected, wait_group1_collected) = mpsc::channel();
+        let wait_group1_collected = Mutex::new(wait_group1_collected);
+        let (tail_ran, wait_tail_ran) = mpsc::channel();
+        let wait_tail_ran = Mutex::new(wait_tail_ran);
+        let group0_done = Arc::new(AtomicBool::new(false));
+        let tail_started = Arc::new(AtomicBool::new(false));
+        let group0_done_tail = Arc::clone(&group0_done);
+        let tail_started_tail = Arc::clone(&tail_started);
+        let mut records = Vec::new();
+        call_file_groups_with_tail(
+            2,
+            1,
+            false,
+            &mut records,
+            (),
+            move |(), index, _| {
+                if index == 1 {
+                    group1_collected.send(()).unwrap();
+                }
+                Ok(index)
+            },
+            move |(), _| {
+                assert!(
+                    group0_done_tail.load(Acquire),
+                    "tail started before final group was dispatched"
+                );
+                tail_started_tail.store(true, Release);
+                tail_ran.send(()).unwrap();
+                Ok(())
+            },
+            |index, input, _, _| {
+                if index == 0 {
+                    wait_group1_collected
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(TIMEOUT)
+                        .unwrap();
+                    thread::sleep(Duration::from_millis(30));
+                    assert!(
+                        !tail_started.load(Acquire),
+                        "tail must not start while group 0 is still running at depth 1"
+                    );
+                    group0_done.store(true, Release);
+                } else if index == 1 {
+                    wait_tail_ran
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(TIMEOUT)
+                        .expect("tail should run concurrently once final group is dispatched");
+                }
+                Ok(vec![input])
+            },
+        )
+        .unwrap();
+        assert!(tail_started.load(Acquire));
+        assert_eq!(records, [0, 1]);
+
+        // If the run aborts at depth 1 after the final group is collected but
+        // before it is dispatched, the reader wakes without blocking and skips tail.
+        let (done, result) = mpsc::channel();
+        let scheduler = thread::spawn(move || {
+            let (group1_collected, wait_group1_collected) = mpsc::channel();
+            let wait_group1_collected = Mutex::new(wait_group1_collected);
+            let tail_ran = Arc::new(AtomicBool::new(false));
+            let tail_ran_hook = Arc::clone(&tail_ran);
+            let err = call_file_groups_with_tail(
+                2,
+                1,
+                false,
+                &mut Vec::<usize>::new(),
+                (),
+                move |(), index, _| {
+                    if index == 1 {
+                        group1_collected.send(()).unwrap();
+                    }
+                    Ok(index)
+                },
+                move |(), _| {
+                    tail_ran_hook.store(true, Release);
+                    Ok(())
+                },
+                |index, _, _, _| {
+                    assert_eq!(index, 0);
+                    wait_group1_collected
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(TIMEOUT)
+                        .unwrap();
+                    Err(io::Error::other("group 0 failed"))
+                },
+            )
+            .unwrap_err();
+            done.send((err, tail_ran.load(Acquire))).unwrap();
+        });
+        let (err, ran) = result.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(err.to_string(), "group 0 failed");
+        assert!(!ran, "tail must not run after abort before final dispatch");
+        scheduler.join().unwrap();
+
+        // A tail error surfaces even if every calling worker succeeds.
+        let err = call_file_groups_with_tail(
+            2,
+            2,
+            false,
+            &mut Vec::new(),
+            (),
+            |(), index, _| Ok(index),
+            |(), _| Err(io::Error::other("tail drain failed")),
+            |_, input, _, _| Ok(vec![input]),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "tail drain failed");
     }
 }

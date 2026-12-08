@@ -619,12 +619,25 @@ pub fn finalize_region_with_overlap(
     reads: &[HcRead],
     correct_overlaps: bool,
 ) -> Vec<HcRead> {
+    finalize_region_with_options(contig_len, start, end, reads, correct_overlaps, false)
+}
+
+/// Shared finalization with explicit `dont_use_soft_clipped_bases` control
+/// (`--dont-use-soft-clipped-bases`, GATK `AssemblyBasedCallerUtils.finalizeRegion`).
+pub fn finalize_region_with_options(
+    contig_len: i64,
+    start: i64,
+    end: i64,
+    reads: &[HcRead],
+    correct_overlaps: bool,
+    dont_use_soft_clipped_bases: bool,
+) -> Vec<HcRead> {
     let padded_start = (start - 100).max(1);
     let padded_end = (end + 100).min(contig_len);
     let mut result = Vec::with_capacity(reads.len());
 
     for original in reads {
-        let read = if has_well_defined_fragment_size(original) {
+        let read = if !dont_use_soft_clipped_bases && has_well_defined_fragment_size(original) {
             revert_soft_clipped_bases(original.clone())
         } else {
             hard_clip_soft_clipped_bases(original.clone())

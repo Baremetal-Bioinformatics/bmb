@@ -635,10 +635,10 @@ fn long_cigar_from_cg_tag() {
     let s = scratch("cg", 2 * pairs + 100);
     let mut real = Vec::new();
     let mut seq = Vec::new();
-    for k in 0..pairs {
+    for &base in &s.seq[..pairs] {
         real.push(1 << 4); // 1M
         real.push(1 << 4 | 1); // 1I
-        seq.push(s.seq[k].to_ascii_uppercase());
+        seq.push(base.to_ascii_uppercase());
         seq.push(b'T');
     }
     let l_seq = seq.len() as u32;
@@ -806,8 +806,9 @@ fn cg_boundary_cases_match_htslib() {
             .collect()
     };
     let mut recs = Vec::new();
+    type CgCase = (&'static str, Vec<u32>, Vec<([u8; 2], Value)>);
     // (name, cigar, CG tags, expanded?)
-    let cases: Vec<(&str, Vec<u32>, Vec<([u8; 2], Value)>)> = vec![
+    let cases: Vec<CgCase> = vec![
         // CG shorter than the placeholder: untouched (CG kept).
         (
             "short_cg",

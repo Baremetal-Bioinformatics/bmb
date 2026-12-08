@@ -41,7 +41,7 @@ fn all_five_rnaseq_samples() {
     );
     if !fixture::check(
         fixture.exists(),
-        format!("rnaseq fixture absent; set NOMICS_RNASEQ_FIXTURE"),
+        "rnaseq fixture absent; set NOMICS_RNASEQ_FIXTURE",
     ) {
         assert!(
             configured.is_none(),

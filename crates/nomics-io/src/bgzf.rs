@@ -618,14 +618,22 @@ impl<W: Write, D: Deflate> BgzfWriter<W, D> {
         Ok(())
     }
 
-    /// Write any partial block, then the EOF member. Returns the inner writer.
-    pub fn finish(mut self) -> io::Result<W> {
+    /// Write any partial block, then the EOF member. Returns the inner writer
+    /// and the compressed byte offset of the EOF member (`coffset` of
+    /// [`EOF_BLOCK`]).
+    pub fn finish_with_eof_offset(mut self) -> io::Result<(W, u64)> {
         if !self.buf.is_empty() {
             self.emit_block()?;
         }
+        let eof_coffset = self.coffset;
         self.inner.write_all(&EOF_BLOCK)?;
         self.inner.flush()?;
-        Ok(self.inner)
+        Ok((self.inner, eof_coffset))
+    }
+
+    /// Write any partial block, then the EOF member. Returns the inner writer.
+    pub fn finish(self) -> io::Result<W> {
+        self.finish_with_eof_offset().map(|(inner, _)| inner)
     }
 }
 
@@ -673,6 +681,8 @@ impl<W: Write, D: Deflate> Write for BgzfWriter<W, D> {
 /// With [`BamCompression::Fast`] ([`ParallelBgzfWriter::with_compression`])
 /// the block cuts are the same but each block is compressed independently by
 /// a [`FastDeflater`], which has no state to carry.
+type WorkerOutput<W> = io::Result<(W, Option<Vec<u8>>)>;
+
 pub struct ParallelBgzfWriter<W: Write + Send + 'static> {
     threads: usize,
     mode: BamCompression,
@@ -681,7 +691,7 @@ pub struct ParallelBgzfWriter<W: Write + Send + 'static> {
     /// Full-block batches to the compressing thread, which owns the inner
     /// writer: batch N is compressed and written while the caller fills N+1.
     tx: Option<std::sync::mpsc::SyncSender<Vec<Vec<u8>>>>,
-    worker: Option<std::thread::JoinHandle<io::Result<(W, Option<Vec<u8>>)>>>,
+    worker: Option<std::thread::JoinHandle<WorkerOutput<W>>>,
 }
 
 /// One compressing thread's deflater.

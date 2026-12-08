@@ -32,6 +32,25 @@ pub struct Header {
     pub refs: Vec<Reference>,
 }
 
+/// Section order used by htsjdk SAMTextHeaderCodec. Preserve the input order
+/// of records within each section.
+pub fn htsjdk_ordered_header(text: &str) -> String {
+    let mut lines: Vec<_> = text.lines().collect();
+    lines.sort_by_key(|line| match line.as_bytes().get(..3) {
+        Some(b"@HD") => 0,
+        Some(b"@SQ") => 1,
+        Some(b"@RG") => 2,
+        Some(b"@PG") => 3,
+        _ => 4,
+    });
+    let mut out = String::with_capacity(text.len());
+    for line in lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
@@ -212,7 +231,7 @@ impl<'a> RecordView<'a> {
     #[inline]
     pub fn base(&self, i: usize) -> u8 {
         let b = self.0[self.seq_start() + i / 2];
-        let code = if i % 2 == 0 { b >> 4 } else { b & 0xf };
+        let code = if i.is_multiple_of(2) { b >> 4 } else { b & 0xf };
         SEQ_CODES[code as usize]
     }
 
@@ -258,6 +277,27 @@ impl<'a> RecordView<'a> {
             aux = body.get(len..)?;
         }
         None
+    }
+
+    /// htsjdk replaces an earlier attribute with the same name while decoding.
+    pub fn last_string_tags<const N: usize>(&self, tags: [&[u8; 2]; N]) -> [Option<&'a [u8]>; N] {
+        let mut found = [None; N];
+        let Some(mut aux) = self.aux() else {
+            return found;
+        };
+        while let Some(&[a, b, ty]) = aux.first_chunk::<3>() {
+            let body = &aux[3..];
+            let Some(len) = aux_value_len(ty, body).filter(|&len| len <= body.len()) else {
+                break;
+            };
+            for (i, tag) in tags.iter().enumerate() {
+                if **tag == [a, b] {
+                    found[i] = (ty == b'Z').then(|| &body[..len - 1]);
+                }
+            }
+            aux = &body[len..];
+        }
+        found
     }
 
     /// What `string_tag` returns for each of `tags`, from one scan of the raw
@@ -404,9 +444,29 @@ impl RecordSet {
         if crate::spill::is_spill_path(path) {
             return crate::spill::write_file(path, &self.data, threads);
         }
+        self.write_bam(path, threads, None)
+    }
+
+    /// Write a BAM using the current public header and the original record payloads.
+    /// For header-only edits that preserve the reference dictionary.
+    pub fn write_bam_with_header(&self, path: &std::path::Path, threads: usize) -> io::Result<()> {
+        self.write_bam(path, threads, Some(&self.header))
+    }
+
+    fn write_bam(
+        &self,
+        path: &std::path::Path,
+        threads: usize,
+        header: Option<&Header>,
+    ) -> io::Result<()> {
         let f = std::io::BufWriter::with_capacity(1 << 22, std::fs::File::create(path)?);
         let mut w = crate::bgzf::ParallelBgzfWriter::for_bam(f, threads);
-        w.write_all(&self.data)?;
+        if let Some(header) = header {
+            header.write(&mut w)?;
+            w.write_all(&self.data[self.offsets[0] - 4..])?;
+        } else {
+            w.write_all(&self.data)?;
+        }
         w.finish()?.flush()
     }
 
@@ -484,6 +544,31 @@ pub enum IntType {
 }
 
 impl IntType {
+    /// htsjdk BinaryTagCodec.getIntegerType for a decoded BAM scalar integer.
+    fn htsjdk(value: i64) -> Self {
+        match value {
+            -128..=127 => Self::I8,
+            128..=255 => Self::U8,
+            -32768..=-129 | 256..=32767 => Self::I16,
+            32768..=65535 => Self::U16,
+            -2147483648..=-32769 | 65536..=2147483647 => Self::I32,
+            _ => Self::U32,
+        }
+    }
+
+    /// Write one already validated BAM auxiliary value using htsjdk's integer
+    /// width. The auxiliary type byte follows the two tag-name bytes.
+    pub fn write_htsjdk_aux(tag: &[u8], out: &mut Vec<u8>) {
+        if let Some(original) = Self::from_code(tag[2]) {
+            let value = original.decode(&tag[3..]);
+            let canonical = Self::htsjdk(value);
+            out.extend_from_slice(&[tag[0], tag[1], canonical.code()]);
+            canonical.encode(value, out);
+        } else {
+            out.extend_from_slice(tag);
+        }
+    }
+
     fn code(self) -> u8 {
         match self {
             IntType::I8 => b'c',

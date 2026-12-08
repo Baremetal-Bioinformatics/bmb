@@ -12,6 +12,10 @@ mod evidence;
 mod hc_groups;
 mod pipeline;
 mod quick_fixture;
+mod rnaseq;
+mod rnavar;
+mod scrnaseq;
+mod split_n_cigar;
 mod somatic_chain;
 mod somatic_run;
 mod reports;
@@ -30,6 +34,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Paired FASTQs to nf-core/rnaseq STAR-Salmon outputs in one process.
+    Rnaseq(rnaseq::Args),
+    /// RNA-seq FASTQs (or BAM) to filtered short-variant VCF in one process.
+    Rnavar(Box<rnavar::Args>),
+    /// 10x v3 FASTQs to STARsolo Gene counts in one process.
+    Scrnaseq(scrnaseq::Args),
+    /// GATK 4.6.2.0 SplitNCigarReads on a coordinate-sorted RNA-seq BAM.
+    SplitNCigar(split_n_cigar::Args),
     /// VCF quality-control reports matching sarek's pinned tools.
     #[command(subcommand)]
     Qc(Qc),
@@ -173,28 +185,37 @@ enum Command {
         prefix: Option<String>,
         #[arg(long, default_value_t = 20)]
         threads: usize,
+        /// Publish diagnostic stage-boundary artifacts (chunk FASTQs, chunk
+        /// BAMs, `md.bam`, `recal.bam`, metrics and recalibration table) for
+        /// verification and debugging. Without it, `nomics run` runs the fused
+        /// FASTQ → VCF hot path with no intermediate alignment files.
         #[arg(long)]
         write_intermediates: bool,
         /// Write prep's chunks to `<outdir>/spill` and align from disk instead of
         /// memory (automatic when the gzipped FASTQs total over 16 GiB).
         #[arg(long)]
         spill_prep: bool,
+        /// Published alignment output mode: `none` (default for germline: fused
+        /// FASTQ → VCF, no `md`/`recal` alignment files), `bam` (`md.bam` +
+        /// `recal.bam` in germline mode; in `--samplesheet` pair mode, `recal.bam`
+        /// only, skipping `md.bam` unless `--write-intermediates` is set), or
+        /// `cram` (sarek-layout `md.cram` + `recal.cram` + `.crai`, germline only).
+        /// Defaults to `bam` when `--write-intermediates` or `--samplesheet` is
+        /// given.
+        #[arg(long, value_enum, conflicts_with = "save_output_as_bam")]
+        alignments: Option<pipeline::Alignments>,
         /// Publish the per-chunk sorted BAMs in <outdir>/mapped, as sarek's
-        /// `--save_mapped` does. With `false`, whole genomes keep markdup's
-        /// chunk spill in a lighter internal format, deleted once read.
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        save_mapped: bool,
-        /// sarek's `--save_output_as_bam`. `false` (sarek's default) writes
-        /// <outdir>/preprocessing/markduplicates/<prefix>/<prefix>.md.cram and
-        /// <outdir>/preprocessing/recalibrated/<prefix>/<prefix>.recal.cram
-        /// (+ .crai) decoding as sarek's do, instead of md.bam / recal.bam.
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
-        save_output_as_bam: bool,
-        /// With --save-output-as-bam false on whole genomes (streamed
-        /// stages), stream md.bam and recal.bam between the stages and keep
-        /// them for --resume-from. Without it, the stages stream internal
-        /// <prefix>.md.nspill / <prefix>.recal.nspill (a lighter format),
-        /// each removed once the CRAM made from it is complete.
+        /// `--save_mapped` does. Defaults to `false` (`true` with
+        /// `--write-intermediates`).
+        #[arg(long, action = clap::ArgAction::Set)]
+        save_mapped: Option<bool>,
+        /// Legacy sarek alias for `--alignments`: `true` selects `--alignments bam`,
+        /// `false` selects `--alignments cram`.
+        #[arg(long, action = clap::ArgAction::Set)]
+        save_output_as_bam: Option<bool>,
+        /// With `--alignments cram` (or `none`) on whole genomes (streamed
+        /// stages), stream `md.bam` (and `recal.bam` for CRAM) instead of
+        /// internal `.nspill` files and keep them for `--resume-from`.
         #[arg(long)]
         keep_bams: bool,
         /// Only run HaplotypeCaller on `<outdir>/<prefix>.recal.bam` from an
@@ -213,7 +234,8 @@ enum Command {
         /// Also write sarek's default QC reports under <outdir>/reports, in sarek's
         /// layout: fastp, FastQC (the two text files of each report), MarkDuplicates
         /// metrics, samtools stats, mosdepth, and bcftools and vcftools statistics.
-        /// Needs BAM output and a whole run (not --resume-from).
+        /// Works in all alignment modes (including default `--alignments none`) and
+        /// needs a whole run (not --resume-from).
         #[arg(long)]
         reports: bool,
         /// sarek's `--wes`: with --reports, mosdepth reports coverage over the target
@@ -364,6 +386,13 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Dev {
+    /// Index a coordinate-sorted BAM with samtools 1.24 BAI semantics.
+    SamtoolsBai {
+        bam: PathBuf,
+        output: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+    },
     /// Split an intervals BED into sarek's scatter groups (CREATE_INTERVALS_BED).
     SplitIntervals {
         #[arg(long)]
@@ -540,6 +569,9 @@ struct DigestArgs {
     /// Digest everything afresh, without reading or writing the cache.
     #[arg(long)]
     no_cache: bool,
+    /// Digest only final variant outputs (VCF, or gVCF + joint VCF), skipping intermediates.
+    #[arg(long)]
+    final_only: bool,
 }
 
 #[cfg(feature = "mimalloc")]
@@ -970,6 +1002,43 @@ fn main() -> ExitCode {
         return shim::main(tool);
     }
     match Cli::parse().command {
+        Command::Rnaseq(args) => match args.run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("rnaseq: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Rnavar(args) => match args.run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("rnavar: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Scrnaseq(args) => match args.run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("scrnaseq: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::SplitNCigar(args) => match args.run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("split-n-cigar: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Dev(Dev::SamtoolsBai { bam, output, threads }) => {
+            match nomics_io::samtools_bai::write_from_bam_threads(&bam, &output, threads) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("samtools-bai: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Command::Somatic(command) => {
             let result = match command {
                 Somatic::Chain(args) => args.run(),
@@ -1773,6 +1842,7 @@ fn main() -> ExitCode {
             threads,
             write_intermediates,
             spill_prep,
+            alignments,
             save_mapped,
             save_output_as_bam,
             keep_bams,
@@ -1859,6 +1929,17 @@ fn main() -> ExitCode {
                 }
             };
 
+            let stop_after_bqsr =
+                std::env::var("NOMICS_STOP_AFTER").is_ok_and(|s| s == "bqsr");
+            let resolved_alignments = resolve_run_alignments(
+                alignments,
+                save_output_as_bam,
+                write_intermediates,
+                samplesheet.is_some(),
+                stop_after_bqsr,
+            );
+            let resolved_save_mapped = save_mapped.unwrap_or(write_intermediates);
+
             match reference_arch
                 .as_deref()
                 .map(|n| qc_reference_arch(Some(n)))
@@ -1889,8 +1970,8 @@ fn main() -> ExitCode {
                         threads,
                         write_intermediates,
                         spill_prep,
-                        save_mapped,
-                        save_output_as_bam,
+                        save_mapped: resolved_save_mapped,
+                        alignments: resolved_alignments,
                         keep_bams,
                         resume_from: if hc_only {
                             Some(pipeline::Resume::Hc)
@@ -1956,8 +2037,6 @@ fn matching_files(
 
 fn write_digest_manifest(args: &DigestArgs) -> Result<(), String> {
     pipeline::check_identifier("--prefix", &args.prefix).map_err(|e| e.to_string())?;
-    let chunks = digest_path(&args.chunks, &args.run_dir, "prep", "--chunks")?;
-    let mapped = digest_path(&args.mapped, &args.run_dir, "mapped", "--mapped")?;
     let named = |explicit: &Option<PathBuf>, suffix: &str, flag: &str| {
         digest_path(
             explicit,
@@ -1966,10 +2045,6 @@ fn write_digest_manifest(args: &DigestArgs) -> Result<(), String> {
             flag,
         )
     };
-    let md_bam = named(&args.md_bam, "md.bam", "--md-bam")?;
-    let md_metrics = named(&args.md_metrics, "md.metrics", "--md-metrics")?;
-    let recal_table = named(&args.recal_table, "recal.table", "--recal-table")?;
-    let recal_bam = named(&args.recal_bam, "recal.bam", "--recal-bam")?;
     // A GVCF-mode run writes the gVCF and the joint VCF instead of the VCF.
     let gvcf_mode = args.gvcf.is_some()
         || args.vcf.is_none()
@@ -1997,86 +2072,94 @@ fn write_digest_manifest(args: &DigestArgs) -> Result<(), String> {
         vec![("vcf", named(&args.vcf, "haplotypecaller.vcf.gz", "--vcf")?)]
     };
 
-    let chunk_files = matching_files(&chunks, |name| name.ends_with(".fastp.fastq.gz"))?;
-    // No chunk FASTQs at all is a run that did not write them (no
-    // `--write-intermediates`, or a resume without prep); digest-compare
-    // then reports each golden chunk as missing.
-    if chunk_files.len() % 2 != 0 {
-        return Err(format!(
-            "{}: expected R1/R2 chunk FASTQ pairs, found {}",
-            chunks.display(),
-            chunk_files.len()
-        ));
-    }
-    let mapped_prefix = format!("{}.", args.prefix);
-    let bam_files = matching_files(&mapped, |name| {
-        name.strip_prefix(&mapped_prefix)
-            .and_then(|s| s.strip_suffix(".bam"))
-            .is_some_and(|number| number.len() == 4 && number.bytes().all(|b| b.is_ascii_digit()))
-    })?;
-    // No mapped BAMs at all is a run that did not publish them
-    // (`--save-mapped false`); digest-compare then reports each golden
-    // mapped BAM as missing.
-    if !bam_files.is_empty() && !chunk_files.is_empty() && bam_files.len() * 2 != chunk_files.len() {
-        return Err(format!(
-            "{}: {} mapped BAMs for prefix {} but {} chunk FASTQs",
-            mapped.display(),
-            bam_files.len(),
-            args.prefix,
-            chunk_files.len()
-        ));
-    }
     // (artifact, file, digest kind); kinds name the normalization applied.
     type DigestFn = fn(&Path) -> std::io::Result<nomics_gate::ArtifactDigest>;
     let mut tasks: Vec<(String, PathBuf, &str, DigestFn)> = Vec::new();
-    for (name, path) in chunk_files {
+    if !args.final_only {
+        let chunks = digest_path(&args.chunks, &args.run_dir, "prep", "--chunks")?;
+        let mapped = digest_path(&args.mapped, &args.run_dir, "mapped", "--mapped")?;
+        let md_bam = named(&args.md_bam, "md.bam", "--md-bam")?;
+        let md_metrics = named(&args.md_metrics, "md.metrics", "--md-metrics")?;
+        let recal_table = named(&args.recal_table, "recal.table", "--recal-table")?;
+        let recal_bam = named(&args.recal_bam, "recal.bam", "--recal-bam")?;
+        let chunk_files = matching_files(&chunks, |name| name.ends_with(".fastp.fastq.gz"))?;
+        // No chunk FASTQs at all is a run that did not write them (no
+        // `--write-intermediates`, or a resume without prep); digest-compare
+        // then reports each golden chunk as missing.
+        if chunk_files.len() % 2 != 0 {
+            return Err(format!(
+                "{}: expected R1/R2 chunk FASTQ pairs, found {}",
+                chunks.display(),
+                chunk_files.len()
+            ));
+        }
+        let mapped_prefix = format!("{}.", args.prefix);
+        let bam_files = matching_files(&mapped, |name| {
+            name.strip_prefix(&mapped_prefix)
+                .and_then(|s| s.strip_suffix(".bam"))
+                .is_some_and(|number| number.len() == 4 && number.bytes().all(|b| b.is_ascii_digit()))
+        })?;
+        // No mapped BAMs at all is a run that did not publish them
+        // (`--save-mapped false`); digest-compare then reports each golden
+        // mapped BAM as missing.
+        if !bam_files.is_empty() && !chunk_files.is_empty() && bam_files.len() * 2 != chunk_files.len() {
+            return Err(format!(
+                "{}: {} mapped BAMs for prefix {} but {} chunk FASTQs",
+                mapped.display(),
+                bam_files.len(),
+                args.prefix,
+                chunk_files.len()
+            ));
+        }
+        for (name, path) in chunk_files {
+            tasks.push((
+                format!("chunk/{name}"),
+                path,
+                "fastq_chunk",
+                nomics_gate::digest_fastq_chunk,
+            ));
+        }
+        for (name, path) in bam_files {
+            tasks.push((
+                format!("mapped/{name}"),
+                path,
+                "bam",
+                nomics_gate::digest_bam,
+            ));
+        }
+        // A `--save-output-as-bam false` run publishes md.cram/recal.cram
+        // instead (gated by scripts/cram_gate.sh); digest-compare then reports
+        // the golden BAMs as missing from ours.
+        let cram_instead = |bam: &Path, kind: &str| {
+            !bam.exists()
+                && args.run_dir.as_ref().is_some_and(|d| {
+                    pipeline::sarek_cram_path(d, &args.prefix, kind).exists()
+                })
+        };
+        if !cram_instead(&md_bam, "md") {
+            tasks.push(("md_bam".to_owned(), md_bam, "bam", nomics_gate::digest_bam));
+        }
+        if !cram_instead(&recal_bam, "recal") {
+            tasks.push((
+                "recal_bam".to_owned(),
+                recal_bam,
+                "bam",
+                nomics_gate::digest_bam,
+            ));
+        }
         tasks.push((
-            format!("chunk/{name}"),
-            path,
-            "fastq_chunk",
-            nomics_gate::digest_fastq_chunk,
+            "md_metrics".to_owned(),
+            md_metrics,
+            "md_metrics",
+            nomics_gate::digest_md_metrics,
+        ));
+        tasks.push((
+            "recal_table".to_owned(),
+            recal_table,
+            "raw",
+            nomics_gate::digest_raw,
         ));
     }
-    for (name, path) in bam_files {
-        tasks.push((
-            format!("mapped/{name}"),
-            path,
-            "bam",
-            nomics_gate::digest_bam,
-        ));
-    }
-    // A `--save-output-as-bam false` run publishes md.cram/recal.cram
-    // instead (gated by scripts/cram_gate.sh); digest-compare then reports
-    // the golden BAMs as missing from ours.
-    let cram_instead = |bam: &Path, kind: &str| {
-        !bam.exists()
-            && args.run_dir.as_ref().is_some_and(|d| {
-                pipeline::sarek_cram_path(d, &args.prefix, kind).exists()
-            })
-    };
-    if !cram_instead(&md_bam, "md") {
-        tasks.push(("md_bam".to_owned(), md_bam, "bam", nomics_gate::digest_bam));
-    }
-    if !cram_instead(&recal_bam, "recal") {
-        tasks.push((
-            "recal_bam".to_owned(),
-            recal_bam,
-            "bam",
-            nomics_gate::digest_bam,
-        ));
-    }
-    tasks.push((
-        "md_metrics".to_owned(),
-        md_metrics,
-        "md_metrics",
-        nomics_gate::digest_md_metrics,
-    ));
-    tasks.push((
-        "recal_table".to_owned(),
-        recal_table,
-        "raw",
-        nomics_gate::digest_raw,
-    ));
     for (artifact, path) in vcfs {
         tasks.push((artifact.to_owned(), path, "vcf", nomics_gate::digest_vcf));
     }
@@ -2311,6 +2394,24 @@ fn selftest(mib: usize) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn resolve_run_alignments(
+    alignments: Option<pipeline::Alignments>,
+    save_output_as_bam: Option<bool>,
+    write_intermediates: bool,
+    pair_mode: bool,
+    stop_after_bqsr: bool,
+) -> pipeline::Alignments {
+    match (alignments, save_output_as_bam) {
+        (Some(mode), _) => mode,
+        (None, Some(true)) => pipeline::Alignments::Bam,
+        (None, Some(false)) => pipeline::Alignments::Cram,
+        (None, None) if write_intermediates || pair_mode || stop_after_bqsr => {
+            pipeline::Alignments::Bam
+        }
+        (None, None) => pipeline::Alignments::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2475,5 +2576,86 @@ mod tests {
             .err()
             .expect("parsed without --prefix");
         assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn run_defaults_to_fused_vcf_only_and_preserves_overrides() {
+        let parse_run = |extra: &[&str]| {
+            let mut flags = vec!["--sample", "P_S", "--prefix", "S"];
+            flags.extend_from_slice(extra);
+            let Command::Run {
+                alignments,
+                save_output_as_bam,
+                save_mapped,
+                write_intermediates,
+                samplesheet,
+                ..
+            } = parse(&flags).unwrap().command
+            else {
+                panic!("not a run");
+            };
+            (
+                resolve_run_alignments(
+                    alignments,
+                    save_output_as_bam,
+                    write_intermediates,
+                    samplesheet.is_some(),
+                    false,
+                ),
+                save_mapped.unwrap_or(write_intermediates),
+            )
+        };
+        assert_eq!(parse_run(&[]), (pipeline::Alignments::None, false));
+        assert_eq!(
+            resolve_run_alignments(None, None, false, false, true),
+            pipeline::Alignments::Bam
+        );
+        assert_eq!(
+            resolve_run_alignments(Some(pipeline::Alignments::None), None, false, false, true),
+            pipeline::Alignments::None
+        );
+        assert_eq!(
+            parse_run(&["--write-intermediates"]),
+            (pipeline::Alignments::Bam, true)
+        );
+        assert_eq!(
+            parse_run(&["--write-intermediates", "--save-output-as-bam", "false"]),
+            (pipeline::Alignments::Cram, true)
+        );
+        assert_eq!(
+            parse_run(&["--alignments", "bam"]),
+            (pipeline::Alignments::Bam, false)
+        );
+        assert_eq!(
+            parse_run(&["--alignments", "cram"]),
+            (pipeline::Alignments::Cram, false)
+        );
+        assert_eq!(
+            parse_run(&["--save-output-as-bam", "false"]),
+            (pipeline::Alignments::Cram, false)
+        );
+        assert_eq!(
+            parse_run(&["--reports"]),
+            (pipeline::Alignments::None, false)
+        );
+        assert_eq!(
+            parse_run(&["--reports", "--alignments", "bam"]),
+            (pipeline::Alignments::Bam, false)
+        );
+        assert_eq!(
+            parse_run(&["--reports", "--alignments", "cram"]),
+            (pipeline::Alignments::Cram, false)
+        );
+        assert!(parse(&[
+            "--sample",
+            "P_S",
+            "--prefix",
+            "S",
+            "--alignments",
+            "none",
+            "--save-output-as-bam",
+            "true",
+        ])
+        .is_err());
     }
 }

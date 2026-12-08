@@ -1,0 +1,790 @@
+//! Deterministic parallel STAR 2.7.11b alignment orchestrator (Phases 1–4).
+//!
+//! Supports:
+//! - Startup GTF / SJDB junction insertion (`--sjdbGTFfile`, `--sjdbFileChrStartEnd`)
+//! - Single-pass (`--twopassMode None`) and two-pass (`--twopassMode Basic`) alignment
+//! - Transcriptome projection (`--quantMode TranscriptomeSAM`) with exact `std::mt19937`
+//!   primary-flag schedule in deterministic input read order
+//! - Both disk FASTQ input ([`DiskFastxSource`]) and in-memory trimmed read pairs
+//!   ([`crate::fastq::InMemoryReadPairSource`])
+//! - Pluggable output sinks ([`AlignOutputSink`]: [`DiskBamSink`], [`NoopSink`], or in-memory
+//!   fused pipelines)
+
+use std::fs;
+use std::io;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rayon::{iter::Either, prelude::*};
+
+use crate::fastq::{DiskFastxSource, ReadBatchSource};
+use crate::filter::{AlignResult, MapOutcome, select_and_filter};
+use crate::gtf::{GtfTables, parse_gtf, write_gtf_tables};
+use crate::index::StarIndex;
+use crate::params::{StarParams, TwoPassMode};
+use crate::seed::{
+    EncodedRead, SeedResult, WaveSeedBatcher, WaveSeedTiming, WaveSeedWorkspace,
+    seed_read_with_splits,
+};
+use crate::sink::{AlignOutputSink, AlignmentOutput, DiskBamSink, MappedRead, NoopSink};
+use crate::sj::{OutSj, SjEntry, filter_sj, write_sj_out_tab};
+use crate::sjdb_insert::{SjdbInsertReport, SjdbLoci, sjdb_insert_pass2, sjdb_insert_startup};
+use crate::stats::StarStats;
+use crate::stitch::{StitchResult, Transcript, stitch_all_windows_reusing};
+use crate::transcriptome::{
+    Mt19937, Transcriptome, assign_transcriptome_primary, project_read_to_transcriptome,
+};
+use crate::window::WindowWorkspace;
+
+pub const DEFAULT_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(8192).unwrap();
+pub const DEFAULT_GPU_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(16384).unwrap();
+
+/// Mapping execution settings. The default uses the per-worker CPU seed loop.
+#[derive(Clone, Copy)]
+pub struct MappingOptions<'a> {
+    pub batch_size: NonZeroUsize,
+    pub wavefront: Option<&'a dyn WaveSeedBatcher>,
+}
+
+impl Default for MappingOptions<'_> {
+    fn default() -> Self {
+        Self {
+            batch_size: DEFAULT_BATCH_SIZE,
+            wavefront: None,
+        }
+    }
+}
+
+/// Wall time of one pass, including input, alignment, and pass output.
+#[derive(Debug, Default)]
+pub struct MappingPassTiming {
+    pub wall: Duration,
+    pub wavefront: Option<WaveSeedTiming>,
+    // Sum of batch durations for each stage. Prefetched input and GPU seeding can
+    // overlap CPU mapping, so their sum can exceed pass wall time.
+    pub read: Duration,
+    pub seed: Duration,
+    pub stitch_tx: Duration,
+    pub commit_and_sink: Duration,
+    /// Time within commit spent merging statistics and reducing junctions.
+    pub stats_and_junctions: Duration,
+}
+
+/// Output summary of a single-pass STAR alignment run (`run_single_pass`).
+#[derive(Debug)]
+pub struct SinglePassSummary {
+    pub stats: StarStats,
+    pub junctions: Vec<SjEntry>,
+    pub elapsed_secs: f64,
+}
+
+/// Output summary of a full single-pass or two-pass + transcriptome STAR alignment run.
+#[derive(Debug)]
+pub struct AlignRunSummary {
+    pub stats: StarStats,
+    pub junctions: Vec<SjEntry>,
+    pub pass1_stats: Option<StarStats>,
+    pub pass1_junctions: Option<Vec<SjEntry>>,
+    pub startup_insert: Option<SjdbInsertReport>,
+    pub pass2_insert: Option<SjdbInsertReport>,
+    pub pass1_timing: Option<MappingPassTiming>,
+    pub final_pass_timing: MappingPassTiming,
+    pub sjdb_insert_time: Duration,
+    pub elapsed_secs: f64,
+}
+
+/// Reusable scratch for a mapping chunk.
+struct WorkerScratch {
+    window_ws: WindowWorkspace,
+    stitch_res: StitchResult,
+    stitch_buffers: Vec<Vec<Transcript>>,
+    align_res: AlignResult,
+}
+
+impl WorkerScratch {
+    fn new(win_bin_n: usize) -> Self {
+        Self {
+            window_ws: WindowWorkspace::new(win_bin_n),
+            stitch_res: StitchResult::default(),
+            stitch_buffers: Vec::new(),
+            align_res: AlignResult::default(),
+        }
+    }
+}
+
+/// Per-sub-chunk alignment output collected before deterministic ordered commit.
+#[derive(Default)]
+struct ChunkOutput {
+    sj: OutSj,
+    stats: StarStats,
+}
+
+/// Align one read using reusable thread-local scratch (`ReadAlign_oneRead.cpp` + `mapOneRead` +
+/// `multMapSelect` + `mappedFilter` + `quantTranscriptome` projection).
+#[allow(clippy::too_many_arguments)]
+fn align_one_read_into(
+    read_idx: usize,
+    read: &EncodedRead,
+    index: &StarIndex,
+    transcriptome: Option<&Transcriptome>,
+    params: &StarParams,
+    scratch: &mut WorkerScratch,
+    seed: &SeedResult,
+    output: AlignmentOutput,
+    mapped_out: Option<&mut MappedRead>,
+    sj_out: &mut OutSj,
+    stats: &mut StarStats,
+) {
+    stats.read_n += 1;
+    stats.read_bases += (read.read_length[0] + read.read_length[1]) as u64;
+
+    if read.l_read >= params.out_filter_match_nmin && seed.n_split > 0 && seed.n_a > 0 {
+        scratch
+            .window_ws
+            .build_windows(index, &seed.pieces, read.l_read, params);
+        stitch_all_windows_reusing(
+            &scratch.window_ws,
+            read,
+            index,
+            params,
+            &mut scratch.stitch_res,
+            &mut scratch.stitch_buffers,
+        );
+    } else {
+        scratch
+            .stitch_res
+            .recycle_windows(&mut scratch.stitch_buffers);
+    }
+
+    let outcome = select_and_filter(
+        &scratch.stitch_res,
+        read,
+        index,
+        params,
+        &mut scratch.align_res,
+    );
+
+    match outcome {
+        MapOutcome::Mapped => {
+            let n_tr = scratch.align_res.n_tr;
+            if n_tr > 1 {
+                stats.mapped_reads_m += 1;
+            } else if n_tr == 1 {
+                stats.mapped_reads_u += 1;
+                stats.record_unique_transcript(&scratch.align_res.alignments[0], read.l_read);
+            }
+            sj_out.record_read(&scratch.align_res.alignments, params);
+        }
+        MapOutcome::UnmappedOther => stats.unmapped_other += 1,
+        MapOutcome::UnmappedShort => stats.unmapped_short += 1,
+        MapOutcome::UnmappedMismatch => stats.unmapped_mismatch += 1,
+        MapOutcome::UnmappedMulti => stats.unmapped_multi += 1,
+    }
+
+    if outcome != MapOutcome::Mapped {
+        stats.unmapped_all += 1;
+    }
+    if let Some(mapped) = mapped_out {
+        mapped.reset(read_idx, outcome);
+        if outcome == MapOutcome::Mapped {
+            if let Some(tr) = transcriptome {
+                project_read_to_transcriptome(
+                    tr,
+                    read,
+                    &scratch.align_res.alignments,
+                    index,
+                    params,
+                    &mut mapped.transcriptome,
+                );
+            }
+            if output.genomic() {
+                mapped.genomic.clone_from(&scratch.align_res.alignments);
+            }
+        }
+    }
+}
+
+struct BatchReader {
+    batch_size: usize,
+    remaining: Option<u64>,
+}
+
+#[derive(Default)]
+struct MappingBatch {
+    reads: Vec<EncodedRead>,
+    seeds: Vec<SeedResult>,
+    read_time: Duration,
+    wave_time: Option<WaveSeedTiming>,
+}
+
+impl BatchReader {
+    fn read(
+        &mut self,
+        source: &mut dyn ReadBatchSource,
+        params: &StarParams,
+        batch: &mut MappingBatch,
+    ) -> io::Result<bool> {
+        let want = self
+            .remaining
+            .unwrap_or(u64::MAX)
+            .min(self.batch_size as u64) as usize;
+        if want == 0 {
+            return Ok(false);
+        }
+        let start = Instant::now();
+        let n = source.next_batch(want, params, &mut batch.reads)?;
+        batch.read_time = start.elapsed();
+        if let Some(remaining) = &mut self.remaining {
+            *remaining = remaining.saturating_sub(n as u64);
+        }
+        Ok(n != 0)
+    }
+}
+
+impl MappingBatch {
+    fn seed_wavefront(
+        &mut self,
+        backend: &dyn WaveSeedBatcher,
+        workspace: &mut WaveSeedWorkspace,
+        index: &StarIndex,
+        params: &StarParams,
+    ) -> io::Result<()> {
+        let (_, timing) = workspace.seed_batch(backend, index, params, &self.reads)?;
+        workspace.swap_results(&mut self.seeds);
+        self.wave_time = Some(timing);
+        Ok(())
+    }
+}
+
+/// Prefetched input, wavefront seeding, and ordered mapping/sink each own their batch.
+/// Rendezvous channels bound work ahead to one batch per stage and propagate
+/// downstream cancellation when the receiver is dropped.
+fn map_pipelined_batches<R>(
+    source: &mut (dyn ReadBatchSource + Send),
+    mut reader: BatchReader,
+    index: &StarIndex,
+    params: &StarParams,
+    backend: Option<&dyn WaveSeedBatcher>,
+    consume: impl FnOnce(&mut dyn FnMut(&mut MappingBatch) -> io::Result<bool>) -> io::Result<R>,
+) -> io::Result<R> {
+    thread::scope(|scope| {
+        let (read_tx, read_rx) = mpsc::sync_channel(0);
+        let (reads_return, reads_reuse) = mpsc::sync_channel(2);
+        thread::Builder::new()
+            .name("star-read".into())
+            .spawn_scoped(scope, move || {
+                loop {
+                    let mut batch = MappingBatch {
+                        reads: reads_reuse.try_recv().unwrap_or_default(),
+                        ..MappingBatch::default()
+                    };
+                    match reader.read(source, params, &mut batch) {
+                        Ok(true) => {
+                            if read_tx.send(Ok(batch)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(false) => break,
+                        Err(err) => {
+                            let _ = read_tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            })?;
+
+        let (seeds_return, seeds_reuse) = mpsc::sync_channel(2);
+        let ready = if let Some(backend) = backend {
+            let (seed_tx, seed_rx) = mpsc::sync_channel(0);
+            thread::Builder::new()
+                .name("star-wavefront".into())
+                .spawn_scoped(scope, move || {
+                    let mut workspace = WaveSeedWorkspace::default();
+                    for batch in read_rx {
+                        let prepared = batch.and_then(|mut batch| {
+                            batch.seeds = seeds_reuse.try_recv().unwrap_or_default();
+                            batch.seed_wavefront(backend, &mut workspace, index, params)?;
+                            Ok(batch)
+                        });
+                        let failed = prepared.is_err();
+                        if seed_tx.send(prepared).is_err() || failed {
+                            break;
+                        }
+                    }
+                })?;
+            seed_rx
+        } else {
+            read_rx
+        };
+
+        consume(&mut |batch| {
+            let _ = reads_return.try_send(std::mem::take(&mut batch.reads));
+            if backend.is_some() {
+                let _ = seeds_return.try_send(std::mem::take(&mut batch.seeds));
+            }
+            match ready.recv() {
+                Ok(prepared) => {
+                    *batch = prepared?;
+                    Ok(true)
+                }
+                Err(_) => Ok(false),
+            }
+        })
+    })
+}
+
+/// Internal mapping pass over `source`, streaming aligned batches into `sink`.
+#[allow(clippy::too_many_arguments)]
+fn execute_mapping_pass(
+    index: &StarIndex,
+    transcriptome: Option<&Transcriptome>,
+    params: &StarParams,
+    source: &mut dyn ReadBatchSource,
+    sink: &mut dyn AlignOutputSink,
+    max_reads: Option<u64>,
+    pool: &rayon::ThreadPool,
+    options: MappingOptions<'_>,
+) -> io::Result<(StarStats, OutSj, MappingPassTiming)> {
+    let start = Instant::now();
+    let mut total_stats = StarStats::default();
+    let mut total_sj = OutSj::new();
+    let output = sink.alignment_output();
+    let mut batch_mapped = Vec::new();
+    let mut timing = MappingPassTiming {
+        wavefront: options.wavefront.map(|_| WaveSeedTiming::default()),
+        ..MappingPassTiming::default()
+    };
+    let batch_size = options.batch_size.get();
+    let threads = params.run_thread_n.max(1);
+    let sub_chunk = (batch_size / (threads * 2)).max(64);
+    let mut scratch_slots = Vec::new();
+    let mut chunk_outputs = Vec::new();
+    let mut chunk_rngs = Vec::new();
+    let mut cpu_seeds = Vec::new();
+    let mut rng = Mt19937::new(params.run_rng_seed);
+
+    let mut consume = |next: &mut dyn FnMut(&mut MappingBatch) -> io::Result<bool>| {
+        let mut batch = MappingBatch::default();
+        while next(&mut batch)? {
+            timing.read += batch.read_time;
+            let seeds = if let Some(wave) = batch.wave_time {
+                timing.wavefront.as_mut().unwrap().accumulate(wave);
+                timing.seed += wave.wall;
+                &batch.seeds
+            } else {
+                let seed_start = Instant::now();
+                cpu_seeds.resize_with(batch.reads.len(), SeedResult::default);
+                pool.install(|| {
+                    batch
+                        .reads
+                        .par_chunks(sub_chunk)
+                        .zip(cpu_seeds.par_chunks_mut(sub_chunk))
+                        .for_each_init(Vec::new, |splits, (reads, seeds)| {
+                            for (read, seed) in reads.iter().zip(seeds) {
+                                seed_read_with_splits(index, read, params, seed, splits);
+                            }
+                        });
+                });
+                timing.seed += seed_start.elapsed();
+                &cpu_seeds
+            };
+
+            let stitch_start = Instant::now();
+            let read_count = batch.reads.len();
+            let chunk_count = read_count.div_ceil(sub_chunk);
+            if chunk_count > scratch_slots.len() {
+                scratch_slots.resize_with(chunk_count, || None);
+                chunk_outputs.resize_with(chunk_count, ChunkOutput::default);
+            }
+            if output.collect() && read_count > batch_mapped.len() {
+                batch_mapped.resize_with(read_count, MappedRead::empty);
+            }
+            let mapped = if output.collect() {
+                &mut batch_mapped[..read_count]
+            } else {
+                &mut []
+            };
+            pool.install(|| {
+                let mapped_chunks = if output.collect() {
+                    Either::Left(mapped.par_chunks_mut(sub_chunk))
+                } else {
+                    Either::Right((0..chunk_count).into_par_iter().map(|_| &mut [][..]))
+                };
+                batch
+                    .reads
+                    .par_chunks(sub_chunk)
+                    .zip(&mut scratch_slots)
+                    .zip(&mut chunk_outputs)
+                    .zip(mapped_chunks)
+                    .enumerate()
+                    .for_each(|(chunk_idx, (((slice, slot), chunk), mapped))| {
+                        let scratch =
+                            slot.get_or_insert_with(|| WorkerScratch::new(params.win_bin_n));
+                        let base_idx = chunk_idx * sub_chunk;
+                        let mut mapped = mapped.iter_mut();
+                        chunk.sj.entries.clear();
+                        chunk.stats = StarStats::default();
+                        for (local_i, read) in slice.iter().enumerate() {
+                            let i = base_idx + local_i;
+                            align_one_read_into(
+                                i,
+                                read,
+                                index,
+                                transcriptome,
+                                params,
+                                scratch,
+                                &seeds[i],
+                                output,
+                                mapped.next(),
+                                &mut chunk.sj,
+                                &mut chunk.stats,
+                            );
+                        }
+                        chunk.sj.collapse();
+                    });
+            });
+            timing.stitch_tx += stitch_start.elapsed();
+
+            let commit_start = Instant::now();
+            let chunks = &chunk_outputs[..chunk_count];
+            for chunk in chunks {
+                total_stats.add_assign(&chunk.stats);
+                total_sj.extend_from(&chunk.sj);
+            }
+            if total_sj.entries.len() > 2_000_000 {
+                total_sj.collapse();
+            }
+            timing.stats_and_junctions += commit_start.elapsed();
+
+            if transcriptome.is_some() {
+                chunk_rngs.clear();
+                for chunk in chunks {
+                    // One draw per mapped read, including empty projections.
+                    chunk_rngs.push(rng.clone());
+                    rng.advance_uniform_draws(
+                        (chunk.stats.read_n - chunk.stats.unmapped_all) as usize,
+                    );
+                }
+                pool.install(|| {
+                    mapped
+                        .par_chunks_mut(sub_chunk)
+                        .zip(&mut chunk_rngs)
+                        .for_each(|(reads, rng)| {
+                            for m in reads {
+                                if m.outcome == MapOutcome::Mapped {
+                                    assign_transcriptome_primary(rng, &mut m.transcriptome);
+                                }
+                            }
+                        });
+                });
+            }
+            if output.collect() {
+                sink.on_batch(&batch.reads, mapped, index, transcriptome, params)?;
+            }
+            timing.commit_and_sink += commit_start.elapsed();
+        }
+        Ok(())
+    };
+
+    let mut reader = BatchReader {
+        batch_size,
+        remaining: max_reads,
+    };
+    let result = match source.as_sendable() {
+        Some(source) => {
+            map_pipelined_batches(source, reader, index, params, options.wavefront, consume)
+        }
+        None => {
+            let mut workspace = WaveSeedWorkspace::default();
+            consume(&mut |batch| {
+                if !reader.read(source, params, batch)? {
+                    return Ok(false);
+                }
+                if let Some(backend) = options.wavefront {
+                    batch.seed_wavefront(backend, &mut workspace, index, params)?;
+                }
+                Ok(true)
+            })
+        }
+    };
+    // Release the final retained buffers on the mapping pool as well.
+    if !batch_mapped.is_empty() {
+        pool.install(|| {
+            batch_mapped
+                .into_par_iter()
+                .with_min_len(sub_chunk)
+                .for_each(drop)
+        });
+    }
+    result?;
+    timing.wall = start.elapsed();
+    Ok((total_stats, total_sj, timing))
+}
+
+/// Run full STAR 2.7.11b alignment (startup GTF/SJDB insertion, optional two-pass Pass 1 +
+/// `sjdbInsertJunctions`, optional `TranscriptomeSAM` projection, and pluggable [`AlignOutputSink`]).
+///
+/// Works with either disk FASTQ ([`DiskFastxSource`]) or in-memory trimmed read pairs
+/// ([`crate::fastq::InMemoryReadPairSource`]).
+pub fn run_alignment(
+    index: &mut StarIndex,
+    params: &mut StarParams,
+    source: &mut dyn ReadBatchSource,
+    sink: &mut dyn AlignOutputSink,
+    write_text_outputs: bool,
+) -> io::Result<AlignRunSummary> {
+    run_alignment_with_options(
+        index,
+        params,
+        source,
+        sink,
+        write_text_outputs,
+        MappingOptions::default(),
+    )
+}
+
+/// Run STAR with explicit batch size and seed backend for every mapping pass.
+pub fn run_alignment_with_options(
+    index: &mut StarIndex,
+    params: &mut StarParams,
+    source: &mut dyn ReadBatchSource,
+    sink: &mut dyn AlignOutputSink,
+    write_text_outputs: bool,
+    options: MappingOptions<'_>,
+) -> io::Result<AlignRunSummary> {
+    run_alignment_impl(index, params, source, sink, write_text_outputs, options)
+}
+
+fn run_alignment_impl(
+    index: &mut StarIndex,
+    params: &mut StarParams,
+    source: &mut dyn ReadBatchSource,
+    sink: &mut dyn AlignOutputSink,
+    write_text_outputs: bool,
+    options: MappingOptions<'_>,
+) -> io::Result<AlignRunSummary> {
+    let t0 = Instant::now();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(params.run_thread_n.max(1))
+        .build()
+        .map_err(io::Error::other)?;
+
+    // 1. Parse `--sjdbGTFfile` if provided and perform startup SJDB insertion (`STAR.cpp` L147–150).
+    let mut sjdb_loci = SjdbLoci::default();
+    let write_sjdb_dir = params.write_sjdb_dir.clone();
+    let gtf_tables: Option<GtfTables> = if let Some(gtf_path) = params.sjdb_gtf_file.clone() {
+        let tables = parse_gtf(&gtf_path, index, params)?;
+        if let Some(dir) = write_sjdb_dir.as_deref() {
+            write_gtf_tables(&tables, dir)?;
+        }
+        Some(tables)
+    } else {
+        None
+    };
+
+    let startup_insert_start = Instant::now();
+    let startup_insert = if params.sjdb_insert_pass1() {
+        let report = sjdb_insert_startup(
+            index,
+            params,
+            &mut sjdb_loci,
+            gtf_tables.as_ref(),
+            write_sjdb_dir.as_deref(),
+        )?;
+        Some(report)
+    } else {
+        None
+    };
+
+    let mut sjdb_insert_time = if startup_insert.is_some() {
+        startup_insert_start.elapsed()
+    } else {
+        Duration::ZERO
+    };
+
+    // 2. Two-pass Pass 1 (`STAR.cpp` L170, `twoPassRunPass1.cpp`).
+    let (pass1_stats, pass1_junctions, pass2_insert, pass1_timing) =
+        if params.twopass_mode == TwoPassMode::Basic {
+            let pass1_start = Instant::now();
+            let mut noop = NoopSink;
+            let (p1_stats, p1_raw_sj, mut p1_timing) = execute_mapping_pass(
+                index,
+                None,
+                params,
+                source,
+                &mut noop,
+                params.twopass1_reads_n,
+                &pool,
+                options,
+            )?;
+            let pass1_output = Instant::now();
+            let p1_junctions = filter_sj(p1_raw_sj, params);
+            p1_timing.stats_and_junctions += pass1_output.elapsed();
+            if let Some(p1_path) = params.write_pass1_sj_path.as_deref() {
+                if let Some(parent) = p1_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                write_sj_out_tab(p1_path, &p1_junctions, index)?;
+            }
+            p1_timing.wall = pass1_start.elapsed();
+            p1_timing.commit_and_sink += pass1_output.elapsed();
+            let insert_start = Instant::now();
+            let report = sjdb_insert_pass2(
+                index,
+                params,
+                &mut sjdb_loci,
+                &p1_junctions,
+                write_sjdb_dir.as_deref(),
+            )?;
+            sjdb_insert_time += insert_start.elapsed();
+            source.rewind()?;
+            (
+                Some(p1_stats),
+                Some(p1_junctions),
+                Some(report),
+                Some(p1_timing),
+            )
+        } else {
+            (None, None, None, None)
+        };
+
+    // 3. Build or load `Transcriptome` (`STAR.cpp` L172–175, `Transcriptome.cpp` L13).
+    let transcriptome: Option<Transcriptome> =
+        if params.quant_tr_sam && sink.alignment_output().transcriptome() {
+            if let Some(tables) = gtf_tables.as_ref() {
+                Some(Transcriptome::from_gtf_tables(tables))
+            } else {
+                Some(Transcriptome::load_from_dir(&index.genome_dir)?)
+            }
+        } else {
+            None
+        };
+
+    // 4. Start sink (writes BAM headers when writing to disk) and run Pass 2 (or single pass).
+    let final_pass_start = Instant::now();
+    sink.on_annotation(gtf_tables.as_ref())?;
+    sink.on_start(index, transcriptome.as_ref(), params)?;
+    let sink_start_time = final_pass_start.elapsed();
+    let (total_stats, total_sj, mut final_pass_timing) = execute_mapping_pass(
+        index,
+        transcriptome.as_ref(),
+        params,
+        source,
+        sink,
+        None,
+        &pool,
+        options,
+    )?;
+    let final_output = Instant::now();
+    sink.finish()?;
+
+    // 5. Collapse/filter final SJ.out.tab and write text outputs if requested.
+    let final_junctions = Instant::now();
+    let junctions = filter_sj(total_sj, params);
+    final_pass_timing.stats_and_junctions += final_junctions.elapsed();
+    if write_text_outputs && params.out_sj_yes {
+        let sj_path = PathBuf::from(format!("{}SJ.out.tab", params.out_file_name_prefix));
+        write_sj_out_tab(&sj_path, &junctions, index)?;
+    }
+    final_pass_timing.wall = final_pass_start.elapsed();
+    let elapsed_secs = t0.elapsed().as_secs_f64();
+    if write_text_outputs {
+        let log_path = PathBuf::from(format!("{}Log.final.out", params.out_file_name_prefix));
+        total_stats.write_log_final(&log_path, elapsed_secs)?;
+    }
+
+    final_pass_timing.commit_and_sink += sink_start_time + final_output.elapsed();
+    Ok(AlignRunSummary {
+        stats: total_stats,
+        junctions,
+        pass1_stats,
+        pass1_junctions,
+        startup_insert,
+        pass2_insert,
+        pass1_timing,
+        final_pass_timing,
+        sjdb_insert_time,
+        elapsed_secs,
+    })
+}
+
+/// Convenience driver for standard disk FASTQ -> disk BAM (`Aligned.out.bam`, optional
+/// `Aligned.toTranscriptome.out.bam`), `SJ.out.tab`, and `Log.final.out`.
+pub fn run_star_to_disk(
+    index: &mut StarIndex,
+    params: &mut StarParams,
+    emit_genomic_bam: bool,
+) -> io::Result<AlignRunSummary> {
+    run_star_to_disk_with_options(index, params, emit_genomic_bam, MappingOptions::default())
+}
+
+/// Disk FASTQ and BAM driver with explicit mapping options.
+pub fn run_star_to_disk_with_options(
+    index: &mut StarIndex,
+    params: &mut StarParams,
+    emit_genomic_bam: bool,
+    options: MappingOptions<'_>,
+) -> io::Result<AlignRunSummary> {
+    let mut source = DiskFastxSource::new(params.read_files_in.clone())?;
+    let mut sink = DiskBamSink::new(emit_genomic_bam, params.quant_tr_sam);
+    run_alignment_impl(index, params, &mut source, &mut sink, true, options)
+}
+
+/// Run single-pass STAR alignment (`--twopassMode None`) against an immutable [`StarIndex`],
+/// writing `<prefix>Aligned.out.bam`, `<prefix>SJ.out.tab`, and `<prefix>Log.final.out`.
+pub fn run_single_pass(
+    index: &StarIndex,
+    params: &StarParams,
+    emit_bam: bool,
+) -> io::Result<SinglePassSummary> {
+    let t0 = Instant::now();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(params.run_thread_n.max(1))
+        .build()
+        .map_err(io::Error::other)?;
+    let mut source = DiskFastxSource::new(params.read_files_in.clone())?;
+    let transcriptome = if params.quant_tr_sam {
+        if let Some(gtf_path) = params.sjdb_gtf_file.as_deref() {
+            let tables = parse_gtf(gtf_path, index, params)?;
+            Some(Transcriptome::from_gtf_tables(&tables))
+        } else {
+            Some(Transcriptome::load_from_dir(&index.genome_dir)?)
+        }
+    } else {
+        None
+    };
+
+    let mut sink = DiskBamSink::new(emit_bam, params.quant_tr_sam);
+    sink.on_start(index, transcriptome.as_ref(), params)?;
+    let (total_stats, total_sj, _) = execute_mapping_pass(
+        index,
+        transcriptome.as_ref(),
+        params,
+        &mut source,
+        &mut sink,
+        None,
+        &pool,
+        MappingOptions::default(),
+    )?;
+    sink.finish()?;
+
+    let junctions = filter_sj(total_sj, params);
+    if params.out_sj_yes {
+        let sj_path = PathBuf::from(format!("{}SJ.out.tab", params.out_file_name_prefix));
+        write_sj_out_tab(&sj_path, &junctions, index)?;
+    }
+    let elapsed_secs = t0.elapsed().as_secs_f64();
+    let log_path = PathBuf::from(format!("{}Log.final.out", params.out_file_name_prefix));
+    total_stats.write_log_final(&log_path, elapsed_secs)?;
+
+    Ok(SinglePassSummary {
+        stats: total_stats,
+        junctions,
+        elapsed_secs,
+    })
+}

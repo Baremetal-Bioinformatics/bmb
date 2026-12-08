@@ -1,45 +1,54 @@
 # Results
 
 Every number on this page comes from a run whose outputs were gated identical to sarek
-3.10.0 at every stage boundary (41 artifacts for a 30× genome, 18 for an exome) unless it
-says otherwise. Hardware: one NVIDIA DGX Spark (GB10 GPU, 10 Cortex-X925 + 10 Cortex-A725
-cores, 128 GB unified memory). Timings are on HG002, GRCh38 (iGenomes GATK bundle);
-[nine more datasets](#exactness-across-samples) pass the same gates.
+3.10.0 — either final VCF record-identical in the default fused mode (`--alignments none`),
+or identical at every stage boundary (`--write-intermediates`: 41 artifacts for a 30× genome,
+18 for an exome) — unless it says otherwise. Hardware: one NVIDIA DGX Spark (GB10 GPU, 10
+Cortex-X925 + 10 Cortex-A725 cores, 128 GB unified memory). Timings are on HG002, GRCh38
+(iGenomes GATK bundle); [nine more datasets](#exactness-across-samples) pass the same gates.
 
 ## Headline
 
-| FASTQ → VCF | sarek 3.10.0 | nomics | nomics vs sarek |
+| FASTQ → VCF | sarek 3.10.0 | nomics (default fused) | nomics vs sarek |
 |---|---:|---:|---:|
-| 30× whole genome (350M pairs) | 11 h 24 min (41,044 s) | **1 h 00 min (3,619 s)** | **11.3×** |
-| Whole exome, Agilent v7 (40.9M pairs) | 1 h 08 min (4,107 / 4,134 s) | **4 min 58 s (306 / 290 s)** | **13.8×** |
+| 30× whole genome (350M pairs) | 11 h 24 min (41,044 s) | **51 min 43 s (3,103 s)** | **13.2×** |
+| Whole exome, Agilent v7 (40.9M pairs) | 1 h 08 min (4,107 / 4,134 s) | **4 min 08 s (248 s)** | **16.6×** |
 
-- **Identical output.** nomics: 41/41 artifacts at 30× (703M mapped records, 4,773,797 VCF
-  records) and 18/18 on the exome.
+- **Identical output.** Default fused `nomics run` (`--alignments none`, publishing no
+  intermediate BAM, CRAM, or FASTQ artifacts; temporary WGS prep chunks and `.nspill`
+  streams are removed as soon as consumed): 4,773,797/4,773,797 30× VCF records identical
+  (232 MB final VCF + `stages.tsv` on disk) and 42,358/42,358 exome VCF records identical
+  (2.3 MB final VCF + `stages.tsv` on disk). With
+  `--write-intermediates`: 41/41 artifacts at 30× (703M mapped records, 3,619 s after reboot)
+  and 18/18 on the exome (306 / 290 s in the 2026-10-23 bake-off).
 - **Which sarek.** The goldens are sarek on arm64 and, for the 30× genome, sarek on x86 with
   HaplotypeCaller in Java mode, which matches arm64 record for record. sarek's default x86
   configuration (Intel GKL) differs in about 2% of 30× records
   ([docs/REFERENCE-VARIABILITY.md](docs/REFERENCE-VARIABILITY.md)).
-- **Same box, one job at a time,** page caches evicted between runs. The sarek times and the
-  exome nomics times are from the 2026-10-17/18 and 2026-10-23 bake-off; the 30× nomics time
-  is the 2026-10-27 run, the first after a reboot (three more runs that session, on
-  fragmented memory, took 3,930–4,024 s).
-- **Peak memory** at 30×: nomics 72.5 GB in the 2026-10-23 bake-off (77 GB in the
-  2026-10-27 build).
+- **Same box, one job at a time,** page caches evicted between runs. The sarek times are from
+  the 2026-10-17/18 and 2026-10-23 bake-offs. The default fused nomics times are from
+  2026-12-07 (30×: 3,103.4 s, zero `timing_suspect` warnings after `drop_caches` +
+  `compact_memory`, 21.7/21.7 GB index and all GPU buffers on 2 MiB pages; the earlier
+  2026-12-06 fused run on fragmented GPU pages took 3,170.2 s, prior diagnostic runs on
+  fragmented memory took 3,869–4,024 s, and the clean post-reboot diagnostic run on
+  2026-10-27 took 3,619 s) and 2026-12-06 (exome: 248.2 s).
+- **Peak memory** at 30×: nomics 77.3 GB in the 2026-12-07 fused run (76.9 GB on 2026-12-06,
+  72.5 GB in 2026-10-23, 77 GB in 2026-10-27).
 
-### Where the 30× hour goes
+### Where the 30× run goes (default fused VCF-only, 2026-12-07)
 
-| Stage | nomics | runs on |
-|---|---:|---|
-| Prep (fastp filtering and chunking) | 323 s | CPU, overlapped with alignment |
-| Alignment (BWA-MEM + sort) | 2,172 s | GPU seeding, extension and mate rescue; CPU for the rest |
-| MarkDuplicates | 286 s | CPU |
-| BQSR (BaseRecalibrator + ApplyBQSR) | 201 s | CPU |
-| HaplotypeCaller | 938 s | CPU, with a share of PairHMM on the GPU |
-| **Total** | **3,619 s** | |
+| Stage | nomics (fused) | prior diagnostic (2026-10-27) | runs on |
+|---|---:|---:|---|
+| Prep (fastp filtering and chunking) | 285 s | 323 s | CPU, overlapped with alignment |
+| Alignment (BWA-MEM + sort) | 2,072 s | 2,172 s | GPU seeding, extension and mate rescue; CPU for the rest |
+| MarkDuplicates (+ in-flight BQSR tables) | 246 s | 286 s | CPU |
+| BQSR (WGS stream setup; tables in markdup, ApplyBQSR in HC) | **0.13 s** | 201 s | CPU, streamed on the fly into HaplotypeCaller (298 s apply busy time across 8 threads, hidden behind HC; in-memory exome records BQSR separately: 14.1 s) |
+| HaplotypeCaller (+ on-the-fly ApplyBQSR) | **766 s** | 938 s | CPU, with a share of PairHMM on the GPU |
+| **Total** | **3,103 s** | **3,619 s** | 232 MB final VCF (+ `stages.tsv`); 4,773,797/4,773,797 records identical |
 
-Stage times overlap slightly, so they do not sum exactly to the total. Alignment is now 60%
-of the run. Its main remaining limit is the FM-index lookups BWA's algorithm requires, which
-nomics must reproduce one for one (see [docs/LEARNINGS.md](docs/LEARNINGS.md)).
+Stage times overlap slightly (prep with alignment), so they do not sum exactly to the total.
+Alignment is now 67% of the run. Its main remaining limit is the FM-index lookups BWA's
+algorithm requires, which nomics must reproduce one for one (see [docs/LEARNINGS.md](docs/LEARNINGS.md)).
 
 ## Exactness across samples
 
@@ -101,7 +110,8 @@ fallback.
 | 5 | seed extension on the CPU (`NOMICS_GPU_EXTEND=0`) | 4,909–4,959 s |
 
 The Spark had been up for eleven days when the runs began. So about 65 minutes is what a
-machine in ordinary use gives; the 3,619 s headline is the best run, the first after a reboot.
+machine in ordinary use gives for a diagnostic 41/41 run; the 3,619 s diagnostic figure is
+the best post-reboot 41/41 run.
 
 Peak disk at 30× is 288 GB in the run directory, with the gate's intermediates kept
 (2026-11-11). Each chunk's uncompressed spill is deleted once that chunk has aligned; before
@@ -109,7 +119,9 @@ that change the same run would have peaked near 500 GB.
 
 ## How it got here
 
-The 30× genome, FASTQ → VCF, as the work progressed. Every row is 41/41 identical.
+The 30× genome, FASTQ → VCF, as the work progressed. Every row through 2026-10-27 is 41/41
+diagnostic identical; the 2026-12-06/07 default fused rows gate the final VCF
+(4,773,797/4,773,797 records identical).
 
 | Date | Wall time | What changed |
 |---|---:|---|
@@ -120,17 +132,20 @@ The 30× genome, FASTQ → VCF, as the work progressed. Every row is 41/41 ident
 | 2026-10-22 | 4,572 s | Alignment pipeline restructured: persistent engines, asynchronous GPU work, faster region merge, compact seeds |
 | 2026-10-23 | 4,003 s | Three batches in flight, faster BAM compression; first run after a reboot |
 | 2026-10-25 | 3,818 s | BQSR tables built during duplicate marking; fused extension the default |
-| 2026-10-27 | **3,619 s** | Mate-rescue kernel 2.2× faster, seed-kernel trims, two-pass seeding |
+| 2026-10-27 | 3,619 s (60.3 min) | Mate-rescue kernel 2.2× faster, seed-kernel trims, two-pass seeding (41/41 diagnostic, clean post-reboot) |
+| 2026-12-06 | 3,170 s (52 min 50 s) | Default fused VCF-only (`--alignments none`): `ApplyBQSR` streamed on the fly into HaplotypeCaller, publishing no intermediate BAM, CRAM, or FASTQ artifacts (232 MB final VCF + `stages.tsv` on disk, 4,773,797/4,773,797 records identical; fragmented GPU pages) |
+| 2026-12-07 | **3,103 s (51 min 43 s)** | Clean zero-fragmentation fused VCF-only (`drop_caches` + `compact_memory`, 100% 2 MiB hugepages, exact `CoordMerger` + conditional HC drain; 232 MB final VCF + `stages.tsv`, 4,773,797/4,773,797 records identical) |
 
 The exome went from 785 s (2026-10-09, separate commands per stage) to 704 s as one process
-the same day, then 459/462 s (10-17/18 bake-off), 379 s (10-19) and 298 s (10-23, mean of
-two runs).
+the same day, then 459/462 s (10-17/18 bake-off), 379 s (10-19), 298 s (10-23, diagnostic
+18/18 mean of two runs), and **248 s (4 min 08 s)** in default fused VCF-only mode (2026-12-06,
+2.3 MB final VCF + `stages.tsv` on disk, 42,358/42,358 records identical).
 
 ## Other platforms
 
 | Platform | 30× FASTQ → VCF | Exome |
 |---|---:|---:|
-| DGX Spark, CUDA | 1 h 00 min | 4 min 58 s |
+| DGX Spark, CUDA (default fused) | **51 min 43 s (3,103 s)** *(diagnostic 41/41: 1 h 00 min)* | **4 min 08 s (248 s)** *(diagnostic 18/18: 4 min 58 s)* |
 | Apple M5 Ultra (36 cores, 80-core GPU, 512 GB), Metal | 26 min 47 s (1,607 s, median of 3; 129 Wh at the wall) | |
 | Apple M5 Ultra, CPU only | 1 h 11 min (4,288 s, one run; 223 Wh at the wall) | |
 | Apple M4 Max (16 cores, 40-core GPU), Metal | 1 h 17 min (4,592 s) | 5 min 20 s (320 s) |
@@ -148,9 +163,12 @@ PairHMM stays on the CPU, since Metal has no double precision
 ## Caveats
 
 - **Memory state moves times by 5–10%.** On a machine that has been up for a while, the
-  index and GPU buffers may not get 2 MiB pages; a 30× run then takes 3,869–4,024 s, still
-  with identical output ([Repeatability](#repeatability)). The best numbers above are from
-  runs right after a boot. [REPRODUCE.md](REPRODUCE.md) explains how runs flag this.
+  index and GPU buffers may not get 2 MiB pages; a diagnostic 41/41 30× run then takes
+  3,869–4,024 s, still with identical output ([Repeatability](#repeatability)). The best
+  diagnostic 41/41 numbers above are from runs right after a boot; the 2026-12-07 default
+  fused 30× run (3,103 s) ran with clean 2 MiB hugepages after `drop_caches` +
+  `compact_memory` (vs 3,170 s on 2026-12-06 with fragmented GPU pages).
+  [REPRODUCE.md](REPRODUCE.md) explains how runs flag this.
 - **Single runs in the timeline.** Each row of "How it got here" is one 30× run, an hour
   each; chunk-level and exome measurements are repeated. Differences under ~30 s are not
   claimed.
@@ -160,8 +178,127 @@ PairHMM stays on the CPU, since Metal has no double precision
 - **What is not compared:** `samtools merge`'s side output (`mapped/*.sorted.bam`), whose
   read-group suffixes are random in the reference itself, and FastQC's rendered pages and
   images ([docs/GATES.md](docs/GATES.md)). The timings above are of runs without the QC
-  reports; `nomics run --reports` writes them and is not yet tuned (an exome takes 373 s
-  with them against 278 s without; at 30× the reports made at the end take 370 s).
+  reports. `nomics run --reports` now fuses `samtools stats` and `mosdepth` directly into the
+  live MarkDuplicates and BQSR/HaplotypeCaller streams (working even in default `--alignments
+  none` with zero BAM/CRAM files): on `tier1` exome (2026-12-06), fused `--reports --wes`
+  takes **348.5 s** against **248.2 s** without (`reports` post-stage `0.038 s`, 26/26 QC
+  reports identical; previously 373 s vs 278 s with post-run BAM re-reads, and +370 s at 30×).
 
 Per-stage detail: [bench/](bench/). Design notes behind each step of the timeline:
 [docs/strategy/](docs/strategy/).
+
+---
+
+## RNA-seq (`nf-core/rnaseq 3.27.0`, `--aligner star_salmon`)
+
+Single-process `nomics rnaseq` on the same NVIDIA DGX Spark (GB10 GPU, 20 ARM cores, 128 GB unified memory): raw FASTQs → Trim Galore 2.3.0 + raw/post-trim FastQC → STAR 2.7.11b two-pass + `TranscriptomeSAM` (GB10 CUDA wavefront seeding, in-place THP index) → zero-BAM Salmon 2.7.0 VBEM → `tximport` (all 10 merged TSVs) → Picard 3.5.0 MarkDuplicates → single resident BAM + `samtools 1.24` `.bai`/stats/flagstat/idxstats + UCSC `bigWig` + RSeQC 5.0.4 (7 modules) + `dupRadar 1.38.0` + `featureCounts 2.1.1` biotype QC.
+
+The [Spark RNA-seq validation](docs/validation/rnaseq-final-spark.md)
+recorded the following results on the rebased implementation before the review fixes.
+Reference comparisons use the [RNA golden ledger](reference/RNA-GOLDENS.md).
+
+| Dataset | Page cache | CPU wall | GB10 GPU wall | Peak RSS | Comparison |
+|---|---|---:|---:|---|---|
+| Tier0, 460,325 pairs | Warm after a warm-up | 10.0 s | 9.7–9.8 s | | |
+| Tier0 | Inputs evicted | 12.0 s | 11.8 s | CPU 5.7 GiB, GPU 8.0 GiB | 53/57 files matched the single-thread golden under the gates, with an additional two-sided BAI pass. All 2,088,581 markdup records matched. |
+| NA12716, 20 million pairs | Warm after a warm-up | 255.3 s median | 210.4 s median | CPU 61.4 GiB, GPU 64.1 GiB | 41/43 stable files matched the golden. The two differences were the dupRadar fit and featureCounts command line. |
+| NA12716 | Inputs evicted | 277.4 s median | 239.1 s median | CPU 61.5 GiB, GPU 64.0–64.1 GiB | 1.16× GPU speedup over CPU in this cache state, compared with 1.21× warm. |
+| NA12716 `--spill` | Inputs evicted | | 238.5 s | GPU 43.1 GiB | 63 files byte-identical to the in-memory run, plus the normalized STAR log. |
+| TIER0 and NA11832 cohort | Inputs evicted | | 99.0 s | GPU 7.3 GiB | 77/104 matched a single 12-thread stock run, including all ten merged tables. |
+
+The review-fix rerun used one sample per arm on the same Spark. “Evicted” applies
+to the FASTQs, reference and STAR index. Warm tier0 runs followed a completed
+run on the same inputs. These are validation timings and the workspace tests ran
+concurrently.
+
+| Dataset | Cache state | CPU wall / peak RSS | GB10 GPU wall / peak RSS |
+|---|---|---:|---:|
+| Tier0 | Warm | 10.23 s / 5.6 GiB | 10.04 s / 8.0 GiB |
+| Tier0 | Inputs evicted | 12.08 s / 5.7 GiB | 11.95 s / 8.0 GiB |
+| NA12716 | Inputs evicted | 291.44 s / 61.5 GiB | 260.93 s / 64.0 GiB |
+
+Against the single-thread tier0 golden, 54 of 58 published counterpart files
+matched under the content gates. The two-sided BAI comparison adds one match.
+All 2,088,581 markdup records and the non-provenance header matched. The three
+remaining file differences are the unseeded saturation plot, the printed
+dupRadar coefficients and a trimmed FastQC report. On each nomics markdup
+BAM, the seeded RSeQC 5.0.4 replay matched the exact plot script and all 20
+TSV rows at seeds 0 and −4294967297. The six inputs were tier0, NA12716_20M,
+odd pairs, reverse stranded, trunc75 and NA11832. All six stock 100% endpoints
+also matched. [Spark gate results and commands](docs/validation/rnaseq-final-spark.md)
+
+On NA12716, 42 of the 43 reference-stable files matched. The remaining stable
+difference is the dupRadar fit. The CPU and GPU runs had 64 byte-identical
+files plus the normalized STAR log, including identical BAMs with 53,855,380
+records. When compared directly with the 12-thread stock BAM, the record order
+and primary alignments can differ, while the non-provenance header matches.
+
+## Single-cell RNA-seq (STARsolo)
+
+The PBMC 1k v3 golden was produced by a STAR **2.7.10b** arm64 source build
+using the nf-core/scrnaseq 4.2.0 STAR_ALIGN command and a STAR **2.7.11b** index.
+Independent validation matched all ten `Solo.out` files, 126,092 junctions in
+`SJ.out.tab`, and the normalized `Log.final.out` on both backends. The GPU
+run took 216.6 s at 38.4 GiB and read the index from disk (24.6 s). The CPU
+run took 310.8 s at 37.2 GiB with a cached index (1.9 s). Each arm ran once.
+
+---
+
+## RNA-seq variant preprocessing and calling
+
+The standalone and end-to-end comparisons use the [RNA variant gates](docs/GATES.md#rna-seq-variant-preprocessing-with-standalone-splitncigarreads)
+and the [hand-run STAR/GATK oracle](docs/spec/rnavar.md#4-golden-provenance).
+A stock nf-core/rnavar 1.3.0 run remains outstanding.
+
+Standalone SplitNCigarReads on DGX Spark with 20 threads and no explicit
+page-cache eviction. Both BAM record streams match GATK in file order, and
+both sides of the htsjdk BAI gate pass.
+
+| Dataset | Records | Wall time | Peak RSS |
+|---|---:|---:|---:|
+| Tier0 | 2,237,688 | 6.73 s | 1.91 GiB |
+| NA12716_20M | 64,956,240 | 72.47 s | 34.49 GiB |
+
+Tier0 on DGX Spark (20 threads). These runs were made without explicit page-cache eviction.
+The known-sites cache already existed.
+
+| Input | Wall time | Peak RSS | Comparison |
+|---|---:|---:|---|
+| `--split-bam` | 3.63 s | 1.88 GiB | 1,256,062 recalibrated records and both 2,208-record VCFs match GATK, including BAM tag order. |
+| `--bam` | 7.88 s | 1.68 GiB | 1,232,291 split records, 1,217,496 recalibrated records and both 2,200-record VCFs match the interval-aware GATK chain. |
+| FASTQ, GPU STAR | 13.54 s | 4.83 GiB | BAM records, recalibration table and both 2,200-record VCFs match the interval-aware one-thread STAR/GATK oracle. The BAM headers carry the documented STAR command-line residual. |
+| FASTQ, CPU STAR | 13.52 s | 4.19 GiB | Same comparison as the GPU run. |
+
+NA12716_20M uses the paired ERR188140 20M FASTQs, `star_full`, the GRCh38
+primary-assembly FASTA, GENCODE v49 and the same Mills/dbSNP 146 known sites as
+the prior review. Both arms use 20 threads and CPU PairHMM. The CPU arm adds
+`--no-gpu` to disable CUDA STAR seeding.
+
+For each arm, the timing driver pre-read the STAR index, FASTQs, FASTA, GTF,
+and known-sites cache, then measured a new `nomics rnavar` process with
+`/usr/bin/time -v`. The test order was GPU, CPU, CPU, GPU, GPU, CPU. The Spark resource lock covered all six runs. The STAR index load time is
+reported alongside wall time to make the effect of filesystem caching visible.
+
+| Run | STAR backend | Wall time | Peak RSS | STAR index load |
+|---|---|---:|---:|---:|
+| 1 | GPU | 351.70 s | 49.81 GiB | 6.09 s |
+| 2 | CPU | 398.18 s | 49.44 GiB | 9.89 s |
+| 3 | CPU | 379.46 s | 49.27 GiB | 2.16 s |
+| 4 | GPU | 333.14 s | 49.58 GiB | 2.34 s |
+| 5 | GPU | 323.45 s | 49.91 GiB | 2.33 s |
+| 6 | CPU | 375.21 s | 49.16 GiB | 2.33 s |
+
+The GPU STAR median was **333.14 s** against **379.46 s** on CPU STAR
+(**1.14×** end to end). The interval-aware split processed 41,283,314 input
+records and emitted 51,766,294. All six runs produced byte-identical markdup
+and recalibrated BAMs, BAIs and recalibration tables. A follow-up SHA-256
+check on the retained files confirmed equality of both compressed VCFs and
+both TBI indexes across the six runs. The filtered VCF has 44,070 records and
+38,269 PASS. [Per-run VCF and TBI SHA-256 digests](docs/validation/rnavar-na12716-vcf-tbi-sha256.txt)
+This full-depth benchmark measures CPU/GPU parity. The GATK comparisons use
+the RNA variant tier0 and NA12716_20M chr20 chains and the standalone split goldens.
+
+The Spark scripts and logs for these runs are under
+`~/omics/runs/fix-rnavar-review-20261204`. The CUDA release binary was built
+from `dda8ae6` with Rust 1.99.1. That source matches the first-round #119
+rebase. The second-round changes have separate parity results.

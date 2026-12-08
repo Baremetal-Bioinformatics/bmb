@@ -75,6 +75,18 @@ pub struct Batch {
 }
 
 impl Batch {
+    pub fn with_capacity(bytes: usize, records: usize) -> Self {
+        Batch {
+            data: Vec::with_capacity(bytes),
+            ends: Vec::with_capacity(records),
+        }
+    }
+
+    pub fn push(&mut self, record: &[u8]) {
+        self.data.extend_from_slice(record);
+        self.ends.push(self.data.len());
+    }
+
     pub fn len(&self) -> usize {
         self.ends.len()
     }
@@ -163,6 +175,24 @@ impl BamStream {
                 reader: Some(reader),
             },
         })
+    }
+
+    /// Construct a `BamStream` fed by a caller-spawned producer thread (for
+    /// example, on-the-fly BQSR recalibration feeding HaplotypeCaller).
+    pub fn from_producer(
+        header: Header,
+        rx: Receiver<io::Result<Batch>>,
+        shutdown: Arc<AtomicBool>,
+        reader: JoinHandle<()>,
+    ) -> BamStream {
+        BamStream {
+            header,
+            producer: BamProducer {
+                rx: Some(rx),
+                shutdown,
+                reader: Some(reader),
+            },
+        }
     }
 
     /// The next non-empty batch, or `None` at the end of the file.

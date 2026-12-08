@@ -367,8 +367,101 @@ pub fn run(
     check_af(&[af], false)?;
     Ok(stats)
 }
+/// Result of an in-memory pileup summary traversal for a group or contig.
+pub struct PileupPart {
+    pub sample: String,
+    pub rows: Vec<PileupSummary>,
+    pub stats: Stats,
+    pub af_state: AfState,
+}
+/// Collect pileup summaries for a whole group into memory, validating AF presence.
+pub fn collect(
+    input: &Path,
+    variant: &Path,
+    reference: &Path,
+    bed: &Path,
+) -> io::Result<PileupPart> {
+    let part = collect_part(input, variant, reference, bed, None)?;
+    check_af(std::slice::from_ref(&part.af_state), false)?;
+    Ok(part)
+}
+enum PileupSink<'a> {
+    File {
+        path: &'a Path,
+        writer: Option<std::io::BufWriter<File>>,
+    },
+    Memory {
+        sample: &'a mut String,
+        rows: &'a mut Vec<PileupSummary>,
+    },
+}
+impl PileupSink<'_> {
+    fn on_sample(&mut self, sample: &str) -> io::Result<()> {
+        match self {
+            Self::File { path, writer } => {
+                // Defer creating/truncating the output table until all inputs
+                // (BAM, reference, FAI, BED, variant VCF, tabix, BamQuery) have
+                // been opened and validated.
+                let mut w = std::io::BufWriter::new(File::create(path)?);
+                pileup_summary::write_header(&mut w, Some(sample))?;
+                *writer = Some(w);
+                Ok(())
+            }
+            Self::Memory { sample: dst, .. } => {
+                **dst = sample.to_owned();
+                Ok(())
+            }
+        }
+    }
+    fn on_row(&mut self, row: PileupSummary) -> io::Result<()> {
+        match self {
+            Self::File { writer, .. } => pileup_summary::write_record(
+                writer
+                    .as_mut()
+                    .expect("PileupSink::on_sample must precede on_row"),
+                &row,
+            ),
+            Self::Memory { rows, .. } => {
+                rows.push(row);
+                Ok(())
+            }
+        }
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        use std::io::Write;
+        if let Self::File {
+            writer: Some(w), ..
+        } = self
+        {
+            w.flush()?;
+        }
+        Ok(())
+    }
+}
+/// Collect pileup summaries for one contig (or whole BED when `contig` is `None`) in memory.
+pub fn collect_part(
+    input: &Path,
+    variant: &Path,
+    reference: &Path,
+    bed: &Path,
+    contig: Option<usize>,
+) -> io::Result<PileupPart> {
+    let mut sample = String::new();
+    let mut rows = Vec::new();
+    let mut sink = PileupSink::Memory {
+        sample: &mut sample,
+        rows: &mut rows,
+    };
+    let (stats, af_state) = traverse_part(input, variant, reference, bed, contig, &mut sink)?;
+    Ok(PileupPart {
+        sample,
+        rows,
+        stats,
+        af_state,
+    })
+}
 /// Group-level AF state must be reduced before deciding whether to fail.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct AfState {
     first_missing: Option<String>,
     saw_with: bool,
@@ -396,6 +489,22 @@ pub fn run_part(
     bed: &Path,
     output: &Path,
     contig: Option<usize>,
+) -> io::Result<(Stats, AfState)> {
+    let mut sink = PileupSink::File {
+        path: output,
+        writer: None,
+    };
+    let result = traverse_part(input, variant, reference, bed, contig, &mut sink)?;
+    sink.finish()?;
+    Ok(result)
+}
+fn traverse_part(
+    input: &Path,
+    variant: &Path,
+    reference: &Path,
+    bed: &Path,
+    contig: Option<usize>,
+    sink: &mut PileupSink<'_>,
 ) -> io::Result<(Stats, AfState)> {
     let mut header_reader = BgzfReader::new(BufReader::new(File::open(input)?));
     let header = Header::read(&mut header_reader)?;
@@ -450,8 +559,7 @@ pub fn run_part(
         .collect();
     let mut bam = BamQuery::open(input, &queries)?;
     let mut stats = Stats::default();
-    let mut writer = std::io::BufWriter::new(File::create(output)?);
-    pileup_summary::write_header(&mut writer, Some(&sample))?;
+    sink.on_sample(&sample)?;
     let mut raw = Vec::new();
     let mut pending = bam.next_record(&mut raw)?;
     let mut af_state = AfState::default();
@@ -508,22 +616,17 @@ pub fn run_part(
             let ref_count = site.counts[ref_index];
             let alt_count = site.counts[alt_index];
             let total = site.counts.iter().fold(0i32, |a, b| a.wrapping_add(*b));
-            pileup_summary::write_record(
-                &mut writer,
-                &PileupSummary {
-                    contig: String::from_utf8_lossy(&header.refs[tid].name).into_owned(),
-                    position: site.position,
-                    ref_count,
-                    alt_count,
-                    other_alt_count: total.wrapping_sub(ref_count).wrapping_sub(alt_count),
-                    allele_frequency: af,
-                },
-            )?;
+            sink.on_row(PileupSummary {
+                contig: String::from_utf8_lossy(&header.refs[tid].name).into_owned(),
+                position: site.position,
+                ref_count,
+                alt_count,
+                other_alt_count: total.wrapping_sub(ref_count).wrapping_sub(alt_count),
+                allele_frequency: af,
+            })?;
             stats.rows += 1;
         }
     }
-    use std::io::Write;
-    writer.flush()?;
     Ok((stats, af_state))
 }
 
@@ -728,5 +831,34 @@ mod tests {
             assert!(!good_cigar(&cigar));
         }
         assert!(good_cigar(&[1 << 4 | 6, 1 << 4])); // leading padding allowed by htsjdk
+    }
+    #[test]
+    fn run_part_missing_bam_leaves_existing_output_untouched() {
+        let dir = std::env::temp_dir().join(format!(
+            "nomics-pileup-defer-output-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("existing.pileups.table");
+        let sentinel = b"#<METADATA>SAMPLE=PREEXISTING\ncontig\tposition\tref_count\talt_count\tother_alt_count\tallele_frequency\n";
+        std::fs::write(&output, sentinel).unwrap();
+
+        let err = run_part(
+            &dir.join("missing.bam"),
+            &dir.join("missing.vcf.gz"),
+            &dir.join("missing.fa"),
+            &dir.join("missing.bed"),
+            &output,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            sentinel,
+            "existing output file must not be truncated when input setup fails"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

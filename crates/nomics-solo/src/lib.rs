@@ -1,5 +1,9 @@
 //! Fresh implementation of STAR 2.7.10b's default CB_UMI_Simple/Gene counting.
-//! Alignment evidence is supplied by an oracle BAM; corrected CB/UB are never read.
+//! Count grouped read events or an oracle BAM using the same correction and output path.
+#![forbid(unsafe_code)]
+mod stream;
+pub use count as run;
+pub use stream::{SoloReadEvent, SoloStream, SoloStreamConfig};
 mod barcode;
 mod output;
 mod umi;
@@ -58,6 +62,35 @@ struct Stats {
     rna_q30: u64,
     mapped: u64,
     unique: u64,
+}
+
+impl Stats {
+    #[allow(clippy::too_many_arguments)]
+    fn observe(
+        &mut self,
+        wl: &mut Whitelist,
+        m: &Match,
+        cq: &[u8],
+        uq: &[u8],
+        rna: &[u8],
+        q30: u8,
+        nh: u32,
+    ) {
+        self.reads += 1;
+        self.bar[m.stat()] += 1;
+        if m.code == 0 {
+            wl.exact[m.candidates[0].0 as usize] += 1;
+        }
+        self.cb_bases += 28;
+        self.cb_q30 += cq.iter().chain(uq).filter(|&&q| q >= 63).count() as u64;
+        self.rna_bases += rna.len() as u64;
+        self.rna_q30 += rna.iter().filter(|&&q| q >= q30).count() as u64;
+        self.mapped += u64::from(nh > 0);
+        self.unique += u64::from(nh == 1);
+        if nh == 0 && m.code >= 0 {
+            self.feat[0] += 1;
+        }
+    }
 }
 
 // A read with potentially several genomic alignments. Retain at most two distinct
@@ -136,22 +169,16 @@ fn gene_evidence(view: &RecordView<'_>, features: &HashMap<Vec<u8>, u32>) -> io:
 fn record_gene(
     genes: &[u32],
     multi: bool,
-    raw: &[u8; 44],
     m: &Match,
     stats: &mut Stats,
-    spool: &mut BufWriter<File>,
+    keep: impl FnOnce(u32) -> io::Result<()>,
 ) -> io::Result<()> {
     if m.code < 0 {
         return Ok(());
     }
     match genes.len() {
         0 => stats.feat[1] += 1,
-        1 => {
-            // Spool the raw tags, not corrected barcode assignments. All priors
-            // must be complete before any non-exact barcode can be resolved.
-            spool.write_all(&genes[0].to_le_bytes())?;
-            spool.write_all(raw)?;
-        }
+        1 => keep(genes[0])?,
         _ => {
             stats.feat[2] += 1;
             if multi {
@@ -163,6 +190,16 @@ fn record_gene(
 }
 
 struct Scratch(PathBuf);
+impl Scratch {
+    fn new(output: &Path) -> io::Result<Self> {
+        fs::create_dir_all(output.parent().unwrap_or(Path::new(".")))?;
+        let mut path = output.as_os_str().to_owned();
+        path.push(format!(".solo-tmp-{}", std::process::id()));
+        let path = PathBuf::from(path);
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -178,12 +215,7 @@ pub fn count(config: &Config) -> io::Result<Report> {
             "output directory already exists",
         ));
     }
-    fs::create_dir_all(config.output.parent().unwrap_or(Path::new(".")))?;
-    let scratch_path = config
-        .output
-        .with_extension(format!("solo-tmp-{}", std::process::id()));
-    fs::create_dir(&scratch_path)?;
-    let scratch = Scratch(scratch_path);
+    let scratch = Scratch::new(&config.output)?;
     let mut features_text = String::new();
     open_text(&config.features)?.read_to_string(&mut features_text)?;
     let mut features = HashMap::new();
@@ -249,24 +281,16 @@ pub fn count(config: &Config) -> io::Result<Report> {
             raw[32..].copy_from_slice(ur);
             let m = wl.match_read(cb, cq, ur);
             if primary {
-                stats.reads += 1;
-                stats.bar[m.stat()] += 1;
-                if m.code == 0 {
-                    wl.exact[m.candidates[0].0 as usize] += 1;
-                }
-                stats.cb_bases += 28;
-                stats.cb_q30 += cq.iter().chain(uq).filter(|&&q| q >= 63).count() as u64;
                 let qualities = v.quals().ok_or_else(|| invalid("RNA qualities absent"))?;
-                stats.rna_bases += qualities.len() as u64;
-                stats.rna_q30 += qualities.iter().filter(|&&q| q >= 30).count() as u64;
-                if mapped {
-                    stats.mapped += 1;
-                    if nh == 1 {
-                        stats.unique += 1;
-                    }
-                } else if m.code >= 0 {
-                    stats.feat[0] += 1;
-                }
+                stats.observe(
+                    &mut wl,
+                    &m,
+                    cq,
+                    uq,
+                    qualities,
+                    30,
+                    if mapped { nh } else { 0 },
+                );
             }
             if !mapped {
                 continue;
@@ -276,7 +300,10 @@ pub fn count(config: &Config) -> io::Result<Report> {
                 if !primary {
                     return Err(invalid("NH=1 secondary alignment"));
                 }
-                record_gene(&genes, false, &raw, &m, &mut stats, &mut spool)?;
+                record_gene(&genes, false, &m, &mut stats, |g| {
+                    spool.write_all(&g.to_le_bytes())?;
+                    spool.write_all(&raw)
+                })?;
             } else if m.code >= 0 {
                 let mut hash = DefaultHasher::new();
                 v.read_name().hash(&mut hash);
@@ -355,7 +382,10 @@ pub fn count(config: &Config) -> io::Result<Report> {
                 ));
             }
             let m = wl.match_read(&r.raw[..16], &r.raw[16..32], &r.raw[32..]);
-            record_gene(&r.genes, true, &r.raw, &m, &mut stats, &mut spool)?;
+            record_gene(&r.genes, true, &m, &mut stats, |g| {
+                spool.write_all(&g.to_le_bytes())?;
+                spool.write_all(&r.raw)
+            })?;
         }
         fs::remove_file(path)?;
     }
@@ -366,14 +396,46 @@ pub fn count(config: &Config) -> io::Result<Report> {
         start.elapsed().as_secs_f64()
     );
     let capacity = File::open(&spool_path)?.metadata()?.len() as usize / 48;
+    let mut reader = BufReader::with_capacity(1 << 20, File::open(&spool_path)?);
+    // The open reader keeps the spool alive until correction completes.
+    #[cfg(unix)]
+    fs::remove_file(spool_path)?;
+    let records = (0..capacity).map(move |_| {
+        let mut record = [0; 48];
+        reader.read_exact(&mut record)?;
+        Ok(record)
+    });
+    finish_count(
+        &config.output,
+        1000,
+        features_text,
+        wl,
+        stats,
+        scratch,
+        start,
+        capacity,
+        records,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_count(
+    output: &Path,
+    expected_cells: u32,
+    features_text: String,
+    wl: Whitelist,
+    mut stats: Stats,
+    scratch: Scratch,
+    start: Instant,
+    capacity: usize,
+    records: impl Iterator<Item = io::Result<[u8; 48]>>,
+) -> io::Result<Report> {
     let mut accepted = HostArray::<u64>::zeroed(capacity)?;
     let mut accepted_len = 0;
     let mut read_counts = HostArray::<u32>::zeroed(wl.len)?;
     let mut tentative = HostArray::<u64>::zeroed(wl.len.div_ceil(64))?;
-    let mut reader = BufReader::with_capacity(1 << 20, File::open(&spool_path)?);
-    let mut record = [0; 48];
-    for _ in 0..capacity {
-        reader.read_exact(&mut record)?;
+    for record in records {
+        let record = record?;
         let gene = u32::from_le_bytes(record[..4].try_into().unwrap());
         let m = wl.match_cb(&record[4..20], &record[20..36]);
         for &(cb, _) in &m.candidates {
@@ -393,8 +455,6 @@ pub fn count(config: &Config) -> io::Result<Report> {
             Err(stat) => stats.feat[stat] += 1,
         }
     }
-    drop(reader);
-    fs::remove_file(spool_path)?;
     stats.feat[6] = accepted_len as u64;
     stats.feat[8] = accepted_len as u64;
     accepted[..accepted_len].sort_unstable();
@@ -436,9 +496,10 @@ pub fn count(config: &Config) -> io::Result<Report> {
     stats.feat[9] = gene_counts.iter().filter(|&&x| x > 0).count() as u64;
     stats.feat[10] = umi_counts.iter().map(|&x| u64::from(x)).sum();
     // Publish only after all parsing and counting has succeeded.
-    fs::create_dir(&config.output)?;
-    let cells = output::write(
-        config,
+    fs::create_dir(output)?;
+    let result = output::write(
+        output,
+        expected_cells,
         &features_text,
         &wl,
         &stats,
@@ -451,7 +512,10 @@ pub fn count(config: &Config) -> io::Result<Report> {
             .iter()
             .map(|word| word.count_ones() as usize)
             .sum(),
-    )?;
+    );
+    let cells = result.inspect_err(|_| {
+        let _ = fs::remove_dir_all(output);
+    })?;
     Ok(Report {
         reads: stats.reads,
         counted_reads: stats.feat[6],

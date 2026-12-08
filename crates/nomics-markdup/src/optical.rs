@@ -28,14 +28,27 @@ pub struct Location {
 }
 
 impl Location {
-    /// A MarkDuplicates read end's location: x and y narrowed to 16 bits as
-    /// `PhysicalLocationShort.setX`/`setY` do (`(short) x`, then widened).
+    /// A MarkDuplicates read end's location in Picard 3.4.0 / GATK 4.6.2.0:
+    /// x and y narrowed to 16 bits as `PhysicalLocationShort.setX`/`setY` do
+    /// (`(short) x`, then widened).
     pub fn read_end(read_group: i16, tile: i16, x: i32, y: i32) -> Location {
         Location {
             read_group,
             tile,
             x: i32::from(x as i16),
             y: i32::from(y as i16),
+        }
+    }
+
+    /// A MarkDuplicates read end's location in Picard 3.5.0
+    /// (`PhysicalLocationInt`, `broadinstitute/picard#2034`): full 32-bit
+    /// `x` and `y` coordinates without 16-bit wrapping.
+    pub fn read_end_int(read_group: i16, tile: i16, x: i32, y: i32) -> Location {
+        Location {
+            read_group,
+            tile,
+            x,
+            y,
         }
     }
 
@@ -109,12 +122,13 @@ fn close_enough(a: &Location, b: &Location, distance: i32) -> bool {
         && b.has_location()
         && a.read_group == b.read_group
         && a.tile == b.tile
-        && (a.x - b.x).abs() <= distance
-        && (a.y - b.y).abs() <= distance
+        && (i64::from(a.x) - i64::from(b.x)).abs() <= i64::from(distance)
+        && (i64::from(a.y) - i64::from(b.y)).abs() <= i64::from(distance)
 }
 
 fn close_enough_short(a: &Location, b: &Location, distance: i32) -> bool {
-    (a.x - b.x).abs() <= distance && (a.y - b.y).abs() <= distance
+    (i64::from(a.x) - i64::from(b.x)).abs() <= i64::from(distance)
+        && (i64::from(a.y) - i64::from(b.y)).abs() <= i64::from(distance)
 }
 
 /// `findOpticalDuplicates(list, keeper)`: `keeper` is the keeper's position
@@ -128,7 +142,7 @@ pub fn find_optical_duplicates(
 ) -> Vec<bool> {
     let n = list.len();
     let flags = vec![false; n];
-    if n < 2 || n > MAX_DUPLICATE_SET_SIZE {
+    if !(2..=MAX_DUPLICATE_SET_SIZE).contains(&n) {
         return flags;
     }
     // keeperOrNull: the keeper only counts when in the list with a location.
@@ -314,6 +328,29 @@ mod tests {
         assert_eq!(
             find_optical_duplicates(&[a, b], Some(0), true),
             vec![false, false]
+        );
+    }
+
+    #[test]
+    fn read_end_int_coordinates_do_not_wrap_in_picard_3_5() {
+        let l = Location::read_end_int(0, 1101, 32768, 37000);
+        assert_eq!((l.x, l.y), (32768, 37000));
+        let l = Location::read_end_int(0, 1101, 65536 + 12, 70000);
+        assert_eq!((l.x, l.y), (65548, 70000));
+        // Unwrapped neighbours across the i16 boundary remain 1 px apart.
+        let a = Location::read_end_int(0, 1101, 1000, 32767);
+        let b = Location::read_end_int(0, 1101, 1000, 32768);
+        assert_eq!(
+            find_optical_duplicates(&[a, b], Some(0), true),
+            vec![false, true]
+        );
+        // Large NovaSeq coordinates within 100 px cluster; >100 px do not.
+        let c = Location::read_end_int(0, 1101, 70000, 70000);
+        let d = Location::read_end_int(0, 1101, 70050, 70080);
+        let e = Location::read_end_int(0, 1101, 70200, 70000);
+        assert_eq!(
+            find_optical_duplicates(&[c, d, e], Some(0), true),
+            vec![false, true, false]
         );
     }
 

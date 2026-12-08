@@ -14,7 +14,7 @@ use crate::{
 use nomics_hc::activity::Region;
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Cursor, Read as _, Seek as _, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Cursor, Read as _, Seek as _, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -191,7 +191,88 @@ impl LocusSink for Collector {
     }
 }
 impl Collector {
-    /// Ordered reduction: integer histograms sum; serialized alt rows concatenate.
+    pub fn sample(&self) -> io::Result<&str> {
+        self.sample
+            .as_deref()
+            .ok_or_else(|| io::Error::other("missing f1r2 sample"))
+    }
+
+    pub fn reference_histograms(&self) -> &[Box<[u64; DEPTH]>; 64] {
+        &self.reference
+    }
+
+    pub fn singleton_histograms(&self) -> &[Box<[u64; DEPTH]>; 64 * 8] {
+        &self.singleton
+    }
+
+    /// Stream every collected `AltSiteRecord` in exact emission order (spilled rows first,
+    /// then in-memory tail), without creating or untarring an archive on disk.
+    pub fn for_each_record(
+        &self,
+        mut f: impl FnMut(AltSiteRecord) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if let Some(file) = &self.spilled {
+            let mut file = file.try_clone()?;
+            file.seek(SeekFrom::Start(0))?;
+            let mut reader = BufReader::new(file);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let mut fields = trimmed.split('\t');
+                let ctx_str = fields
+                    .next()
+                    .ok_or_else(|| io::Error::other("malformed spilled f1r2 row"))?;
+                let b = ctx_str.as_bytes();
+                if b.len() != 3 {
+                    return Err(io::Error::other("invalid spilled f1r2 context"));
+                }
+                let context = base(b[0])
+                    .zip(base(b[1]))
+                    .zip(base(b[2]))
+                    .map(|((a, b), c)| a * 16 + b * 4 + c)
+                    .ok_or_else(|| io::Error::other("invalid spilled f1r2 context base"))?;
+                let parse_u32 = |s: Option<&str>| {
+                    s.ok_or_else(|| io::Error::other("short spilled f1r2 row"))?
+                        .parse::<u32>()
+                        .map_err(io::Error::other)
+                };
+                let ref_count = parse_u32(fields.next())?;
+                let alt_count = parse_u32(fields.next())?;
+                let ref_f1r2 = parse_u32(fields.next())?;
+                let alt_f1r2 = parse_u32(fields.next())?;
+                let _depth = parse_u32(fields.next())?;
+                let alt_str = fields
+                    .next()
+                    .ok_or_else(|| io::Error::other("short spilled f1r2 row"))?;
+                if alt_str.len() != 1 || fields.next().is_some() {
+                    return Err(io::Error::other("malformed spilled f1r2 row"));
+                }
+                let alt = base(alt_str.as_bytes()[0])
+                    .ok_or_else(|| io::Error::other("invalid spilled f1r2 alt base"))?;
+                f(AltSiteRecord {
+                    context,
+                    ref_count,
+                    alt_count,
+                    ref_f1r2,
+                    alt_f1r2,
+                    alt,
+                })?;
+            }
+        }
+        for &rec in self.records.iter().flatten() {
+            f(rec)?;
+        }
+        Ok(())
+    }
+
+    /// Ordered reduction: integer histograms sum; alt rows concatenate in order.
     pub fn append(&mut self, mut other: Self) -> io::Result<()> {
         if self.sample.is_none() {
             self.sample = other.sample.clone();
@@ -208,6 +289,18 @@ impl Collector {
             for (a, b) in out.iter_mut().zip(part.iter()) {
                 *a += *b;
             }
+        }
+        if self.spilled.is_none() && other.spilled.is_none() {
+            for rec in other.records.into_iter().flatten() {
+                if self.records.last().is_some_and(|chunk| chunk.len() == 256) {
+                    self.spill_records()?;
+                }
+                if self.records.is_empty() {
+                    self.records.push(Vec::with_capacity(256));
+                }
+                self.records.last_mut().unwrap().push(rec);
+            }
+            return Ok(());
         }
         self.spill_records()?;
         other.spill_records()?;

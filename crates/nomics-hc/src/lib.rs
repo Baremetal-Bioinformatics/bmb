@@ -27,4 +27,5 @@ pub mod realign;
 pub mod refconfidence;
 pub mod tables;
 pub mod trim;
+pub mod variant_filtration;
 pub mod vcf;

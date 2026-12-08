@@ -70,14 +70,24 @@ echo "== run: raw FASTQs -> VCF" >&2
 # NOMICS_RUN_EXTRA: extra `nomics run` flags, e.g. --spill-prep.
 GPU_ENV=(NOMICS_GPU_SEED=1); [ -n "${NOMICS_CPU_ONLY:-}" ] && GPU_ENV=()
 # One --fastq1/--fastq2 pair per lane (FQ1/FQ2 may be arrays).
-# The fastp chunk FASTQs are only written for the gate (sarek does not publish them);
-# NOMICS_NO_INTERMEDIATES=1 measures a production run, and their gates then fail.
+# The stage-boundary artifacts (fastp chunk FASTQs, chunk BAMs, md.bam, recal.bam)
+# are written for the full gate (`--write-intermediates`). NOMICS_NO_INTERMEDIATES=1
+# runs the default fused VCF-only hot path and gates the final VCF against the golden.
 WRITE_INTERMEDIATES=(--write-intermediates); [ -n "${NOMICS_NO_INTERMEDIATES:-}" ] && WRITE_INTERMEDIATES=()
 # Free page cache first so the index and GPU buffers get 2 MiB pages: a
 # fragmented run once took 500 s instead of 345 s (NOMICS_NO_EVICT=1 skips).
 # Then compact memory where allowed (needs a sudoers rule allowing `tee /proc/sys/vm/compact_memory`;
 # skipped otherwise): eviction frees pages but does not defragment them.
 [ -n "${NOMICS_NO_EVICT:-}" ] || { python3 "$REPO/scripts/evict_caches.py" "$HOME/omics/data" "$HOME/omics/ref" "$HOME/omics/cache" "$HOME/omics/runs"; sync; echo 1 | sudo -n /usr/bin/tee /proc/sys/vm/compact_memory > /dev/null 2>&1 || true; sleep 10; }
+RUN_EXTRA=()
+if [ -n "${NOMICS_RUN_EXTRA:-}" ]; then
+  # Word-split on IFS (spaces, tabs, newlines) without globbing so `emit_gvcf`
+  # inspects the exact argument array passed to `nomics run`.
+  set -f
+  # shellcheck disable=SC2206
+  RUN_EXTRA=($NOMICS_RUN_EXTRA)
+  set +f
+fi
 FQ_ARGS=(); for i in "${!FQ1[@]}"; do FQ_ARGS+=(--fastq1 "${FQ1[$i]}" --fastq2 "${FQ2[$i]}"); done
 env "${GPU_ENV[@]}" "$BIN/nomics" run \
   "${FQ_ARGS[@]}" --reference "$REF" --targets "$BED" --outdir "$OUT" \
@@ -87,7 +97,7 @@ env "${GPU_ENV[@]}" "$BIN/nomics" run \
   --known-sites-cache "$HOME/omics/cache/known_sites.GATK.GRCh38.nks" \
   --dense-sa-cache "$HOME/omics/cache/sa${NOMICS_SA_INTERVAL:-2}.GRCh38.nsa" --dense-sa-interval "${NOMICS_SA_INTERVAL:-2}" \
   ${SCATTER_ORDER:+--scatter-order "$SCATTER_ORDER"} ${RG_DS:+--read-group-ds "$RG_DS"} \
-  --sample "$SAMPLE" --prefix $P --threads 20 ${WRITE_INTERMEDIATES[@]+"${WRITE_INTERMEDIATES[@]}"} ${GOLD_JOINT:+--emit-gvcf} ${NOMICS_RUN_EXTRA:-} \
+  --sample "$SAMPLE" --prefix $P --threads 20 ${WRITE_INTERMEDIATES[@]+"${WRITE_INTERMEDIATES[@]}"} ${GOLD_JOINT:+--emit-gvcf} ${RUN_EXTRA[@]+"${RUN_EXTRA[@]}"} \
   > "$OUT/run.log" 2>&1
 GOLD_VCF=${GOLD_VCF:-}
 [ -n "$GOLD_VCF" ] || [ -n "$GOLD_JOINT" ] || [ -n "$GOLD_DIGEST" ] || GOLD_VCF=$(ls "$GOLD"/results/variant_calling/haplotypecaller/$P/$P.haplotypecaller.vcf.gz)
@@ -101,6 +111,83 @@ grep -qE "GPU FALLBACK|GPU warm-up failed" "$OUT/run.log" && TIMING_NOTE="$TIMIN
 # ---- gates (not timed) ----
 G=$OUT/gates.txt
 : > "$G"
+if [ -n "${NOMICS_NO_INTERMEDIATES:-}" ]; then
+  LOG=$OUT/gate-final.log
+  : > "$LOG"
+  rc=0
+  gate_final() {
+    local name=$1; shift
+    if "$@" >> "$LOG" 2>&1; then
+      echo "PASS $name" >> "$G"
+    else
+      echo "FAIL $name" >> "$G"
+      rc=1
+    fi
+  }
+  emit_gvcf=0
+  for arg in ${RUN_EXTRA[@]+"${RUN_EXTRA[@]}"}; do
+    [ "$arg" = "--emit-gvcf" ] && emit_gvcf=1
+  done
+  if [ -n "$GOLD_JOINT" ]; then
+    gate_final gvcf "$BIN/nomics" dev gate-gvcf --ours "$OUT/$P.haplotypecaller.g.vcf.gz" --golden "$GOLD_JOINT/$P/$P.haplotypecaller.g.vcf.gz"
+    gate_final joint_vcf "$BIN/nomics" dev gate-vcf --ours "$OUT/joint_variant_calling/joint_germline.vcf.gz" --golden "$GOLD_JOINT/joint_variant_calling/joint_germline.vcf.gz"
+  elif [ -n "$GOLD_VCF" ] && [ "$emit_gvcf" -eq 0 ]; then
+    gate_final vcf "$BIN/nomics" dev gate-vcf --ours "$OUT/$P.haplotypecaller.vcf.gz" --golden "$GOLD_VCF"
+  elif [ -n "$GOLD_DIGEST" ]; then
+    # Digest-only tier (e.g. matrixwgs): compare the normalized final variant
+    # digest row(s), matching the mode that this invocation actually ran.
+    gold_final_manifest=$OUT/golden-final.digest.tsv
+    if [ ! -f "$GOLD_DIGEST" ]; then
+      echo "FAIL vcf (golden digest manifest missing: $GOLD_DIGEST)" >> "$G"
+      rc=1
+    elif [ "$emit_gvcf" -eq 1 ]; then
+      if ! awk -F '\t' 'NR == 1 || $1 == "gvcf" || $1 == "joint_vcf"' "$GOLD_DIGEST" > "$gold_final_manifest" 2>> "$LOG"; then
+        echo "FAIL gvcf (could not prepare golden digest manifest; see $LOG)" >> "$G"
+        rc=1
+      elif [ "$(wc -l < "$gold_final_manifest")" -lt 3 ]; then
+        echo "FAIL gvcf (no gvcf/joint_vcf rows in $GOLD_DIGEST)" >> "$G"
+        rc=1
+      elif "$BIN/nomics" dev digest --gvcf "$OUT/$P.haplotypecaller.g.vcf.gz" --joint-vcf "$OUT/joint_variant_calling/joint_germline.vcf.gz" --prefix "$P" --final-only --output "$OUT/digests.tsv" --no-cache >> "$LOG" 2>&1; then
+        if "$BIN/nomics" dev digest-compare --ours "$OUT/digests.tsv" --golden "$gold_final_manifest" >> "$LOG" 2>&1; then
+          echo "PASS gvcf" >> "$G"
+          echo "PASS joint_vcf" >> "$G"
+        else
+          echo "FAIL gvcf (digest mismatch; see $LOG)" >> "$G"
+          rc=1
+        fi
+      else
+        echo "FAIL gvcf (digest generation failed; see $LOG)" >> "$G"
+        rc=1
+      fi
+    elif ! awk -F '\t' 'NR == 1 || $1 == "vcf"' "$GOLD_DIGEST" > "$gold_final_manifest" 2>> "$LOG"; then
+      echo "FAIL vcf (could not prepare golden digest manifest; see $LOG)" >> "$G"
+      rc=1
+    elif [ "$(wc -l < "$gold_final_manifest")" -lt 2 ]; then
+      echo "FAIL vcf (no vcf row in $GOLD_DIGEST)" >> "$G"
+      rc=1
+    elif "$BIN/nomics" dev digest --vcf "$OUT/$P.haplotypecaller.vcf.gz" --prefix "$P" --final-only --output "$OUT/digests.tsv" --no-cache >> "$LOG" 2>&1; then
+      if "$BIN/nomics" dev digest-compare --ours "$OUT/digests.tsv" --golden "$gold_final_manifest" >> "$LOG" 2>&1; then
+        echo "PASS vcf" >> "$G"
+      else
+        echo "FAIL vcf (digest mismatch; see $LOG)" >> "$G"
+        rc=1
+      fi
+    else
+      echo "FAIL vcf (digest generation failed; see $LOG)" >> "$G"
+      rc=1
+    fi
+  else
+    echo "FAIL vcf (no golden VCF configured for tier $tier)" >> "$G"
+    rc=1
+  fi
+  if [ "$rc" -eq 0 ]; then
+    echo "verdict: PASS" >> "$G"
+  else
+    echo "verdict: FAIL" >> "$G"
+  fi
+  echo "== $OUT"; column -t "$OUT/stages.tsv"; cat "$G"
+  exit "$rc"
+fi
 if [ -n "$GOLD_DIGEST" ]; then
   # Whole-genome BAMs do not fit in memory for gate-bam: compare streaming
   # digests (same normalizations) against the golden run's manifest.

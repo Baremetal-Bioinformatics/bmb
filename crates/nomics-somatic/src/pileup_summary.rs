@@ -108,7 +108,13 @@ pub(crate) fn write_record(w: &mut impl Write, r: &PileupSummary) -> io::Result<
         double_to_string(r.allele_frequency)
     )
 }
-pub fn gather(inputs: &[PathBuf], dictionary: &Path, output: &Path) -> io::Result<()> {
+/// Gather in-memory per-group pileup summary tables in dictionary order, optionally
+/// writing the published gathered table to disk, and return `(sample, rows)`.
+pub fn gather_in_memory(
+    inputs: Vec<(String, Vec<PileupSummary>)>,
+    dictionary: &Path,
+    output: Option<&Path>,
+) -> io::Result<(Option<String>, Vec<PileupSummary>)> {
     let dict = std::fs::read_to_string(dictionary)?;
     let contigs: Vec<_> = dict
         .lines()
@@ -120,13 +126,7 @@ pub fn gather(inputs: &[PathBuf], dictionary: &Path, output: &Path) -> io::Resul
             "sequence dictionary has no @SQ SN entries",
         ));
     }
-    let mut tables = Vec::new();
-    for input in inputs {
-        let t = read(input)?;
-        if !t.1.is_empty() {
-            tables.push(t);
-        }
-    }
+    let mut tables: Vec<_> = inputs.into_iter().filter(|(_, r)| !r.is_empty()).collect();
     let index = |name: &str| {
         contigs
             .iter()
@@ -144,5 +144,17 @@ pub fn gather(inputs: &[PathBuf], dictionary: &Path, output: &Path) -> io::Resul
         }
         rows.append(&mut r);
     }
-    write(output, sample.as_deref(), &rows)
+    if let Some(output) = output {
+        write(output, sample.as_deref(), &rows)?;
+    }
+    Ok((sample, rows))
+}
+
+pub fn gather(inputs: &[PathBuf], dictionary: &Path, output: &Path) -> io::Result<()> {
+    let mut tables = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        tables.push(read(input)?);
+    }
+    gather_in_memory(tables, dictionary, Some(output))?;
+    Ok(())
 }

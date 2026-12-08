@@ -21,6 +21,7 @@ pub mod fasta;
 pub mod gzip;
 pub mod htsjdk_index;
 pub mod inflate;
+pub mod samtools_bai;
 pub mod spill;
 pub mod tabix;
 pub mod vcf;

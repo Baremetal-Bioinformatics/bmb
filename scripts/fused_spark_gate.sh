@@ -7,7 +7,7 @@
 #   3. end-to-end gates with fused: tier1 (18/18) and wgs20
 #   4. 30x chunk 1: CPU extension, two-pass, fused (timing off), fused (timing on)
 #
-#   nohup flock "${NOMICS_LOCK:-$HOME/.cache/uni-rnaseq-resource.lock}" timeout 8h scripts/fused_spark_gate.sh [out] &
+#   nohup flock "${NOMICS_LOCK:-$HOME/.cache/nomics-resource.lock}" timeout 8h scripts/fused_spark_gate.sh [out] &
 # Needs $FUSED_DUMP (default ~/omics/bench/fused/tier0-0001.fused.bin, copied from the Mac) and
 # $FUSED_WGS_DUMP (default ~/omics/bench/fused/wgs30-0001.fused.bin: every 110th launch of 30x chunk 1).
 set -uo pipefail

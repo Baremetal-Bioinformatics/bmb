@@ -121,6 +121,191 @@ fn header_contigs(header: &[Vec<u8>]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// In-memory raw Mutect2 VCF payload (each header and record line retains its `\n`).
+#[derive(Clone, Debug, Default)]
+pub struct RawVcf {
+    pub header: Vec<Vec<u8>>,
+    pub records: Vec<Vec<u8>>,
+}
+
+impl RawVcf {
+    pub fn write_bgzf(&self, path: &Path) -> io::Result<()> {
+        let mut out = ParallelBgzfWriter::new(File::create(path)?, 1);
+        for line in &self.header {
+            out.write_all(line)?;
+        }
+        for line in &self.records {
+            out.write_all(line)?;
+        }
+        out.finish()?;
+        Ok(())
+    }
+}
+
+fn validate_headers(
+    names: &[&str],
+    headers: &[&[Vec<u8>]],
+    sequence_dictionary: Option<&Path>,
+) -> io::Result<Vec<Vec<u8>>> {
+    let header = headers[0];
+    if !header.iter().any(|l| l.starts_with(b"##source=Mutect2")) {
+        return Err(invalid(format!(
+            "{}: not a Mutect2 VCF; only Mutect2's scatter outputs are supported",
+            names[0]
+        )));
+    }
+    let plain = |h: &[Vec<u8>]| {
+        h.iter()
+            .filter(|l| !is_command_line(l))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let reference = plain(header);
+    for (name, other) in names.iter().zip(headers).skip(1) {
+        if plain(other) != reference {
+            return Err(invalid(format!(
+                "{name}: its header differs from the first input's in more than ##GATKCommandLine; \
+                 merging different headers is not supported",
+            )));
+        }
+    }
+    let contigs = header_contigs(header);
+    if contigs.is_empty() {
+        return Err(invalid("the header has no ##contig lines"));
+    }
+    if let Some(dictionary) = sequence_dictionary {
+        let text = std::fs::read_to_string(dictionary)?;
+        let dict_names: Vec<Vec<u8>> = text
+            .lines()
+            .filter(|l| l.starts_with("@SQ\t"))
+            .filter_map(|l| l.split('\t').find_map(|f| f.strip_prefix("SN:")))
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        if dict_names != contigs {
+            return Err(invalid(format!(
+                "{}: its sequences are not the header's contigs; a dictionary that changes the \
+                 header is not supported",
+                dictionary.display()
+            )));
+        }
+    }
+    Ok(contigs)
+}
+
+fn record_key(name: &str, line: &[u8], contigs: &[Vec<u8>]) -> io::Result<(usize, u64)> {
+    if !line.ends_with(b"\n") {
+        return Err(invalid(format!("{name}: last record has no line ending")));
+    }
+    let mut fields = line.split(|&b| b == b'\t');
+    let chrom = fields.next().unwrap_or_default();
+    let pos = fields
+        .next()
+        .and_then(|p| std::str::from_utf8(p).ok())
+        .and_then(|p| p.parse::<u64>().ok())
+        .ok_or_else(|| invalid(format!("{name}: record without a position")))?;
+    let contig = contigs.iter().position(|c| c == chrom).ok_or_else(|| {
+        invalid(format!(
+            "{name}: contig {} is not in the header",
+            String::from_utf8_lossy(chrom)
+        ))
+    })?;
+    Ok((contig, pos))
+}
+
+/// In-memory `MergeVcfs` for scattered Mutect2 outputs, optionally writing the
+/// published merged BGZF VCF once without re-reading intermediates from disk.
+pub fn merge_vcfs_in_memory(
+    inputs: Vec<(String, RawVcf)>,
+    sequence_dictionary: Option<&Path>,
+    output: Option<&Path>,
+) -> io::Result<RawVcf> {
+    if inputs.is_empty() {
+        return Err(invalid("no input VCF"));
+    }
+    for (name, vcf) in &inputs {
+        if !vcf.header.last().is_some_and(|l| l.starts_with(b"#CHROM\t")) {
+            return Err(invalid(format!("{name}: no #CHROM line before the records")));
+        }
+    }
+    let names: Vec<&str> = inputs.iter().map(|(n, _)| n.as_str()).collect();
+    let headers: Vec<&[Vec<u8>]> = inputs.iter().map(|(_, v)| v.header.as_slice()).collect();
+    let contigs = validate_headers(&names, &headers, sequence_dictionary)?;
+    let header = inputs[0].1.header.clone();
+
+    struct MemInput {
+        name: String,
+        records: std::vec::IntoIter<Vec<u8>>,
+        next: Option<(Vec<u8>, (usize, u64))>,
+        last: Option<(usize, u64)>,
+    }
+    impl MemInput {
+        fn advance(&mut self, contigs: &[Vec<u8>]) -> io::Result<()> {
+            let Some(line) = self.records.next() else {
+                self.next = None;
+                return Ok(());
+            };
+            let key = record_key(&self.name, &line, contigs)?;
+            if self.last.is_some_and(|last| key < last) {
+                return Err(invalid(format!("{}: records are not sorted", self.name)));
+            }
+            self.last = Some(key);
+            self.next = Some((line, key));
+            Ok(())
+        }
+    }
+
+    let mut opened = Vec::with_capacity(inputs.len());
+    let mut total_records = 0usize;
+    for (name, vcf) in inputs {
+        total_records += vcf.records.len();
+        let mut inp = MemInput {
+            name,
+            records: vcf.records.into_iter(),
+            next: None,
+            last: None,
+        };
+        inp.advance(&contigs)?;
+        opened.push(inp);
+    }
+
+    let mut merged_records = Vec::with_capacity(total_records);
+    loop {
+        let mut best: Option<(usize, (usize, u64))> = None;
+        for (i, input) in opened.iter().enumerate() {
+            let Some((_, key)) = &input.next else {
+                continue;
+            };
+            match best {
+                Some((b, k)) if *key == k => {
+                    return Err(invalid(format!(
+                        "{} and {} both have a record at {}:{}; their order in Picard's merge \
+                         is not confirmed",
+                        opened[b].name,
+                        input.name,
+                        String::from_utf8_lossy(&contigs[key.0]),
+                        key.1
+                    )));
+                }
+                Some((_, k)) if *key > k => {}
+                _ => best = Some((i, *key)),
+            }
+        }
+        let Some((i, _)) = best else { break };
+        let (line, _) = opened[i].next.take().expect("chosen input has a record");
+        merged_records.push(line);
+        opened[i].advance(&contigs)?;
+    }
+
+    let merged = RawVcf {
+        header,
+        records: merged_records,
+    };
+    if let Some(output) = output {
+        merged.write_bgzf(output)?;
+    }
+    Ok(merged)
+}
+
 /// `MergeVcfs` for the VCFs of a scattered Mutect2. Returns the number of records written.
 pub fn merge_vcfs(inputs: &[PathBuf], sequence_dictionary: Option<&Path>, output: &Path) -> io::Result<u64> {
     if inputs.is_empty() {
@@ -136,44 +321,11 @@ pub fn merge_vcfs(inputs: &[PathBuf], sequence_dictionary: Option<&Path>, output
         headers.push(header);
         firsts.push(first);
     }
+    let name_strings: Vec<String> = inputs.iter().map(|p| p.display().to_string()).collect();
+    let names: Vec<&str> = name_strings.iter().map(String::as_str).collect();
+    let header_slices: Vec<&[Vec<u8>]> = headers.iter().map(Vec::as_slice).collect();
+    let contigs = validate_headers(&names, &header_slices, sequence_dictionary)?;
     let header = &headers[0];
-    if !header.iter().any(|l| l.starts_with(b"##source=Mutect2")) {
-        return Err(invalid(format!(
-            "{}: not a Mutect2 VCF; only Mutect2's scatter outputs are supported",
-            inputs[0].display()
-        )));
-    }
-    let plain = |h: &[Vec<u8>]| h.iter().filter(|l| !is_command_line(l)).cloned().collect::<Vec<_>>();
-    let reference = plain(header);
-    for (path, other) in inputs.iter().zip(&headers).skip(1) {
-        if plain(other) != reference {
-            return Err(invalid(format!(
-                "{}: its header differs from the first input's in more than ##GATKCommandLine; \
-                 merging different headers is not supported",
-                path.display()
-            )));
-        }
-    }
-    let contigs = header_contigs(header);
-    if contigs.is_empty() {
-        return Err(invalid("the header has no ##contig lines"));
-    }
-    if let Some(dictionary) = sequence_dictionary {
-        let text = std::fs::read_to_string(dictionary)?;
-        let names: Vec<Vec<u8>> = text
-            .lines()
-            .filter(|l| l.starts_with("@SQ\t"))
-            .filter_map(|l| l.split('\t').find_map(|f| f.strip_prefix("SN:")))
-            .map(|s| s.as_bytes().to_vec())
-            .collect();
-        if names != contigs {
-            return Err(invalid(format!(
-                "{}: its sequences are not the header's contigs; a dictionary that changes the \
-                 header is not supported",
-                dictionary.display()
-            )));
-        }
-    }
     for (input, first) in opened.iter_mut().zip(firsts) {
         input.set(first, &contigs)?;
     }
@@ -210,6 +362,28 @@ pub fn merge_vcfs(inputs: &[PathBuf], sequence_dictionary: Option<&Path>, output
     }
     out.finish()?;
     Ok(written)
+}
+
+/// In-memory `MergeMutectStats` over per-group callable counts, optionally writing the
+/// published `.vcf.gz.stats` file. Preserves exact Java double accumulation order.
+pub fn merge_mutect_stats_values(callables: &[u64], output: Option<&Path>) -> io::Result<f64> {
+    if callables.is_empty() {
+        return Err(invalid("no stats file"));
+    }
+    let mut callable = 0.0f64;
+    for &c in callables {
+        callable += c as f64;
+    }
+    if let Some(output) = output {
+        std::fs::write(
+            output,
+            format!(
+                "statistic\tvalue\ncallable\t{}\n",
+                crate::math::javafmt::double_to_string(callable)
+            ),
+        )?;
+    }
+    Ok(callable)
 }
 
 /// `MergeMutectStats`: the sum of `callable` over the inputs, printed as Java prints a double.
@@ -328,6 +502,67 @@ mod tests {
         assert!(merge_mutect_stats(&[a.clone(), other.clone()], &out).is_err());
         std::fs::write(&other, "statistic\tvalue\ncallable\tNaN\n").unwrap();
         assert!(merge_mutect_stats(&[a, other], &out).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn in_memory_merge_matches_file_merge() {
+        let d = dir("inmem");
+        let a = vcf(&d, "a.vcf", HEADER, "chr2\t5\t.\tA\tC\t.\t.\tX\n");
+        let other = HEADER.replace("\"X\"", "\"Y\"");
+        let b = vcf(
+            &d,
+            "b.vcf",
+            &other,
+            "chr1\t9\t.\tA\tC\t.\t.\tX\nchr2\t4\t.\tA\tG\t.\t.\tX\n",
+        );
+        let disk_out = d.join("disk.vcf.gz");
+        let mem_out = d.join("mem.vcf.gz");
+        merge_vcfs(&[a, b], None, &disk_out).unwrap();
+        let to_lines = |s: &str| {
+            s.as_bytes()
+                .split_inclusive(|&b| b == b'\n')
+                .map(|l| l.to_vec())
+                .collect::<Vec<_>>()
+        };
+        let merged = merge_vcfs_in_memory(
+            vec![
+                (
+                    "a.vcf".into(),
+                    RawVcf {
+                        header: to_lines(HEADER),
+                        records: to_lines("chr2\t5\t.\tA\tC\t.\t.\tX\n"),
+                    },
+                ),
+                (
+                    "b.vcf".into(),
+                    RawVcf {
+                        header: to_lines(&other),
+                        records: to_lines(
+                            "chr1\t9\t.\tA\tC\t.\t.\tX\nchr2\t4\t.\tA\tG\t.\t.\tX\n",
+                        ),
+                    },
+                ),
+            ],
+            None,
+            Some(&mem_out),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&disk_out).unwrap(), std::fs::read(&mem_out).unwrap());
+        assert_eq!(merged.records.len(), 3);
+        let disk_stats = d.join("disk.stats");
+        let mem_stats = d.join("mem.stats");
+        let sa = d.join("sa.stats");
+        let sb = d.join("sb.stats");
+        std::fs::write(&sa, "statistic\tvalue\ncallable\t2.3995465E7\n").unwrap();
+        std::fs::write(&sb, "statistic\tvalue\ncallable\t9.640902E7\n").unwrap();
+        let c_disk = merge_mutect_stats(&[sa, sb], &disk_stats).unwrap();
+        let c_mem = merge_mutect_stats_values(&[23_995_465, 96_409_020], Some(&mem_stats)).unwrap();
+        assert_eq!(c_disk.to_bits(), c_mem.to_bits());
+        assert_eq!(
+            std::fs::read(&disk_stats).unwrap(),
+            std::fs::read(&mem_stats).unwrap()
+        );
         std::fs::remove_dir_all(d).unwrap();
     }
 }

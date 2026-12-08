@@ -186,13 +186,25 @@ fn sample_args(base: &pipeline::Args, s: &Sample, outdir: PathBuf) -> pipeline::
     args.stop_after_bqsr = true;
     args
 }
-fn publish(root: &Path, work: &Path, sample: &str, mapped: bool, threads: usize) -> io::Result<PathBuf> {
+fn publish(
+    root: &Path,
+    work: &Path,
+    sample: &str,
+    mapped: bool,
+    write_intermediates: bool,
+    threads: usize,
+) -> io::Result<PathBuf> {
     let pre = root.join("results/preprocessing");
-    for (stage, suffix) in [
-        ("markduplicates", "md.bam"),
-        ("recalibrated", "recal.bam"),
-        ("recal_table", "recal.table"),
-    ] {
+    let stages: &[(&str, &str)] = if write_intermediates {
+        &[
+            ("markduplicates", "md.bam"),
+            ("recalibrated", "recal.bam"),
+            ("recal_table", "recal.table"),
+        ]
+    } else {
+        &[("recalibrated", "recal.bam"), ("recal_table", "recal.table")]
+    };
+    for (stage, suffix) in stages {
         let dir = pre.join(stage).join(sample);
         fs::create_dir_all(&dir)?;
         let name = format!("{sample}.{suffix}");
@@ -231,7 +243,7 @@ pub fn run(
         || base.emit_gvcf
         || base.reports
         || base.keep_bams
-        || !base.save_output_as_bam
+        || base.alignments != pipeline::Alignments::Bam
     {
         return Err(io::Error::other(
             "pair mode requires BAM output and does not support --resume-from, --hc-only, --emit-gvcf, --reports or --keep-bams",
@@ -305,7 +317,14 @@ pub fn run(
             }
             pipeline::run(args)?;
             // run returned: all per-sample Rust buffers and worker threads are gone.
-            bams.push(publish(&staging, &work, &sample.name, base.save_mapped, base.threads)?);
+            bams.push(publish(
+                &staging,
+                &work,
+                &sample.name,
+                base.save_mapped,
+                base.write_intermediates,
+                base.threads,
+            )?);
             let stats = staging.join("timings");
             fs::create_dir_all(&stats)?;
             fs::copy(
@@ -459,5 +478,54 @@ mod tests {
         ] {
             assert!(parse(header).is_err());
         }
+    }
+    #[test]
+    fn publish_skips_md_bam_when_not_writing_intermediates() {
+        use nomics_io::{
+            bam::{Header, Reference},
+            bgzf::{BgzfWriter, Profile, Stored},
+        };
+        let dir = std::env::temp_dir().join(format!("nomics-pair-publish-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for write_intermediates in [false, true] {
+            let root = dir.join(if write_intermediates { "diag" } else { "fused" });
+            let work = root.join("work");
+            fs::create_dir_all(&work).unwrap();
+            let write_empty_bam = |path: &Path| {
+                let mut w = BgzfWriter::new(fs::File::create(path).unwrap(), Stored, Profile::HTSJDK);
+                let header = Header {
+                    text: b"@HD\tVN:1.6\tSO:coordinate\n@RG\tID:1\tSM:P_S\n".to_vec(),
+                    refs: vec![Reference {
+                        name: b"chr1".to_vec(),
+                        len: 100,
+                    }],
+                };
+                header.write(&mut w).unwrap();
+                w.finish().unwrap();
+            };
+            write_empty_bam(&work.join("S.recal.bam"));
+            if write_intermediates {
+                write_empty_bam(&work.join("S.md.bam"));
+            }
+            fs::write(work.join("S.recal.table"), b"table\n").unwrap();
+            fs::write(work.join("S.md.metrics"), b"metrics\n").unwrap();
+            let bam = publish(&root, &work, "S", false, write_intermediates, 1).unwrap();
+            assert!(bam.is_file());
+            assert!(bam.with_extension("bai").is_file());
+            assert_eq!(
+                root.join("results/preprocessing/markduplicates/S/S.md.bam")
+                    .exists(),
+                write_intermediates
+            );
+            assert!(
+                root.join("results/preprocessing/recal_table/S/S.recal.table")
+                    .is_file()
+            );
+            assert!(
+                root.join("results/reports/markduplicates/S/S.md.bam.metrics")
+                    .is_file()
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 }

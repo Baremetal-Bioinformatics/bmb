@@ -105,8 +105,7 @@ impl Builder {
         if end_w + 1 > self.linear.len() {
             self.linear.resize(end_w + 1, -1);
         }
-        for w in start_w..=end_w {
-            let v = &mut self.linear[w];
+        for v in &mut self.linear[start_w..=end_w] {
             if *v == -1 || (chunk.0 as i64) < *v {
                 *v = chunk.0 as i64;
             }
@@ -134,15 +133,15 @@ impl Builder {
 
 // Small batches amortize channel traffic without reading the BAM into memory.
 const DECODE_BATCH: usize = 16;
-const MAX_INDEX_THREADS: usize = 32;
+pub(crate) const MAX_INDEX_THREADS: usize = 32;
 type RawBatch = Vec<io::Result<(u64, Vec<u8>)>>;
 type DecodedBlock = io::Result<(crate::bgzf::BlockInfo, Vec<u8>)>;
 
-fn default_index_threads() -> usize {
+pub(crate) fn default_index_threads() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from).min(MAX_INDEX_THREADS)
 }
 
-struct DecodePool {
+pub(crate) struct DecodePool {
     senders: Vec<std::sync::mpsc::Sender<RawBatch>>,
     receivers: Vec<std::sync::mpsc::Receiver<VecDeque<DecodedBlock>>>,
     workers: Vec<std::thread::JoinHandle<()>>,
@@ -152,7 +151,7 @@ struct DecodePool {
 }
 
 impl DecodePool {
-    fn new(threads: usize) -> Self {
+    pub(crate) fn new(threads: usize) -> Self {
         let mut pool = Self {
             senders: Vec::new(), receivers: Vec::new(), workers: Vec::new(),
             pending: VecDeque::new(), ready: VecDeque::new(), ended: false,
@@ -204,7 +203,7 @@ impl DecodePool {
         Ok(())
     }
 
-    fn next<R: Read>(&mut self, r: &mut R, offset: &mut u64) -> io::Result<Option<(crate::bgzf::BlockInfo, Vec<u8>)>> {
+    pub(crate) fn next<R: Read>(&mut self, r: &mut R, offset: &mut u64) -> io::Result<Option<(crate::bgzf::BlockInfo, Vec<u8>)>> {
         if self.ready.is_empty() {
             if self.pending.is_empty() && !self.ended {
                 for worker in 0..self.senders.len() { self.submit(worker, r, offset)?; }

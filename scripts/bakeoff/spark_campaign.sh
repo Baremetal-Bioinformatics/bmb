@@ -16,7 +16,7 @@ set -uo pipefail
 CAMP=${1:?campaign dir}; shift
 PHASES=${*:-tier1 wgs30s wgs30}
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-LOCK=${NOMICS_LOCK:-$HOME/.cache/uni-rnaseq-resource.lock}
+LOCK=${NOMICS_LOCK:-$HOME/.cache/nomics-resource.lock}
 ARCHIVE=${BAKEOFF_ARCHIVE:-${NOMICS_ARCHIVE:-$HOME/omics/runs-archive}/bakeoff-20261017}
 REF=$HOME/omics/ref/GATK.GRCh38
 FASTA=$REF/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta

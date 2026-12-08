@@ -178,10 +178,10 @@ impl Stats {
             )
             .unwrap();
             s.push_str("# Columns correspond to qualities and rows to cycles. First column is the cycle number.\n");
-            for i in 0..self.maxlen[g + 1] {
+            for (i, row) in self.quals[g].iter().enumerate().take(self.maxlen[g + 1]) {
                 write!(s, "{tag}\t{}", i + 1).unwrap();
-                for q in 0..=maxq {
-                    write!(s, "\t{}", self.quals[g][i][q]).unwrap();
+                for &v in row.iter().take(maxq + 1) {
+                    write!(s, "\t{v}").unwrap();
                 }
                 s.push('\n');
             }
@@ -209,8 +209,8 @@ impl Stats {
             base_line(&mut s, "GCC", i + 1, &b);
         }
         s.push_str("# ACGT content per cycle, read oriented. Use `grep ^GCT | cut -f 2-` to extract this part. The columns are: cycle; A,C,G,T base counts as a percentage of all A/C/G/T bases [%]\n");
-        for i in 0..maxlen {
-            base_line(&mut s, "GCT", i + 1, &self.oriented[i]);
+        for (i, row) in self.oriented.iter().enumerate().take(maxlen) {
+            base_line(&mut s, "GCT", i + 1, row);
         }
         for (g, (tag, total_tag, name)) in [("FBC", "FTC", "first"), ("LBC", "LTC", "last")]
             .iter()
@@ -218,11 +218,11 @@ impl Stats {
         {
             writeln!(s,"# ACGT content per cycle for {name} fragments. Use `grep ^{tag} | cut -f 2-` to extract this part. The columns are: cycle; A,C,G,T base counts as a percentage of all A/C/G/T bases [%]; and N and O counts as a percentage of all A/C/G/T bases [%]").unwrap();
             let mut totals = [0u64; 5];
-            for i in 0..maxlen {
+            for (i, row) in self.bases[g].iter().enumerate().take(maxlen) {
                 for (j, t) in totals.iter_mut().enumerate() {
-                    *t += self.bases[g][i][j];
+                    *t += row[j];
                 }
-                base_line(&mut s, tag, i + 1, &self.bases[g][i]);
+                base_line(&mut s, tag, i + 1, row);
             }
             writeln!(s,"# ACGT raw counters for {name} fragments. Use `grep ^{total_tag} | cut -f 2-` to extract this part. The columns are: A,C,G,T,N base counters").unwrap();
             write!(s, "{total_tag}").unwrap();
@@ -289,9 +289,9 @@ impl Stats {
         {
             writeln!(s,"# {title}. Use `grep ^{tag} | cut -f 2-` to extract this part. The columns are: read length, count").unwrap();
             let max = if g == 0 { maxlen } else { self.maxlen[g] };
-            for i in 1..=max {
-                if self.lens[i][g] > 0 {
-                    writeln!(s, "{tag}\t{i}\t{}", self.lens[i][g]).unwrap();
+            for (i, row) in self.lens.iter().enumerate().take(max + 1).skip(1) {
+                if row[g] > 0 {
+                    writeln!(s, "{tag}\t{i}\t{}", row[g]).unwrap();
                 }
             }
         }
@@ -320,9 +320,9 @@ impl Stats {
             if self.ring.cov[0] > 0 {
                 writeln!(s, "COV\t[<1]\t0\t{}", self.ring.cov[0]).unwrap();
             }
-            for i in 1..=1000 {
-                if self.ring.cov[i] > 0 {
-                    writeln!(s, "COV\t[{i}-{i}]\t{i}\t{}", self.ring.cov[i]).unwrap();
+            for (i, &c) in self.ring.cov.iter().enumerate().take(1001).skip(1) {
+                if c > 0 {
+                    writeln!(s, "COV\t[{i}-{i}]\t{i}\t{c}").unwrap();
                 }
             }
             if self.ring.cov[1001] > 0 {

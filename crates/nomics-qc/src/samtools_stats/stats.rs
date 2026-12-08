@@ -119,6 +119,8 @@ pub struct Stats {
     gcd_pos: i64,
     pub(super) gcd: Vec<(f32, u32)>,
     pub(super) ring: Ring,
+    pub(super) cigar: Vec<u32>,
+    pub(super) packed_scratch: Vec<u8>,
 }
 impl Default for Stats {
     fn default() -> Self {
@@ -166,6 +168,8 @@ impl Stats {
             gcd_pos: -1,
             gcd: vec![(0., 0)],
             ring: Ring::new(),
+            cigar: Vec::new(),
+            packed_scratch: Vec::new(),
         }
     }
     /// Account for one record, preserving upstream's counter/filter ordering.
@@ -267,8 +271,8 @@ impl Stats {
                 }
                 let lo = gc * 199 / n;
                 let hi = ((gc + 1) * 199 / n).min(199);
-                for bin in lo..hi {
-                    self.gc[g][bin] += 1;
+                for count in &mut self.gc[g][lo..hi] {
+                    *count += 1;
                 }
                 if g == 0 {
                     for i in 0..4 {

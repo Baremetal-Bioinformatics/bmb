@@ -8,7 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-cuda = ["nomics-gpu/cuda", "nomics-align/cuda", "nomics-markdup/cuda", "nomics-hc/cuda"]
+cuda = ["nomics-gpu/cuda", "nomics-align/cuda", "nomics-markdup/cuda", "nomics-hc/cuda", "nomics-star/cuda"]
 # AMD GPUs through HIP/ROCm: the CUDA shim compiled with hipcc (nomics-gpu `hip`).
 # Implies `cuda`, whose Rust paths only use the C ABI. Experimental.
 hip = ["cuda", "nomics-gpu/hip", "nomics-align/hip", "nomics-markdup/hip", "nomics-hc/hip"]
@@ -37,6 +37,10 @@ nomics-solo.workspace = true
 nomics-joint.workspace = true
 nomics-qc.workspace = true
 nomics-somatic.workspace = true
+nomics-star.workspace = true
+nomics-rnaseq-qc.workspace = true
+nomics-splitncigar.workspace = true
+rayon.workspace = true
 mimalloc = { version = "0.1", default-features = false, optional = true }
 
 [lints]

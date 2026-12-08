@@ -4,7 +4,7 @@
 # runtime), and a perf CPU profile. Writes summary.txt with align time, GPU
 # busy share and per-kernel GPU time (nsys), and the top CPU symbols (perf).
 #
-#   nohup flock "${NOMICS_LOCK:-$HOME/.cache/uni-rnaseq-resource.lock}" timeout 3h scripts/profile_chunk.sh [out] &   (Spark)
+#   nohup flock "${NOMICS_LOCK:-$HOME/.cache/nomics-resource.lock}" timeout 3h scripts/profile_chunk.sh [out] &   (Spark)
 #   CHUNKS=1 (default) picks the chunk(s), as for wgs30_align_gate.sh.
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)

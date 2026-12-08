@@ -134,12 +134,12 @@ impl ReadStats {
             s.push_str("\t\t},\n");
         }
         s.push_str("\t\t\"kmer_count\": {\n");
-        for i in 0..1024 {
+        for (i, &count) in self.kmers.iter().enumerate() {
             s.push_str("\t\t\t\"");
             for shift in (0..5).rev() {
                 s.push(b"ATCG"[(i >> (shift * 2)) & 3] as char);
             }
-            write!(s, "\":{}", self.kmers[i]).unwrap();
+            write!(s, "\":{count}").unwrap();
             if i != 1023 {
                 s.push(',');
             }

@@ -16,17 +16,25 @@ reach for next: output formats, tuning by hand, and fitting runs onto smaller ma
 - Multi-lane input: repeat `--fastq1`/`--fastq2` once per lane, with `--lane` names in
   samplesheet order.
 
-## Outputs that mirror sarek options
+## Output modes
+
+By default, `nomics run` runs the **fused VCF-only hot path** (`--alignments none`): exact
+FASTQ → VCF/GVCF output with no intermediate chunk FASTQs, chunk BAMs, `md` or `recal`
+alignment files. On whole genomes (`> 16 GiB` gzipped FASTQ or `--spill-prep`), MarkDuplicates
+writes a transient internal `.nspill` stream (deleted after HaplotypeCaller), builds BQSR
+tables in pass 2, and streams `ApplyBQSR` on the fly directly into HaplotypeCaller.
+
+Opt in to published alignment files or diagnostic stage-boundary artifacts when needed:
 
 | nomics | sarek | Effect |
 |---|---|---|
-| `--emit-gvcf` | `--joint_germline` | GVCF with reference-confidence blocks, for `nomics joint` |
-| `--save-output-as-bam false` | default (no `--save_output_as_bam`) | CRAM instead of BAM for the duplicate-marked and recalibrated files |
-| `--save-mapped false` | default (no `--save_mapped`) | Don't publish the per-chunk sorted BAMs |
-| `--reports` (`--wes` for exomes) | default QC | fastp, FastQC text, samtools stats, mosdepth, bcftools and vcftools reports in sarek's layout; BAM output and a whole run only |
-
-nomics defaults to BAM output and published chunk BAMs, which is the configuration the
-headline runs were measured in.
+| *(default)* `--alignments none` | — | Fused FASTQ → VCF only; no intermediate alignment files |
+| `--alignments bam` (or `--save-output-as-bam true`) | `--save_output_as_bam` | Publish `md.bam`, `recal.bam`, metrics and recalibration table |
+| `--alignments cram` (or `--save-output-as-bam false`) | default (no `--save_output_as_bam`) | Publish CRAM instead of BAM for duplicate-marked and recalibrated alignments |
+| `--save-mapped true` | `--save_mapped` | Publish per-chunk sorted BAMs in `mapped/` |
+| `--write-intermediates` | diagnostic / gate mode | Publish all stage-boundary artifacts (chunk FASTQs, chunk BAMs, `md.bam`, `recal.bam`, metrics, recalibration table) |
+| `--emit-gvcf` | `--joint_germline` | GVCF with reference-confidence blocks and single-sample `joint_germline.vcf.gz` |
+| `--reports` (`--wes` for exomes) | default QC | fastp, FastQC text, samtools stats, mosdepth, bcftools and vcftools reports in sarek's layout (fused in-flight across all alignment modes; whole run only) |
 
 ## Hardware profiles
 

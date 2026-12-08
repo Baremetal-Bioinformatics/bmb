@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use nomics_io::bam::{RecordView, aux_value_len};
+use nomics_io::bam::{RecordView, Reference, aux_value_len};
 use nomics_io::bamstream::BamStream;
 
 pub const VERSION: &str = "2.1.1";
@@ -390,6 +390,113 @@ pub struct Counts {
     pub summary: [u64; 14],
 }
 
+/// Counts one sample from BAM records as they are produced. Retains only counts,
+/// the reference-ID mapping, and reusable overlap scratch space.
+pub struct FeatureCountsAccumulator<'a> {
+    annotation: &'a Annotation,
+    options: CountOptions,
+    chrs: Vec<Option<usize>>,
+    counts: Counts,
+    hits: Vec<usize>,
+    saw_pair: bool,
+}
+
+impl<'a> FeatureCountsAccumulator<'a> {
+    /// Supply the BAM reference dictionary in record reference-ID order.
+    pub fn new(
+        annotation: &'a Annotation,
+        references: &[Reference],
+        options: &CountOptions,
+    ) -> io::Result<Self> {
+        validate_options(options)?;
+        let chrs = references
+            .iter()
+            .map(|r| {
+                std::str::from_utf8(&r.name)
+                    .ok()
+                    .and_then(|n| annotation.chromosome(n))
+            })
+            .collect();
+        Ok(Self {
+            annotation,
+            options: options.clone(),
+            chrs,
+            counts: Counts {
+                groups: vec![0; annotation.groups.len()],
+                summary: [0; 14],
+            },
+            hits: Vec::new(),
+            saw_pair: false,
+        })
+    }
+
+    /// Assign a borrowed BAM record without decoding or retaining its payload.
+    pub fn add_record_view(&mut self, view: &RecordView<'_>) -> io::Result<()> {
+        let status = assign(
+            self.annotation,
+            *view,
+            &self.chrs,
+            &self.options,
+            &mut self.hits,
+        )?;
+        self.saw_pair |= view.flag() & 1 != 0;
+        self.counts.summary[status] += 1;
+        if status == 0 {
+            self.counts.groups[self.hits[0]] += 1;
+        }
+        Ok(())
+    }
+
+    /// Assign raw BAM record bytes, excluding the four-byte block size.
+    pub fn add_raw_record(&mut self, raw: &[u8]) -> io::Result<()> {
+        self.add_record_view(&RecordView::new(raw)?)
+    }
+
+    /// Validate the input mode and return the final counts.
+    pub fn finish(self) -> io::Result<Counts> {
+        if self.options.paired_end && !self.saw_pair {
+            return Err(invalid(
+                "no paired-end reads detected in paired input library",
+            ));
+        }
+        Ok(self.counts)
+    }
+
+    /// Write the count table at `output`, its `.summary`, and both biotype
+    /// MultiQC outputs at `mqc_prefix`. As in the file path, a sample with no
+    /// assigned counts emits no rRNA percentage table.
+    ///
+    /// `input_name` is the displayed BAM column name and `command` includes
+    /// argv[0]. These are emitted verbatim, even for inputs held in memory.
+    pub fn finish_to_files(
+        self,
+        output: &Path,
+        input_name: String,
+        command: &[String],
+        sample: &str,
+        mqc_prefix: &Path,
+    ) -> io::Result<Counts> {
+        let annotation = self.annotation;
+        let counts = self.finish()?;
+        write_count_files(
+            output,
+            annotation,
+            &[input_name],
+            std::slice::from_ref(&counts),
+            command,
+        )?;
+        write_multiqc(annotation, &counts, sample, mqc_prefix)?;
+        Ok(counts)
+    }
+}
+
+fn validate_options(options: &CountOptions) -> io::Result<()> {
+    if options.strand > 2 || options.threads == 0 {
+        return Err(invalid("strand must be 0..2 and threads must be positive"));
+    }
+    Ok(())
+}
+
 /// Stream a BAM with nomics-io; memory is bounded by the annotation and a few BAM
 /// batches, with no name pairing or input-order assumptions in this mode.
 pub fn count_bam(
@@ -397,43 +504,15 @@ pub fn count_bam(
     path: &Path,
     options: &CountOptions,
 ) -> io::Result<Counts> {
-    if options.strand > 2 || options.threads == 0 {
-        return Err(invalid("strand must be 0..2 and threads must be positive"));
-    }
+    validate_options(options)?;
     let mut stream = BamStream::open(path, 4096, 2, options.threads)?;
-    let chrs: Vec<_> = stream
-        .header
-        .refs
-        .iter()
-        .map(|r| {
-            std::str::from_utf8(&r.name)
-                .ok()
-                .and_then(|n| annotation.chromosome(n))
-        })
-        .collect();
-    let mut counts = Counts {
-        groups: vec![0; annotation.groups.len()],
-        summary: [0; 14],
-    };
-    let mut hits = Vec::new();
-    let mut saw_pair = false;
+    let mut accumulator = FeatureCountsAccumulator::new(annotation, &stream.header.refs, options)?;
     while let Some(batch) = stream.next_batch()? {
         for i in 0..batch.len() {
-            let record = RecordView::new(batch.record(i))?;
-            saw_pair |= record.flag() & 1 != 0;
-            let status = assign(annotation, record, &chrs, options, &mut hits)?;
-            counts.summary[status] += 1;
-            if status == 0 {
-                counts.groups[hits[0]] += 1;
-            }
+            accumulator.add_raw_record(batch.record(i))?;
         }
     }
-    if options.paired_end && !saw_pair {
-        return Err(invalid(
-            "no paired-end reads detected in paired input library",
-        ));
-    }
-    Ok(counts)
+    accumulator.finish()
 }
 
 fn assign(
@@ -647,15 +726,31 @@ pub fn run(options: &Options) -> io::Result<Vec<Counts>> {
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    let mut table = BufWriter::new(File::create(&options.output)?);
-    write_table(&mut table, &annotation, &inputs, &counts, &options.command)?;
+    write_count_files(
+        &options.output,
+        &annotation,
+        &inputs,
+        &counts,
+        &options.command,
+    )?;
+    Ok(counts)
+}
+
+fn write_count_files(
+    output: &Path,
+    annotation: &Annotation,
+    inputs: &[String],
+    counts: &[Counts],
+    command: &[String],
+) -> io::Result<()> {
+    let mut table = BufWriter::new(File::create(output)?);
+    write_table(&mut table, annotation, inputs, counts, command)?;
     table.flush()?;
-    let mut summary_path = options.output.as_os_str().to_os_string();
+    let mut summary_path = output.as_os_str().to_os_string();
     summary_path.push(".summary");
     let mut summary = BufWriter::new(File::create(summary_path)?);
-    write_summary(&mut summary, &inputs, &counts)?;
-    summary.flush()?;
-    Ok(counts)
+    write_summary(&mut summary, inputs, counts)?;
+    summary.flush()
 }
 
 /// nf-core's simple biotype MultiQC conversion, for a single sample. The header

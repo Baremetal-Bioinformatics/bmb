@@ -5,14 +5,15 @@
 **Exact genomics, straight on the metal.**
 
 nomics runs the nf-core/sarek 3.10.0 germline pipeline, FASTQ to VCF, as one Rust process on
-a desktop unified-memory machine, and gets the same records as sarek at every stage. A 30×
-human genome takes an hour on an NVIDIA DGX Spark, where sarek takes eleven and a half. No
-Nextflow, no JVM, no containers, and no external bioinformatics or compression libraries.
+a desktop unified-memory machine, and gets the exact same VCF records as sarek (and every
+stage boundary on demand with `--write-intermediates`). A 30× human genome takes 52 minutes
+on an NVIDIA DGX Spark, where sarek takes eleven and a half hours. No Nextflow, no JVM, no
+containers, and no external bioinformatics or compression libraries.
 
 | HG002, FASTQ → VCF | sarek 3.10.0 | nomics | Same records as sarek? |
 |---|---:|---:|---|
-| 30× genome, DGX Spark (CUDA) | 11 h 24 min | **1 h 00 min** | 41/41 artifacts, all 4,773,797 VCF records |
-| Exome, DGX Spark (CUDA) | 1 h 08 min | **4 min 58 s** | 18/18 artifacts |
+| 30× genome, DGX Spark (CUDA, fused default) | 11 h 24 min | **51 min 43 s** | All 4,773,797 VCF records (232 MB output; 41/41 diagnostic in 1 h 00 min) |
+| Exome, DGX Spark (CUDA, fused default) | 1 h 08 min | **4 min 08 s** | All 42,358 VCF records (2.3 MB output; 18/18 diagnostic in 4 min 58 s) |
 | 30× genome, Apple M5 Ultra (Metal) | | **26 min 47 s** | 41/41 artifacts, all 4,773,797 VCF records |
 | 30× genome, Apple M4 Max (Metal) | | **1 h 17 min** | 41/41 artifacts |
 
@@ -56,8 +57,10 @@ target/release/nomics run --profile auto \
 
 `--reference` is a directory laid out like iGenomes `GATK.GRCh38`, and `--targets` is the
 BED that sarek gets as `--intervals`. `--profile auto` applies the profile `doctor` chose.
-GVCF, CRAM and QC-report output, manual tuning, and running on smaller Macs are covered in
-[docs/RUNNING.md](docs/RUNNING.md). `nomics run --help` lists every option.
+By default `nomics run` runs the fused FASTQ → VCF path with no intermediate BAM/CRAM files
+(`ApplyBQSR` streams on the fly into HaplotypeCaller). Pass `--alignments bam|cram`,
+`--write-intermediates` (diagnostic boundary artifacts), `--emit-gvcf` or `--reports` when
+needed; see [docs/RUNNING.md](docs/RUNNING.md) or `nomics run --help`.
 
 ## Check it on your own reads
 
@@ -95,11 +98,10 @@ written gate, and every GPU kernel has a CPU twin that must agree with it bit fo
 
 | Read more | |
 |---|---|
+| [docs/KNOWLEDGE.md](docs/KNOWLEDGE.md) | Compact knowledge base: exactness invariants, source gotchas, platform rules |
 | [docs/OVERVIEW.md](docs/OVERVIEW.md) | Why exact reproduction matters, in brief, and a map of the repository |
-| [docs/METHODOLOGY.md](docs/METHODOLOGY.md) | How the promise is defined, checked and kept |
-| [docs/GATES.md](docs/GATES.md) | The comparison and every normalization, per artifact |
-| [docs/REFERENCE-VARIABILITY.md](docs/REFERENCE-VARIABILITY.md) | Where sarek itself is not reproducible |
-| [docs/LEARNINGS.md](docs/LEARNINGS.md) | Bugs and quirks that gating everything turned up |
+| [docs/RUNNING.md](docs/RUNNING.md) | Output modes, tuning and hardware profiles |
+| [docs/GATES.md](docs/GATES.md) | Per-artifact diagnostic gates and normalizations |
 | [RESULTS.md](RESULTS.md) · [REPRODUCE.md](REPRODUCE.md) | Measurements and how to rerun them |
 
 ## Share your hardware's results

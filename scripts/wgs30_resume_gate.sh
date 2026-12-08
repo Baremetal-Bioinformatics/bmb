@@ -27,6 +27,12 @@ mkdir -p "$OUT"
 ln -sfn "$SRC/prep" "$OUT/prep"
 ln -sfn "$SRC/mapped" "$OUT/mapped"
 read -r -a EXTRA <<< "${NOMICS_EXTRA_ARGS:-}"
+ALIGN_DEFAULT=(--alignments bam)
+for arg in "${EXTRA[@]+"${EXTRA[@]}"}"; do
+  case "$arg" in
+    --alignments|--alignments=*|--save-output-as-bam|--save-output-as-bam=*) ALIGN_DEFAULT=() ;;
+  esac
+done
 # A resume checks each BAM's generation marker (<bam>.gen), so it travels with the link.
 gen() { [ ! -e "$SRC/$P.$1.gen" ] || ln -sf "$SRC/$P.$1.gen" "$OUT/$P.$1.gen"; }
 case $FROM in
@@ -42,7 +48,8 @@ esac
   --dense-sa-cache "$HOME/omics/cache/sa4.GRCh38.nsa" \
   --scatter-order "$REPO/reference/wgs30-x86-r1.scatter-order.txt" \
   --read-group-ds /data/omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta \
-  --sample HG002_HG002_WGS30 --prefix $P --threads ${NOMICS_THREADS:-20} ${EXTRA[@]+"${EXTRA[@]}"} > "$OUT/run.log" 2>&1
+  --sample HG002_HG002_WGS30 --prefix $P --threads ${NOMICS_THREADS:-20} \
+  ${ALIGN_DEFAULT[@]+"${ALIGN_DEFAULT[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} > "$OUT/run.log" 2>&1
 "$BIN" dev digest --run-dir "$OUT" --prefix $P --output "$OUT/digests.tsv" > "$OUT/digest.log" 2>&1
 "$BIN" dev digest-compare --ours "$OUT/digests.tsv" --golden "$REPO/reference/wgs30-x86-r1.digest.tsv" > "$OUT/gates.txt" 2>&1 || true
 echo "== $OUT"; column -t "$OUT/stages.tsv"; grep -c "^PASS" "$OUT/gates.txt" || true; grep -E "^FAIL|verdict" "$OUT/gates.txt"

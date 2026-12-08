@@ -101,8 +101,8 @@ impl Fasta {
         self.seqs.len()
     }
 
-    /// Upper-case every base and turn anything that is not `ACGTN` into `N`,
-    /// as htsjdk's reader does with `preserveCase=false, preserveIUPAC=false`.
+    /// Upper-case bases and turn any other byte into `N`, including invalid
+    /// reference bytes accepted by the existing BQSR path.
     pub fn normalize_upper_acgtn(&mut self) {
         std::thread::scope(|scope| {
             for seq in self.seqs.iter_mut() {
@@ -116,6 +116,35 @@ impl Fasta {
                 });
             }
         });
+    }
+
+    /// GATK BaseUtils.convertIUPACtoN with errorOnBadReferenceBase enabled.
+    pub fn normalize_gatk_reference(&mut self) -> io::Result<()> {
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(self.seqs.len());
+            for (entry, seq) in self.index.iter().zip(&mut self.seqs) {
+                workers.push(scope.spawn(move || {
+                    for (offset, base) in seq.iter_mut().enumerate() {
+                        *base = match base.to_ascii_uppercase() {
+                            b @ (b'A' | b'C' | b'G' | b'T') => b,
+                            b'N' | b'R' | b'Y' | b'M' | b'K' | b'W' | b'S' | b'B' | b'D' | b'H'
+                            | b'V' => b'N',
+                            _ => {
+                                return Err(invalid(format!(
+                                    "non-IUPAC reference base 0x{:02x} at {}:{}",
+                                    *base, entry.name, offset + 1
+                                )));
+                            }
+                        };
+                    }
+                    Ok(())
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap()?;
+            }
+            Ok(())
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -135,6 +164,27 @@ impl Fasta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gatk_reference_normalizes_ambiguity_and_rejects_invalid_bases() {
+        let mut fasta = Fasta {
+            index: vec![FaiEntry {
+                name: "chr1".into(),
+                len: 15,
+                offset: 0,
+                line_bases: 15,
+                line_width: 16,
+            }],
+            seqs: vec![b"acgtnRymkWsbdhv".to_vec()],
+        };
+        fasta.normalize_gatk_reference().unwrap();
+        assert_eq!(fasta.contig(0), b"ACGTNNNNNNNNNNN");
+        for invalid in [b'X', b'U', b'*'] {
+            fasta.seqs[0][5] = invalid;
+            let error = fasta.normalize_gatk_reference().unwrap_err();
+            assert!(error.to_string().contains("chr1:6"), "{error}");
+        }
+    }
 
     #[test]
     fn loads_wrapped_contigs() {

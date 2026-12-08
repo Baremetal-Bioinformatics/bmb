@@ -24,6 +24,30 @@ fn invalid(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
+/// Compatibility profile controlling tool-version differences between
+/// GATK 4.6.2.0 (Picard 3.4.0) and Picard 3.5.0 (`nf-core/rnaseq 3.27.0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MarkdupCompat {
+    /// GATK 4.6.2.0 / Picard 3.4.0 (default): `PhysicalLocationShort` 16-bit coordinate
+    /// wrapping, and strict `RG` tag requirement on paired reads.
+    #[default]
+    Gatk4620,
+    /// Picard 3.5.0 / htsjdk 5.0.0: `PhysicalLocationInt` 32-bit coordinates without
+    /// 16-bit wrapping (`broadinstitute/picard#2034`). Primary mapped reads
+    /// with a mapped mate must resolve to an `@RG` in the input header.
+    Picard350,
+}
+
+impl MarkdupCompat {
+    /// Reference `@PG VN:` string for this profile.
+    pub fn default_pg_version(self) -> &'static str {
+        match self {
+            Self::Gatk4620 => "Version:4.6.2.0",
+            Self::Picard350 => "Version:3.5.0",
+        }
+    }
+}
+
 pub struct Options {
     pub inputs: Vec<PathBuf>,
     pub output: PathBuf,
@@ -379,6 +403,7 @@ struct ReadGroups {
     library: HashMap<Vec<u8>, i16>,
     index: HashMap<Vec<u8>, i16>,
     count: i16,
+    unknown_library_id: i16,
 }
 
 fn read_group_libraries(header: &Header) -> ReadGroups {
@@ -410,25 +435,49 @@ fn read_group_libraries(header: &Header) -> ReadGroups {
         count += 1;
         rg_library.insert(id.into_bytes(), lib_id);
     }
+    let unknown_library_id = match libraries.iter().position(|l| l == "Unknown Library") {
+        Some(p) => p as i16 + 1,
+        None => libraries.len() as i16 + 1,
+    };
     ReadGroups {
         library: rg_library,
         index: rg_index,
         count,
+        unknown_library_id,
     }
 }
 
 /// The fragment end of a primary mapped record (§2.2 step 1).
-fn fragment_end(v: &RecordView, index: usize, rgs: &ReadGroups) -> io::Result<ReadEnds> {
+fn fragment_end(
+    v: &RecordView,
+    index: usize,
+    rgs: &ReadGroups,
+    compat: MarkdupCompat,
+) -> io::Result<ReadEnds> {
     let flag = v.flag();
     let neg = flag & 0x10 != 0;
     let pos1 = v.pos() + 1;
     let cigar: Vec<u32> = v.cigar().collect();
     let paired_mate_mapped = flag & 0x1 != 0 && flag & 0x8 == 0;
+    let rg = v.string_tag(b"RG");
+    if compat == MarkdupCompat::Picard350 && paired_mate_mapped {
+        // Picard dereferences SAMRecord.getReadGroup() to build the mate key.
+        let rg = rg.ok_or_else(|| invalid(format!("record {index} has no RG tag")))?;
+        if !rgs.index.contains_key(rg) {
+            return Err(invalid(format!(
+                "record {index} RG tag {:?} is absent from the header",
+                String::from_utf8_lossy(rg)
+            )));
+        }
+    }
+    let missing_lib = match compat {
+        MarkdupCompat::Gatk4620 => 1,
+        MarkdupCompat::Picard350 => rgs.unknown_library_id,
+    };
     Ok(ReadEnds {
-        library: v
-            .string_tag(b"RG")
+        library: rg
             .and_then(|g| rgs.library.get(g).copied())
-            .unwrap_or(1),
+            .unwrap_or(missing_lib),
         r1_ref: v.ref_id(),
         r1_coord: if neg {
             unclipped_end(pos1, &cigar)
@@ -446,14 +495,15 @@ fn fragment_end(v: &RecordView, index: usize, rgs: &ReadGroups) -> io::Result<Re
         r2_index: -1,
         score: duplicate_score(v, flag)?,
         loc: match optical::parse_read_name(v.read_name()) {
-            Some((tile, x, y)) => optical::Location::read_end(
+            Some((tile, x, y)) => {
                 // No RG tag: 0; an RG absent from the header: past the last.
-                v.string_tag(b"RG")
-                    .map_or(0, |g| rgs.index.get(g).copied().unwrap_or(rgs.count)),
-                tile,
-                x,
-                y,
-            ),
+                let rg_idx = rg
+                    .map_or(0, |g| rgs.index.get(g).copied().unwrap_or(rgs.count));
+                match compat {
+                    MarkdupCompat::Gatk4620 => optical::Location::read_end(rg_idx, tile, x, y),
+                    MarkdupCompat::Picard350 => optical::Location::read_end_int(rg_idx, tile, x, y),
+                }
+            }
             None => optical::Location::NONE,
         },
         first_of_pair: flag & 0x40 != 0,
@@ -465,6 +515,7 @@ fn build_fragments(
     records: &impl Records,
     header: &Header,
     threads: usize,
+    compat: MarkdupCompat,
 ) -> io::Result<Vec<ReadEnds>> {
     let rgs = read_group_libraries(header);
     // Pass 1 stops at the first unplaced unmapped record. Coordinate order puts
@@ -495,7 +546,7 @@ fn build_fragments(
                     for index in start..(start + per).min(stop) {
                         let v = RecordView::new(records.get(index))?;
                         if v.flag() & 0x904 == 0 {
-                            out.push(fragment_end(&v, index, rgs)?);
+                            out.push(fragment_end(&v, index, rgs, compat)?);
                         }
                     }
                     Ok(out)
@@ -514,7 +565,10 @@ fn build_fragments(
     Ok(frags)
 }
 
-fn pair_fragments(records: &impl Records, frags: &[ReadEnds]) -> io::Result<Vec<ReadEnds>> {
+fn pair_fragments(
+    records: &impl Records,
+    frags: &[ReadEnds],
+) -> io::Result<Vec<ReadEnds>> {
     let mut pairs = Vec::new();
     let mut pending: HashMap<(&[u8], &[u8]), ReadEnds> = HashMap::new();
     for frag in frags {
@@ -574,8 +628,13 @@ fn join_mates(mut pair: ReadEnds, frag: &ReadEnds) -> ReadEnds {
     pair
 }
 
-fn build_read_ends(records: &impl Records, header: &Header, threads: usize) -> io::Result<Ends> {
-    let frags = build_fragments(records, header, threads)?;
+fn build_read_ends(
+    records: &impl Records,
+    header: &Header,
+    threads: usize,
+    compat: MarkdupCompat,
+) -> io::Result<Ends> {
+    let frags = build_fragments(records, header, threads, compat)?;
     let pairs = pair_fragments(records, &frags)?;
     Ok(Ends { pairs, frags })
 }
@@ -590,7 +649,11 @@ fn best_of(chunk: &[ReadEnds]) -> usize {
     for (i, e) in chunk.iter().enumerate() {
         // fault-tiebreak: `>=` keeps the last of tied scores (verify's
         // negative gate); Picard keeps the first.
-        let better = if cfg!(feature = "fault-tiebreak") { e.score >= max } else { e.score > max };
+        let better = if cfg!(feature = "fault-tiebreak") {
+            e.score >= max
+        } else {
+            e.score > max
+        };
         if best.is_none() || better {
             max = e.score;
             best = Some(i);
@@ -785,17 +848,30 @@ pub struct OverlapPlan {
     input_headers: Vec<Header>,
     header: Header,
     pg_id: Vec<u8>,
+    compat: MarkdupCompat,
 }
 
 impl OverlapPlan {
     pub fn new(input_headers: Vec<Header>, opts: &Options) -> io::Result<Self> {
-        let header =
-            header::merged_header(&input_headers, &opts.pg_version, &opts.pg_command_line)?;
+        Self::new_with_compat(input_headers, opts, MarkdupCompat::Gatk4620)
+    }
+
+    pub fn new_with_compat(
+        input_headers: Vec<Header>,
+        opts: &Options,
+        compat: MarkdupCompat,
+    ) -> io::Result<Self> {
+        let header = header::merged_header(
+            &input_headers,
+            &opts.pg_version,
+            &opts.pg_command_line,
+        )?;
         let pg_id = pg_id(&header);
         Ok(Self {
             input_headers,
             header,
             pg_id,
+            compat,
         })
     }
 
@@ -819,7 +895,7 @@ impl OverlapPlan {
             .collect::<io::Result<Vec<_>>>()?;
         let ends = Ends {
             pairs: Vec::new(),
-            frags: build_fragments(&set, &self.header, threads)?,
+            frags: build_fragments(&set, &self.header, threads, self.compat)?,
         };
         let set = rewrite_set(&set, &self.pg_id, threads)?;
         Ok(PreparedSet {
@@ -903,7 +979,9 @@ impl OverlapPlan {
         }
         let set = RecordSet::from_stream(stream)?;
         let result = metrics.finish(sel.optical);
-        metrics::write_file(&opts.metrics, &opts.pg_command_line, &result, &sel.hist)?;
+        if !opts.metrics.as_os_str().is_empty() {
+            metrics::write_file(&opts.metrics, &opts.pg_command_line, &result, &sel.hist)?;
+        }
         eprintln!(
             "markdup stage overlap flags + metrics: {:.1}s",
             finish_at.elapsed().as_secs_f64()
@@ -1051,16 +1129,19 @@ impl std::hash::Hasher for FxHasher {
     }
     fn write(&mut self, bytes: &[u8]) {
         const K: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            let w = u64::from_le_bytes(c.try_into().unwrap());
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            let w = u64::from_le_bytes(c);
             self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(K);
         }
-        for &b in chunks.remainder() {
+        for &b in remainder {
             self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
         }
     }
 }
+
+type PendingHashTable =
+    HashMap<u64, (u32, Box<[u8]>, ReadEnds), std::hash::BuildHasherDefault<FxHasher>>;
 
 /// Mates waiting for their partner, keyed (as Picard does) by read group and
 /// read name. Read groups are interned; the map is keyed by a 64-bit hash of
@@ -1069,20 +1150,31 @@ impl std::hash::Hasher for FxHasher {
 #[derive(Default)]
 struct PendingMates {
     read_groups: Vec<Vec<u8>>,
-    by_hash: HashMap<u64, (u32, Box<[u8]>, ReadEnds), std::hash::BuildHasherDefault<FxHasher>>,
+    by_hash: PendingHashTable,
     overflow: HashMap<(u32, Vec<u8>), ReadEnds>,
 }
 
 impl PendingMates {
+    /// Sentinel interned RG id for records lacking an `RG` tag (Picard 3.5.0).
+    const MISSING_RG: u32 = u32::MAX;
+
     /// The waiting mate of (rg, name), removed; or `None` after storing `frag`.
-    fn take_or_insert(&mut self, rg: &[u8], name: &[u8], frag: ReadEnds) -> Option<ReadEnds> {
+    fn take_or_insert(
+        &mut self,
+        rg: Option<&[u8]>,
+        name: &[u8],
+        frag: ReadEnds,
+    ) -> Option<ReadEnds> {
         use std::hash::Hasher;
-        let rg_id = match self.read_groups.iter().position(|r| r == rg) {
-            Some(i) => i as u32,
-            None => {
-                self.read_groups.push(rg.to_vec());
-                (self.read_groups.len() - 1) as u32
-            }
+        let rg_id = match rg {
+            None => Self::MISSING_RG,
+            Some(rg) => match self.read_groups.iter().position(|r| r == rg) {
+                Some(i) => i as u32,
+                None => {
+                    self.read_groups.push(rg.to_vec());
+                    (self.read_groups.len() - 1) as u32
+                }
+            },
         };
         if !self.overflow.is_empty()
             && let Some(mate) = self.overflow.remove(&(rg_id, name.to_vec()))
@@ -1114,15 +1206,15 @@ impl PendingMates {
 const PASS1_BATCH: usize = 1 << 16;
 
 /// A pass-1 record: where the serial pass stops, records it skips, and
-/// fragment ends (paired ones with the byte ranges of their RG value and
-/// read name within the record, for mate pairing).
+/// fragment ends (paired ones with the byte ranges of their optional RG value
+/// and read name within the record, for mate pairing).
 enum Pass1 {
     Unplaced,
     Skip,
     Frag(ReadEnds),
     Paired(
         ReadEnds,
-        std::ops::Range<usize>,
+        Option<std::ops::Range<usize>>,
         std::ops::Range<usize>,
         u64,
     ),
@@ -1130,10 +1222,16 @@ enum Pass1 {
 
 /// Only routes work; PendingMates still confirms the complete key, including
 /// collisions. Hash the bytes rather than a shard-local interned RG id.
-fn mate_shard_hash(rg: &[u8], name: &[u8]) -> u64 {
+fn mate_shard_hash(rg: Option<&[u8]>, name: &[u8]) -> u64 {
     use std::hash::Hasher;
     let mut h = FxHasher::default();
-    h.write(rg);
+    match rg {
+        None => h.write(&[0]),
+        Some(rg) => {
+            h.write(&[1]);
+            h.write(rg);
+        }
+    }
     h.write(name);
     h.finish()
 }
@@ -1195,9 +1293,8 @@ impl ShardedPendingMates {
                     Pass1::Paired(frag, rg, name, _) => {
                         shard.frags.push(frag);
                         let rec = &batch[offsets[i]..offsets[i + 1]];
-                        if let Some(first) =
-                            shard.pending.take_or_insert(&rec[rg], &rec[name], frag)
-                        {
+                        let rg = rg.map(|r| &rec[r]);
+                        if let Some(first) = shard.pending.take_or_insert(rg, &rec[name], frag) {
                             shard.pairs.push(join_mates(first, &frag));
                         }
                     }
@@ -1216,7 +1313,12 @@ impl ShardedPendingMates {
     }
 }
 
-fn pass1_classify(rec: &[u8], index: usize, rgs: &ReadGroups) -> io::Result<Pass1> {
+fn pass1_classify(
+    rec: &[u8],
+    index: usize,
+    rgs: &ReadGroups,
+    compat: MarkdupCompat,
+) -> io::Result<Pass1> {
     let v = RecordView::new(rec)?;
     if v.ref_id() == -1 {
         return Ok(Pass1::Unplaced);
@@ -1224,13 +1326,14 @@ fn pass1_classify(rec: &[u8], index: usize, rgs: &ReadGroups) -> io::Result<Pass
     if v.flag() & 0x904 != 0 {
         return Ok(Pass1::Skip);
     }
-    let frag = fragment_end(&v, index, rgs)?;
+    let frag = fragment_end(&v, index, rgs, compat)?;
     if frag.r2_ref == -1 {
         return Ok(Pass1::Frag(frag));
     }
-    let rg = v
-        .string_tag(b"RG")
-        .ok_or_else(|| invalid(format!("record {index} has no RG tag")))?;
+    let rg = Some(
+        v.string_tag(b"RG")
+            .ok_or_else(|| invalid(format!("record {index} has no RG tag")))?,
+    );
     let name = v.read_name();
     // Both are slices of `rec`; keep their offsets.
     let at = |s: &[u8]| {
@@ -1239,7 +1342,7 @@ fn pass1_classify(rec: &[u8], index: usize, rgs: &ReadGroups) -> io::Result<Pass
     };
     Ok(Pass1::Paired(
         frag,
-        at(rg),
+        rg.map(at),
         at(name),
         mate_shard_hash(rg, name),
     ))
@@ -1301,11 +1404,21 @@ fn merge_files_batched(
 /// with only the read ends in memory, for inputs too large to hold. The
 /// inputs are merged twice, once for the read ends and once to rewrite.
 pub fn mark_files(opts: &Options) -> io::Result<DuplicationMetrics> {
-    mark_files_with(opts, |_| Ok(()))
+    mark_files_with_compat(opts, MarkdupCompat::Gatk4620, |_| Ok(()))
 }
 
-/// md.bam's header for [`mark_files`] over `opts.inputs`.
+/// [`mark_files`] under an explicit [`MarkdupCompat`] profile.
+pub fn mark_files_compat(opts: &Options, compat: MarkdupCompat) -> io::Result<DuplicationMetrics> {
+    mark_files_with_compat(opts, compat, |_| Ok(()))
+}
+
+/// md.bam's header for [`mark_files`] over `opts.inputs` (GATK 4.6.2.0 default).
 pub fn files_header(opts: &Options) -> io::Result<Header> {
+    files_header_with_compat(opts, MarkdupCompat::Gatk4620)
+}
+
+/// md.bam's header for [`mark_files_compat`] over `opts.inputs` under `compat`.
+pub fn files_header_with_compat(opts: &Options, _compat: MarkdupCompat) -> io::Result<Header> {
     let headers = opts
         .inputs
         .iter()
@@ -1321,9 +1434,37 @@ pub fn files_header(opts: &Options) -> io::Result<Header> {
 /// afterwards either way).
 pub fn mark_files_with(
     opts: &Options,
+    sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
+) -> io::Result<DuplicationMetrics> {
+    mark_files_with_compat(opts, MarkdupCompat::Gatk4620, sink)
+}
+
+/// [`mark_files_with`] under an explicit [`MarkdupCompat`] profile.
+pub fn mark_files_with_compat(
+    opts: &Options,
+    compat: MarkdupCompat,
+    sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
+) -> io::Result<DuplicationMetrics> {
+    mark_files_stream(opts, compat, Some(&opts.output), sink)
+}
+
+/// Mark coordinate-sorted input files, writing metrics and passing rewritten
+/// length-prefixed BAM records to the caller in order.
+pub fn mark_files_stream_only_with_compat(
+    opts: &Options,
+    compat: MarkdupCompat,
+    sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
+) -> io::Result<DuplicationMetrics> {
+    mark_files_stream(opts, compat, None, sink)
+}
+
+fn mark_files_stream(
+    opts: &Options,
+    compat: MarkdupCompat,
+    output: Option<&std::path::Path>,
     mut sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
 ) -> io::Result<DuplicationMetrics> {
-    mark_files_impl(opts, false, |stream, _| sink(stream))
+    mark_files_impl(opts, compat, output, false, |stream, _| sink(stream))
 }
 
 /// Like [`mark_files_with`], with the offsets of the rewritten records.
@@ -1333,15 +1474,17 @@ pub fn mark_files_indexed(
     opts: &Options,
     sink: impl FnMut(&mut Vec<u8>, &mut Vec<usize>) -> io::Result<()>,
 ) -> io::Result<DuplicationMetrics> {
-    mark_files_impl(opts, true, sink)
+    mark_files_impl(opts, MarkdupCompat::Gatk4620, Some(&opts.output), true, sink)
 }
 
 fn mark_files_impl(
     opts: &Options,
+    compat: MarkdupCompat,
+    output: Option<&std::path::Path>,
     indexed: bool,
     mut sink: impl FnMut(&mut Vec<u8>, &mut Vec<usize>) -> io::Result<()>,
 ) -> io::Result<DuplicationMetrics> {
-    let header = files_header(opts)?;
+    let header = files_header_with_compat(opts, compat)?;
     let rgs = read_group_libraries(&header);
     let mut t = std::time::Instant::now();
 
@@ -1366,7 +1509,7 @@ fn mark_files_impl(
         let classified: Vec<io::Result<Pass1>> = (0..n)
             .into_par_iter()
             .with_min_len(1024)
-            .map(|i| pass1_classify(record(i), base + i, &rgs))
+            .map(|i| pass1_classify(record(i), base + i, &rgs, compat))
             .collect();
         n_records += n;
         pending.add_batch(classified, batch, offsets, &mut stopped, &mut ends)?;
@@ -1392,14 +1535,13 @@ fn mark_files_impl(
     // Pass 2: merge again, re-encode in parallel batches, compress as we go.
     let pg_id = pg_id(&header);
     let threads = opts.threads.max(1);
-    // md.bam, or the same stream as a light spill file (`.nspill` output).
-    let mut out = nomics_io::bamstream::StreamWriter::create(&opts.output, threads)?;
-    // The header is its own write: BGZF blocks are cut by byte count, not
-    // by write calls, so the file is the same.
     let mut stream = Vec::new();
-    header.write(&mut stream)?;
-    out.write_all(&stream)?;
-    stream.clear();
+    let mut out = output
+        .map(|path| nomics_io::bamstream::StreamWriter::create(path, threads))
+        .transpose()?;
+    if let Some(out) = &mut out {
+        header.write(out)?;
+    }
     let mut m = metrics::Accumulator::new(&header);
     let mut bufs: Vec<Vec<u8>> = vec![Vec::new(); threads];
     let mut rewritten_offsets = Vec::new();
@@ -1420,7 +1562,9 @@ fn mark_files_impl(
             &mut stream,
             indexed.then_some(&mut rewritten_offsets),
         )?;
-        out.write_all(&stream)?;
+        if let Some(out) = &mut out {
+            out.write_all(&stream)?;
+        }
         sink(&mut stream, &mut rewritten_offsets)?;
         stream.clear();
         done += n;
@@ -1431,19 +1575,28 @@ fn mark_files_impl(
             "pass 2 saw {done} records, pass 1 {n_records}"
         )));
     }
-    out.finish()?;
+    if let Some(out) = out {
+        out.finish()?;
+    }
     eprintln!(
         "markdup stage stream pass2 + write ({threads} threads): {:.1}s",
         t.elapsed().as_secs_f64()
     );
     let result = m.finish(sel.optical);
-    metrics::write_file(&opts.metrics, &opts.pg_command_line, &result, &sel.hist)?;
+    if !opts.metrics.as_os_str().is_empty() {
+        metrics::write_file(&opts.metrics, &opts.pg_command_line, &result, &sel.hist)?;
+    }
     Ok(result)
 }
 
-/// MarkDuplicates, then write `opts.output`.
+/// MarkDuplicates, then write `opts.output` (GATK 4.6.2.0 default).
 pub fn run(opts: &Options) -> io::Result<DuplicationMetrics> {
-    let (set, metrics) = mark(opts)?;
+    run_with_compat(opts, MarkdupCompat::Gatk4620)
+}
+
+/// [`run`] under an explicit [`MarkdupCompat`] profile.
+pub fn run_with_compat(opts: &Options, compat: MarkdupCompat) -> io::Result<DuplicationMetrics> {
+    let (set, metrics) = mark_with_compat(opts, compat)?;
     let t = std::time::Instant::now();
     set.write(&opts.output, opts.threads)?;
     eprintln!(
@@ -1454,23 +1607,45 @@ pub fn run(opts: &Options) -> io::Result<DuplicationMetrics> {
 }
 
 /// MarkDuplicates in memory: returns the output records (as they would be
-/// written to md.bam) and writes the metrics file.
+/// written to md.bam) and writes the metrics file (GATK 4.6.2.0 default).
 pub fn mark(opts: &Options) -> io::Result<(RecordSet, DuplicationMetrics)> {
+    mark_with_compat(opts, MarkdupCompat::Gatk4620)
+}
+
+/// [`mark`] under an explicit [`MarkdupCompat`] profile.
+pub fn mark_with_compat(
+    opts: &Options,
+    compat: MarkdupCompat,
+) -> io::Result<(RecordSet, DuplicationMetrics)> {
     let sets = opts
         .inputs
         .iter()
         .map(|p| RecordSet::load(p, opts.threads.max(1)))
         .collect::<io::Result<Vec<_>>>()?;
-    mark_sets(sets, opts)
+    mark_sets_with_compat(sets, opts, compat)
 }
 
-/// MarkDuplicates over coordinate-sorted record sets already in memory.
+/// MarkDuplicates over coordinate-sorted record sets already in memory
+/// (GATK 4.6.2.0 default).
 pub fn mark_sets(
     sets: Vec<RecordSet>,
     opts: &Options,
 ) -> io::Result<(RecordSet, DuplicationMetrics)> {
+    mark_sets_with_compat(sets, opts, MarkdupCompat::Gatk4620)
+}
+
+/// [`mark_sets`] under an explicit [`MarkdupCompat`] profile.
+pub fn mark_sets_with_compat(
+    sets: Vec<RecordSet>,
+    opts: &Options,
+    compat: MarkdupCompat,
+) -> io::Result<(RecordSet, DuplicationMetrics)> {
     let headers: Vec<Header> = sets.iter().map(|set| set.header.clone()).collect();
-    let header = header::merged_header(&headers, &opts.pg_version, &opts.pg_command_line)?;
+    let header = header::merged_header(
+        &headers,
+        &opts.pg_version,
+        &opts.pg_command_line,
+    )?;
     let clock = std::time::Instant::now();
     let lap = |name: &str, t: &mut std::time::Instant| {
         eprintln!("markdup stage {name}: {:.1}s", t.elapsed().as_secs_f64());
@@ -1479,7 +1654,7 @@ pub fn mark_sets(
     let mut t = clock;
     let merged = merge_sets(sets)?;
     lap("merge", &mut t);
-    let ends = build_read_ends(&merged, &header, opts.threads)?;
+    let ends = build_read_ends(&merged, &header, opts.threads, compat)?;
     lap("pass1 read ends", &mut t);
     let sel = select_duplicates(ends, merged.len());
     lap("select", &mut t);
@@ -1523,7 +1698,9 @@ pub fn mark_sets(
     );
     lap("pass2 total", &mut t);
     let result = m.finish(sel.optical);
-    metrics::write_file(&opts.metrics, &opts.pg_command_line, &result, &sel.hist)?;
+    if !opts.metrics.as_os_str().is_empty() {
+        metrics::write_file(&opts.metrics, &opts.pg_command_line, &result, &sel.hist)?;
+    }
     Ok((set, result))
 }
 
@@ -1553,18 +1730,41 @@ mod tests {
             orientation_opt: 255,
         };
         let mut p = PendingMates::default();
-        assert!(p.take_or_insert(b"rg1", b"a", end(1)).is_none());
-        assert!(p.take_or_insert(b"rg2", b"a", end(2)).is_none());
+        assert!(p.take_or_insert(Some(b"rg1"), b"a", end(1)).is_none());
+        assert!(p.take_or_insert(Some(b"rg2"), b"a", end(2)).is_none());
+        // Missing RG (`None`) stays distinct from an empty RG (`Some(b"")`).
+        assert!(p.take_or_insert(None, b"a", end(7)).is_none());
+        assert!(p.take_or_insert(Some(b""), b"a", end(8)).is_none());
         // Force a hash collision: occupy "b"'s slot with another name.
         let mut h = FxHasher(0);
         std::hash::Hasher::write(&mut h, b"b");
         let key = std::hash::Hasher::finish(&h);
         p.by_hash.insert(key, (0, b"zzz"[..].into(), end(9)));
-        assert!(p.take_or_insert(b"rg1", b"b", end(3)).is_none());
+        assert!(p.take_or_insert(Some(b"rg1"), b"b", end(3)).is_none());
         assert_eq!(p.overflow.len(), 1);
-        assert_eq!(p.take_or_insert(b"rg1", b"b", end(4)).unwrap().r1_index, 3);
-        assert_eq!(p.take_or_insert(b"rg2", b"a", end(5)).unwrap().r1_index, 2);
-        assert_eq!(p.take_or_insert(b"rg1", b"a", end(6)).unwrap().r1_index, 1);
+        assert_eq!(
+            p.take_or_insert(Some(b"rg1"), b"b", end(4))
+                .unwrap()
+                .r1_index,
+            3
+        );
+        assert_eq!(
+            p.take_or_insert(Some(b"rg2"), b"a", end(5))
+                .unwrap()
+                .r1_index,
+            2
+        );
+        assert_eq!(
+            p.take_or_insert(Some(b"rg1"), b"a", end(6))
+                .unwrap()
+                .r1_index,
+            1
+        );
+        assert_eq!(p.take_or_insert(None, b"a", end(10)).unwrap().r1_index, 7);
+        assert_eq!(
+            p.take_or_insert(Some(b""), b"a", end(11)).unwrap().r1_index,
+            8
+        );
         assert!(p.overflow.is_empty());
     }
 
@@ -1614,7 +1814,7 @@ mod tests {
             if !frag.is_paired() {
                 continue;
             }
-            if let Some(first) = serial.take_or_insert(rg, name, *frag) {
+            if let Some(first) = serial.take_or_insert(Some(rg), name, *frag) {
                 want_pairs.push(join_mates(first, frag));
             }
         }
@@ -1660,9 +1860,9 @@ mod tests {
                             classified.push(Ok(if frags[i].is_paired() {
                                 Pass1::Paired(
                                     frags[i],
-                                    0..rg.len(),
+                                    Some(0..rg.len()),
                                     rg.len()..rg.len() + name.len(),
-                                    mate_shard_hash(rg, name),
+                                    mate_shard_hash(Some(rg), name),
                                 )
                             } else {
                                 Pass1::Frag(frags[i])
@@ -1692,14 +1892,19 @@ mod tests {
     fn sharded_pairing_preserves_stop_and_error_boundary() {
         let set = pair_set(0, b"before-stop", 30);
         let rgs = read_group_libraries(&set.header);
-        let mut want = build_read_ends(&set, &set.header, 1).unwrap();
+        let mut want = build_read_ends(&set, &set.header, 1, MarkdupCompat::Gatk4620).unwrap();
         let mut batch = Vec::new();
         let mut offsets = vec![0];
         let mut classified = Vec::new();
         for i in 0..set.len() {
             batch.extend_from_slice(set.record(i));
             offsets.push(batch.len());
-            classified.push(pass1_classify(set.record(i), i, &rgs));
+            classified.push(pass1_classify(
+                set.record(i),
+                i,
+                &rgs,
+                MarkdupCompat::Gatk4620,
+            ));
         }
         classified.extend([
             Ok(Pass1::Skip),
@@ -1863,7 +2068,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(feature = "fault-tiebreak", ignore = "the fault build changes this on purpose")]
+    #[cfg_attr(
+        feature = "fault-tiebreak",
+        ignore = "the fault build changes this on purpose"
+    )]
     fn best_is_first_strict_maximum() {
         let e = |score, idx| ReadEnds {
             library: 1,
@@ -1928,7 +2136,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(feature = "fault-tiebreak", ignore = "the fault build changes tie-breaks on purpose")]
+    #[cfg_attr(
+        feature = "fault-tiebreak",
+        ignore = "the fault build changes tie-breaks on purpose"
+    )]
     fn overlap_matches_one_shot_across_chunks() {
         let one_metrics = temp_metrics("one");
         let overlap_metrics = temp_metrics("overlap");
@@ -1974,5 +2185,208 @@ mod tests {
         );
         std::fs::remove_file(one_metrics).unwrap();
         std::fs::remove_file(overlap_metrics).unwrap();
+    }
+
+    type PairSpec<'a> = (&'a [u8], Option<&'a [u8]>, u8);
+
+    fn clone_record_set(set: &RecordSet) -> RecordSet {
+        let mut records = Vec::new();
+        for i in 0..set.len() {
+            let rec = set.record(i);
+            records.extend_from_slice(&(rec.len() as i32).to_le_bytes());
+            records.extend_from_slice(rec);
+        }
+        RecordSet::from_parts(set.header.clone(), &records).unwrap()
+    }
+
+    fn custom_pair_records(pairs: &[PairSpec<'_>], header: Header) -> RecordSet {
+        let mut recs = Vec::new();
+        for &(name, rg, qual) in pairs {
+            for first in [true, false] {
+                let mut tags = Vec::new();
+                if let Some(rg) = rg {
+                    tags.push((*b"RG", Value::String(rg.to_vec())));
+                }
+                recs.push(Record {
+                    ref_id: 0,
+                    pos: if first { 99 } else { 199 },
+                    mapq: 60,
+                    flag: if first { 0x41 } else { 0x91 },
+                    next_ref_id: 0,
+                    next_pos: if first { 199 } else { 99 },
+                    tlen: if first { 110 } else { -110 },
+                    read_name: name.to_vec(),
+                    cigar: vec![10 << 4],
+                    seq: vec![b'A'; 10],
+                    qual: vec![qual; 10],
+                    tags,
+                });
+            }
+        }
+        recs.sort_by_key(|r| (r.pos, r.read_name.clone()));
+        let mut records = Vec::new();
+        let mut raw = Vec::new();
+        for rec in &recs {
+            raw.clear();
+            rec.encode(BinRule::Sam, &mut raw).unwrap();
+            records.extend_from_slice(&(raw.len() as i32).to_le_bytes());
+            records.extend_from_slice(&raw);
+        }
+        RecordSet::from_parts(header, &records).unwrap()
+    }
+
+    #[test]
+    #[cfg_attr(
+        feature = "fault-tiebreak",
+        ignore = "the fault build changes tie-breaks on purpose"
+    )]
+    fn gatk_4_6_wraps_i16_while_picard_3_5_keeps_i32_optical_coords() {
+        let header = Header {
+            text: b"@HD\tVN:1.6\tSO:coordinate\n\
+                    @SQ\tSN:chr1\tLN:1000\n\
+                    @RG\tID:L1\tSM:sample\tLB:lib\n\
+                    @PG\tID:STAR\tPN:STAR\tVN:2.7.11b\n\
+                    @PG\tID:samtools\tPN:samtools\tPP:STAR\tVN:1.24\n"
+                .to_vec(),
+            refs: vec![Reference {
+                name: b"chr1".to_vec(),
+                len: 1000,
+            }],
+        };
+        // Two duplicate pairs with equal base quality scores and NovaSeq y
+        // coordinates straddling the i16 wrap boundary (32767 vs 32768).
+        let pairs: &[PairSpec<'_>] = &[
+            (b"A00744:46:FC:1:1101:1000:32767", Some(b"L1"), 30),
+            (b"A00744:46:FC:1:1101:1000:32768", Some(b"L1"), 30),
+        ];
+        let set_gatk = custom_pair_records(pairs, header.clone());
+        let set_picard = custom_pair_records(pairs, header);
+
+        let gatk_metrics = temp_metrics("gatk-i16");
+        let picard_metrics = temp_metrics("picard-i32");
+        let make_opts = |metrics, ver: &str| Options {
+            inputs: Vec::new(),
+            output: PathBuf::new(),
+            metrics,
+            pg_version: ver.into(),
+            pg_command_line: "MarkDuplicates".into(),
+            threads: 2,
+        };
+
+        // GATK 4.6.2.0 default: y=32768 wraps to -32768 -> NOT optical duplicate,
+        // and tie-break keeps y=32768 (-32768 < 32767).
+        let (gatk_out, gatk_m) = mark_sets(
+            vec![set_gatk],
+            &make_opts(
+                gatk_metrics.clone(),
+                MarkdupCompat::Gatk4620.default_pg_version(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(gatk_m.read_pair_duplicates, 1);
+        assert_eq!(gatk_m.read_pair_optical_duplicates, 0);
+        let gatk_hd = String::from_utf8_lossy(&gatk_out.header.text);
+        assert!(gatk_hd.starts_with("@HD\tVN:1.6\tSO:coordinate\n"));
+        // Record 0 is y=32767 (marked dup), Record 1 is y=32768 (kept).
+        assert_ne!(
+            RecordView::new(gatk_out.record(0)).unwrap().flag() & 0x400,
+            0
+        );
+        assert_eq!(
+            RecordView::new(gatk_out.record(1)).unwrap().flag() & 0x400,
+            0
+        );
+
+        // Picard 3.5.0: y=32768 stays 32768 -> 1 px apart -> optical duplicate,
+        // and tie-break keeps y=32767 (32767 < 32768). Single-input @HD omits GO:none.
+        let (picard_out, picard_m) = mark_sets_with_compat(
+            vec![set_picard],
+            &make_opts(
+                picard_metrics.clone(),
+                MarkdupCompat::Picard350.default_pg_version(),
+            ),
+            MarkdupCompat::Picard350,
+        )
+        .unwrap();
+        assert_eq!(picard_m.read_pair_duplicates, 1);
+        assert_eq!(picard_m.read_pair_optical_duplicates, 1);
+        let picard_hd = String::from_utf8_lossy(&picard_out.header.text);
+        assert!(picard_hd.starts_with("@HD\tVN:1.6\tSO:coordinate\n"));
+        assert!(picard_hd.contains("@PG\tID:MarkDuplicates\tVN:Version:3.5.0\t"));
+        assert_eq!(
+            RecordView::new(picard_out.record(0)).unwrap().flag() & 0x400,
+            0
+        );
+        assert_ne!(
+            RecordView::new(picard_out.record(1)).unwrap().flag() & 0x400,
+            0
+        );
+
+        std::fs::remove_file(gatk_metrics).unwrap();
+        std::fs::remove_file(picard_metrics).unwrap();
+    }
+
+    #[test]
+    fn picard_3_5_rejects_paired_records_without_read_group() {
+        assert_picard_rejects_paired_read_group(None, "has no RG tag", "no-rg");
+    }
+
+    #[test]
+    fn picard_3_5_rejects_paired_records_with_read_group_absent_from_header() {
+        assert_picard_rejects_paired_read_group(Some(b"undeclared"), "absent from the header", "unlisted-rg");
+    }
+
+    fn assert_picard_rejects_paired_read_group(rg: Option<&[u8]>, message: &str, label: &str) {
+        let header = Header {
+            text: b"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n\
+                    @PG\tID:STAR\tPN:STAR\tVN:2.7.11b\n"
+                .to_vec(),
+            refs: vec![Reference {
+                name: b"chr1".to_vec(),
+                len: 1000,
+            }],
+        };
+        let pairs: &[PairSpec<'_>] = &[(b"read_a", rg, 35), (b"read_b", rg, 25)];
+        let set = custom_pair_records(pairs, header);
+
+        let dir = std::env::temp_dir().join(format!("nomics-markdup-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let in_bam = dir.join("in.bam");
+        let out_bam = dir.join("out.bam");
+        set.write(&in_bam, 1).unwrap();
+
+        let metrics_mem = dir.join("memory.metrics");
+        let metrics_file = dir.join("file.metrics");
+        let opts_mem = Options {
+            inputs: vec![in_bam.clone()],
+            output: PathBuf::new(),
+            metrics: metrics_mem.clone(),
+            pg_version: "Version:3.5.0".into(),
+            pg_command_line: "MarkDuplicates".into(),
+            threads: 2,
+        };
+        let opts_file = Options {
+            inputs: vec![in_bam.clone()],
+            output: out_bam.clone(),
+            metrics: metrics_file.clone(),
+            pg_version: "Version:3.5.0".into(),
+            pg_command_line: "MarkDuplicates".into(),
+            threads: 2,
+        };
+
+        if rg.is_none() {
+            // GATK 4.6.2.0 also rejects paired records without an RG tag.
+            assert!(mark_sets(vec![clone_record_set(&set)], &opts_mem).is_err());
+            assert!(mark_files(&opts_file).is_err());
+        }
+
+        let err = mark_sets_with_compat(vec![set], &opts_mem, MarkdupCompat::Picard350)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains(message));
+        let err = mark_files_compat(&opts_file, MarkdupCompat::Picard350).unwrap_err();
+        assert!(err.to_string().contains(message));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

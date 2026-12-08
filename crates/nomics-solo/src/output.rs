@@ -1,5 +1,5 @@
 use crate::{
-    Config, Stats,
+    Stats,
     barcode::{Whitelist, decode},
 };
 use std::fs::{self, File};
@@ -70,12 +70,12 @@ fn general(value: f64) -> String {
     }
 }
 
-pub(crate) fn threshold(sorted: &[u32], tentative_cells: usize) -> u32 {
+pub(crate) fn threshold(sorted: &[u32], tentative_cells: usize, expected_cells: u32) -> u32 {
     if tentative_cells == 0 {
         return 1;
     }
     // C++ round: positive halves away from zero; robust max uses zero-based rank.
-    let rank = (1000.0f64 * (1.0 - 0.99)).round() as usize;
+    let rank = (f64::from(expected_cells) * (1.0 - 0.99)).round() as usize;
     // Zero-count tentative CBs remain in STAR's nCB and in its sorted array.
     let robust_max = sorted
         .get(rank.min(tentative_cells - 1))
@@ -86,7 +86,8 @@ pub(crate) fn threshold(sorted: &[u32], tentative_cells: usize) -> u32 {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write(
-    config: &Config,
+    output: &Path,
+    expected_cells: u32,
     features: &str,
     wl: &Whitelist,
     s: &Stats,
@@ -97,15 +98,15 @@ pub(crate) fn write(
     genes: &[u32],
     tentative_cells: usize,
 ) -> io::Result<usize> {
-    let gene_dir = config.output.join("Gene");
+    let gene_dir = output.join("Gene");
     fs::create_dir_all(gene_dir.join("raw"))?;
     fs::create_dir_all(gene_dir.join("filtered"))?;
-    stats_file(&config.output.join("Barcodes.stats"), &BAR_NAMES, &s.bar)?;
+    stats_file(&output.join("Barcodes.stats"), &BAR_NAMES, &s.bar)?;
     stats_file(&gene_dir.join("Features.stats"), &FEAT_NAMES, &s.feat)?;
     let nfeatures = features.lines().count();
     let mut sorted: Vec<u32> = umis.iter().copied().filter(|&u| u > 0).collect();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
-    let cutoff = threshold(&sorted, tentative_cells);
+    let cutoff = threshold(&sorted, tentative_cells, expected_cells);
     let cells = umis.iter().filter(|&&u| u >= cutoff).count();
     let filtered_entries: u64 = genes
         .iter()
@@ -259,14 +260,16 @@ mod tests {
     use super::*;
     #[test]
     fn knee_rank_rounds_half_away_from_zero() {
-        assert_eq!(threshold(&[999; 10], 10), 100);
+        assert_eq!(threshold(&[999; 10], 10, 1000), 100);
         let mut counts = vec![999; 12];
         counts[10] = 145;
-        assert_eq!(threshold(&counts, counts.len()), 15);
-        assert_eq!(threshold(&[1], 1), 1);
-        assert_eq!(threshold(&[1500], 1), 150);
-        assert_eq!(threshold(&[1500], 2), 1); // candidate with no surviving reads
-        assert_eq!(threshold(&[], 0), 1);
+        assert_eq!(threshold(&counts, counts.len(), 1000), 15);
+        assert_eq!(threshold(&[1], 1, 1000), 1);
+        assert_eq!(threshold(&[1500], 1, 1000), 150);
+        assert_eq!(threshold(&[1500], 2, 1000), 1); // candidate with no surviving reads
+        assert_eq!(threshold(&[], 0, 1000), 1);
+        assert_eq!(threshold(&[400, 100], 2, 1), 40);
+        assert_eq!(threshold(&[400, 100], 2, 100), 10);
     }
     #[test]
     fn cpp_default_precision() {

@@ -13,7 +13,7 @@
 # Each config takes the resource lock for its own run only, so a box shared
 # with another worker interleaves between configs.
 set -uo pipefail
-LOCK=${NOMICS_LOCK:-$HOME/.cache/uni-rnaseq-resource.lock}
+LOCK=${NOMICS_LOCK:-$HOME/.cache/nomics-resource.lock}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$HOME/omics/runs/rescuek-sweep-$(date +%Y%m%d-%H%M)}
 mkdir -p "$OUT"

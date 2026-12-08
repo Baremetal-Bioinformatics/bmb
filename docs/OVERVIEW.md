@@ -16,18 +16,20 @@ achieved in brief, and where things live in this repository.
 - **Equivalence, not accuracy.** Matching sarek says nothing about which caller is closer to
   the truth. Where another pipeline disagrees with nomics, it disagrees with sarek too:
   that is a difference from the reference, not evidence of an error in either.
-- **One box, one binary.** The reference index and the GPU's working buffers live in the
-  machine's unified memory, where CPU and GPU read them in place. Exome runs keep every
-  intermediate in memory; whole genomes stream between stages through local disk.
-- **Proof at every stage, not just at the end.** Each stage boundary (trimmed reads, aligned
-  chunks, duplicate-marked BAM, recalibration table, recalibrated BAM, VCF) has a written
-  gate. Tables and metrics are byte-identical; BAMs and VCFs are record-identical, because
-  their compression and run-provenance header lines differ even between two sarek runs.
-  Every normalization is written down in [GATES.md](GATES.md).
+- **One box, one binary, no wasted intermediates.** The reference index and working buffers
+  live in unified memory, where CPU and GPU read them in place. By default `nomics run` takes
+  FASTQ straight to VCF with no intermediate BAM/CRAM writes: `ApplyBQSR` runs on the fly
+  inside HaplotypeCaller's read stream.
+- **Stage-boundary verification on demand.** `--alignments bam|cram` publishes duplicate-marked
+  and recalibrated alignments; `--write-intermediates` materializes all stage-boundary artifacts
+  (trimmed reads, aligned chunks, duplicate-marked BAM, recalibration table, recalibrated BAM,
+  VCF) for debugging; and `nomics verify` compares them against pinned sarek under
+  [GATES.md](GATES.md).
 
 ## How exactness is achieved
 
-The short version; the long one is [METHODOLOGY.md](METHODOLOGY.md).
+The compact engineering reference is [KNOWLEDGE.md](KNOWLEDGE.md); the full process is in
+[METHODOLOGY.md](METHODOLOGY.md).
 
 1. **The reference tools' source code is the spec**, bugs included. Tie-breaks, rounding,
    random-number use and float formatting are read from BWA, GATK, htsjdk and samtools source

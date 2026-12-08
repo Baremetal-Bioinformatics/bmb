@@ -17,6 +17,7 @@ const SOURCES: &[&str] = &[
     "shim/smoke.cu",
     "shim/stream.cu",
     "shim/seed.cu",
+    "shim/star_seed.cu",
     "shim/pairhmm.cu",
     "shim/ksw.cu",
     "shim/extend.cu",

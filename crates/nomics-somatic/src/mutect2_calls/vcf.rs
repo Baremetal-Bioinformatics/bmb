@@ -13,8 +13,45 @@ use std::{
     path::Path,
 };
 type Fields = BTreeMap<String, String>;
+enum VcfSink {
+    Bgzf(ParallelBgzfWriter<File>),
+    Memory(crate::merge::RawVcf),
+}
+impl VcfSink {
+    fn write_header(&mut self, text: &str) -> io::Result<()> {
+        match self {
+            Self::Bgzf(w) => w.write_all(text.as_bytes()),
+            Self::Memory(vcf) => {
+                vcf.header = text
+                    .as_bytes()
+                    .split_inclusive(|&b| b == b'\n')
+                    .map(|l| l.to_vec())
+                    .collect();
+                Ok(())
+            }
+        }
+    }
+    fn write_record(&mut self, line: Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Bgzf(w) => w.write_all(&line),
+            Self::Memory(vcf) => {
+                vcf.records.push(line);
+                Ok(())
+            }
+        }
+    }
+    fn finish(self) -> io::Result<Option<crate::merge::RawVcf>> {
+        match self {
+            Self::Bgzf(w) => {
+                w.finish()?;
+                Ok(None)
+            }
+            Self::Memory(vcf) => Ok(Some(vcf)),
+        }
+    }
+}
 pub(super) struct Writer {
-    output: ParallelBgzfWriter<File>,
+    output: VcfSink,
     pon: Tabix,
     population: Tabix,
     meta: Vec<String>,
@@ -198,14 +235,15 @@ impl Writer {
             keys.dedup();
             keys.retain(|k| k != "GT");
             keys.insert(0, "GT".into());
+            let mut line = Vec::new();
             write!(
-                self.output,
+                line,
                 "{chrom}\t{pos}\t.\t{reference}\t{alts}\t.\t.\t{info}\t{}",
                 keys.join(":")
             )?;
             for s in r.samples.values() {
                 write!(
-                    self.output,
+                    line,
                     "\t{}",
                     keys.iter()
                         .map(|k| s.get(k).map_or(".", String::as_str))
@@ -213,7 +251,8 @@ impl Writer {
                         .join(":")
                 )?;
             }
-            writeln!(self.output)?;
+            writeln!(line)?;
+            self.output.write_record(line)?;
         }
         Ok(())
     }
@@ -243,10 +282,47 @@ pub fn run_part(
     Option<crate::mutect2_f1r2::Collector>,
     crate::mutect2_regions::Stats,
 )> {
+    let sink = VcfSink::Bgzf(ParallelBgzfWriter::new(File::create(output)?, 1));
+    let (times, _, collector, traversal) =
+        run_part_with_sink(inputs, sink, collect, plan, check, archive)?;
+    Ok((times, collector, traversal))
+}
+type PartResult = (
+    [std::time::Duration; 8],
+    Option<crate::merge::RawVcf>,
+    Option<crate::mutect2_f1r2::Collector>,
+    crate::mutect2_regions::Stats,
+);
+
+/// In-memory contig or group call returning the raw VCF lines without BGZF round-trips.
+pub fn run_part_in_memory(
+    inputs: &Inputs<'_>,
+    collect: bool,
+    plan: Option<&crate::mutect2_regions::plan::Start>,
+    check: Option<&[crate::mutect2_regions::plan::Start]>,
+) -> io::Result<(
+    [std::time::Duration; 8],
+    crate::merge::RawVcf,
+    Option<crate::mutect2_f1r2::Collector>,
+    crate::mutect2_regions::Stats,
+)> {
+    let sink = VcfSink::Memory(crate::merge::RawVcf::default());
+    let (times, vcf, collector, traversal) =
+        run_part_with_sink(inputs, sink, collect, plan, check, None)?;
+    Ok((times, vcf.unwrap(), collector, traversal))
+}
+fn run_part_with_sink(
+    inputs: &Inputs<'_>,
+    sink: VcfSink,
+    collect: bool,
+    plan: Option<&crate::mutect2_regions::plan::Start>,
+    check: Option<&[crate::mutect2_regions::plan::Start]>,
+    archive: Option<&Path>,
+) -> io::Result<PartResult> {
     crate::timing::take();
     let phase = crate::timing::phase(0);
     let mut writer = Writer {
-        output: ParallelBgzfWriter::new(File::create(output)?, 1),
+        output: sink,
         pon: Tabix::open(inputs.panel_of_normals)?,
         population: Tabix::open(inputs.germline_resource)?,
         normal: inputs.normal_sample.into(),
@@ -293,7 +369,7 @@ pub fn run_part(
         contigs: writer.contigs.clone(),
         sample: samples.into_iter().collect::<Vec<_>>().join("\t"),
     };
-    writer.output.write_all(header.text().as_bytes())?;
+    writer.output.write_header(&header.text())?;
     let mut annotations = AnnotationWriters {
         raw: Vec::new(),
         formatted: Vec::new(),
@@ -325,10 +401,10 @@ pub fn run_part(
         plan,
         check,
     )?;
-    {
+    let raw_vcf = {
         let _phase = crate::timing::phase(7);
-        writer.output.finish()?;
-    }
+        writer.output.finish()?
+    };
     if let (Some(collector), Some(path)) = (&collector, archive) {
         collector.write_archive(path)?;
     }
@@ -346,7 +422,7 @@ pub fn run_part(
             );
         }
     }
-    Ok((times, collector, traversal))
+    Ok((times, raw_vcf, collector, traversal))
 }
 
 pub(super) fn event(start: i64, reference: &[u8], alternate: &[u8]) -> nomics_hc::trim::Event {

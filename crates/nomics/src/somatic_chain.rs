@@ -451,8 +451,13 @@ impl Chain {
         let base = root.join("variant_calling/mutect2");
         let (out, p) = layout(root, tl, nl);
         let work = root.join("work");
-        for d in [&out, &work, &base.join(tl), &base.join(nl)] {
+        let self_check = std::env::var_os("NOMICS_CONTIG_SELF_CHECK").is_some();
+        let keep_work = self.keep_intermediates || self_check;
+        for d in [&out, &base.join(tl), &base.join(nl)] {
             fs::create_dir_all(d)?;
+        }
+        if keep_work {
+            fs::create_dir_all(&work)?;
         }
         let inputs = vec![self.normal.clone(), self.tumour.clone()];
         // Construct reduction inputs in interval order, never completion order.
@@ -473,9 +478,9 @@ impl Chain {
             .iter()
             .map(|g| work.join(format!("{nl}.mutect2.{g}.pileups.table")))
             .collect();
-        contigs::run(
+        let group_outputs = contigs::run(
             self,
-            &work,
+            keep_work.then_some(work.as_path()),
             beds,
             names,
             normal,
@@ -492,57 +497,131 @@ impl Chain {
         let stat = suffix(&raw, ".stats");
         let priors = out.join(format!("{p}.artifactprior.tar.gz"));
         let dict = self.reference.with_extension("dict");
-        eprintln!("chain: merging calls, learning orientation and estimating contamination");
-        timing.measure("all", "merge_vcfs", || {
-            s::merge::merge_vcfs(&vcfs, Some(&dict), &raw)
-        })?;
-        timing.measure("all", "merge_stats", || {
-            s::merge::merge_mutect_stats(&stats, &stat)
-        })?;
-        timing.measure("all", "orientation", || {
-            s::orientation::run(
-                &order
-                    .iter()
-                    .map(|&i| archives[i].clone())
-                    .collect::<Vec<_>>(),
-                &priors,
-            )
-        })?;
         let tumor_table = base.join(tl).join(format!("{tl}.mutect2.pileups.table"));
         let normal_table = base.join(nl).join(format!("{nl}.mutect2.pileups.table"));
-        timing.measure("all", "gather_tumour", || {
-            s::pileup_summary::gather(&tp, &dict, &tumor_table)
-        })?;
-        timing.measure("all", "gather_normal", || {
-            s::pileup_summary::gather(&np, &dict, &normal_table)
-        })?;
         let contamination = out.join(format!("{p}.contamination.table"));
         let segmentation = out.join(format!("{p}.segmentation.table"));
-        timing.measure("all", "contamination", || {
-            s::contamination::calculate(
-                &tumor_table,
-                Some(&normal_table),
-                &contamination,
-                Some(&segmentation),
-                0.5,
-                3.0,
-            )
-        })?;
-        eprintln!("chain: filtering calls");
-        timing.measure("all", "filter", || {
-            s::filtering::run(&s::filtering::Inputs {
-                variant: &raw,
-                output: &out.join(format!("{p}.filtered.vcf.gz")),
-                reference: &self.reference,
-                orientation_priors: &priors,
-                segmentation: &segmentation,
-                contamination: &contamination,
-                stats: Some(&stat),
-            })
-        })?;
+        eprintln!("chain: merging calls, learning orientation and estimating contamination");
+        if self.keep_intermediates {
+            // Diagnostic / file-backed mode exercises every disk boundary end to end.
+            debug_assert!(group_outputs.is_none());
+            timing.measure("all", "merge_vcfs", || {
+                s::merge::merge_vcfs(&vcfs, Some(&dict), &raw)
+            })?;
+            timing.measure("all", "merge_stats", || {
+                s::merge::merge_mutect_stats(&stats, &stat)
+            })?;
+            timing.measure("all", "orientation", || {
+                s::orientation::run(
+                    &order
+                        .iter()
+                        .map(|&i| archives[i].clone())
+                        .collect::<Vec<_>>(),
+                    &priors,
+                )
+            })?;
+            timing.measure("all", "gather_tumour", || {
+                s::pileup_summary::gather(&tp, &dict, &tumor_table)
+            })?;
+            timing.measure("all", "gather_normal", || {
+                s::pileup_summary::gather(&np, &dict, &normal_table)
+            })?;
+            timing.measure("all", "contamination", || {
+                s::contamination::calculate(
+                    &tumor_table,
+                    Some(&normal_table),
+                    &contamination,
+                    Some(&segmentation),
+                    0.5,
+                    3.0,
+                )
+            })?;
+            eprintln!("chain: filtering calls");
+            timing.measure("all", "filter", || {
+                s::filtering::run(&s::filtering::Inputs {
+                    variant: &raw,
+                    output: &out.join(format!("{p}.filtered.vcf.gz")),
+                    reference: &self.reference,
+                    orientation_priors: &priors,
+                    segmentation: &segmentation,
+                    contamination: &contamination,
+                    stats: Some(&stat),
+                })
+            })?;
+        } else {
+            // Default fused path: keep all stage boundaries in memory, write each
+            // published artifact once without re-reading it from disk, and drop
+            // every intermediate buffer as soon as its reduction consumes it.
+            let group_outputs = group_outputs.expect("fused run returns in-memory group outputs");
+            let mut named_vcfs = Vec::with_capacity(group_outputs.len());
+            let mut group_callables = Vec::with_capacity(group_outputs.len());
+            let mut group_collectors = Vec::with_capacity(group_outputs.len());
+            let mut group_tumour_pileups = Vec::with_capacity(group_outputs.len());
+            let mut group_normal_pileups = Vec::with_capacity(group_outputs.len());
+            for (g, out_group) in names.iter().zip(group_outputs) {
+                named_vcfs.push((format!("{p}.{g}.vcf.gz"), out_group.vcf));
+                group_callables.push(out_group.callable);
+                group_collectors.push(out_group.collector);
+                group_tumour_pileups.push(out_group.tumour_pileups);
+                group_normal_pileups.push(out_group.normal_pileups);
+            }
+            // Reduce and drop orientation collectors and pileup rows before
+            // merging raw contig VCF records so peak memory stays bounded.
+            let learned_priors = timing.measure("all", "orientation", || {
+                let ordered: Vec<_> = order.iter().map(|&i| &group_collectors[i]).collect();
+                s::orientation::run_from_collectors(&ordered, Some(&priors))
+            })?;
+            drop(group_collectors);
+            let tumor_pileups = timing.measure("all", "gather_tumour", || {
+                s::pileup_summary::gather_in_memory(group_tumour_pileups, &dict, Some(&tumor_table))
+            })?;
+            let normal_pileups = timing.measure("all", "gather_normal", || {
+                s::pileup_summary::gather_in_memory(
+                    group_normal_pileups,
+                    &dict,
+                    Some(&normal_table),
+                )
+            })?;
+            let contam = timing.measure("all", "contamination", || {
+                s::contamination::calculate_in_memory(
+                    tumor_pileups,
+                    Some(normal_pileups),
+                    Some(&contamination),
+                    Some(&segmentation),
+                    true,
+                    0.5,
+                    3.0,
+                )
+            })?;
+            let callable = timing.measure("all", "merge_stats", || {
+                s::merge::merge_mutect_stats_values(&group_callables, Some(&stat))
+            })?;
+            drop(group_callables);
+            let merged_vcf = timing.measure("all", "merge_vcfs", || {
+                s::merge::merge_vcfs_in_memory(named_vcfs, Some(&dict), Some(&raw))
+            })?;
+            eprintln!("chain: filtering calls");
+            timing.measure("all", "filter", || {
+                s::filtering::run_in_memory(&s::filtering::InMemoryInputs {
+                    vcf: &merged_vcf,
+                    output: &out.join(format!("{p}.filtered.vcf.gz")),
+                    reference: &self.reference,
+                    orientation_sample: &learned_priors.sample,
+                    orientation_priors: &learned_priors.priors,
+                    segmentation_sample: &contam.sample,
+                    segments: &contam.segments,
+                    contamination_sample: &contam.sample,
+                    contamination: contam.contamination,
+                    callable,
+                })
+            })?;
+            drop(merged_vcf);
+            drop(learned_priors);
+            drop(contam);
+        }
         timing.add("all", "total", total.elapsed().as_secs_f64());
         timing.write(&root.join("chain-timings.tsv"))?;
-        if !self.keep_intermediates {
+        if !self.keep_intermediates && work.exists() {
             fs::remove_dir_all(work)?;
         }
         Ok(())

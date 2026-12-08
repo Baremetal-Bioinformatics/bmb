@@ -340,6 +340,20 @@ impl<G: AsRef<[Intervals]>> GroupCollector<G> {
         self.record_set(records)
     }
 
+    /// Consume any remaining records so the underlying stream reaches EOF and
+    /// its producer thread finishes cleanly (no-op if EOF was already reached).
+    pub fn drain_cancellable(&mut self, cancelled: &AtomicBool) -> io::Result<()> {
+        while !self.finished {
+            check_cancelled(cancelled)?;
+            if self.cursor.peek_cancellable(cancelled)?.is_none() {
+                self.finished = true;
+                break;
+            }
+            self.cursor.advance();
+        }
+        Ok(())
+    }
+
     fn collect(
         &mut self,
         g: usize,

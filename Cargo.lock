@@ -233,8 +233,12 @@ dependencies = [
  "nomics-prep",
  "nomics-qc",
  "nomics-quant",
+ "nomics-rnaseq-qc",
  "nomics-solo",
  "nomics-somatic",
+ "nomics-splitncigar",
+ "nomics-star",
+ "rayon",
 ]
 
 [[package]]
@@ -350,6 +354,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nomics-rnaseq-qc"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "memchr",
+ "nomics-io",
+ "nomics-mem",
+ "rayon",
+]
+
+[[package]]
 name = "nomics-simd"
 version = "0.1.0"
 
@@ -368,6 +383,27 @@ dependencies = [
  "nomics-hc",
  "nomics-io",
  "nomics-mem",
+]
+
+[[package]]
+name = "nomics-splitncigar"
+version = "0.1.0"
+dependencies = [
+ "nomics-io",
+ "nomics-mem",
+ "rayon",
+]
+
+[[package]]
+name = "nomics-star"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "nomics-gpu",
+ "nomics-io",
+ "nomics-mem",
+ "nomics-solo",
+ "rayon",
 ]
 
 [[package]]

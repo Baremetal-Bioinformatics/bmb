@@ -248,6 +248,22 @@ impl<'a> Model<'a> {
             result
         }
     }
+    fn segmentation_records(&self) -> io::Result<Vec<(String, u64, u64, f64)>> {
+        self.segments
+            .iter()
+            .zip(&self.mafs)
+            .map(|(s, &maf)| {
+                let first = &self.sites[s[0]];
+                let last = &self.sites[*s.last().unwrap()];
+                Ok((
+                    first.contig.clone(),
+                    u64::try_from(first.position).map_err(io::Error::other)?,
+                    u64::try_from(last.position).map_err(io::Error::other)?,
+                    maf,
+                ))
+            })
+            .collect()
+    }
     fn write_segmentation(&self, sample: &str, path: &Path) -> io::Result<()> {
         let mut w = BufWriter::new(File::create(path)?);
         writeln!(
@@ -269,6 +285,69 @@ impl<'a> Model<'a> {
         w.flush()
     }
 }
+/// In-memory outputs of CalculateContamination, ready for FilterMutectCalls.
+pub struct ResultData {
+    pub sample: String,
+    pub contamination: f64,
+    pub error: f64,
+    pub segments: Vec<(String, u64, u64, f64)>,
+}
+/// Execute CalculateContamination directly on in-memory gathered pileup tables,
+/// optionally writing the published contamination and segmentation tables.
+#[allow(clippy::too_many_arguments)]
+pub fn calculate_in_memory(
+    tumor: (Option<String>, Vec<PileupSummary>),
+    normal: Option<(Option<String>, Vec<PileupSummary>)>,
+    output: Option<&Path>,
+    segmentation: Option<&Path>,
+    compute_segments: bool,
+    low: f64,
+    high: f64,
+) -> io::Result<ResultData> {
+    let sample = tumor
+        .0
+        .ok_or_else(|| io::Error::other("missing SAMPLE metadata"))?;
+    let tumor = filter_sites_by_coverage(tumor.1, low, high);
+    let normal = normal
+        .map(|(s, rows)| {
+            s.ok_or_else(|| io::Error::other("missing SAMPLE metadata"))?;
+            Ok::<_, io::Error>(filter_sites_by_coverage(rows, low, high))
+        })
+        .transpose()?;
+    let model = Model::new(normal.as_deref().unwrap_or(&tumor))?;
+    let segments = if compute_segments || segmentation.is_some() {
+        let tumor_model;
+        let seg_model = if normal.is_some() {
+            tumor_model = Model::new(&tumor)?;
+            &tumor_model
+        } else {
+            &model
+        };
+        if let Some(path) = segmentation {
+            seg_model.write_segmentation(&sample, path)?;
+        }
+        seg_model.segmentation_records()?
+    } else {
+        Vec::new()
+    };
+    let (c, e) = model.calculate_from_homs(&tumor);
+    if let Some(output) = output {
+        let mut w = BufWriter::new(File::create(output)?);
+        writeln!(
+            w,
+            "sample\tcontamination\terror\n{sample}\t{}\t{}",
+            double_to_string(c),
+            double_to_string(e)
+        )?;
+        w.flush()?;
+    }
+    Ok(ResultData {
+        sample,
+        contamination: c,
+        error: e,
+        segments,
+    })
+}
 /// Execute CalculateContamination. Tumor-only mode reuses its genotyping model.
 pub fn calculate(
     input: &Path,
@@ -279,27 +358,19 @@ pub fn calculate(
     high: f64,
 ) -> io::Result<()> {
     let (sample, all) = pileup_summary::read(input)?;
-    let tumor = filter_sites_by_coverage(all, low, high);
     let normal = normal
-        .map(|p| pileup_summary::read(p).map(|t| filter_sites_by_coverage(t.1, low, high)))
+        .map(|p| pileup_summary::read(p).map(|(s, r)| (Some(s), r)))
         .transpose()?;
-    let model = Model::new(normal.as_deref().unwrap_or(&tumor))?;
-    if let Some(path) = segmentation {
-        if normal.is_some() {
-            Model::new(&tumor)?.write_segmentation(&sample, path)?;
-        } else {
-            model.write_segmentation(&sample, path)?;
-        }
-    }
-    let (c, e) = model.calculate_from_homs(&tumor);
-    let mut w = BufWriter::new(File::create(output)?);
-    writeln!(
-        w,
-        "sample\tcontamination\terror\n{sample}\t{}\t{}",
-        double_to_string(c),
-        double_to_string(e)
+    calculate_in_memory(
+        (Some(sample), all),
+        normal,
+        Some(output),
+        segmentation,
+        false,
+        low,
+        high,
     )?;
-    w.flush()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -340,5 +411,80 @@ mod tests {
             error_rate(&[row(1, 1073741824, 0, 1), row(2, 1073741824, 0, 1)]),
             expected
         );
+    }
+    #[test]
+    fn in_memory_gather_and_calculate_matches_files() {
+        let dir = std::env::temp_dir().join(format!("nomics-contam-inmem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dict = dir.join("ref.dict");
+        std::fs::write(
+            &dict,
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:1000\n",
+        )
+        .unwrap();
+        let mk = |contig: &str, pos: i32, r: i32, a: i32| PileupSummary {
+            contig: contig.into(),
+            position: pos,
+            ref_count: r,
+            alt_count: a,
+            other_alt_count: 0,
+            allele_frequency: 0.125,
+        };
+        let t_g2 = vec![mk("chr2", 10, 30, 10), mk("chr2", 20, 0, 40)];
+        let t_g1 = vec![mk("chr1", 10, 20, 20), mk("chr1", 20, 39, 1)];
+        let n_g2 = vec![mk("chr2", 10, 40, 0), mk("chr2", 20, 0, 40)];
+        let n_g1 = vec![mk("chr1", 10, 20, 20), mk("chr1", 20, 40, 0)];
+
+        let tf1 = dir.join("t1.table");
+        let tf2 = dir.join("t2.table");
+        let nf1 = dir.join("n1.table");
+        let nf2 = dir.join("n2.table");
+        pileup_summary::write(&tf1, Some("T"), &t_g2).unwrap();
+        pileup_summary::write(&tf2, Some("T"), &t_g1).unwrap();
+        pileup_summary::write(&nf1, Some("N"), &n_g2).unwrap();
+        pileup_summary::write(&nf2, Some("N"), &n_g1).unwrap();
+
+        let disk_t = dir.join("disk.t.table");
+        let disk_n = dir.join("disk.n.table");
+        pileup_summary::gather(&[tf1, tf2], &dict, &disk_t).unwrap();
+        pileup_summary::gather(&[nf1, nf2], &dict, &disk_n).unwrap();
+        let disk_c = dir.join("disk.contam.table");
+        let disk_s = dir.join("disk.seg.table");
+        calculate(&disk_t, Some(&disk_n), &disk_c, Some(&disk_s), 0.5, 3.0).unwrap();
+
+        let mem_t = dir.join("mem.t.table");
+        let mem_n = dir.join("mem.n.table");
+        let gt = pileup_summary::gather_in_memory(
+            vec![("T".into(), t_g2), ("T".into(), t_g1)],
+            &dict,
+            Some(&mem_t),
+        )
+        .unwrap();
+        let gn = pileup_summary::gather_in_memory(
+            vec![("N".into(), n_g2), ("N".into(), n_g1)],
+            &dict,
+            Some(&mem_n),
+        )
+        .unwrap();
+        let mem_c = dir.join("mem.contam.table");
+        let mem_s = dir.join("mem.seg.table");
+        let res = calculate_in_memory(
+            gt,
+            Some(gn),
+            Some(&mem_c),
+            Some(&mem_s),
+            true,
+            0.5,
+            3.0,
+        )
+        .unwrap();
+
+        assert_eq!(res.sample, "T");
+        assert_eq!(std::fs::read(&disk_t).unwrap(), std::fs::read(&mem_t).unwrap());
+        assert_eq!(std::fs::read(&disk_n).unwrap(), std::fs::read(&mem_n).unwrap());
+        assert_eq!(std::fs::read(&disk_c).unwrap(), std::fs::read(&mem_c).unwrap());
+        assert_eq!(std::fs::read(&disk_s).unwrap(), std::fs::read(&mem_s).unwrap());
+        assert!(!res.segments.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

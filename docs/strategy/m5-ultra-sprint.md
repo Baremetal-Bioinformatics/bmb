@@ -609,7 +609,7 @@ in 77 s), and HC occupancy (~20/36 cores busy).
 
 ## Wave 3a (2026-12-03 08:34–09:41, `lanes-20261203`, lane gate v2/v2.1, all 41/41)
 
-Plan: [`m5-levers-plan.md`](m5-levers-plan.md) (revised after the GPT-6.2 Sol review). Lane runner
+Wave 3–4 levers plan (revised after the GPT-6.2 Sol review). Lane runner
 `bench/m5-lanes/studio_lane.sh`, gate v2.1:
 - outputs are deleted before each run and must be recreated after it;
 - the stages and chunks that ran are checked;

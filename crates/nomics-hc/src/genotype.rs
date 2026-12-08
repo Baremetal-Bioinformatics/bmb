@@ -96,10 +96,21 @@ struct Deletion {
 
 /// Stateful per-event genotyper. Emitted deletions are retained so a later
 /// `*` allele is accepted only while it is actually spanned by one.
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct GenotypingEngine {
     upstream_deletions: Vec<Deletion>,
     pub(crate) emit_gvcf: bool,
+    pub(crate) calling_confidence: f64,
+}
+
+impl Default for GenotypingEngine {
+    fn default() -> Self {
+        Self {
+            upstream_deletions: Vec::new(),
+            emit_gvcf: false,
+            calling_confidence: CALLING_CONFIDENCE,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -112,6 +123,13 @@ struct AfResult {
 impl GenotypingEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_calling_confidence(calling_confidence: f64) -> Self {
+        Self {
+            calling_confidence,
+            ..Self::default()
+        }
     }
 
     pub fn gvcf() -> Self {
@@ -143,7 +161,7 @@ impl GenotypingEngine {
         let confidence = if self.emit_gvcf {
             -0.0
         } else {
-            CALLING_CONFIDENCE
+            self.calling_confidence
         };
         let (used, reduced_pls) = most_likely_alleles(
             input_pls,

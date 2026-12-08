@@ -4,6 +4,8 @@
 pub mod fastqc;
 pub mod mosdepth;
 pub mod bcftools;
+pub mod samtools_flagstat;
+pub mod samtools_idxstats;
 pub mod samtools_stats;
 pub mod vcftools;
 

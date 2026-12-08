@@ -506,6 +506,121 @@ pub(crate) fn url_encode(s: &str) -> String {
     }
     out
 }
+/// Learned orientation priors for a single tumour sample, ready for in-memory filtering.
+pub struct LearnedPriors {
+    pub sample: String,
+    pub priors: BTreeMap<String, [f64; 12]>,
+}
+
+/// Parse an `.orientation_priors` table payload into its per-context probability vectors.
+pub(crate) fn parse_priors_table(
+    bytes: &[u8],
+    expected_sample: &str,
+) -> io::Result<BTreeMap<String, [f64; 12]>> {
+    let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+    if !text
+        .lines()
+        .any(|l| l == format!("#<METADATA>SAMPLE={expected_sample}"))
+    {
+        return Err(invalid("orientation prior sample mismatch"));
+    }
+    let mut priors = BTreeMap::new();
+    for l in text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.starts_with("context\t"))
+    {
+        let f: Vec<_> = l.split('\t').collect();
+        if f.len() != 16 {
+            return Err(invalid("bad prior row"));
+        }
+        let mut p = [0.0; 12];
+        for (p, f) in p.iter_mut().zip(&f[2..14]) {
+            *p = f.parse().map_err(|_| invalid("bad prior probability"))?;
+        }
+        priors.insert(f[0].to_owned(), p);
+    }
+    Ok(priors)
+}
+
+/// Learn default orientation priors directly from in-memory F1R2 collectors in the
+/// supplied order. Optionally writes the published `.artifactprior.tar.gz` archive
+/// and returns the learned priors for in-memory consumption by FilterMutectCalls.
+pub fn run_from_collectors(
+    collectors: &[&crate::mutect2_f1r2::Collector],
+    output: Option<&Path>,
+) -> io::Result<LearnedPriors> {
+    if collectors.is_empty()
+        || output.is_some_and(|p| !p.as_os_str().to_string_lossy().ends_with(".tar.gz"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "need input collector(s) and an optional output ending .tar.gz",
+        ));
+    }
+    let mut samples: BTreeMap<String, Sample> = BTreeMap::new();
+    for collector in collectors {
+        let name = collector.sample()?;
+        let sample = samples.entry(name.to_owned()).or_default();
+        sample.ref_files += 1;
+        sample.alt_files += 1;
+        sample.table = true;
+        let ref_hists = collector.reference_histograms();
+        let sing_hists = collector.singleton_histograms();
+        for c in 0..64 {
+            let ctx = kmer(c);
+            let target = sample.reference.entry(ctx.clone()).or_insert([0.0; DEPTH]);
+            for (dst, &count) in target.iter_mut().zip(ref_hists[c].iter()) {
+                *dst += count as f64;
+            }
+            for b in 0..4 {
+                if b == c / 4 % 4 {
+                    continue;
+                }
+                for (o, orient) in ["F1R2", "F2R1"].iter().enumerate() {
+                    let label = format!("{ctx}_{}_{orient}", b"ACGT"[b] as char);
+                    let target = sample.singleton.entry(label).or_insert([0.0; DEPTH]);
+                    for (dst, &count) in target.iter_mut().zip(sing_hists[c * 8 + b * 2 + o].iter())
+                    {
+                        *dst += count as f64;
+                    }
+                }
+            }
+        }
+        collector.for_each_record(|r| {
+            let n = r
+                .ref_count
+                .checked_add(r.alt_count)
+                .ok_or_else(|| invalid("depth overflow"))?;
+            if r.alt_f1r2 > r.alt_count || r.alt >= 4 || r.context >= 64 {
+                return Err(invalid("invalid alt counts/base"));
+            }
+            sample.records[r.context].push(Record {
+                n,
+                k: r.alt_count,
+                x: r.alt_f1r2,
+                alt: r.alt,
+            });
+            Ok(())
+        })?;
+    }
+    if samples.values().filter(|s| s.table).count() != 1 {
+        return Err(invalid(
+            "multiple output samples are not gated: GATK member order depends on the filesystem",
+        ));
+    }
+    let (name, sample) = samples.into_iter().find(|(_, s)| s.table).unwrap();
+    let bytes = table(&name, &sample)?;
+    let priors = parse_priors_table(&bytes, &name)?;
+    if let Some(output) = output {
+        let members = vec![(format!("./{}.orientation_priors", url_encode(&name)), bytes)];
+        tar::write(output, &members)?;
+    }
+    Ok(LearnedPriors {
+        sample: name,
+        priors,
+    })
+}
+
 /// Learn default orientation priors. Inputs are reduced in the supplied order.
 /// The output gate is ordered member names and exact member bytes, not headers.
 pub fn run(inputs: &[PathBuf], output: &Path) -> io::Result<()> {
@@ -689,5 +804,101 @@ mod tests {
         for i in 0..64 {
             assert_eq!(rc(rc(i)), i);
         }
+    }
+    #[test]
+    fn collectors_in_memory_matches_archive_roundtrip() {
+        use crate::mutect2_f1r2::Collector;
+        use crate::mutect2_regions::{LocusSink, Read};
+        use nomics_hc::finalize::HcRead;
+
+        let make_read = |base: u8, flag: u16| Read {
+            alignment: HcRead {
+                name: b"r".to_vec(),
+                flag,
+                contig: 0,
+                start: 2,
+                cigar: vec![48],
+                bases: vec![base; 3],
+                quals: vec![30; 3],
+                mapq: 60,
+                mate_contig: -1,
+                mate_start: 0,
+                tlen: 0,
+                record: 0,
+            },
+            source: (0, 0),
+            sample: "TUMOUR".into(),
+            is_normal: false,
+            overlap_indels: false,
+            insertion_quals: vec![45; 3],
+            deletion_quals: vec![45; 3],
+        };
+
+        let mut c1 = Collector::default();
+        c1.on_samples(&["TUMOUR".into()]).unwrap();
+        let ref_reads = vec![make_read(b'A', 65); 10];
+        let alt_reads_1 = vec![
+            make_read(b'A', 65),
+            make_read(b'A', 81),
+            make_read(b'C', 65),
+            make_read(b'C', 65),
+        ];
+        let alt_reads_2 = vec![
+            make_read(b'A', 65),
+            make_read(b'A', 81),
+            make_read(b'G', 81),
+            make_read(b'G', 81),
+        ];
+        // Push >256 alt records in c1 to exercise the spilled path as well.
+        for _ in 0..300 {
+            c1.on_locus(2, b"AAAAA", &ref_reads, &(0..10).collect::<Vec<_>>())
+                .unwrap();
+            c1.on_locus(2, b"AAAAA", &alt_reads_1, &[0, 1, 2, 3])
+                .unwrap();
+        }
+        let mut c2 = Collector::default();
+        c2.on_samples(&["TUMOUR".into()]).unwrap();
+        for _ in 0..20 {
+            c2.on_locus(2, b"AACAA", &ref_reads, &(0..10).collect::<Vec<_>>())
+                .unwrap();
+            c2.on_locus(2, b"AAAAA", &alt_reads_2, &[0, 1, 2, 3])
+                .unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "nomics-orient-inmem-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a1 = dir.join("g1.f1r2.tar.gz");
+        let a2 = dir.join("g2.f1r2.tar.gz");
+        c1.write_archive(&a1).unwrap();
+        c2.write_archive(&a2).unwrap();
+
+        let disk_out = dir.join("disk.artifactprior.tar.gz");
+        let mem_out = dir.join("mem.artifactprior.tar.gz");
+        run(&[a2.clone(), a1.clone()], &disk_out).unwrap();
+        let learned = run_from_collectors(&[&c2, &c1], Some(&mem_out)).unwrap();
+        assert_eq!(learned.sample, "TUMOUR");
+        assert_eq!(learned.priors.len(), 64);
+
+        let mut disk_members = Vec::new();
+        tar::read(&disk_out, |name, data| {
+            disk_members.push((name.to_owned(), data.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        let mut mem_members = Vec::new();
+        tar::read(&mem_out, |name, data| {
+            mem_members.push((name.to_owned(), data.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(disk_members, mem_members);
+        assert_eq!(
+            parse_priors_table(&disk_members[0].1, "TUMOUR").unwrap(),
+            learned.priors
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

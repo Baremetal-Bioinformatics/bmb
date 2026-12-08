@@ -1,10 +1,55 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
+use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::{Options, Quantification, invalid};
+use crate::fxhash::FxHashMap;
+use crate::{Quantification, invalid};
+
+/// Transcript-to-gene mappings for `quant.genes.sf`. Load it once (for
+/// example while the aligner runs) and share it across stages.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GeneMap(FxHashMap<String, String>);
+
+impl GeneMap {
+    /// Parse a GTF/GFF (first `transcript_id`/`gene_id` line per transcript
+    /// wins) or a whitespace TSV (last line wins), optionally gzipped, exactly
+    /// as Salmon's `-g` does. An empty mapping is an error.
+    pub fn load(path: &Path) -> io::Result<Self> {
+        load_gene_map(path).map(Self)
+    }
+
+    pub fn get(&self, transcript: &str) -> Option<&str> {
+        self.0.get(transcript).map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The same rule [`GeneMap::load`] applies to a file.
+    pub(crate) fn check_nonempty(&self) -> io::Result<()> {
+        if self.0.is_empty() {
+            return Err(invalid("no transcript-to-gene mappings in gene map"));
+        }
+        Ok(())
+    }
+}
+
+/// Later pairs replace earlier ones for the same transcript, as `HashMap`
+/// does. For Salmon's GTF first-wins rule, use [`GeneMap::load`].
+impl FromIterator<(String, String)> for GeneMap {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(pairs: I) -> Self {
+        Self(pairs.into_iter().collect())
+    }
+}
 
 const HEADER: &str = "Name\tLength\tEffectiveLength\tTPM\tNumReads";
 
@@ -26,16 +71,21 @@ fn attribute<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 const MAP_CHUNK: u64 = 4 << 20;
 
 /// Up to `count` chunks of whole lines (each ends with '\n' unless it holds
-/// the file's last line). A read error ends the batch after the lines that
-/// were complete before it, as a line-at-a-time reader would have seen them.
+/// the file's last line). Reuses buffers from `recycle` to avoid repeated
+/// large allocations. A read error ends the batch after the lines that were
+/// complete before it, as a line-at-a-time reader would have seen them.
 fn read_chunks(
     reader: &mut (dyn io::BufRead + Send),
     count: usize,
     size: u64,
+    recycle: &mut Vec<Vec<u8>>,
 ) -> (Vec<Vec<u8>>, Option<io::Error>) {
-    let mut chunks = Vec::new();
+    let mut chunks = Vec::with_capacity(count);
     while chunks.len() < count {
-        let mut chunk = Vec::with_capacity(size.min(MAP_CHUNK) as usize + 4096);
+        let mut chunk = recycle
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(size.min(MAP_CHUNK) as usize + 4096));
+        chunk.clear();
         let mut read = io::Read::read_to_end(&mut io::Read::take(&mut *reader, size), &mut chunk);
         if read.is_ok() && chunk.last().is_some_and(|&b| b != b'\n') {
             read = reader.read_until(b'\n', &mut chunk);
@@ -46,6 +96,7 @@ fn read_chunks(
             return (chunks, Some(e));
         }
         if chunk.is_empty() {
+            recycle.push(chunk);
             break;
         }
         chunks.push(chunk);
@@ -56,24 +107,43 @@ fn read_chunks(
 /// One chunk's mappings, resolved within the chunk with the same rule as the
 /// whole file (GTF: first line with both ids; TSV: last line), or the first
 /// UTF-8 error. Lines keep their '\n' so error positions match line reads.
-fn parse_chunk(chunk: &[u8], gtf: bool) -> io::Result<HashMap<&str, &str>> {
-    let mut map = HashMap::new();
-    for line in chunk.split_inclusive(|&b| b == b'\n') {
-        let line = std::str::from_utf8(line)
-            .map_err(|e| invalid(e.to_string()))?
-            .trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+fn parse_chunk(chunk: &[u8], gtf: bool) -> io::Result<FxHashMap<&str, &str>> {
+    let text = match std::str::from_utf8(chunk) {
+        Ok(s) => s,
+        Err(_) => {
+            // Re-validate line-by-line to preserve the exact per-line UTF-8 error.
+            for line in chunk.split_inclusive(|&b| b == b'\n') {
+                std::str::from_utf8(line).map_err(|e| invalid(e.to_string()))?;
+            }
+            unreachable!("chunk already failed UTF-8 validation")
         }
-        if gtf {
+    };
+    let mut map = FxHashMap::default();
+    if gtf {
+        let mut last_tx = "";
+        for line in text.split('\n') {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
             if let Some(attrs) = line.split('\t').nth(8)
                 && let Some(tx) = attribute(attrs, "transcript_id")
-                && !map.contains_key(tx)
-                && let Some(gene) = attribute(attrs, "gene_id")
             {
-                map.insert(tx, gene);
+                if tx == last_tx || map.contains_key(tx) {
+                    continue;
+                }
+                if let Some(gene) = attribute(attrs, "gene_id") {
+                    map.insert(tx, gene);
+                    last_tx = tx;
+                }
             }
-        } else {
+        }
+    } else {
+        for line in text.split('\n') {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
             let mut columns = line.split_whitespace();
             if let (Some(tx), Some(gene)) = (columns.next(), columns.next()) {
                 map.insert(tx, gene);
@@ -88,12 +158,16 @@ fn parse_chunk(chunk: &[u8], gtf: bool) -> io::Result<HashMap<&str, &str>> {
 /// first mapping per transcript, TSV the last), equal to a serial line scan.
 /// Memory: two batches of `2 x threads` chunks of `MAP_CHUNK` bytes (~320 MB
 /// on 20 cores), independent of annotation size.
-fn gene_map(path: &Path) -> io::Result<HashMap<String, String>> {
+pub(crate) fn load_gene_map(path: &Path) -> io::Result<FxHashMap<String, String>> {
     gene_map_chunked(path, MAP_CHUNK)
 }
 
-fn gene_map_chunked(path: &Path, size: u64) -> io::Result<HashMap<String, String>> {
-    use rayon::prelude::*;
+#[cfg(test)]
+fn gene_map(path: &Path) -> io::Result<FxHashMap<String, String>> {
+    load_gene_map(path)
+}
+
+fn gene_map_chunked(path: &Path, size: u64) -> io::Result<FxHashMap<String, String>> {
     let mut name = path.to_string_lossy().to_ascii_lowercase();
     for suffix in [".gz", ".bgz", ".bgzf"] {
         if name.ends_with(suffix) {
@@ -102,10 +176,12 @@ fn gene_map_chunked(path: &Path, size: u64) -> io::Result<HashMap<String, String
         }
     }
     let gtf = [".gtf", ".gff", ".gff3"].iter().any(|s| name.ends_with(s));
-    let mut map: HashMap<String, String> = HashMap::new();
+    let mut map: FxHashMap<String, String> =
+        FxHashMap::with_capacity_and_hasher(1 << 16, Default::default());
     let mut reader = crate::input::reader(path)?;
     let count = 2 * rayon::current_num_threads().max(1);
-    let (mut chunks, mut error) = read_chunks(&mut *reader, count, size);
+    let mut recycle: Vec<Vec<u8>> = Vec::new();
+    let (mut chunks, mut error) = read_chunks(&mut *reader, count, size, &mut recycle);
     while !chunks.is_empty() || error.is_some() {
         let ((next, next_error), parsed) = if error.is_some() {
             (
@@ -114,7 +190,7 @@ fn gene_map_chunked(path: &Path, size: u64) -> io::Result<HashMap<String, String
             )
         } else {
             rayon::join(
-                || read_chunks(&mut *reader, count, size),
+                || read_chunks(&mut *reader, count, size, &mut recycle),
                 || {
                     chunks
                         .par_iter()
@@ -131,6 +207,7 @@ fn gene_map_chunked(path: &Path, size: u64) -> io::Result<HashMap<String, String
                 }
             }
         }
+        recycle.extend(chunks);
         if let Some(e) = error {
             return Err(e);
         }
@@ -145,16 +222,11 @@ fn gene_map_chunked(path: &Path, size: u64) -> io::Result<HashMap<String, String
     Ok(map)
 }
 
-fn write_genes(
-    path: &Path,
-    aux: &Path,
-    map: &HashMap<String, String>,
-    q: &Quantification,
-) -> io::Result<()> {
+fn write_genes(path: &Path, aux: &Path, map: &GeneMap, q: &Quantification) -> io::Result<()> {
     let mut genes: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut unmatched = Vec::new();
     for (i, name) in q.names.iter().enumerate() {
-        let gene = map.get(name).map(String::as_str).unwrap_or_else(|| {
+        let gene = map.get(name).unwrap_or_else(|| {
             unmatched.push(name.as_str());
             name
         });
@@ -174,25 +246,36 @@ fn write_genes(
             format!("{}\n", serde_json::to_string_pretty(&json)?),
         )?;
     }
-    let mut w = BufWriter::new(std::fs::File::create(path)?);
+    let gene_list: Vec<(&str, Vec<usize>)> = genes.into_iter().collect();
+    let chunks: Vec<String> = gene_list
+        .par_chunks(2048)
+        .map(|slice| {
+            let mut out = String::with_capacity(slice.len() * 64);
+            for (gene, indices) in slice {
+                let tpm: f64 = indices.iter().map(|&i| q.tpm[i]).sum();
+                let reads: f64 = indices.iter().map(|&i| q.counts[i]).sum();
+                let (mut length, mut effective) = (0.0, 0.0);
+                for &i in indices {
+                    let fraction = if tpm > f64::from_bits(1) {
+                        q.tpm[i] / tpm
+                    } else {
+                        1.0 / indices.len() as f64
+                    };
+                    length += q.lengths[i] as f64 * fraction;
+                    effective += q.effective_lengths[i] * fraction;
+                }
+                let _ = writeln!(
+                    out,
+                    "{gene}\t{length:.3}\t{effective:.3}\t{tpm:.6}\t{reads:.3}"
+                );
+            }
+            out
+        })
+        .collect();
+    let mut w = BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
     writeln!(w, "{HEADER}")?;
-    for (gene, indices) in genes {
-        let tpm: f64 = indices.iter().map(|&i| q.tpm[i]).sum();
-        let reads: f64 = indices.iter().map(|&i| q.counts[i]).sum();
-        let (mut length, mut effective) = (0.0, 0.0);
-        for &i in &indices {
-            let fraction = if tpm > f64::from_bits(1) {
-                q.tpm[i] / tpm
-            } else {
-                1.0 / indices.len() as f64
-            };
-            length += q.lengths[i] as f64 * fraction;
-            effective += q.effective_lengths[i] * fraction;
-        }
-        writeln!(
-            w,
-            "{gene}\t{length:.3}\t{effective:.3}\t{tpm:.6}\t{reads:.3}"
-        )?;
+    for chunk in chunks {
+        w.write_all(chunk.as_bytes())?;
     }
     w.flush()
 }
@@ -230,31 +313,59 @@ struct Formats {
     SR: u64,
 }
 
-pub(crate) fn write(o: &Options, q: &Quantification) -> io::Result<()> {
-    // Parse before opening output files so a bad annotation cannot leave a
-    // seemingly successful transcript-only run behind.
-    let map = o.gene_map.as_deref().map(gene_map).transpose()?;
-    let aux = o.output.join("aux_info");
+pub(crate) fn write_with_gene_map(
+    output: &Path,
+    q: &Quantification,
+    map: Option<&GeneMap>,
+) -> io::Result<()> {
+    let aux = output.join("aux_info");
     std::fs::create_dir_all(&aux)?;
-    let mut w = BufWriter::new(std::fs::File::create(o.output.join("quant.sf"))?);
+
+    let n = q.names.len();
+    let quant_chunks: Vec<String> = (0..n)
+        .into_par_iter()
+        .chunks(8192)
+        .map(|indices| {
+            let mut out = String::with_capacity(indices.len() * 56);
+            for i in indices {
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{:.3}\t{:.6}\t{:.3}",
+                    q.names[i], q.lengths[i], q.effective_lengths[i], q.tpm[i], q.counts[i]
+                );
+            }
+            out
+        })
+        .collect();
+    let mut w = BufWriter::with_capacity(1 << 20, std::fs::File::create(output.join("quant.sf"))?);
     writeln!(w, "{HEADER}")?;
-    for i in 0..q.names.len() {
-        writeln!(
-            w,
-            "{}\t{}\t{:.3}\t{:.6}\t{:.3}",
-            q.names[i], q.lengths[i], q.effective_lengths[i], q.tpm[i], q.counts[i]
-        )?;
+    for chunk in quant_chunks {
+        w.write_all(chunk.as_bytes())?;
     }
     w.flush()?;
-    if let Some(map) = &map {
-        write_genes(&o.output.join("quant.genes.sf"), &aux, map, q)?;
+
+    if let Some(map) = map {
+        write_genes(&output.join("quant.genes.sf"), &aux, map, q)?;
     }
-    let mut w = BufWriter::new(std::fs::File::create(aux.join("ambig_info.tsv"))?);
+
+    let ambig_chunks: Vec<String> = (0..n)
+        .into_par_iter()
+        .chunks(16384)
+        .map(|indices| {
+            let mut out = String::with_capacity(indices.len() * 12);
+            for i in indices {
+                let _ = writeln!(out, "{}\t{}", q.unique[i], q.ambiguous[i]);
+            }
+            out
+        })
+        .collect();
+    let mut w = BufWriter::with_capacity(1 << 20, std::fs::File::create(aux.join("ambig_info.tsv"))?);
     writeln!(w, "UniqueCount\tAmbigCount")?;
-    for (unique, ambiguous) in q.unique.iter().zip(q.ambiguous.iter()) {
-        writeln!(w, "{unique}\t{ambiguous}")?;
+    for chunk in ambig_chunks {
+        w.write_all(chunk.as_bytes())?;
     }
     w.flush()?;
+
     let [iu, isf, isr, ou, osf, osr, mu, msf, msr, u, sf, sr] = q.format_counts;
     let judged = q.num_compatible + q.num_incompatible;
     let expected: crate::LibraryType = q.expected_format.parse()?;
@@ -293,7 +404,7 @@ pub(crate) fn write(o: &Options, q: &Quantification) -> io::Result<()> {
         },
     };
     std::fs::write(
-        o.output.join("lib_format_counts.json"),
+        output.join("lib_format_counts.json"),
         serde_json::to_string_pretty(&counts)?,
     )?;
     let bytes: Vec<u8> = q

@@ -30,7 +30,7 @@ use crate::annotate::{AnnotationCall, AnnotationGenotype, AnnotationRead, annota
 use crate::assembly::{AsmRead, assemble};
 use crate::call::{CallRegionInput, EvidenceIndex, call_region};
 use crate::dbsnp::{Dbsnp, DbsnpSlice};
-use crate::finalize::{HcRead, finalize_region};
+use crate::finalize::{HcRead, finalize_region_with_options};
 use crate::genotype::{GenotypingEngine, NO_CALL_ALLELE};
 use crate::jrandom::JavaRandom;
 use crate::likelihood::{self, LkRead};
@@ -53,6 +53,9 @@ fn likelihood_chunk() -> usize {
     })
 }
 
+/// Default `--standard-min-confidence-threshold-for-calling` in GATK 4.6.2.0.
+pub const DEFAULT_CALLING_CONFIDENCE: f64 = 30.0;
+
 /// Run-wide, read-only inputs shared by the worker threads.
 pub struct Context<'a> {
     pub contig_names: Vec<String>,
@@ -60,6 +63,12 @@ pub struct Context<'a> {
     /// Raw FASTA bases of a contig (any case).
     pub reference: &'a (dyn Fn(usize) -> &'a [u8] + Sync),
     pub dbsnp: Option<&'a Dbsnp>,
+    /// `--dont-use-soft-clipped-bases` (always hard-clip soft-clipped bases).
+    pub dont_use_soft_clipped_bases: bool,
+    /// `--standard-min-confidence-threshold-for-calling` (default 30.0; 20.0 in rnavar).
+    pub stand_call_conf: f64,
+    /// Force CPU PairHMM even when built with `--features cuda`.
+    pub disable_gpu: bool,
 }
 
 /// `CachingIndexedFastaSequenceFile` without case or IUPAC preservation.
@@ -157,7 +166,14 @@ fn finalized_members(
     for &i in members {
         reads.push(HcRead::from_record(&RecordView::new(bam.record(i as usize))?, i));
     }
-    Ok(finalize_region(ctx.contig_lens[region.contig], region.start, region.end, &reads))
+    Ok(finalize_region_with_options(
+        ctx.contig_lens[region.contig],
+        region.start,
+        region.end,
+        &reads,
+        true,
+        ctx.dont_use_soft_clipped_bases,
+    ))
 }
 
 fn stage_finalized(
@@ -526,6 +542,12 @@ impl Finisher {
     pub fn new() -> Self {
         Self {
             engine: GenotypingEngine::new(),
+        }
+    }
+
+    pub fn with_calling_confidence(calling_confidence: f64) -> Self {
+        Self {
+            engine: GenotypingEngine::with_calling_confidence(calling_confidence),
         }
     }
 
@@ -1043,6 +1065,7 @@ pub fn run_cancellable(
     // HIP: opt-in (NOMICS_GPU=1). The kernel is exact there, but FP64 on the
     // RDNA iGPUs tested is ~2x slower than the CPU lanes (docs/HIP.md).
     let gpu_enabled = cfg!(feature = "cuda")
+        && !ctx.disable_gpu
         && if cfg!(feature = "hip") {
             std::env::var("NOMICS_GPU").as_deref() == Ok("1")
         } else {
@@ -1067,7 +1090,15 @@ pub fn run_cancellable(
                 let result = caught(
                     || "HaplotypeCaller finisher panicked".into(),
                     || {
-                        finish_loop(ctx, Finisher::new(), rx, rng_tx, initial_rng, measure, cancelled)
+                        finish_loop(
+                            ctx,
+                            Finisher::with_calling_confidence(ctx.stand_call_conf),
+                            rx,
+                            rng_tx,
+                            initial_rng,
+                            measure,
+                            cancelled,
+                        )
                     },
                 );
                 stopped_ref.store(true, Relaxed);
@@ -1661,6 +1692,9 @@ mod tests {
             contig_lens: vec![300],
             reference: &|_| b"",
             dbsnp: None,
+            dont_use_soft_clipped_bases: false,
+            stand_call_conf: DEFAULT_CALLING_CONFIDENCE,
+            disable_gpu: false,
         }
     }
 

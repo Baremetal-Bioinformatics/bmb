@@ -2,7 +2,7 @@
 # Sweep the CPU/GPU extension split on 30x chunk 1 (scripts/wgs30_align_gate.sh),
 # timing off; each config is byte-gated against the 30x run's own chunk BAM.
 #
-#   nohup flock "${NOMICS_LOCK:-$HOME/.cache/uni-rnaseq-resource.lock}" timeout 4h scripts/extend_split_sweep.sh [out] &
+#   nohup flock "${NOMICS_LOCK:-$HOME/.cache/nomics-resource.lock}" timeout 4h scripts/extend_split_sweep.sh [out] &
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$HOME/omics/runs/extend-split-$(date +%Y%m%d-%H%M)}

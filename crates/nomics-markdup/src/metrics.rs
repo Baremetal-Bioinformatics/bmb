@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nomics_io::bam::{Header, RecordView};
 
@@ -187,13 +188,52 @@ pub struct SetHistograms {
     pub non_optical: BTreeMap<u64, u64>,
 }
 
-pub fn write_file(
+fn create_temp_sibling(dest: &Path) -> io::Result<(PathBuf, std::fs::File)> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut s = dest.as_os_str().to_owned();
+        s.push(format!(".tmp.{}.{seq}", std::process::id()));
+        let tmp = PathBuf::from(s);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn write_file_atomically(
     path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    let (tmp, file) = create_temp_sibling(path)?;
+    let write_res = (|| -> io::Result<()> {
+        let mut out = io::BufWriter::new(file);
+        write(&mut out)?;
+        out.flush()
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn write_metrics(
+    out: &mut dyn Write,
     command_line: &str,
     m: &DuplicationMetrics,
     hist: &SetHistograms,
 ) -> io::Result<()> {
-    let mut out = io::BufWriter::new(std::fs::File::create(path)?);
     writeln!(out, "## htsjdk.samtools.metrics.StringHeader")?;
     writeln!(out, "# {command_line}")?;
     writeln!(out, "## htsjdk.samtools.metrics.StringHeader")?;
@@ -267,7 +307,16 @@ pub fn write_file(
         }
         writeln!(out)?;
     }
-    out.flush()
+    Ok(())
+}
+
+pub fn write_file(
+    path: &Path,
+    command_line: &str,
+    m: &DuplicationMetrics,
+    hist: &SetHistograms,
+) -> io::Result<()> {
+    write_file_atomically(path, |out| write_metrics(out, command_line, m, hist))
 }
 
 #[cfg(test)]
@@ -290,5 +339,68 @@ mod tests {
         assert_eq!(format_double(1.7273825000001), "1.727383");
         assert_eq!(java_double_key(1.0), "1.0");
         assert_eq!(java_double_key(137.0), "137.0");
+    }
+
+    #[test]
+    fn write_file_publishes_atomically_and_preserves_existing_on_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "nomics-markdup-metrics-atomic-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("sample.md.bam.metrics");
+        let m1 = DuplicationMetrics {
+            library: "lib1".into(),
+            read_pairs_examined: 100,
+            read_pair_duplicates: 10,
+            percent_duplication: 0.1,
+            ..Default::default()
+        };
+        let hist = SetHistograms::default();
+        write_file(&dest, "cmd1", &m1, &hist).unwrap();
+        let original = std::fs::read_to_string(&dest).unwrap();
+        assert!(original.contains("# cmd1\n"));
+        assert!(original.contains("lib1\t0\t100\t"));
+
+        // A failed mid-write must leave the existing metrics file untouched and
+        // clean up the temporary sibling.
+        let err = write_file_atomically(&dest, |out| {
+            out.write_all(b"partial corrupt output")?;
+            Err(io::Error::other("injected write failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "injected write failure");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), original);
+
+        // A rename failure (destination is a directory) must fail and clean up the temp file.
+        let dir_dest = dir.join("is-a-dir.metrics");
+        std::fs::create_dir(&dir_dest).unwrap();
+        assert!(write_file(&dir_dest, "cmd2", &m1, &hist).is_err());
+        assert!(dir_dest.is_dir());
+
+        // Missing parent directory still returns NotFound.
+        let missing = dir.join("no-such-parent").join("sample.metrics");
+        assert_eq!(
+            write_file(&missing, "cmd3", &m1, &hist).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+
+        // Atomic replacement updates cleanly with no leftover temp files.
+        let m2 = DuplicationMetrics {
+            library: "lib2".into(),
+            read_pairs_examined: 200,
+            ..Default::default()
+        };
+        write_file(&dest, "cmd4", &m2, &hist).unwrap();
+        let updated = std::fs::read_to_string(&dest).unwrap();
+        assert!(updated.contains("# cmd4\n"));
+        assert!(updated.contains("lib2\t0\t200\t"));
+
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".tmp."), "leftover temp file: {name}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

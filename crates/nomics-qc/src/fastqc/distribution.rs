@@ -70,8 +70,8 @@ impl Gc {
         let mut n = 0;
         let mut top = true;
         let mut bottom = true;
-        for i in first..=100 {
-            if self.counts[i] > cutoff {
+        for (i, &count) in self.counts.iter().enumerate().skip(first) {
+            if count > cutoff {
                 mode += i as f64;
                 n += 1;
             } else {

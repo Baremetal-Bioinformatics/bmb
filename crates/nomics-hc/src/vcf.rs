@@ -97,6 +97,7 @@ pub fn format_qual(q: f64) -> String {
 }
 
 /// `htsjdk.variant.vcf.VCFHeader` content for HaplotypeCaller's output.
+#[derive(Debug, Clone)]
 pub struct Header {
     /// Metadata lines without the leading `##` (e.g. `source=HaplotypeCaller`),
     /// excluding `contig` lines.
@@ -147,8 +148,18 @@ fn join<T: ToString>(v: &[T]) -> String {
         .join(",")
 }
 
-/// `VCFEncoder.encode` for one record, with `\n`.
+/// `VCFEncoder.encode` for one record with unfiltered `.` FILTER column, with `\n`.
 pub fn encode(rec: &Record, contigs: &[(String, u64)], out: &mut Vec<u8>) {
+    encode_with_filter(rec, ".", contigs, out);
+}
+
+/// `VCFEncoder.encode` for one record with an explicit FILTER column value, with `\n`.
+pub fn encode_with_filter(
+    rec: &Record,
+    filter: &str,
+    contigs: &[(String, u64)],
+    out: &mut Vec<u8>,
+) {
     let mut line = String::with_capacity(256);
     line.push_str(&contigs[rec.contig].0);
     line.push('\t');
@@ -162,7 +173,9 @@ pub fn encode(rec: &Record, contigs: &[(String, u64)], out: &mut Vec<u8>) {
     line.push_str(&rec.alts.join(","));
     line.push('\t');
     line.push_str(&format_qual(rec.qual));
-    line.push_str("\t.\t");
+    line.push('\t');
+    line.push_str(filter);
+    line.push('\t');
     let mut info: Vec<&(String, InfoValue)> = rec.info.iter().collect();
     info.sort_by(|a, b| a.0.cmp(&b.0));
     if info.is_empty() {
@@ -259,6 +272,30 @@ pub fn write_vcf_gz<W: Write + Send + 'static>(
     let mut w = ParallelBgzfWriter::new(out, threads);
     w.write_all(header.text().as_bytes())?;
     write_records(&mut w, header, records)?;
+    w.finish()
+}
+
+/// Write a whole filtered `.vcf.gz` (BGZF, htsjdk profile) on `threads` threads,
+/// pairing each record with its computed FILTER string (`PASS` or `;`-joined tags).
+pub fn write_vcf_gz_with_filters<W: Write + Send + 'static>(
+    out: W,
+    header: &Header,
+    records: &[Record],
+    filters: &[String],
+    threads: usize,
+) -> io::Result<W> {
+    assert_eq!(records.len(), filters.len());
+    let mut w = ParallelBgzfWriter::new(out, threads);
+    w.write_all(header.text().as_bytes())?;
+    let mut buf = Vec::with_capacity(1 << 20);
+    for (r, f) in records.iter().zip(filters.iter()) {
+        encode_with_filter(r, f, &header.contigs, &mut buf);
+        if buf.len() >= 1 << 20 {
+            w.write_all(&buf)?;
+            buf.clear();
+        }
+    }
+    w.write_all(&buf)?;
     w.finish()
 }
 

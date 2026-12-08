@@ -24,6 +24,20 @@ const PREP_CHUNKS: usize = 12;
 /// in-memory chunk text is ~5x the gzipped size).
 const SPILL_PREP_ABOVE: u64 = 16 << 30;
 
+/// Published alignment output mode for `nomics run`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Alignments {
+    /// Default: VCF/GVCF only. Skips writing `md` and `recal` BAM/CRAM files
+    /// and fuses `ApplyBQSR` on the fly into HaplotypeCaller's read stream.
+    None,
+    /// Publish `<prefix>.md.bam` and `<prefix>.recal.bam` in germline mode;
+    /// in `--samplesheet` pair mode, publishes `<prefix>.recal.bam` only
+    /// (skipping `md.bam` unless `--write-intermediates` is set).
+    Bam,
+    /// Publish sarek-layout `<prefix>.md.cram` and `<prefix>.recal.cram` (+ `.crai`).
+    Cram,
+}
+
 #[derive(Clone)]
 pub struct Args {
     pub bwa_mismatch_penalty: nomics_align::options::Options,
@@ -57,16 +71,14 @@ pub struct Args {
     /// the light format (`nomics_io::spill`) and delete it once markdup has
     /// read it, and in-memory runs write no chunk files at all.
     pub save_mapped: bool,
-    /// sarek `--save_output_as_bam`. `false` publishes md.cram and recal.cram
-    /// (see [`sarek_cram_path`]) instead of md.bam and recal.bam. Whole
-    /// genomes encode md.cram from markdup's last pass and recal.cram from
-    /// ApplyBQSR's output as those stages write them, and stream md and
-    /// recal between the stages as internal spill files ([`stream_path`]),
-    /// each removed once its CRAM is complete.
-    pub save_output_as_bam: bool,
-    /// With `save_output_as_bam` false on whole genomes: stream md.bam and
-    /// recal.bam between the stages instead, and keep them (for
-    /// `--resume-from`).
+    /// Published alignment output mode (`None`: fused VCF-only hot path;
+    /// `Bam`: `md.bam` + `recal.bam` in germline mode, or `recal.bam` only in
+    /// pair mode unless `--write-intermediates` or `--keep-bams` is set;
+    /// `Cram`: sarek-layout `md.cram` + `recal.cram`).
+    pub alignments: Alignments,
+    /// With `alignments == Alignments::Cram` (or `None`) on whole genomes:
+    /// stream `md.bam` (and `recal.bam` for CRAM) instead of internal `.nspill`
+    /// files and keep them for `--resume-from`.
     pub keep_bams: bool,
     pub emit_gvcf: bool,
     /// Write sarek's default QC reports under `<outdir>/reports` ([`crate::reports`]).
@@ -305,11 +317,18 @@ fn align_all_files<R: BufRead + Send>(
 /// HaplotypeCaller once per interval group, each run with fresh state (its
 /// own `java.util.Random`), then MergeVcfs. Groups are contiguous runs of the
 /// BED in order, so concatenating their records keeps coordinate order.
-/// HaplotypeCaller's input: the recalibrated set in memory, or recal.bam
-/// streamed from disk by interval group (whole genomes).
+/// HaplotypeCaller's input: the recalibrated set in memory, a recalibrated
+/// BAM/spill file streamed from disk, or a live [`BamStream`] (such as
+/// on-the-fly `ApplyBQSR` feeding HaplotypeCaller directly).
 enum HcInput<'a> {
     Set(&'a RecordSet),
     File(&'a Path),
+    Stream {
+        stream: nomics_io::bamstream::BamStream,
+        /// Drain remaining records after the last interval group so a live
+        /// stream observer (in-flight `--reports` QC) receives EOF.
+        drain_to_eof: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -392,14 +411,17 @@ fn call_variants(
     let monitor = measure.then(crate::hc_groups::Monitor::start);
     let progress = monitor.as_ref().map(|monitor| monitor.progress.clone());
     let emit_gvcf = mode != CallOutput::Vcf;
-    let stream = match input {
-        HcInput::File(path) => Some(nomics_io::bamstream::BamStream::open(path, 1 << 14, 4, 8)?),
-        HcInput::Set(_) => None,
+    let source = match input {
+        HcInput::File(path) => HcInput::Stream {
+            stream: nomics_io::bamstream::BamStream::open(path, 1 << 14, 4, 8)?,
+            drain_to_eof: false,
+        },
+        other => other,
     };
-    let bam_header = match (&input, &stream) {
-        (HcInput::Set(bam), _) => bam.header.clone(),
-        (_, Some(stream)) => stream.header.clone(),
-        _ => unreachable!(),
+    let bam_header = match &source {
+        HcInput::Set(bam) => bam.header.clone(),
+        HcInput::Stream { stream, .. } => stream.header.clone(),
+        HcInput::File(_) => unreachable!(),
     };
     let contigs: Vec<(Vec<u8>, i64)> = bam_header
         .refs
@@ -475,6 +497,9 @@ fn call_variants(
             contig_lens: lens.clone(),
             reference: &contig_bases,
             dbsnp: Some(&dbsnp),
+            dont_use_soft_clipped_bases: false,
+            stand_call_conf: nomics_hc::caller::DEFAULT_CALLING_CONFIDENCE,
+            disable_gpu: false,
         };
         let stream = read_stream_cancellable(bam, intervals, &lens, cancelled)?;
         run(
@@ -520,8 +545,11 @@ fn call_variants(
             records
         );
     };
-    match (input, stream) {
-        (HcInput::File(_), Some(stream)) if groups.len() == 1 && hc_per_contig() => {
+    match source {
+        HcInput::Stream {
+            stream,
+            drain_to_eof,
+        } if groups.len() == 1 && hc_per_contig() => {
             // A BED can cover the entire exome in one HC invocation. Consume
             // its BAM one contig at a time, preserving the invocation's RNG.
             // Output is byte-identical to the whole-group path (tier1 VCF and
@@ -574,6 +602,9 @@ fn call_variants(
                 }
                 unpadded[c].clear();
             }
+            if drain_to_eof {
+                collector.drain_cancellable(&never_cancelled)?;
+            }
             if let Some(measured) = measured {
                 measured.report(collected, &diagnostics, regions);
             }
@@ -611,25 +642,35 @@ fn call_variants(
                     Ok(called)
                 };
             match input {
-                (HcInput::Set(bam), _) => {
+                HcInput::Set(bam) => {
                     for g in 0..group_count {
                         records.extend(call_group(g, bam, Duration::ZERO, &never_cancelled)?);
                     }
                 }
-                (HcInput::File(_), Some(stream)) => {
-                    let mut collector = GroupCollector::new(stream, intervals);
-                    crate::hc_groups::call_file_groups(
+                HcInput::Stream {
+                    stream,
+                    drain_to_eof,
+                } => {
+                    let collector = GroupCollector::new(stream, intervals);
+                    crate::hc_groups::call_file_groups_with_tail(
                         group_count,
                         crate::hc_groups::depth()?,
                         measure,
                         &mut records,
-                        move |g, cancelled| collector.take_cancellable(g, cancelled),
+                        collector,
+                        |collector, g, cancelled| collector.take_cancellable(g, cancelled),
+                        move |collector, cancelled| {
+                            if drain_to_eof {
+                                collector.drain_cancellable(cancelled)?;
+                            }
+                            Ok(())
+                        },
                         move |g, bam, collected, cancelled| {
                             call_group(g, &bam, collected, cancelled)
                         },
                     )?;
                 }
-                (HcInput::File(_), None) => unreachable!("streamed input opens a stream"),
+                HcInput::File(_) => unreachable!("file input opened above"),
             }
         }
     }
@@ -1064,6 +1105,9 @@ struct StreamBuffer {
 type Consumer<'s> =
     Box<dyn FnOnce(Receiver<StreamChunk>, Sender<Arc<StreamBuffer>>) -> io::Result<()> + Send + 's>;
 
+const CONSUMER_STOPPED: &str = "a consumer of the stage's output stream stopped";
+const STREAM_STOPPED_EARLY: &str = "the stage writing this stream stopped before its end";
+
 /// Hands each chunk of a stage's output stream to every consumer (the I-06
 /// table builder, a CRAM encoder) over bounded channels, one shared buffer
 /// for all. Buffers come back through `spare` once every consumer is done
@@ -1074,6 +1118,8 @@ struct Tee {
     /// The consumer whose channel closed first: it stopped, and its error
     /// is the cause of the producer's.
     gone: Option<usize>,
+    /// Shared mirror of `gone` for detached [`LiveTee`] consumers.
+    shared_gone: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl Tee {
@@ -1111,7 +1157,15 @@ impl Tee {
         for (i, tx) in self.txs.iter().enumerate() {
             if tx.send(chunk.clone()).is_err() {
                 self.gone = Some(i);
-                return Err(other("a consumer of the stage's output stream stopped"));
+                if let Some(shared) = &self.shared_gone {
+                    let _ = shared.compare_exchange(
+                        usize::MAX,
+                        i,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    );
+                }
+                return Err(other(CONSUMER_STOPPED));
             }
         }
         Ok(())
@@ -1154,9 +1208,7 @@ impl io::Read for ChunkReader {
                 }
                 Ok(None) => self.ended = true,
                 Err(_) => {
-                    return Err(other(
-                        "the stage writing this stream stopped before its end",
-                    ));
+                    return Err(other(STREAM_STOPPED_EARLY));
                 }
             }
         }
@@ -1190,23 +1242,29 @@ fn tee_stage<'s, T>(
         txs,
         spare: spare_rx,
         gone: None,
+        shared_gone: None,
     };
     let produced = produce(&mut tee).and_then(|v| tee.finish().map(|()| v));
     let gone = tee.gone;
     // Closes every channel: a consumer not yet at the end now fails.
     drop(tee);
     let mut cause = None;
-    let mut first = None;
+    let mut first_primary = None;
+    let mut first_any = None;
     for (i, (what, handle)) in handles.into_iter().enumerate() {
         if let Err(e) = join_scoped(handle, what) {
+            let is_secondary = e.to_string().contains(STREAM_STOPPED_EARLY);
             let e = other(format!("{what}: {e}"));
             if gone == Some(i) {
                 cause = Some(e);
-            } else if first.is_none() {
-                first = Some(e);
+            } else if !is_secondary && first_primary.is_none() {
+                first_primary = Some(e);
+            } else if first_any.is_none() {
+                first_any = Some(e);
             }
         }
     }
+    let first = first_primary.or(first_any);
     match (produced, cause, first) {
         (Err(_), Some(e), _) => Err(e),
         (Err(e), None, _) => Err(e),
@@ -1291,6 +1349,123 @@ fn cram_consumer<'s>(
         )
     });
     (what, consume)
+}
+
+/// Two [`Consumer`]s (`samtools stats` and `mosdepth`) that consume a stage's
+/// BAM stream in-flight on their own threads instead of re-reading from disk.
+fn bam_qc_consumers<'s>(
+    qc: crate::reports::BamQc,
+    cram_fasta: Option<&'s LazyFasta>,
+) -> Vec<(&'static str, Consumer<'s>)> {
+    let (stats_what, mosdepth_what) = if qc.kind() == "md" {
+        ("md samtools stats", "md mosdepth")
+    } else {
+        ("recal samtools stats", "recal mosdepth")
+    };
+    let stats_qc = qc.clone();
+    let stats: Consumer<'s> = Box::new(move |rx, spare| {
+        let mut r = ChunkReader::new(rx, spare);
+        let fasta = cram_fasta.map(|f| f.get()).transpose()?;
+        stats_qc.run_samtools_from_reader(&mut r, fasta)
+    });
+    let mosdepth: Consumer<'s> = Box::new(move |rx, spare| {
+        let mut r = ChunkReader::new(rx, spare);
+        qc.run_mosdepth_from_reader(&mut r)
+    });
+    vec![(stats_what, stats), (mosdepth_what, mosdepth)]
+}
+
+/// Owned-thread [`Tee`] consumers for streams whose producer itself lives on a
+/// detached thread (fused [`nomics_bqsr::open_recalibrated_stream_with`]).
+struct LiveTee {
+    handles: Vec<(&'static str, JoinHandle<io::Result<()>>)>,
+    first_gone: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl LiveTee {
+    fn start(consumers: Vec<(&'static str, Consumer<'static>)>) -> io::Result<(Tee, Self)> {
+        Self::start_with(consumers, |name, f| {
+            std::thread::Builder::new().name(name.into()).spawn(f)
+        })
+    }
+
+    fn start_with(
+        consumers: Vec<(&'static str, Consumer<'static>)>,
+        mut spawn: impl FnMut(
+            &'static str,
+            Box<dyn FnOnce() -> io::Result<()> + Send + 'static>,
+        ) -> io::Result<JoinHandle<io::Result<()>>>,
+    ) -> io::Result<(Tee, Self)> {
+        // Declare `live` before `txs` so if setup fails, channels close before
+        // `LiveTee::drop` joins already-spawned consumer threads.
+        let mut live = Self {
+            handles: Vec::new(),
+            first_gone: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+        };
+        let (spare_tx, spare_rx) = std::sync::mpsc::channel();
+        let mut txs = Vec::new();
+        for (what, consume) in consumers {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<StreamChunk>(2);
+            let spare = spare_tx.clone();
+            let handle = match spawn(what, Box::new(move || consume(rx, spare))) {
+                Ok(h) => h,
+                Err(e) => {
+                    drop(tx);
+                    drop(txs);
+                    drop(spare_tx);
+                    return Err(e);
+                }
+            };
+            txs.push(tx);
+            live.handles.push((what, handle));
+        }
+        drop(spare_tx);
+        let shared_gone = Some(live.first_gone.clone());
+        Ok((
+            Tee {
+                txs,
+                spare: spare_rx,
+                gone: None,
+                shared_gone,
+            },
+            live,
+        ))
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        let gone = match self.first_gone.load(std::sync::atomic::Ordering::Acquire) {
+            usize::MAX => None,
+            i => Some(i),
+        };
+        let mut cause = None;
+        let mut first_primary = None;
+        let mut first_any = None;
+        for (i, (what, handle)) in std::mem::take(&mut self.handles).into_iter().enumerate() {
+            if let Err(e) = join(handle, what) {
+                let is_secondary = e.to_string().contains(STREAM_STOPPED_EARLY);
+                let wrapped = other(format!("{what}: {e}"));
+                if gone == Some(i) {
+                    cause = Some(wrapped);
+                } else if !is_secondary && first_primary.is_none() {
+                    first_primary = Some(wrapped);
+                } else if first_any.is_none() {
+                    first_any = Some(wrapped);
+                }
+            }
+        }
+        match cause.or(first_primary).or(first_any) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for LiveTee {
+    fn drop(&mut self) {
+        for (_, handle) in std::mem::take(&mut self.handles) {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn write_timings(outdir: &Path, stages: &[Stage], total: Duration) -> io::Result<()> {
@@ -1890,6 +2065,13 @@ pub(crate) fn validate_preprocessing(args: &Args) -> io::Result<()> {
     lanes(args).map(drop)
 }
 
+fn skip_md_bam(args: &Args) -> bool {
+    args.stop_after_bqsr
+        && args.alignments == Alignments::Bam
+        && !args.write_intermediates
+        && !args.keep_bams
+}
+
 pub fn run(args: Args) -> io::Result<()> {
     let threads = args.threads.max(1);
     let total_started = Instant::now();
@@ -1898,11 +2080,18 @@ pub fn run(args: Args) -> io::Result<()> {
     // also check the read groups, which need each lane's flowcell (resumes
     // at markdup or later name no real FASTQs).
     check_identity(&args)?;
+    let stop_after_bqsr = args.stop_after_bqsr
+        || std::env::var("NOMICS_STOP_AFTER").is_ok_and(|s| s == "bqsr");
+    if stop_after_bqsr && args.alignments == Alignments::None {
+        return Err(other(
+            "NOMICS_STOP_AFTER=bqsr cannot be combined with --alignments none (fused mode has no standalone ApplyBQSR output; pass --alignments bam or --alignments cram)",
+        ));
+    }
+    crate::reports::check(&args)?;
     let aligning_lanes = match args.resume_from {
         None | Some(Resume::Align) => Some(lanes(&args)?),
         Some(_) => None,
     };
-    crate::reports::check(&args)?;
     create_dir_all_synced(&args.outdir)?;
     // Resolve (and validate) the BAM compression mode before any work.
     eprintln!(
@@ -1915,6 +2104,19 @@ pub fn run(args: Args) -> io::Result<()> {
         bqsr_in_markdup()
     );
     eprintln!(
+        "alignments: {}",
+        match args.alignments {
+            Alignments::None => {
+                "none (fused VCF-only; ApplyBQSR runs on the fly into HaplotypeCaller)"
+            }
+            Alignments::Bam if skip_md_bam(&args) => {
+                "bam: recal.bam only (pair mode skips md.bam)"
+            }
+            Alignments::Bam => "bam (md.bam + recal.bam)",
+            Alignments::Cram => "cram (md.cram + recal.cram)",
+        }
+    );
+    eprintln!(
         "chunk BAMs: {}",
         if args.save_mapped {
             "published in mapped/ (--save-mapped true)"
@@ -1924,7 +2126,11 @@ pub fn run(args: Args) -> io::Result<()> {
     );
     let prep_dir = args.outdir.join("prep");
     let mapped_dir = args.outdir.join("mapped");
-    std::fs::create_dir_all(&mapped_dir)?;
+    if args.save_mapped
+        || matches!(args.resume_from, Some(Resume::Align | Resume::Markdup))
+    {
+        std::fs::create_dir_all(&mapped_dir)?;
+    }
     let (fasta_path, bwa_path, dbsnp_path, known_sites) = reference_paths(&args);
     if args.resume_from == Some(Resume::Align) {
         let lanes = aligning_lanes.expect("lanes checked for alignment");
@@ -2144,11 +2350,16 @@ pub fn run(args: Args) -> io::Result<()> {
     // Unpublished whole-genome chunks are only markdup's spill.
     let spill_mapped = disk && !args.save_mapped;
     let save_mapped = args.save_mapped;
+    if disk || save_mapped {
+        std::fs::create_dir_all(&mapped_dir)?;
+    }
     // An earlier run's manifests describe an earlier set: this run rewrites
     // the chunk files in mapped/ (BAMs, or the spill), or supersedes them
     // (writing none), so neither set may be resumed as this run's.
-    for spill in [false, true] {
-        nomics_io::spill::remove_manifest(&mapped_dir, manifest_name(spill))?;
+    if mapped_dir.exists() {
+        for spill in [false, true] {
+            nomics_io::spill::remove_manifest(&mapped_dir, manifest_name(spill))?;
+        }
     }
     // Whole genomes: each chunk's BAM is compressed while later chunks align
     // (the sorter streams it out, see `align_all_files`), on one thread per
@@ -2499,7 +2710,7 @@ fn mark_files_teed<'s>(
     scope: &'s std::thread::Scope<'s, '_>,
     md_opts: &nomics_markdup::Options,
     bqsr_opts: Option<&'s nomics_bqsr::Options>,
-    cram: Option<(&'static str, Consumer<'s>)>,
+    extra_consumers: Vec<(&'static str, Consumer<'s>)>,
 ) -> io::Result<(
     nomics_markdup::DuplicationMetrics,
     Option<nomics_bqsr::BuiltTables>,
@@ -2547,7 +2758,7 @@ fn mark_files_teed<'s>(
             ),
         ));
     }
-    consumers.extend(cram);
+    consumers.extend(extra_consumers);
     let metrics = tee_stage(scope, consumers, |tee| {
         // The stream's header bytes, as markdup writes them, go first.
         let mut head = Vec::new();
@@ -2746,19 +2957,52 @@ fn begin_stream_rewrite(outdir: &Path, prefix: &str, kind: &str) -> io::Result<(
     Ok(())
 }
 
+/// When a run supersedes an earlier `<prefix>.<kind>` checkpoint without
+/// writing a replacement BAM/spill stream (fused VCF-only or in-memory CRAM),
+/// remove its CRAM `.done` marker and every superseded BAM/spill file, index,
+/// and `.gen` sidecar so neither `--resume-from bqsr` nor `--resume-from hc`
+/// can resurrect stale reads from a previous run in the same directory.
+fn invalidate_stream(outdir: &Path, prefix: &str, kind: &str) -> io::Result<()> {
+    begin_stream_rewrite(outdir, prefix, kind)?;
+    for internal in [false, true] {
+        let path = stream_path(outdir, prefix, kind, internal);
+        remove_if_present(&gen_path(&path))?;
+        remove_if_present(&path)?;
+        if !internal {
+            remove_if_present(&with_suffix(&path, ".bai"))?;
+        }
+    }
+    if outdir.is_dir() {
+        File::open(outdir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// Once the stream at `written` is complete and its generation recorded,
-/// remove the other format's copy of it (and its `.gen`), if any.
+/// remove the other format's copy of it (and its `.gen` / `.bai`), if any.
 fn retire_alternate(written: &Path, other: &Path) -> io::Result<()> {
-    if written == other || !other.exists() {
+    if written == other {
         return Ok(());
     }
-    remove_if_present(&gen_path(other))?;
+    let existed = other.exists();
+    let gen_file = gen_path(other);
+    let bai = (!nomics_io::spill::is_spill_path(other)).then(|| with_suffix(other, ".bai"));
+    let any = existed || gen_file.exists() || bai.as_ref().is_some_and(|p| p.exists());
+    if !any {
+        return Ok(());
+    }
+    remove_if_present(&gen_file)?;
     remove_if_present(other)?;
-    eprintln!(
-        "removed {} (replaced by {})",
-        other.display(),
-        written.display()
-    );
+    if let Some(bai) = &bai {
+        remove_if_present(bai)?;
+    }
+    if existed {
+        eprintln!(
+            "removed {} (replaced by {})",
+            other.display(),
+            written.display()
+        );
+    }
     sync_parent(other)
 }
 
@@ -2799,18 +3043,28 @@ fn finish_run(
     (fasta_path, dbsnp_path, known_sites): (&Path, &Path, Vec<PathBuf>),
     pending_reports: Option<crate::reports::Pending>,
 ) -> io::Result<()> {
-    // Whole genomes stream md and recal between the stages (on disk).
+    // Whole genomes stream md (and recal, when publishing alignments) on disk.
     let streamed = matches!(markdup_input, MarkdupInput::Files(_) | MarkdupInput::Done);
-    // With CRAM output and no `--keep-bams`, those streams are internal:
-    // light spill files, removed once the CRAM made from each is complete.
-    let internal = streamed && !args.save_output_as_bam && !args.keep_bams;
+    let vcf_only = args.alignments == Alignments::None;
+    let cram_mode = args.alignments == Alignments::Cram;
+    let emit_diagnostics = !vcf_only || args.write_intermediates;
+    // Without BAM publication (CRAM or VCF-only) and without `--keep-bams`,
+    // inter-stage streams use the lighter internal `.nspill` format and are
+    // removed once consumed.
+    let internal = streamed && args.alignments != Alignments::Bam && !args.keep_bams;
+    // In somatic pair mode (`stop_after_bqsr` with BAM output and without
+    // `--write-intermediates`), downstream Mutect2 reads only `recal.bam`, so
+    // skip writing `md.bam` in memory mode and use a transient internal
+    // `.nspill` for `md` in streamed mode.
+    let skip_md_bam = skip_md_bam(args);
+    let md_internal = internal || (streamed && skip_md_bam);
     // The streams this run writes (each with a fresh generation), and the
     // complete ones a resumed run reads ([`find_stream`]).
     let (outdir, prefix) = (&args.outdir, &args.prefix);
     let (md_output, md_id) = if streamed && from > Resume::Markdup {
         find_stream(outdir, prefix, "md")
     } else {
-        (stream_path(outdir, prefix, "md", internal), None)
+        (stream_path(outdir, prefix, "md", md_internal), None)
     };
     let (recal_bam, recal_id) = if streamed && from > Resume::Bqsr {
         find_stream(outdir, prefix, "recal")
@@ -2835,24 +3089,38 @@ fn finish_run(
         }
         id => id,
     };
-    // A resume at HaplotypeCaller: recal's md parent.
+    // A resume at HaplotypeCaller: recal's md parent (only needed when CRAM
+    // publication may regenerate md.cram alongside HC).
     let recal_parent = if streamed && from == Resume::Hc {
         Some(check_hc_resume(&md_output, md_id.as_ref(), &recal_bam, recal_id.as_ref())?)
     } else {
         None
     };
     let md_gen = (from <= Resume::Markdup).then(new_generation);
-    let recal_gen = (from <= Resume::Bqsr).then(new_generation);
+    let writes_recal_stream = !vcf_only && from <= Resume::Bqsr;
+    let recal_gen = writes_recal_stream.then(new_generation);
     // The generation of the md stream BQSR reads (the parent of recal).
     let md_source = md_gen
         .clone()
         .or_else(|| md_id.as_ref().and_then(|i| i.generation.clone()));
     // A rewritten stream loses its recorded generation, and the CRAM made
-    // from it its completion marker, before the rewrite starts.
+    // from it its completion marker, before the rewrite starts. A fused run
+    // that skips writing `recal` (and on in-memory runs, `md`) also clears
+    // any stale `.gen` sidecars from an earlier run in the same outdir so a
+    // later `--resume-from hc` fails closed instead of reading old data.
     for (kind, rewritten) in [("md", md_gen.is_some()), ("recal", recal_gen.is_some())] {
         if rewritten {
             begin_stream_rewrite(outdir, prefix, kind)?;
         }
+    }
+    if (vcf_only || (!streamed && (cram_mode || skip_md_bam)))
+        && !streamed
+        && from <= Resume::Markdup
+    {
+        invalidate_stream(outdir, prefix, "md")?;
+    }
+    if (vcf_only || (!streamed && cram_mode)) && from <= Resume::Bqsr {
+        invalidate_stream(outdir, prefix, "recal")?;
     }
     // Once a rewritten stream is durable: record its generation, then
     // retire the other format's copy (until then, older, it is ignored).
@@ -2861,24 +3129,82 @@ fn finish_run(
         let other = stream_path(outdir, prefix, kind, !nomics_io::spill::is_spill_path(path));
         retire_alternate(path, &other)
     };
-    let recal_table = args.outdir.join(format!("{}.recal.table", args.prefix));
+    let recal_table = if emit_diagnostics {
+        args.outdir.join(format!("{}.recal.table", args.prefix))
+    } else {
+        PathBuf::new()
+    };
     let vcf = args.outdir.join(format!(
         "{}.haplotypecaller.{}vcf.gz",
         args.prefix,
         if args.emit_gvcf { "g." } else { "" }
     ));
     let command_line = std::env::args().collect::<Vec<_>>().join(" ");
+    let md_qc = args
+        .reports
+        .then(|| crate::reports::BamQc::new(args, fasta_path, "md"))
+        .transpose()?;
+    let recal_qc = args
+        .reports
+        .then(|| crate::reports::BamQc::new(args, fasta_path, "recal"))
+        .transpose()?;
+    let md_metrics = if emit_diagnostics {
+        args.outdir.join(format!("{}.md.metrics", args.prefix))
+    } else if args.reports {
+        let path = crate::reports::md_metrics_path(&args.outdir, &args.prefix, args.alignments);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        path
+    } else {
+        PathBuf::new()
+    };
     let md_opts = nomics_markdup::Options {
         inputs: Vec::new(),
         output: md_output.clone(),
-        metrics: args.outdir.join(format!("{}.md.metrics", args.prefix)),
+        metrics: md_metrics,
         pg_version: format!("Version:{}", env!("CARGO_PKG_VERSION")),
         pg_command_line: command_line.clone(),
         threads,
     };
+    struct ScratchIntervals(Option<PathBuf>);
+    impl ScratchIntervals {
+        fn create(outdir: &Path) -> io::Result<Self> {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = outdir.join(format!(
+                    ".nomics-intervals-{}-{serial}",
+                    std::process::id()
+                ));
+                match std::fs::DirBuilder::new().create(&path) {
+                    Ok(()) => return Ok(Self(Some(path))),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+    impl Drop for ScratchIntervals {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
     let groups = crate::scatter::split_bed(&std::fs::read_to_string(&args.targets)?, 200000.0)?;
     let n_groups = groups.len();
-    let group_paths = crate::scatter::write_groups(&groups, &args.outdir.join("intervals"))?;
+    let _scratch_intervals = if emit_diagnostics {
+        ScratchIntervals(None)
+    } else {
+        ScratchIntervals::create(&args.outdir)?
+    };
+    let intervals_dir = _scratch_intervals
+        .0
+        .clone()
+        .unwrap_or_else(|| args.outdir.join("intervals"));
+    let group_paths = crate::scatter::write_groups(&groups, &intervals_dir)?;
     let order = crate::scatter::orders(&groups, args.scatter_order.as_deref())?;
     // samtools merge seeds its ID suffixes with the wall clock.
     let merge_seed = order.merge_seed.unwrap_or_else(|| {
@@ -2903,11 +3229,11 @@ fn finish_run(
         }),
         known_sites_cache: args.known_sites_cache.clone(),
         output_table: recal_table,
-        output_bam: Some(recal_bam.clone()),
+        output_bam: (!vcf_only).then(|| recal_bam.clone()),
         pg_command_line: command_line,
         threads,
     };
-    if streamed && !args.save_output_as_bam {
+    if streamed && cram_mode {
         // What this run writes (and, internal, removes) or was handed.
         let role = |writes: bool| match (writes, internal) {
             (false, _) => "read from an earlier run, kept",
@@ -2922,10 +3248,9 @@ fn finish_run(
             role(from <= Resume::Bqsr),
         );
     }
-    // `--save-output-as-bam false`: the FASTA for the CRAM encoder, loaded
-    // while markdup starts.
-    let cram_fasta =
-        (!args.save_output_as_bam).then(|| LazyFasta::load(fasta_path, threads.min(8)));
+    // `--alignments cram` / `--save-output-as-bam false`: the FASTA for the
+    // CRAM encoder, loaded while markdup starts.
+    let cram_fasta = cram_mode.then(|| LazyFasta::load(fasta_path, threads.min(8)));
     let cram_fasta = cram_fasta.as_ref();
     let started = Instant::now();
     // Whole genomes: BaseRecalibrator's tables, built from md.bam's records
@@ -2937,10 +3262,15 @@ fn finish_run(
             let opts = nomics_markdup::Options { inputs, ..md_opts };
             let metrics = std::thread::scope(|scope| -> io::Result<_> {
                 let source = md_gen.as_deref().unwrap_or("-");
-                let cram = cram_fasta
-                    .map(|fasta| cram_consumer(fasta, fasta_path, args, "md", threads, source, 1));
+                let mut extra = Vec::new();
+                if let Some(fasta) = cram_fasta {
+                    extra.push(cram_consumer(fasta, fasta_path, args, "md", threads, source, 1));
+                }
+                if let Some(qc) = md_qc.clone() {
+                    extra.extend(bam_qc_consumers(qc, cram_fasta));
+                }
                 let tables = bqsr_in_markdup().then_some(&bqsr_opts);
-                let (metrics, built) = mark_files_teed(scope, &opts, tables, cram)?;
+                let (metrics, built) = mark_files_teed(scope, &opts, tables, extra)?;
                 built_tables = built;
                 Ok(metrics)
             })?;
@@ -2956,7 +3286,11 @@ fn finish_run(
                 .cloned()
                 .collect();
             if args.resume_from.is_none() && !spill.is_empty() {
-                nomics_io::spill::remove_spill(&args.outdir.join("mapped"), &spill)?;
+                let mapped_dir = args.outdir.join("mapped");
+                nomics_io::spill::remove_spill(&mapped_dir, &spill)?;
+                if !args.save_mapped {
+                    let _ = std::fs::remove_dir(&mapped_dir);
+                }
             }
             (None, metrics)
         }
@@ -2976,7 +3310,13 @@ fn finish_run(
     }
 
     let started = Instant::now();
-    // `None`: streaming BQSR wrote the recal stream, and HaplotypeCaller reads it.
+    let fused_streamed = streamed && vcf_only && from < Resume::Hc;
+    // `None`: streaming BQSR wrote the recal stream (or fused ApplyBQSR will
+    // stream directly from md into HaplotypeCaller).
+    // Declared before `fused_recal_stream` so on early exit the stream stops
+    // and closes the tee channels before `LiveTee::drop` joins QC threads.
+    let mut fused_recal_qc: Option<LiveTee> = None;
+    let mut fused_recal_stream = None;
     let recal_set = match &md_set {
         None if from == Resume::Hc => {
             // A resumed run regenerates an md.cram an earlier run left
@@ -2994,6 +3334,57 @@ fn finish_run(
                     let fasta = fasta.get()?;
                     write_stream_cram(&md_output, parent, fasta, fasta_path, args, "md", threads, 1)?;
                 }
+            }
+            None
+        }
+        None if fused_streamed => {
+            if from == Resume::Bqsr && md_id.is_none() {
+                return Err(other(format!(
+                    "no complete md stream to resume BQSR from ({} or its spill file)",
+                    md_output.display()
+                )));
+            }
+            nomics_io::bamstream::check_complete(&md_output)?;
+            let recal_threads =
+                crate::hc_groups::positive_env_usize("NOMICS_BQSR_APPLY_THREADS")
+                    .unwrap_or_else(|| threads.min(8));
+            eprintln!(
+                "bqsr: fused on-the-fly into HaplotypeCaller ({recal_threads} apply threads, no recal alignment file)"
+            );
+            if let Some(qc) = recal_qc.clone() {
+                let (mut tee, live) = LiveTee::start(bam_qc_consumers(qc, None))?;
+                fused_recal_qc = Some(live);
+                let mut buf = Vec::new();
+                fused_recal_stream = Some(nomics_bqsr::open_recalibrated_stream_with(
+                    &md_output,
+                    &bqsr_opts,
+                    built_tables,
+                    recal_threads,
+                    move |event| match event {
+                        nomics_bqsr::RecalEvent::Header(header) => {
+                            buf.clear();
+                            header.write(&mut buf)?;
+                            tee.send(&mut buf)
+                        }
+                        nomics_bqsr::RecalEvent::Batch(batch) => {
+                            buf.clear();
+                            for i in 0..batch.len() {
+                                let rec = batch.record(i);
+                                buf.extend_from_slice(&(rec.len() as i32).to_le_bytes());
+                                buf.extend_from_slice(rec);
+                            }
+                            tee.send(&mut buf)
+                        }
+                        nomics_bqsr::RecalEvent::Eof => tee.finish(),
+                    },
+                )?);
+            } else {
+                fused_recal_stream = Some(nomics_bqsr::open_recalibrated_stream(
+                    &md_output,
+                    &bqsr_opts,
+                    built_tables,
+                    recal_threads,
+                )?);
             }
             None
         }
@@ -3019,12 +3410,15 @@ fn finish_run(
                         write_stream_cram(md_output, md_source, fasta, fasta_path, args, "md", threads, 1)
                     })
                 });
-            // recal.cram from ApplyBQSR's output as it is written.
+            // recal.cram and recal QC from ApplyBQSR's output as it is written.
             let recal_source = recal_gen.as_deref().unwrap_or("-");
-            let consumers: Vec<_> = cram_fasta
+            let mut consumers: Vec<_> = cram_fasta
                 .map(|fasta| cram_consumer(fasta, fasta_path, args, "recal", threads, recal_source, n_groups))
                 .into_iter()
                 .collect();
+            if let Some(qc) = recal_qc.clone() {
+                consumers.extend(bam_qc_consumers(qc, cram_fasta));
+            }
             // BQSR's input is our own md stream: it must be complete.
             nomics_io::bamstream::check_complete(&md_output)?;
             let applied = tee_stage(scope, consumers, |tee| match built_tables {
@@ -3039,6 +3433,22 @@ fn finish_run(
             record_stream("recal", &recal_bam, recal_source, Some(md_source))?;
             Ok(None)
         })?,
+        Some(md_set) if vcf_only => Some(if let Some(qc) = &md_qc {
+            std::thread::scope(|scope| -> io::Result<RecordSet> {
+                let stats = scope.spawn(|| qc.run_samtools_on_set(md_set, None));
+                let mosdepth = scope.spawn(|| qc.run_mosdepth_on_set(md_set));
+                let recal = nomics_bqsr::run_on_set_fused(md_set, &bqsr_opts);
+                let stats_res = join_scoped(stats, "md samtools stats");
+                let mosdepth_res = join_scoped(mosdepth, "md mosdepth");
+                let recal = recal?;
+                stats_res?;
+                mosdepth_res?;
+                Ok(recal)
+            })?
+        } else {
+            nomics_bqsr::run_on_set_fused(md_set, &bqsr_opts)?
+        }),
+        Some(md_set) if skip_md_bam => Some(nomics_bqsr::run_on_set(md_set, &bqsr_opts)?),
         Some(md_set) => Some(std::thread::scope(|scope| -> io::Result<RecordSet> {
             let writer = scope.spawn(|| match cram_fasta {
                 Some(fasta) => {
@@ -3046,11 +3456,28 @@ fn finish_run(
                 }
                 None => nomics_io::bamstream::write_set(md_set, &md_output, threads),
             });
+            let md_stats = md_qc.as_ref().map(|qc| {
+                scope.spawn(|| {
+                    let fasta = cram_fasta.map(|f| f.get()).transpose()?;
+                    qc.run_samtools_on_set(md_set, fasta)
+                })
+            });
+            let md_mosdepth = md_qc
+                .as_ref()
+                .map(|qc| scope.spawn(|| qc.run_mosdepth_on_set(md_set)));
             let recal = nomics_bqsr::run_on_set(md_set, &bqsr_opts);
             let written = writer
                 .join()
                 .map_err(|_| other("markdup BAM writer thread panicked"))?;
+            let stats_res = md_stats
+                .map(|h| join_scoped(h, "md samtools stats"))
+                .transpose();
+            let mosdepth_res = md_mosdepth
+                .map(|h| join_scoped(h, "md mosdepth"))
+                .transpose();
             written?;
+            stats_res?;
+            mosdepth_res?;
             if cram_fasta.is_none() {
                 record_stream("md", &md_output, md_gen.as_deref().unwrap_or("-"), None)?;
             }
@@ -3061,25 +3488,81 @@ fn finish_run(
     if from <= Resume::Bqsr {
         stage(&mut stages, "bqsr", started);
     }
-    // The md stream has been read for the last time; an internal one this
-    // run wrote goes now (md.cram is complete), halving the streams on disk
-    // while HaplotypeCaller runs.
-    if let Some(generation) = md_gen.as_deref().filter(|_| internal) {
+    // The md stream has been read for the last time in CRAM mode; an internal
+    // one this run wrote goes now (md.cram is complete), halving the streams on
+    // disk while HaplotypeCaller runs. In fused VCF-only mode, HaplotypeCaller
+    // is still reading `md_output`, so it is removed after HaplotypeCaller.
+    if cram_mode
+        && let Some(generation) = md_gen.as_deref().filter(|_| internal)
+    {
         remove_internal_stream(outdir, prefix, "md", &md_output, generation)?;
+    }
+    if skip_md_bam && md_internal && md_gen.is_some() {
+        remove_if_present(&gen_path(&md_output))?;
+        remove_if_present(&md_output)?;
     }
     // For timing experiments on resumed whole-genome runs.
     if args.stop_after_bqsr || std::env::var("NOMICS_STOP_AFTER").is_ok_and(|s| s == "bqsr") {
-        if let Some(recal_set) = &recal_set {
-            nomics_io::bamstream::write_set(recal_set, &recal_bam, threads)?;
-            let generation = recal_gen.as_deref().unwrap_or("-");
-            record_stream("recal", &recal_bam, generation, md_gen.as_deref())?;
+        drop(fused_recal_stream);
+        drop(fused_recal_qc);
+        if !vcf_only
+            && let Some(recal_set) = &recal_set
+        {
+            match cram_fasta {
+                Some(fasta) => {
+                    write_set_cram(
+                        recal_set,
+                        fasta.get()?,
+                        fasta_path,
+                        args,
+                        "recal",
+                        threads,
+                        n_groups,
+                    )?;
+                }
+                None => {
+                    nomics_io::bamstream::write_set(recal_set, &recal_bam, threads)?;
+                    let generation = recal_gen.as_deref().unwrap_or("-");
+                    record_stream("recal", &recal_bam, generation, md_gen.as_deref())?;
+                }
+            }
         }
         return write_timings(&args.outdir, &stages, total_started.elapsed());
     }
 
     let started = Instant::now();
-    let gvcf_text = match &recal_set {
-        None => std::thread::scope(|scope| -> io::Result<Option<String>> {
+    let gvcf_text = match (&recal_set, fused_recal_stream) {
+        (None, Some(recal_stream)) => {
+            let called = call_variants(
+                HcInput::Stream {
+                    stream: recal_stream,
+                    drain_to_eof: fused_recal_qc.is_some(),
+                },
+                &group_paths,
+                fasta_path,
+                dbsnp_path,
+                &vcf,
+                threads,
+                if args.emit_gvcf {
+                    CallOutput::JointGvcf
+                } else {
+                    CallOutput::Vcf
+                },
+            );
+            let qc_res = fused_recal_qc.take().map(LiveTee::finish).transpose();
+            match (called, qc_res) {
+                (Ok(v), Ok(_)) => v,
+                (Ok(_), Err(e)) => return Err(e),
+                (Err(e), Ok(_)) => return Err(e),
+                (Err(hc_err), Err(qc_err)) => {
+                    if hc_err.to_string().contains(CONSUMER_STOPPED) {
+                        return Err(qc_err);
+                    }
+                    return Err(hc_err);
+                }
+            }
+        }
+        (None, None) => std::thread::scope(|scope| -> io::Result<Option<String>> {
             // A run resumed at HaplotypeCaller regenerates an incomplete
             // recal.cram from the recal stream, alongside it (ApplyBQSR's
             // own pass wrote it otherwise).
@@ -3109,13 +3592,63 @@ fn finish_run(
             }
             called
         })?,
-        Some(recal_set) => std::thread::scope(|scope| -> io::Result<Option<String>> {
+        (Some(recal_set), _) if vcf_only => {
+            if let Some(qc) = &recal_qc {
+                std::thread::scope(|scope| -> io::Result<Option<String>> {
+                    let stats = scope.spawn(|| qc.run_samtools_on_set(recal_set, None));
+                    let mosdepth = scope.spawn(|| qc.run_mosdepth_on_set(recal_set));
+                    let called = call_variants(
+                        HcInput::Set(recal_set),
+                        &group_paths,
+                        fasta_path,
+                        dbsnp_path,
+                        &vcf,
+                        threads,
+                        if args.emit_gvcf {
+                            CallOutput::JointGvcf
+                        } else {
+                            CallOutput::Vcf
+                        },
+                    );
+                    let stats_res = join_scoped(stats, "recal samtools stats");
+                    let mosdepth_res = join_scoped(mosdepth, "recal mosdepth");
+                    let called = called?;
+                    stats_res?;
+                    mosdepth_res?;
+                    Ok(called)
+                })?
+            } else {
+                call_variants(
+                    HcInput::Set(recal_set),
+                    &group_paths,
+                    fasta_path,
+                    dbsnp_path,
+                    &vcf,
+                    threads,
+                    if args.emit_gvcf {
+                        CallOutput::JointGvcf
+                    } else {
+                        CallOutput::Vcf
+                    },
+                )?
+            }
+        }
+        (Some(recal_set), _) => std::thread::scope(|scope| -> io::Result<Option<String>> {
             let writer = scope.spawn(|| match cram_fasta {
                 Some(fasta) => {
                     write_set_cram(recal_set, fasta.get()?, fasta_path, args, "recal", threads, n_groups)
                 }
                 None => nomics_io::bamstream::write_set(recal_set, &recal_bam, threads),
             });
+            let recal_stats = recal_qc.as_ref().map(|qc| {
+                scope.spawn(|| {
+                    let fasta = cram_fasta.map(|f| f.get()).transpose()?;
+                    qc.run_samtools_on_set(recal_set, fasta)
+                })
+            });
+            let recal_mosdepth = recal_qc
+                .as_ref()
+                .map(|qc| scope.spawn(|| qc.run_mosdepth_on_set(recal_set)));
             let called = call_variants(
                 HcInput::Set(recal_set),
                 &group_paths,
@@ -3128,7 +3661,15 @@ fn finish_run(
             let written = writer
                 .join()
                 .map_err(|_| other("recalibrated BAM writer thread panicked"))?;
+            let stats_res = recal_stats
+                .map(|h| join_scoped(h, "recal samtools stats"))
+                .transpose();
+            let mosdepth_res = recal_mosdepth
+                .map(|h| join_scoped(h, "recal mosdepth"))
+                .transpose();
             written?;
+            stats_res?;
+            mosdepth_res?;
             if cram_fasta.is_none() {
                 let generation = recal_gen.as_deref().unwrap_or("-");
                 record_stream("recal", &recal_bam, generation, md_gen.as_deref())?;
@@ -3138,6 +3679,13 @@ fn finish_run(
     };
     drop(recal_set);
     stage(&mut stages, "haplotypecaller", started);
+
+    // In fused VCF-only mode, HaplotypeCaller has finished consuming the
+    // internal `md.nspill` stream: remove it now.
+    if vcf_only && internal && md_gen.is_some() {
+        remove_if_present(&gen_path(&md_output))?;
+        remove_if_present(&md_output)?;
+    }
 
     // sarek --joint_germline: GenotypeGVCFs on the one-sample gVCF.
     if let Some(text) = gvcf_text {
@@ -3153,14 +3701,16 @@ fn finish_run(
     }
     // The recal stream has been read for the last time. Streams a resumed
     // run was handed are kept (as with spill files).
-    if let Some(generation) = recal_gen.as_deref().filter(|_| internal) {
+    if cram_mode
+        && let Some(generation) = recal_gen.as_deref().filter(|_| internal)
+    {
         remove_internal_stream(outdir, prefix, "recal", &recal_bam, generation)?;
     }
     if let Some(pending) = pending_reports {
         let started = Instant::now();
         // In GVCF mode sarek publishes no bcftools or vcftools reports for the sample.
         let vcf = (!args.emit_gvcf).then_some(vcf.as_path());
-        crate::reports::finish(pending, args, fasta_path, vcf, threads)?;
+        crate::reports::finish(pending, args, vcf)?;
         stage(&mut stages, "reports", started);
     }
     write_timings(&args.outdir, &stages, total_started.elapsed())
@@ -3577,7 +4127,7 @@ mod cram_output_tests {
             let fasta = LazyFasta::load(&fa, threads);
             let (metrics, indexed) = std::thread::scope(|scope| {
                 let cram = cram_consumer(&fasta, &fa, &args, "md", threads, &source, 1);
-                mark_files_teed(scope, &md, Some(&bqsr), Some(cram))
+                mark_files_teed(scope, &md, Some(&bqsr), vec![cram])
             })
             .unwrap();
             assert!(indexed.is_some());
@@ -3751,7 +4301,7 @@ pub(crate) mod identity_tests {
             write_intermediates: false,
             spill_prep: false,
             save_mapped: true,
-            save_output_as_bam: true,
+            alignments: Alignments::Bam,
             keep_bams: false,
             emit_gvcf: false,
             reports: false,
@@ -4124,6 +4674,808 @@ mod chunk_set_tests {
             markdup_resume_inputs(&a, &mapped).unwrap(),
             chunk_paths(&a, &lanes, &mapped, false)
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// End-to-end FASTQ → VCF parity across diagnostic BAM mode, default fused
+    /// in-memory VCF-only mode, and default fused streamed (`--spill-prep`)
+    /// VCF-only mode: identical decompressed VCF bytes, and zero intermediate
+    /// alignment/metrics/table/interval files left behind in VCF-only mode.
+    #[test]
+    fn fused_vcf_only_matches_diagnostic_end_to_end() {
+        use std::collections::BTreeSet;
+        use std::io::Read;
+
+        let dir = std::env::temp_dir().join(format!("nomics-fused-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = crate::quick_fixture::generate(&dir.join("fixture")).unwrap();
+
+        let make_args = |outdir: PathBuf, alignments: Alignments, spill_prep: bool, diag: bool| Args {
+            bwa_mismatch_penalty: Default::default(),
+            stop_after_bqsr: false,
+            fastq1: vec![fixture.fastq1.clone()],
+            fastq2: vec![fixture.fastq2.clone()],
+            lanes: vec!["L1".to_owned()],
+            reference: fixture.reference.clone(),
+            targets: fixture.targets.clone(),
+            outdir,
+            dbsnp: None,
+            known_sites: Vec::new(),
+            known_sites_cache: None,
+            dense_sa_cache: dir.join("sa0.unused"),
+            dense_sa_interval: 0,
+            scatter_order: None,
+            read_group_ds: Some(crate::quick_fixture::READ_GROUP_DS.to_owned()),
+            sample: crate::quick_fixture::SAMPLE_NAME.to_owned(),
+            prefix: crate::quick_fixture::PREFIX_NAME.to_owned(),
+            threads: 2,
+            write_intermediates: diag,
+            spill_prep,
+            save_mapped: diag,
+            alignments,
+            keep_bams: false,
+            emit_gvcf: false,
+            reports: false,
+            wes: false,
+            reference_arch: None,
+            resume_from: None,
+        };
+
+        let read_vcf = |outdir: &Path| -> Vec<u8> {
+            let path = outdir.join(format!(
+                "{}.haplotypecaller.vcf.gz",
+                crate::quick_fixture::PREFIX_NAME
+            ));
+            let mut r = nomics_io::gzip::GzReader::open(&path).unwrap();
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).unwrap();
+            out
+        };
+
+        let diag_dir = dir.join("diag");
+        run(make_args(diag_dir.clone(), Alignments::Bam, false, true)).unwrap();
+        let diag_vcf = read_vcf(&diag_dir);
+        assert!(
+            diag_vcf
+                .split(|&b| b == b'\n')
+                .any(|l| !l.is_empty() && !l.starts_with(b"#")),
+            "expected at least one called variant in quick fixture"
+        );
+
+        for (label, spill) in [("mem", false), ("streamed", true)] {
+            let out = dir.join(label);
+            run(make_args(out.clone(), Alignments::None, spill, false)).unwrap();
+            assert_eq!(
+                read_vcf(&out),
+                diag_vcf,
+                "fused {label} VCF must match diagnostic VCF byte for byte"
+            );
+            let entries: BTreeSet<String> = std::fs::read_dir(&out)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            let expected: BTreeSet<String> = [
+                format!(
+                    "{}.haplotypecaller.vcf.gz",
+                    crate::quick_fixture::PREFIX_NAME
+                ),
+                "stages.tsv".to_owned(),
+            ]
+            .into_iter()
+            .collect();
+            assert_eq!(
+                entries, expected,
+                "fused {label} mode must leave only VCF and stages.tsv"
+            );
+        }
+
+        // GVCF + single-sample joint genotyping in fused streamed mode must
+        // match diagnostic mode byte for byte on both gVCF and joint VCF.
+        let mut diag_gvcf_args = make_args(dir.join("diag-gvcf"), Alignments::Bam, false, true);
+        diag_gvcf_args.emit_gvcf = true;
+        run(diag_gvcf_args).unwrap();
+        let mut fused_gvcf_args = make_args(dir.join("fused-gvcf"), Alignments::None, true, false);
+        fused_gvcf_args.emit_gvcf = true;
+        run(fused_gvcf_args).unwrap();
+        let read_gz = |path: &Path| -> Vec<u8> {
+            let mut r = nomics_io::gzip::GzReader::open(path).unwrap();
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).unwrap();
+            out
+        };
+        assert_eq!(
+            read_gz(&dir.join("fused-gvcf").join(format!(
+                "{}.haplotypecaller.g.vcf.gz",
+                crate::quick_fixture::PREFIX_NAME
+            ))),
+            read_gz(&dir.join("diag-gvcf").join(format!(
+                "{}.haplotypecaller.g.vcf.gz",
+                crate::quick_fixture::PREFIX_NAME
+            ))),
+        );
+        assert_eq!(
+            read_gz(&dir.join("fused-gvcf/joint_variant_calling/joint_germline.vcf.gz")),
+            read_gz(&dir.join("diag-gvcf/joint_variant_calling/joint_germline.vcf.gz")),
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Running fused VCF-only mode into an outdir that holds checkpoints from
+    /// an earlier diagnostic BAM run must invalidate the old recal generation
+    /// so a subsequent `--resume-from hc` refuses stale data (both streamed
+    /// and in-memory).
+    #[test]
+    fn fused_rerun_invalidates_stale_hc_resume_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("nomics-fused-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = crate::quick_fixture::generate(&dir.join("fixture")).unwrap();
+
+        let make_args = |outdir: PathBuf, alignments: Alignments, spill_prep: bool, resume: Option<Resume>| Args {
+            bwa_mismatch_penalty: Default::default(),
+            stop_after_bqsr: false,
+            fastq1: vec![fixture.fastq1.clone()],
+            fastq2: vec![fixture.fastq2.clone()],
+            lanes: vec!["L1".to_owned()],
+            reference: fixture.reference.clone(),
+            targets: fixture.targets.clone(),
+            outdir,
+            dbsnp: None,
+            known_sites: Vec::new(),
+            known_sites_cache: None,
+            dense_sa_cache: dir.join("sa0.unused"),
+            dense_sa_interval: 0,
+            scatter_order: None,
+            read_group_ds: Some(crate::quick_fixture::READ_GROUP_DS.to_owned()),
+            sample: crate::quick_fixture::SAMPLE_NAME.to_owned(),
+            prefix: crate::quick_fixture::PREFIX_NAME.to_owned(),
+            threads: 2,
+            write_intermediates: alignments == Alignments::Bam,
+            spill_prep,
+            save_mapped: alignments == Alignments::Bam,
+            alignments,
+            keep_bams: false,
+            emit_gvcf: false,
+            reports: false,
+            wes: false,
+            reference_arch: None,
+            resume_from: resume,
+        };
+
+        for (label, spill) in [("mem", false), ("streamed", true)] {
+            let out = dir.join(label);
+            // 1. Diagnostic BAM run leaves md.bam + md.bam.gen + recal.bam + recal.bam.gen.
+            run(make_args(out.clone(), Alignments::Bam, spill, None)).unwrap();
+            assert!(out.join("S1.recal.bam.gen").exists());
+
+            // 2. Fused VCF-only rerun into the same outdir must retire stale checkpoints.
+            run(make_args(out.clone(), Alignments::None, spill, None)).unwrap();
+            assert!(!out.join("S1.md.bam").exists());
+            assert!(!out.join("S1.md.bam.gen").exists());
+            assert!(!out.join("S1.recal.bam").exists());
+            assert!(!out.join("S1.recal.bam.gen").exists());
+
+            // 3. Subsequent `--resume-from hc` and `--resume-from bqsr` must both fail closed.
+            let err = run(make_args(out.clone(), Alignments::None, spill, Some(Resume::Hc)))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("no complete recal stream"),
+                "{label} hc resume: unexpected error: {err}"
+            );
+            let err = run(make_args(out.clone(), Alignments::Bam, spill, Some(Resume::Bqsr)))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("no complete md stream"),
+                "{label} bqsr resume: unexpected error: {err}"
+            );
+        }
+
+        // Explicit `stop_after_bqsr` + `Alignments::None` must be rejected up front.
+        let mut bad = make_args(dir.join("stop-bqsr"), Alignments::None, true, None);
+        bad.stop_after_bqsr = true;
+        let err = run(bad).unwrap_err();
+        assert!(
+            err.to_string().contains("NOMICS_STOP_AFTER=bqsr"),
+            "unexpected error: {err}"
+        );
+
+        // In-memory `stop_after_bqsr` with `--alignments cram` must publish `recal.cram`,
+        // not `recal.bam`.
+        let cram_stop_out = dir.join("stop-bqsr-cram");
+        let mut cram_stop = make_args(cram_stop_out.clone(), Alignments::Cram, false, None);
+        cram_stop.stop_after_bqsr = true;
+        run(cram_stop).unwrap();
+        assert!(sarek_cram_path(&cram_stop_out, "S1", "md").exists());
+        assert!(sarek_cram_path(&cram_stop_out, "S1", "recal").exists());
+        assert!(!cram_stop_out.join("S1.recal.bam").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// End-to-end parity for fused germline `--reports` across in-memory and
+    /// `--spill-prep` streamed modes, all alignment modes (`none`, `bam`,
+    /// `cram`), and both genome window (`--wes=false`) and exome BED
+    /// (`--wes=true`) layouts: every `samtools stats`, `mosdepth` (including
+    /// `.bed.gz` and `.csi`), `vcftools`, `bcftools`, and `fastqc` file under
+    /// `reports/` matches standalone file-based `nomics_qc` byte for byte.
+    #[test]
+    fn fused_reports_match_standalone_qc_byte_for_byte() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        fn collect_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+            fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk(base, &path, out);
+                    } else {
+                        let rel = path.strip_prefix(base).unwrap().to_path_buf();
+                        out.insert(rel, std::fs::read(&path).unwrap());
+                    }
+                }
+            }
+            let mut out = BTreeMap::new();
+            walk(root, root, &mut out);
+            out
+        }
+
+        let dir = std::env::temp_dir().join(format!("nomics-fused-reports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = crate::quick_fixture::generate(&dir.join("fixture")).unwrap();
+        let sample = crate::quick_fixture::PREFIX_NAME;
+
+        let make_args =
+            |outdir: PathBuf, alignments: Alignments, spill_prep: bool, reports: bool, wes: bool| Args {
+                bwa_mismatch_penalty: Default::default(),
+                stop_after_bqsr: false,
+                fastq1: vec![fixture.fastq1.clone()],
+                fastq2: vec![fixture.fastq2.clone()],
+                lanes: vec!["L1".to_owned()],
+                reference: fixture.reference.clone(),
+                targets: fixture.targets.clone(),
+                outdir,
+                dbsnp: None,
+                known_sites: Vec::new(),
+                known_sites_cache: None,
+                dense_sa_cache: dir.join("sa0.unused"),
+                dense_sa_interval: 0,
+                scatter_order: None,
+                read_group_ds: Some(crate::quick_fixture::READ_GROUP_DS.to_owned()),
+                sample: crate::quick_fixture::SAMPLE_NAME.to_owned(),
+                prefix: sample.to_owned(),
+                threads: 2,
+                write_intermediates: false,
+                spill_prep,
+                save_mapped: false,
+                alignments,
+                keep_bams: false,
+                emit_gvcf: false,
+                reports,
+                wes,
+                reference_arch: None,
+                resume_from: None,
+            };
+
+        // 1. Produce standalone reference BAMs & VCF (without --reports), then run
+        //    file-based `nomics_qc` directly on them for both genome and WES modes.
+        let bam_ref_dir = dir.join("bam-ref");
+        let bam_ref_args = make_args(bam_ref_dir.clone(), Alignments::Bam, false, false, false);
+        let (fasta_path, _, _, _) = reference_paths(&bam_ref_args);
+        run(bam_ref_args).unwrap();
+
+        let build_standalone =
+            |tag: &str, wes: bool, cram: bool| -> (BTreeMap<PathBuf, Vec<u8>>, bool) {
+                let root = dir.join(format!("standalone-{tag}"));
+                let samtools_dir = root.join("samtools").join(sample);
+                let mosdepth_dir = root.join("mosdepth").join(sample);
+                let vt_dir = root.join("vcftools/haplotypecaller").join(sample);
+                let bt_dir = root.join("bcftools/haplotypecaller").join(sample);
+                std::fs::create_dir_all(&samtools_dir).unwrap();
+                std::fs::create_dir_all(&mosdepth_dir).unwrap();
+                std::fs::create_dir_all(&bt_dir).unwrap();
+                let by = if wes {
+                    fixture.targets.to_string_lossy().into_owned()
+                } else {
+                    "500".to_owned()
+                };
+                let ext = if cram { "cram" } else { "bam" };
+                let mut stats_checked = true;
+                for kind in ["md", "recal"] {
+                    let bam = bam_ref_dir.join(format!("{sample}.{kind}.bam"));
+                    let stats_input = format!("{sample}.{kind}.{ext}");
+                    let stats_out = samtools_dir.join(format!("{stats_input}.stats"));
+                    if cram {
+                        // Build CRAM baseline from actual CRAM-decoded records via `samtools view`.
+                        // Only skip the external samtools cross-check if `samtools` is absent
+                        // (`NotFound`); any nonzero exit or spawn error must fail loudly.
+                        let decoded_bam = root.join(format!("{sample}.{kind}.decoded.bam"));
+                        let cram_path = sarek_cram_path(&dir.join("cram-stream-wgs"), sample, kind);
+                        match std::process::Command::new("samtools")
+                            .args([
+                                "view",
+                                "-b",
+                                "-T",
+                                fasta_path.to_str().unwrap(),
+                                "-o",
+                                decoded_bam.to_str().unwrap(),
+                                cram_path.to_str().unwrap(),
+                            ])
+                            .output()
+                        {
+                            Ok(out) => {
+                                assert!(
+                                    out.status.success(),
+                                    "samtools view failed on {} ({}): {}",
+                                    cram_path.display(),
+                                    out.status,
+                                    String::from_utf8_lossy(&out.stderr)
+                                );
+                                nomics_qc::samtools_stats::bam_stats(
+                                    &decoded_bam,
+                                    &fasta_path,
+                                    &stats_out,
+                                    Some(&stats_input),
+                                    None,
+                                )
+                                .unwrap();
+                                nomics_qc::mosdepth::run(
+                                    &decoded_bam,
+                                    &mosdepth_dir.join(format!("{sample}.{kind}")),
+                                    &by,
+                                    !wes,
+                                    !wes,
+                                    2,
+                                )
+                                .unwrap();
+                                let _ = std::fs::remove_file(&decoded_bam);
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                stats_checked = false;
+                                nomics_qc::mosdepth::run(
+                                    &bam,
+                                    &mosdepth_dir.join(format!("{sample}.{kind}")),
+                                    &by,
+                                    !wes,
+                                    !wes,
+                                    2,
+                                )
+                                .unwrap();
+                            }
+                            Err(e) => panic!("failed to run samtools: {e}"),
+                        }
+                    } else {
+                        nomics_qc::samtools_stats::bam_stats(
+                            &bam,
+                            &fasta_path,
+                            &stats_out,
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                        nomics_qc::mosdepth::run(
+                            &bam,
+                            &mosdepth_dir.join(format!("{sample}.{kind}")),
+                            &by,
+                            !wes,
+                            !wes,
+                            2,
+                        )
+                        .unwrap();
+                    }
+                }
+                let vcf = bam_ref_dir.join(format!("{sample}.haplotypecaller.vcf.gz"));
+                nomics_qc::vcf_stats(&vcf, &vt_dir, None, nomics_qc::ReferenceArch::host())
+                    .unwrap();
+                let bc_name = format!("{sample}.haplotypecaller.bcftools_stats.txt");
+                std::fs::rename(vt_dir.join(&bc_name), bt_dir.join(&bc_name)).unwrap();
+                for (mate, fastq) in [(1, &fixture.fastq1), (2, &fixture.fastq2)] {
+                    let p = format!("{sample}-L1");
+                    let fq_dir = root.join("fastqc").join(&p).join(format!("{p}_{mate}_fastqc"));
+                    std::fs::create_dir_all(&fq_dir).unwrap();
+                    nomics_qc::fastqc::fastqc(fastq, &fq_dir, Some(&format!("{p}_{mate}.gz")))
+                        .unwrap();
+                }
+                (collect_files(&root), stats_checked)
+            };
+
+        let (standalone_wgs, _) = build_standalone("wgs", false, false);
+        let (standalone_wes, _) = build_standalone("wes", true, false);
+        let ref_metrics: Vec<String> = std::fs::read_to_string(bam_ref_dir.join(format!("{sample}.md.metrics")))
+            .unwrap()
+            .lines()
+            .enumerate()
+            .filter(|&(i, _)| i != 1 && i != 3)
+            .map(|(_, l)| l.to_owned())
+            .collect();
+
+        // 2. Reject `stop_after_bqsr` + `--reports` up front before doing work.
+        let mut stop_reports = make_args(dir.join("stop-reports"), Alignments::Bam, false, true, false);
+        stop_reports.stop_after_bqsr = true;
+        let err = run(stop_reports).unwrap_err();
+        assert!(
+            err.to_string().contains("--reports cannot be combined with NOMICS_STOP_AFTER=bqsr"),
+            "unexpected error for stop_after_bqsr + --reports: {err}"
+        );
+
+        // 3. Run CRAM mode first so its published `.cram` files exist for the CRAM-decoded baseline.
+        let cram_wgs_out = dir.join("cram-stream-wgs");
+        run(make_args(cram_wgs_out.clone(), Alignments::Cram, true, true, false)).unwrap();
+        let (standalone_cram_wgs, cram_wgs_stats_checked) = build_standalone("cram-wgs", false, true);
+        let (standalone_cram_wes, cram_wes_stats_checked) = build_standalone("cram-wes", true, true);
+
+        // 4. Verify fused reports across in-memory & streamed, none/bam/cram, and wgs/wes.
+        for (label, alignments, spill, wes, already_ran) in [
+            ("none-mem-wgs", Alignments::None, false, false, false),
+            ("none-stream-wgs", Alignments::None, true, false, false),
+            ("bam-mem-wes", Alignments::Bam, false, true, false),
+            ("bam-stream-wes", Alignments::Bam, true, true, false),
+            ("none-stream-wes", Alignments::None, true, true, false),
+            ("cram-stream-wgs", Alignments::Cram, true, false, true),
+            ("cram-mem-wes", Alignments::Cram, false, true, false),
+        ] {
+            let out = dir.join(label);
+            if !already_ran {
+                run(make_args(out.clone(), alignments, spill, true, wes)).unwrap();
+            }
+            let reports_dir = out.join("reports");
+            let got = collect_files(&reports_dir);
+            let (standalone, stats_checked) = match (alignments == Alignments::Cram, wes) {
+                (true, true) => (&standalone_cram_wes, cram_wes_stats_checked),
+                (true, false) => (&standalone_cram_wgs, cram_wgs_stats_checked),
+                (false, true) => (&standalone_wes, true),
+                (false, false) => (&standalone_wgs, true),
+            };
+
+            // Every standalone samtools/mosdepth/vcftools/bcftools/fastqc file must match byte for byte.
+            for (rel, want_bytes) in standalone {
+                let actual = got
+                    .get(rel)
+                    .unwrap_or_else(|| panic!("{label}: missing report {}", rel.display()));
+                assert_eq!(
+                    actual,
+                    want_bytes,
+                    "{label}: byte mismatch on {}",
+                    rel.display()
+                );
+            }
+
+            // In CRAM mode, confirm `.cram.stats` names the `.cram` input (not `.bam`).
+            if alignments == Alignments::Cram {
+                for kind in ["md", "recal"] {
+                    let cram_stats =
+                        PathBuf::from(format!("samtools/{sample}/{sample}.{kind}.cram.stats"));
+                    let text = String::from_utf8(got.get(&cram_stats).unwrap().clone()).unwrap();
+                    assert!(
+                        text.contains(&format!(" {sample}.{kind}.cram\n")),
+                        "{label}: expected .cram input in samtools command line"
+                    );
+                }
+            }
+
+            // Verify MarkDuplicates metrics (all lines except command line & timestamp).
+            let md_ext = if alignments == Alignments::Cram { "cram" } else { "bam" };
+            let md_rel = PathBuf::from(format!("markduplicates/{sample}/{sample}.md.{md_ext}.metrics"));
+            let md_text = String::from_utf8(
+                got.get(&md_rel)
+                    .unwrap_or_else(|| panic!("{label}: missing {}", md_rel.display()))
+                    .clone(),
+            )
+            .unwrap();
+            let md_lines: Vec<String> = md_text
+                .lines()
+                .enumerate()
+                .filter(|&(i, _)| i != 1 && i != 3)
+                .map(|(_, l)| l.to_owned())
+                .collect();
+            assert_eq!(md_lines, ref_metrics, "{label}: md.{md_ext}.metrics mismatch");
+
+            // Verify fastp reports exist and no unexpected files appear under reports/.
+            let mut expected_keys: BTreeSet<PathBuf> = standalone.keys().cloned().collect();
+            if alignments == Alignments::Cram && !stats_checked {
+                for kind in ["md", "recal"] {
+                    expected_keys.insert(PathBuf::from(format!(
+                        "samtools/{sample}/{sample}.{kind}.cram.stats"
+                    )));
+                }
+            }
+            expected_keys.insert(md_rel);
+            for ext in ["json", "html", "log"] {
+                let p = PathBuf::from(format!("fastp/{sample}/{sample}-L1.fastp.{ext}"));
+                assert!(
+                    !got.get(&p)
+                        .unwrap_or_else(|| panic!("{label}: missing {}", p.display()))
+                        .is_empty(),
+                    "{label}: empty {}",
+                    p.display()
+                );
+                expected_keys.insert(p);
+            }
+            let got_keys: BTreeSet<PathBuf> = got.keys().cloned().collect();
+            assert_eq!(got_keys, expected_keys, "{label}: unexpected report file set");
+
+            // In default VCF-only mode, no alignment/metrics/table files leak into outdir.
+            if alignments == Alignments::None {
+                let entries: BTreeSet<String> = std::fs::read_dir(&out)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                let expected: BTreeSet<String> = [
+                    format!("{sample}.haplotypecaller.vcf.gz"),
+                    "reports".to_owned(),
+                    "stages.tsv".to_owned(),
+                ]
+                .into_iter()
+                .collect();
+                assert_eq!(
+                    entries, expected,
+                    "{label}: fused VCF-only --reports must leave only VCF, reports/, and stages.tsv"
+                );
+            }
+        }
+
+        // 5. Rerunning WGS BAM/none into a directory with prior WES CRAM reports must
+        //    remove stale per-base mosdepth files, `.cram.stats`, and `.md.cram.metrics`.
+        let rerun_out = dir.join("cram-mem-wes");
+        run(make_args(rerun_out.clone(), Alignments::None, true, true, false)).unwrap();
+        let rerun_got = collect_files(&rerun_out.join("reports"));
+        let mut expected_wgs_keys: BTreeSet<PathBuf> = standalone_wgs.keys().cloned().collect();
+        expected_wgs_keys.insert(PathBuf::from(format!(
+            "markduplicates/{sample}/{sample}.md.bam.metrics"
+        )));
+        for ext in ["json", "html", "log"] {
+            expected_wgs_keys.insert(PathBuf::from(format!(
+                "fastp/{sample}/{sample}-L1.fastp.{ext}"
+            )));
+        }
+        assert_eq!(
+            rerun_got.keys().cloned().collect::<BTreeSet<_>>(),
+            expected_wgs_keys,
+            "WGS rerun over WES CRAM reports must not leave stale per-base or .cram report files"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn live_tee_partial_spawn_failure_does_not_hang() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let c0: Consumer<'static> = Box::new(|rx, spare| {
+                let mut r = ChunkReader::new(rx, spare);
+                let mut buf = [0u8; 64];
+                let _ = io::Read::read(&mut r, &mut buf);
+                Ok(())
+            });
+            let c1: Consumer<'static> = Box::new(|_rx, _spare| Ok(()));
+            let mut calls = 0usize;
+            let res = LiveTee::start_with(vec![("first", c0), ("second", c1)], |name, f| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(other("simulated thread spawn failure"));
+                }
+                std::thread::Builder::new().name(name.into()).spawn(f)
+            });
+            let msg = res.err().expect("second spawn must fail").to_string();
+            let _ = done_tx.send(msg);
+        });
+        let msg = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("LiveTee partial spawn failure must not deadlock");
+        assert!(msg.contains("simulated thread spawn failure"), "got: {msg}");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn live_tee_finish_reports_root_consumer_error_over_secondary_eof() {
+        let (mosdepth_failed_tx, mosdepth_failed_rx) = std::sync::mpsc::channel();
+        let stats: Consumer<'static> = Box::new(|rx, spare| {
+            let mut r = ChunkReader::new(rx, spare);
+            let mut buf = [0u8; 64];
+            loop {
+                let n = io::Read::read(&mut r, &mut buf)?;
+                if n == 0 {
+                    return Ok(());
+                }
+            }
+        });
+        let mosdepth: Consumer<'static> = Box::new(move |rx, spare| {
+            let mut r = ChunkReader::new(rx, spare);
+            let mut buf = [0u8; 4];
+            io::Read::read_exact(&mut r, &mut buf)?;
+            let _ = mosdepth_failed_tx.send(());
+            Err(other("simulated mosdepth midstream failure"))
+        });
+        let (mut tee, live) =
+            LiveTee::start(vec![("recal samtools stats", stats), ("recal mosdepth", mosdepth)])
+                .unwrap();
+        let mut chunk = vec![1u8; 8];
+        tee.send(&mut chunk).unwrap();
+        mosdepth_failed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        // Keep feeding until Tee notices mosdepth disconnected (filling the bounded channel).
+        let mut send_err = None;
+        for _ in 0..8 {
+            let mut next = vec![2u8; 8];
+            if let Err(e) = tee.send(&mut next) {
+                send_err = Some(e);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            send_err
+                .expect("tee should observe mosdepth disconnect")
+                .to_string()
+                .contains(CONSUMER_STOPPED)
+        );
+        drop(tee);
+        let err = live.finish().unwrap_err().to_string();
+        assert!(
+            err.contains("simulated mosdepth midstream failure"),
+            "root mosdepth error must not be masked by secondary stats EOF; got: {err}"
+        );
+        assert!(
+            !err.contains(STREAM_STOPPED_EARLY),
+            "secondary disconnect error should not win; got: {err}"
+        );
+    }
+
+    #[test]
+    fn call_variants_only_drains_stream_tail_when_observer_needs_eof() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nomics-hc-no-drain-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Two-contig reference; target BED covers only chr1, while the stream has
+        // a chr2 batch followed by a sentinel tail batch that errors if read.
+        let fa = dir.join("ref.fa");
+        let seq = "ACGT".repeat(250);
+        std::fs::write(&fa, format!(">chr1\n{seq}\n>chr2\n{seq}\n")).unwrap();
+        let len = seq.len();
+        std::fs::write(
+            dir.join("ref.fa.fai"),
+            format!(
+                "chr1\t{len}\t6\t{len}\t{}\nchr2\t{len}\t{}\t{len}\t{}\n",
+                len + 1,
+                6 + len + 1 + 6,
+                len + 1
+            ),
+        )
+        .unwrap();
+        let dbsnp = dir.join("empty.vcf.gz");
+        {
+            let mut w = ParallelBgzfWriter::new(File::create(&dbsnp).unwrap(), 1);
+            w.write_all(b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+                .unwrap();
+            w.finish().unwrap();
+            nomics_io::htsjdk_index::write_tbi_htsjdk_vcf(&dbsnp, &dir.join("empty.vcf.gz.tbi")).unwrap();
+        }
+        let bed1 = dir.join("g1.bed");
+        let bed2 = dir.join("g2.bed");
+        std::fs::write(&bed1, "chr1\t10\t200\n").unwrap();
+        std::fs::write(&bed2, "chr1\t300\t500\n").unwrap();
+
+        let header = nomics_io::bam::Header {
+            text: format!(
+                "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:{len}\n@SQ\tSN:chr2\tLN:{len}\n@RG\tID:rg1\tSM:S1\n"
+            )
+            .into_bytes(),
+            refs: vec![
+                nomics_io::bam::Reference {
+                    name: b"chr1".to_vec(),
+                    len: len as u32,
+                },
+                nomics_io::bam::Reference {
+                    name: b"chr2".to_vec(),
+                    len: len as u32,
+                },
+            ],
+        };
+
+        let make_stream = |tail_reached: Arc<AtomicBool>| -> nomics_io::bamstream::BamStream {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<nomics_io::bamstream::Batch>>(1);
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let stop = shutdown.clone();
+            let producer = std::thread::spawn(move || {
+                // Batch 1: one record on chr2 (past chr1 targets, so GroupCollector finishes chr1).
+                let rec = nomics_io::bam::Record {
+                    ref_id: 1,
+                    pos: 0,
+                    mapq: 60,
+                    flag: 0,
+                    next_ref_id: -1,
+                    next_pos: -1,
+                    tlen: 0,
+                    read_name: b"chr2_rec".to_vec(),
+                    cigar: vec![10 << 4],
+                    seq: b"ACGTACGTAC".to_vec(),
+                    qual: vec![30; 10],
+                    tags: vec![(*b"RG", nomics_io::bam::Value::String(b"rg1".to_vec()))],
+                };
+                let mut raw = Vec::new();
+                rec.encode(nomics_io::bam::BinRule::Sam, &mut raw).unwrap();
+                let mut b1 = nomics_io::bamstream::Batch::default();
+                b1.push(&raw);
+                if tx.send(Ok(b1)).is_err() {
+                    return;
+                }
+                // Fill channel buffer (1) with a harmless chr2 batch, then wait to emit
+                // the sentinel error batch ONLY if the consumer keeps draining past chr1.
+                let mut b2 = nomics_io::bamstream::Batch::default();
+                b2.push(&raw);
+                if tx.send(Ok(b2)).is_err() {
+                    return;
+                }
+                let mut b3 = nomics_io::bamstream::Batch::default();
+                b3.push(&raw);
+                if tx.send(Ok(b3)).is_err() {
+                    return;
+                }
+                if !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    tail_reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = tx.send(Err(other("sentinel tail batch drained")));
+                }
+            });
+            nomics_io::bamstream::BamStream::from_producer(header.clone(), rx, shutdown, producer)
+        };
+
+        // Test both single-group (per-contig) and multi-group paths.
+        for (label, groups) in [
+            ("single-group", vec![bed1.clone()]),
+            ("multi-group", vec![bed1.clone(), bed2.clone()]),
+        ] {
+            // Without an observer (`drain_to_eof = false`), the sentinel tail is never drained.
+            let tail_reached = Arc::new(AtomicBool::new(false));
+            call_variants(
+                HcInput::Stream {
+                    stream: make_stream(tail_reached.clone()),
+                    drain_to_eof: false,
+                },
+                &groups,
+                &fa,
+                &dbsnp,
+                &dir.join(format!("{label}-nodrain.vcf.gz")),
+                1,
+                CallOutput::Vcf,
+            )
+            .unwrap();
+            assert!(
+                !tail_reached.load(std::sync::atomic::Ordering::SeqCst),
+                "{label}: HC must not drain tail when drain_to_eof is false"
+            );
+
+            // With an observer (`drain_to_eof = true`), HC drains through the tail.
+            let tail_reached = Arc::new(AtomicBool::new(false));
+            let err = call_variants(
+                HcInput::Stream {
+                    stream: make_stream(tail_reached.clone()),
+                    drain_to_eof: true,
+                },
+                &groups,
+                &fa,
+                &dbsnp,
+                &dir.join(format!("{label}-drain.vcf.gz")),
+                1,
+                CallOutput::Vcf,
+            )
+            .unwrap_err();
+            assert!(
+                tail_reached.load(std::sync::atomic::Ordering::SeqCst)
+                    && err.to_string().contains("sentinel tail batch drained"),
+                "{label}: expected tail drain error when drain_to_eof is true, got: {err}"
+            );
+        }
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

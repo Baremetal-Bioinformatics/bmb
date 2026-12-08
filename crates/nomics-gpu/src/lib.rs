@@ -17,11 +17,13 @@ compile_error!("features `cuda` and `metal` are exclusive");
 mod extend;
 mod fused;
 pub mod pool;
+pub mod star;
 
 pub use extend::GpuExtendTicket;
 pub use fused::{
     GpuFusedExtend, GpuFusedInput, GpuFusedJob, GpuFusedParams, GpuFusedResult, GpuFusedTicket,
 };
+pub use star::{StarIndexGpuView, StarSeedHit, StarSeedQuery, star_seed_search_batch};
 
 use std::fmt;
 use std::time::Duration;
@@ -30,6 +32,8 @@ use std::time::Duration;
 pub enum GpuError {
     /// Built without a GPU backend, or the backend lacks this kernel.
     Unavailable,
+    /// Input failed validation for the requested kernel.
+    InvalidInput(&'static str),
     /// A CUDA runtime call failed with this `cudaError_t`.
     Cuda(i32),
     /// The Metal shim failed with this status (`shim/metal/nomics_metal.m`).
@@ -42,6 +46,7 @@ impl fmt::Display for GpuError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GpuError::Unavailable => f.write_str("not available in this build's GPU backend"),
+            GpuError::InvalidInput(message) => write!(f, "invalid GPU input: {message}"),
             #[cfg(not(feature = "hip"))]
             GpuError::Cuda(code) => write!(f, "CUDA error {code}"),
             // The `hip` build reuses the CUDA variant for hipError_t values.
@@ -896,8 +901,8 @@ mod ffi_common {
     pub fn check(code: i32) -> Result<(), GpuError> {
         match code {
             0 => Ok(()),
-            // NM_UNSUPPORTED (shim/host_map.cuh): a kernel the HIP build has not ported.
-            #[cfg(feature = "hip")]
+            // NM_UNSUPPORTED: the backend or device does not support this kernel.
+            #[cfg(feature = "cuda")]
             1000 => Err(GpuError::Unavailable),
             #[cfg(feature = "cuda")]
             code => Err(GpuError::Cuda(code)),
@@ -1210,6 +1215,11 @@ mod backend {
     unsafe impl Sync for Stream {}
 
     impl Stream {
+        #[cfg(feature = "cuda")]
+        pub(super) fn as_raw(&self) -> *mut c_void {
+            self.0
+        }
+
         /// `high`: the greatest stream priority, else the least (the default).
         pub fn new(high: bool) -> Result<Self, GpuError> {
             let mut raw = std::ptr::null_mut();
@@ -1244,7 +1254,9 @@ mod backend {
             Self(std::ptr::null_mut())
         }
 
-        fn launched(launch: impl FnOnce(*mut *mut c_void) -> c_int) -> Result<Self, GpuError> {
+        pub(super) fn launched(
+            launch: impl FnOnce(*mut *mut c_void) -> c_int,
+        ) -> Result<Self, GpuError> {
             let mut raw = std::ptr::null_mut();
             // On error the shim has drained its stream and returns no ticket.
             check(launch(&mut raw))?;
@@ -1547,6 +1559,7 @@ mod backend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn seed_collect(
         bwt: &super::GpuBwt,
         table: Option<&super::GpuKmerTable<'_>>,
@@ -1621,7 +1634,7 @@ mod backend {
         seed_stream()?.warm()
     }
 
-    fn seed_stream() -> Result<&'static Stream, GpuError> {
+    pub(super) fn seed_stream() -> Result<&'static Stream, GpuError> {
         static STREAM: std::sync::OnceLock<Result<Stream, GpuError>> = std::sync::OnceLock::new();
         STREAM
             .get_or_init(|| Stream::new(false))
@@ -1783,6 +1796,7 @@ mod backend {
         Err(GpuError::Unavailable)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn seed_collect(
         _bwt: &super::GpuBwt,
         _table: Option<&super::GpuKmerTable<'_>>,

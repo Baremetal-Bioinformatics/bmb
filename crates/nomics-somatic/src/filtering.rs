@@ -320,18 +320,33 @@ pub struct Inputs<'a> {
     pub stats: Option<&'a Path>,
     pub output: &'a Path,
 }
+/// In-memory inputs for the fused somatic chain (no disk round-trip of raw VCF,
+/// stats, orientation archive, contamination, or segmentation tables).
+pub struct InMemoryInputs<'a> {
+    pub vcf: &'a crate::merge::RawVcf,
+    pub reference: &'a Path,
+    pub orientation_sample: &'a str,
+    pub orientation_priors: &'a BTreeMap<String, [f64; 12]>,
+    pub segmentation_sample: &'a str,
+    pub segments: &'a [(String, u64, u64, f64)],
+    pub contamination_sample: &'a str,
+    pub contamination: f64,
+    pub callable: f64,
+    pub output: &'a Path,
+}
 fn read_vcf(path: &Path) -> io::Result<Vec<String>> {
     // Keep individual lines, rather than a large contiguous String buffer.
     BufReader::new(nomics_io::gzip::GzReader::open(path)?)
         .lines()
         .collect()
 }
-fn prepare(
-    records: &mut [Record],
+type PriorsMap = BTreeMap<String, [f64; 12]>;
+type SegmentRow = (String, u64, u64, f64);
+
+fn read_priors_and_segments(
     inputs: &Inputs<'_>,
-    tumor: usize,
     sample: &str,
-) -> io::Result<()> {
+) -> io::Result<(PriorsMap, Vec<SegmentRow>)> {
     let mut priors: BTreeMap<String, [f64; 12]> = BTreeMap::new();
     let mut members = 0;
     tar::read(inputs.orientation_priors, |_, bytes| {
@@ -341,27 +356,7 @@ fn prepare(
                 "only a single-sample orientation archive is supported",
             ));
         }
-        let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
-        if !text
-            .lines()
-            .any(|l| l == format!("#<METADATA>SAMPLE={sample}"))
-        {
-            return Err(invalid("orientation prior sample mismatch"));
-        }
-        for l in text
-            .lines()
-            .filter(|l| !l.starts_with('#') && !l.starts_with("context\t"))
-        {
-            let f: Vec<_> = l.split('\t').collect();
-            if f.len() != 16 {
-                return Err(invalid("bad prior row"));
-            }
-            let mut p = [0.0; 12];
-            for (p, f) in p.iter_mut().zip(&f[2..14]) {
-                *p = f.parse().map_err(|_| invalid("bad prior probability"))?;
-            }
-            priors.insert(f[0].to_owned(), p);
-        }
+        priors = crate::orientation::parse_priors_table(bytes, sample)?;
         Ok(())
     })?;
     let seg = fs::read_to_string(inputs.segmentation)?;
@@ -387,11 +382,17 @@ fn prepare(
             ))
         })
         .collect::<io::Result<_>>()?;
-    let fai = nomics_io::fasta::read_fai(&PathBuf::from(format!(
-        "{}.fai",
-        inputs.reference.display()
-    )))?;
-    let mut fasta = File::open(inputs.reference)?;
+    Ok((priors, segments))
+}
+fn prepare_records(
+    records: &mut [Record],
+    reference: &Path,
+    priors: &BTreeMap<String, [f64; 12]>,
+    segments: &[(String, u64, u64, f64)],
+    tumor: usize,
+) -> io::Result<()> {
+    let fai = nomics_io::fasta::read_fai(&PathBuf::from(format!("{}.fai", reference.display())))?;
+    let mut fasta = File::open(reference)?;
     let base = |b: u8| b"ACGT".iter().position(|&x| x == b.to_ascii_uppercase());
     for r in records {
         let end = r.pos + r.fields[3].len() as u64 - 1;
@@ -583,13 +584,44 @@ fn output_record(r: &Record, p: &Probabilities, t: f64) -> String {
 pub fn run(inputs: &Inputs<'_>) -> io::Result<()> {
     run_with_error_order(inputs, [0, 1, 2])
 }
-fn run_with_error_order(inputs: &Inputs<'_>, error_order: [usize; 3]) -> io::Result<()> {
-    let text = read_vcf(inputs.variant)?;
-    let header: Vec<_> = text
+/// Run the four traversals directly from in-memory somatic chain outputs.
+pub fn run_in_memory(inputs: &InMemoryInputs<'_>) -> io::Result<()> {
+    let header: Vec<&str> = inputs
+        .vcf
+        .header
         .iter()
-        .map(String::as_str)
-        .filter(|s| s.starts_with('#'))
-        .collect();
+        .map(|l| {
+            std::str::from_utf8(l)
+                .map(|s| s.trim_end_matches(['\r', '\n']))
+                .map_err(io::Error::other)
+        })
+        .collect::<io::Result<_>>()?;
+    let record_lines: Vec<&str> = inputs
+        .vcf
+        .records
+        .iter()
+        .map(|l| {
+            std::str::from_utf8(l)
+                .map(|s| s.trim_end_matches(['\r', '\n']))
+                .map_err(io::Error::other)
+        })
+        .collect::<io::Result<_>>()?;
+    run_core(
+        &header,
+        &record_lines,
+        inputs.callable,
+        inputs.contamination_sample,
+        inputs.contamination,
+        inputs.orientation_sample,
+        inputs.orientation_priors,
+        inputs.segmentation_sample,
+        inputs.segments,
+        inputs.reference,
+        inputs.output,
+        [0, 1, 2],
+    )
+}
+fn parse_samples<'a>(header: &[&'a str]) -> io::Result<(usize, usize, Vec<&'a str>)> {
     let samples: Vec<_> = header
         .iter()
         .find(|s| s.starts_with("#CHROM\t"))
@@ -609,6 +641,16 @@ fn run_with_error_order(inputs: &Inputs<'_>, error_order: [usize; 3]) -> io::Res
         .position(|s| *s == normals[0])
         .ok_or_else(|| invalid("normal sample absent"))?;
     let tumor = 1 - normal;
+    Ok((tumor, normal, samples))
+}
+fn run_with_error_order(inputs: &Inputs<'_>, error_order: [usize; 3]) -> io::Result<()> {
+    let text = read_vcf(inputs.variant)?;
+    let header: Vec<_> = text
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.starts_with('#'))
+        .collect();
+    let (tumor, _normal, samples) = parse_samples(&header)?;
     let inferred = PathBuf::from(format!("{}.stats", inputs.variant.display()));
     let stats_text = fs::read_to_string(inputs.stats.unwrap_or(&inferred))?;
     let callable = stats_text
@@ -630,13 +672,60 @@ fn run_with_error_order(inputs: &Inputs<'_>, error_order: [usize; 3]) -> io::Res
         return Err(invalid("contamination sample mismatch"));
     }
     let contamination = f[1].parse().map_err(io::Error::other)?;
-    let mut records: Vec<_> = text
+    let (priors, segments) = read_priors_and_segments(inputs, samples[tumor])?;
+    let record_lines: Vec<_> = text
         .iter()
         .map(String::as_str)
         .filter(|s| !s.starts_with('#'))
+        .collect();
+    run_core(
+        &header,
+        &record_lines,
+        callable,
+        f[0],
+        contamination,
+        samples[tumor],
+        &priors,
+        samples[tumor],
+        &segments,
+        inputs.reference,
+        inputs.output,
+        error_order,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn run_core(
+    header: &[&str],
+    record_lines: &[&str],
+    callable: f64,
+    contamination_sample: &str,
+    contamination: f64,
+    orientation_sample: &str,
+    priors: &BTreeMap<String, [f64; 12]>,
+    segmentation_sample: &str,
+    segments: &[(String, u64, u64, f64)],
+    reference: &Path,
+    output: &Path,
+    error_order: [usize; 3],
+) -> io::Result<()> {
+    let (tumor, normal, samples) = parse_samples(header)?;
+    if callable < 1.0 {
+        return Err(invalid("no callable sites is not supported"));
+    }
+    if contamination_sample != samples[tumor] {
+        return Err(invalid("contamination sample mismatch"));
+    }
+    if orientation_sample != samples[tumor] {
+        return Err(invalid("orientation prior sample mismatch"));
+    }
+    if segmentation_sample != samples[tumor] {
+        return Err(invalid("segmentation sample mismatch"));
+    }
+    let mut records: Vec<_> = record_lines
+        .iter()
         .map(|s| Record::parse(s, tumor, normal))
         .collect::<io::Result<_>>()?;
-    prepare(&mut records, inputs, tumor, samples[tumor])?;
+    prepare_records(&mut records, reference, priors, segments, tumor)?;
     let mut engine = Engine {
         model: Model::new(callable),
         strand: Strand::new(),
@@ -682,7 +771,7 @@ fn run_with_error_order(inputs: &Inputs<'_>, error_order: [usize; 3]) -> io::Res
     for s in include_str!("filtering/header.txt").lines() {
         metadata.insert(s.to_owned(), s.to_owned());
     }
-    let mut out = nomics_io::bgzf::ParallelBgzfWriter::new(File::create(inputs.output)?, 2);
+    let mut out = nomics_io::bgzf::ParallelBgzfWriter::new(File::create(output)?, 2);
     out.write_all(b"##fileformat=VCFv4.2\n")?;
     let mut lines: Vec<_> = metadata.values().collect();
     let contig_order: HashMap<_, _> = header
@@ -719,7 +808,7 @@ fn run_with_error_order(inputs: &Inputs<'_>, error_order: [usize; 3]) -> io::Res
     }
     out.finish()?;
     fs::write(
-        format!("{}.filteringStats.tsv", inputs.output.display()),
+        format!("{}.filteringStats.tsv", output.display()),
         stats.text(&engine.model, threshold),
     )?;
     eprintln!("FilterMutectCalls: {} records, {pass} PASS", records.len());

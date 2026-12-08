@@ -764,7 +764,9 @@ fn run_nomics(r: &NomicsRun, log: &Path) -> Result<String, String> {
         .args(["--sample", r.sample])
         .args(["--prefix", r.prefix])
         .args(["--threads", &r.threads.to_string()])
-        .arg("--write-intermediates");
+        .arg("--write-intermediates")
+        .args(["--alignments", "bam"])
+        .args(["--save-mapped", "true"]);
     if let Some(s) = r.scatter_order {
         c.arg("--scatter-order").arg(s);
     }

@@ -933,22 +933,23 @@ impl Encoder {
                     }
                 }
                 // MD/NM go when htslib would regenerate them identically.
-                if r.mapped() && r.l_seq > 0 {
-                    if let Some(b) = ref_bases {
-                        let (md, nm, verbatim) = htslib_md_nm(r, b);
-                        if !verbatim {
-                            tags.retain(|t| {
-                                let value = t.2;
-                                if &t.0 == b"MD" && t.1 == b'Z' {
-                                    let v = value.strip_suffix(&[0]).unwrap_or(value);
-                                    !v.eq_ignore_ascii_case(&md)
-                                } else if &t.0 == b"NM" {
-                                    int_tag(t.1, value) != Some(nm)
-                                } else {
-                                    true
-                                }
-                            });
-                        }
+                if r.mapped()
+                    && r.l_seq > 0
+                    && let Some(b) = ref_bases
+                {
+                    let (md, nm, verbatim) = htslib_md_nm(r, b);
+                    if !verbatim {
+                        tags.retain(|t| {
+                            let value = t.2;
+                            if &t.0 == b"MD" && t.1 == b'Z' {
+                                let v = value.strip_suffix(&[0]).unwrap_or(value);
+                                !v.eq_ignore_ascii_case(&md)
+                            } else if &t.0 == b"NM" {
+                                int_tag(t.1, value) != Some(nm)
+                            } else {
+                                true
+                            }
+                        });
                     }
                 }
                 if matches!(params.tags, TagMode::HtsjdkSorted | TagMode::HtsjdkSortedMerged) {

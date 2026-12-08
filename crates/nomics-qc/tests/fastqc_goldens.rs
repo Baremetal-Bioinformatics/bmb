@@ -62,9 +62,8 @@ fn tier0_both_mates() {
             inputs.join(format!("tier0_{m}.fastq.gz")).exists()
                 && gold.join(format!("HG002_WES-L1_{m}_fastqc.zip")).exists()
         })),
-        format!(
-            "FastQC goldens: both tier0 mates and ZIPs required (NOMICS_RUNS / NOMICS_FASTQC_INPUTS)"
-        ),
+        "FastQC goldens: both tier0 mates and ZIPs required (NOMICS_RUNS / NOMICS_FASTQC_INPUTS)"
+            .to_string(),
     ) {
         return;
     }

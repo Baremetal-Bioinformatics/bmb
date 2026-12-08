@@ -77,6 +77,9 @@ fn main() {
         contig_lens: lens.clone(),
         reference: &contig_bases,
         dbsnp: Some(&dbsnp),
+        dont_use_soft_clipped_bases: false,
+        stand_call_conf: nomics_hc::caller::DEFAULT_CALLING_CONFIDENCE,
+        disable_gpu: false,
     };
     let threads: usize = std::env::var("NOMICS_THREADS")
         .ok()

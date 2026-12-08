@@ -17,7 +17,7 @@ for t in ${THREADS:-10 20}; do
   ln -sf "$SRC/$P.md.bam" "$OUT/$P.md.bam"; cp "$SRC/$P.md.metrics" "$OUT/"
   # A resume checks the BAM's generation marker, so it travels with the link.
   [ ! -e "$SRC/$P.md.bam.gen" ] || ln -sf "$SRC/$P.md.bam.gen" "$OUT/$P.md.bam.gen"
-  NOMICS_STOP_AFTER=bqsr "$BIN" run --resume-from bqsr --fastq1 /dev/null --fastq2 /dev/null --reference "$REF" \
+  NOMICS_STOP_AFTER=bqsr "$BIN" run --resume-from bqsr --alignments bam --fastq1 /dev/null --fastq2 /dev/null --reference "$REF" \
     --targets "$REF/Annotation/intervals/wgs_calling_regions_noseconds.hg38.bed" --outdir "$OUT" \
     --dbsnp "$B/dbsnp_146.hg38.vcf.gz" --known-sites "$B/dbsnp_146.hg38.vcf.gz" \
     --known-sites "$B/beta/Homo_sapiens_assembly38.known_indels.vcf.gz" \
@@ -27,7 +27,7 @@ for t in ${THREADS:-10 20}; do
     --scatter-order "$REPO/reference/wgs30-x86-r1.scatter-order.txt" \
     --read-group-ds /data/omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta \
     --sample HG002_HG002_WGS30 --prefix $P --threads "$t" > "$OUT/run.log" 2>&1
-  table=$(cmp -s "$OUT/$P.recal.table" "$SRC/$P.recal.table" && echo identical || echo DIFFERENT)
-  echo "threads $t: recal table $table; $(grep -E 'bqsr stage (recalibrator|apply)' "$OUT/run.log" | tr '\n' ' ')"
+  cmp -s "$OUT/$P.recal.table" "$SRC/$P.recal.table"
+  echo "threads $t: recal table identical; $(grep -E 'bqsr stage (recalibrator|apply)' "$OUT/run.log" | tr '\n' ' ')"
   rm -f "$OUT/$P.recal.bam"
 done

@@ -5,6 +5,7 @@ use std::io;
 
 use nomics_io::bam::{Header, Reference};
 
+
 fn invalid(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
@@ -123,13 +124,117 @@ fn merge_level(
     ids
 }
 
-/// The merged header text plus reference list for the MarkDuplicates output.
+fn non_colliding_md_id(taken: &[String], existing_pg_count: usize) -> String {
+    if taken.iter().any(|t| t == "MarkDuplicates") {
+        let mut n = existing_pg_count as u32;
+        loop {
+            let c = format!("MarkDuplicates.{}", base36(n));
+            n += 1;
+            if !taken.contains(&c) {
+                break c;
+            }
+        }
+    } else {
+        "MarkDuplicates".to_owned()
+    }
+}
+
+fn push_comment(text: &mut String, l: &Line) {
+    *text += &l.kind;
+    for (k, v) in &l.fields {
+        *text += &format!(
+            "\t{k}{}{v}",
+            if v.is_empty() && !k.contains(':') {
+                ""
+            } else {
+                ":"
+            }
+        );
+    }
+    text.push('\n');
+}
+
+/// Picard `openInputs` single-input path (`L261-262`), `SAMFileHeader.clone()`,
+/// and `setSortOrder(coordinate)`: clones the single input header without
+/// `SamFileHeaderMerger`, so `GO` is preserved only if present (no `GO:none`
+/// injected) and `@RG`/`@PG` retain input order instead of being ID-sorted.
+fn single_input_header(input: &Header, md_version: &str, md_command_line: &str) -> io::Result<Header> {
+    let parsed = lines(input);
+    let in_hd = parsed.iter().find(|l| l.kind == "@HD")
+        .filter(|l| l.get("SO").is_some_and(|order| !order.is_empty()))
+        .ok_or_else(|| invalid("single MarkDuplicates input lacks @HD SO sort order".into()))?;
+    let mut hd = String::from("@HD\tVN:1.6");
+    for (k, v) in &in_hd.fields {
+        if k == "VN" {
+            continue;
+        }
+        if k == "SO" {
+            hd.push_str("\tSO:coordinate");
+        } else {
+            hd.push_str(&format!("\t{k}:{v}"));
+        }
+    }
+    hd.push('\n');
+
+    let sq: Vec<&Line> = parsed.iter().filter(|l| l.kind == "@SQ").collect();
+    let rg: Vec<&Line> = parsed.iter().filter(|l| l.kind == "@RG").collect();
+    let pg: Vec<&Line> = parsed.iter().filter(|l| l.kind == "@PG").collect();
+    let comments: Vec<&Line> = parsed.iter().filter(|l| l.kind == "@CO").collect();
+
+    let taken: Vec<String> = pg
+        .iter()
+        .filter_map(|l| l.get("ID").map(str::to_owned))
+        .collect();
+    let md_id = non_colliding_md_id(&taken, pg.len());
+    let md = Line {
+        kind: "@PG".into(),
+        fields: vec![
+            ("ID".into(), md_id),
+            ("VN".into(), md_version.into()),
+            ("CL".into(), md_command_line.into()),
+            ("PN".into(), "MarkDuplicates".into()),
+        ],
+    };
+
+    let mut text = hd;
+    for l in sq {
+        text += &l.render(&["SN", "LN"]);
+        text.push('\n');
+    }
+    for l in rg {
+        text += &l.render(&["ID"]);
+        text.push('\n');
+    }
+    for l in pg.into_iter().chain(std::iter::once(&md)) {
+        text += &l.render(&["ID"]);
+        text.push('\n');
+    }
+    for l in comments {
+        push_comment(&mut text, l);
+    }
+    Ok(Header {
+        text: text.into_bytes(),
+        refs: input
+            .refs
+            .iter()
+            .map(|r| Reference {
+                name: r.name.clone(),
+                len: r.len,
+            })
+            .collect(),
+    })
+}
+
+/// The header text and reference list for MarkDuplicates output.
 pub fn merged_header(
     inputs: &[Header],
     md_version: &str,
     md_command_line: &str,
 ) -> io::Result<Header> {
     let first = inputs.first().ok_or_else(|| invalid("no inputs".into()))?;
+    if inputs.len() == 1 {
+        return single_input_header(first, md_version, md_command_line);
+    }
     for (i, h) in inputs.iter().enumerate() {
         if h.refs != first.refs {
             return Err(invalid(format!(
@@ -216,18 +321,7 @@ pub fn merged_header(
             .collect();
     }
     pg_out.sort_by(|a, b| a.get("ID").cmp(&b.get("ID")));
-    let md_id = if taken.iter().any(|t| t == "MarkDuplicates") {
-        let mut n = pg_out.len() as u32;
-        loop {
-            let c = format!("MarkDuplicates.{}", base36(n));
-            n += 1;
-            if !taken.contains(&c) {
-                break c;
-            }
-        }
-    } else {
-        "MarkDuplicates".to_owned()
-    };
+    let md_id = non_colliding_md_id(&taken, pg_out.len());
     let md = Line {
         kind: "@PG".into(),
         fields: vec![
@@ -257,18 +351,7 @@ pub fn merged_header(
         text.push('\n');
     }
     for l in comments {
-        text += &l.kind;
-        for (k, v) in &l.fields {
-            text += &format!(
-                "\t{k}{}{v}",
-                if v.is_empty() && !k.contains(':') {
-                    ""
-                } else {
-                    ":"
-                }
-            );
-        }
-        text.push('\n');
+        push_comment(&mut text, l);
     }
     Ok(Header {
         text: text.into_bytes(),
@@ -312,7 +395,12 @@ mod tests {
     #[test]
     fn twelve_chunks_get_htsjdk_ids() {
         let inputs: Vec<Header> = (1..=12).map(|i| input(&format!("c{i:02}"))).collect();
-        let h = merged_header(&inputs, "Version:4.6.2.0", "MarkDuplicates --INPUT x").unwrap();
+        let h = merged_header(
+            &inputs,
+            "Version:4.6.2.0",
+            "MarkDuplicates --INPUT x",
+        )
+        .unwrap();
         let text = String::from_utf8(h.text).unwrap();
         let ids: Vec<&str> = text
             .lines()
@@ -338,5 +426,82 @@ mod tests {
             "@HD\tVN:1.6\tGO:none\tSO:coordinate\n@SQ\tSN:chr1\tLN:100\n@RG\tID:L1\tPU:L1\tLB:lib\n"
         ));
         assert!(text.ends_with("@PG\tID:MarkDuplicates\tVN:Version:4.6.2.0\tCL:MarkDuplicates --INPUT x\tPN:MarkDuplicates\n"));
+    }
+
+    #[test]
+    fn single_input_clones_hd_and_preserves_pg_order() {
+        let single = Header {
+            text: b"@HD\tVN:1.4\tSO:coordinate\n\
+                    @SQ\tSN:chr1\tLN:100\n\
+                    @RG\tID:NA12716_20M\tSM:NA12716_20M\n\
+                    @PG\tID:zeta\tPN:zeta\tVN:1.0\n\
+                    @PG\tID:alpha\tPN:alpha\tVN:2.0\n\
+                    @CO\tuser command line: STAR --runMode alignReads\n"
+                .to_vec(),
+            refs: vec![Reference {
+                name: b"chr1".to_vec(),
+                len: 100,
+            }],
+        };
+
+        // No explicit GO, VN bumped to 1.6, and the two independent PGs retain input order.
+        let picard = merged_header(
+            std::slice::from_ref(&single),
+            "Version:3.5.0",
+            "MarkDuplicates --INPUT x",
+        )
+        .unwrap();
+        let picard_text = String::from_utf8(picard.text).unwrap();
+        assert_eq!(
+            picard_text,
+            "@HD\tVN:1.6\tSO:coordinate\n\
+             @SQ\tSN:chr1\tLN:100\n\
+             @RG\tID:NA12716_20M\tSM:NA12716_20M\n\
+             @PG\tID:zeta\tPN:zeta\tVN:1.0\n\
+             @PG\tID:alpha\tPN:alpha\tVN:2.0\n\
+             @PG\tID:MarkDuplicates\tVN:Version:3.5.0\tCL:MarkDuplicates --INPUT x\tPN:MarkDuplicates\n\
+             @CO\tuser command line: STAR --runMode alignReads\n"
+        );
+
+        // An explicit GO is preserved and SO is updated.
+        let with_go = Header {
+            text: b"@HD\tVN:1.5\tGO:query\tSO:unsorted\n@SQ\tSN:chr1\tLN:100\n\
+                    @PG\tID:MarkDuplicates\tPN:MarkDuplicates\tVN:3.0\n"
+                .to_vec(),
+            refs: single.refs.clone(),
+        };
+        let out_go = merged_header(
+            &[with_go],
+            "Version:3.5.0",
+            "MarkDuplicates --INPUT y",
+        )
+        .unwrap();
+        let out_go_text = String::from_utf8(out_go.text).unwrap();
+        assert!(out_go_text.starts_with("@HD\tVN:1.6\tGO:query\tSO:coordinate\n"));
+        assert!(out_go_text.contains("@PG\tID:MarkDuplicates.1\tVN:Version:3.5.0"));
+
+        // Multi-input Picard uses SamFileHeaderMerger (GO:none).
+        let multi = merged_header(
+            &[input("c01"), input("c02")],
+            "Version:3.5.0",
+            "MarkDuplicates",
+        )
+        .unwrap();
+        let multi_text = String::from_utf8(multi.text).unwrap();
+        assert!(multi_text.starts_with("@HD\tVN:1.6\tGO:none\tSO:coordinate\n"));
+    }
+
+    #[test]
+    fn single_input_requires_a_sort_order() {
+        for header in [
+            b"@SQ\tSN:chr1\tLN:100\n".as_slice(),
+            b"@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:100\n",
+            b"@HD\tVN:1.6\tSO:\n@SQ\tSN:chr1\tLN:100\n",
+        ] {
+            let input = Header { text: header.to_vec(), refs: Vec::new() };
+            let error = merged_header(&[input], "Version:3.4.0", "MarkDuplicates").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("lacks @HD SO"));
+        }
     }
 }

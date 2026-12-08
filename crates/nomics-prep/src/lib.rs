@@ -23,6 +23,7 @@
 //! Gate: the chunk FASTQ contents (`*.fastp.fastq.gz`, decompressed).
 
 pub mod report;
+pub mod trimgalore;
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;

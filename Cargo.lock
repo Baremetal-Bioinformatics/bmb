@@ -68,6 +68,198 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "bmb"
+version = "0.1.0"
+dependencies = [
+ "bmb-align",
+ "bmb-bqsr",
+ "bmb-count",
+ "bmb-gate",
+ "bmb-gpu",
+ "bmb-hc",
+ "bmb-io",
+ "bmb-joint",
+ "bmb-markdup",
+ "bmb-mem",
+ "bmb-prep",
+ "bmb-qc",
+ "bmb-quant",
+ "bmb-rnaseq-qc",
+ "bmb-solo",
+ "bmb-somatic",
+ "bmb-splitncigar",
+ "bmb-star",
+ "clap",
+ "mimalloc",
+ "rayon",
+]
+
+[[package]]
+name = "bmb-align"
+version = "0.1.0"
+dependencies = [
+ "bmb-gpu",
+ "bmb-io",
+ "bmb-mem",
+ "bmb-simd",
+ "rayon",
+]
+
+[[package]]
+name = "bmb-bqsr"
+version = "0.1.0"
+dependencies = [
+ "bmb-io",
+ "rayon",
+]
+
+[[package]]
+name = "bmb-count"
+version = "0.1.0"
+dependencies = [
+ "bmb-io",
+]
+
+[[package]]
+name = "bmb-gate"
+version = "0.1.0"
+dependencies = [
+ "bmb-io",
+ "bmb-simd",
+]
+
+[[package]]
+name = "bmb-gpu"
+version = "0.1.0"
+dependencies = [
+ "bmb-mem",
+ "rayon",
+]
+
+[[package]]
+name = "bmb-hc"
+version = "0.1.0"
+dependencies = [
+ "bmb-gpu",
+ "bmb-io",
+ "bmb-simd",
+ "rayon",
+]
+
+[[package]]
+name = "bmb-io"
+version = "0.1.0"
+dependencies = [
+ "bmb-mem",
+ "bmb-simd",
+]
+
+[[package]]
+name = "bmb-joint"
+version = "0.1.0"
+dependencies = [
+ "bmb-hc",
+ "bmb-io",
+]
+
+[[package]]
+name = "bmb-markdup"
+version = "0.1.0"
+dependencies = [
+ "bmb-gpu",
+ "bmb-io",
+ "rayon",
+]
+
+[[package]]
+name = "bmb-mem"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "bmb-prep"
+version = "0.1.0"
+dependencies = [
+ "bmb-io",
+ "bmb-mem",
+]
+
+[[package]]
+name = "bmb-qc"
+version = "0.1.0"
+dependencies = [
+ "bmb-io",
+ "bmb-mem",
+]
+
+[[package]]
+name = "bmb-quant"
+version = "0.1.0"
+dependencies = [
+ "bmb-io",
+ "bmb-mem",
+ "rayon",
+ "serde",
+ "serde_json",
+ "statrs",
+]
+
+[[package]]
+name = "bmb-rnaseq-qc"
+version = "0.1.0"
+dependencies = [
+ "bmb-io",
+ "bmb-mem",
+ "libm",
+ "memchr",
+ "rayon",
+]
+
+[[package]]
+name = "bmb-simd"
+version = "0.1.0"
+
+[[package]]
+name = "bmb-solo"
+version = "0.1.0"
+dependencies = [
+ "bmb-io",
+ "bmb-mem",
+]
+
+[[package]]
+name = "bmb-somatic"
+version = "0.1.0"
+dependencies = [
+ "bmb-hc",
+ "bmb-io",
+ "bmb-mem",
+]
+
+[[package]]
+name = "bmb-splitncigar"
+version = "0.1.0"
+dependencies = [
+ "bmb-io",
+ "bmb-mem",
+ "rayon",
+]
+
+[[package]]
+name = "bmb-star"
+version = "0.1.0"
+dependencies = [
+ "bmb-gpu",
+ "bmb-io",
+ "bmb-mem",
+ "bmb-solo",
+ "clap",
+ "rayon",
+]
+
+[[package]]
 name = "cc"
 version = "1.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -212,198 +404,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
 dependencies = [
  "libmimalloc-sys",
-]
-
-[[package]]
-name = "nomics"
-version = "0.1.0"
-dependencies = [
- "clap",
- "mimalloc",
- "nomics-align",
- "nomics-bqsr",
- "nomics-count",
- "nomics-gate",
- "nomics-gpu",
- "nomics-hc",
- "nomics-io",
- "nomics-joint",
- "nomics-markdup",
- "nomics-mem",
- "nomics-prep",
- "nomics-qc",
- "nomics-quant",
- "nomics-rnaseq-qc",
- "nomics-solo",
- "nomics-somatic",
- "nomics-splitncigar",
- "nomics-star",
- "rayon",
-]
-
-[[package]]
-name = "nomics-align"
-version = "0.1.0"
-dependencies = [
- "nomics-gpu",
- "nomics-io",
- "nomics-mem",
- "nomics-simd",
- "rayon",
-]
-
-[[package]]
-name = "nomics-bqsr"
-version = "0.1.0"
-dependencies = [
- "nomics-io",
- "rayon",
-]
-
-[[package]]
-name = "nomics-count"
-version = "0.1.0"
-dependencies = [
- "nomics-io",
-]
-
-[[package]]
-name = "nomics-gate"
-version = "0.1.0"
-dependencies = [
- "nomics-io",
- "nomics-simd",
-]
-
-[[package]]
-name = "nomics-gpu"
-version = "0.1.0"
-dependencies = [
- "nomics-mem",
- "rayon",
-]
-
-[[package]]
-name = "nomics-hc"
-version = "0.1.0"
-dependencies = [
- "nomics-gpu",
- "nomics-io",
- "nomics-simd",
- "rayon",
-]
-
-[[package]]
-name = "nomics-io"
-version = "0.1.0"
-dependencies = [
- "nomics-mem",
- "nomics-simd",
-]
-
-[[package]]
-name = "nomics-joint"
-version = "0.1.0"
-dependencies = [
- "nomics-hc",
- "nomics-io",
-]
-
-[[package]]
-name = "nomics-markdup"
-version = "0.1.0"
-dependencies = [
- "nomics-gpu",
- "nomics-io",
- "rayon",
-]
-
-[[package]]
-name = "nomics-mem"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "nomics-prep"
-version = "0.1.0"
-dependencies = [
- "nomics-io",
- "nomics-mem",
-]
-
-[[package]]
-name = "nomics-qc"
-version = "0.1.0"
-dependencies = [
- "nomics-io",
- "nomics-mem",
-]
-
-[[package]]
-name = "nomics-quant"
-version = "0.1.0"
-dependencies = [
- "nomics-io",
- "nomics-mem",
- "rayon",
- "serde",
- "serde_json",
- "statrs",
-]
-
-[[package]]
-name = "nomics-rnaseq-qc"
-version = "0.1.0"
-dependencies = [
- "libm",
- "memchr",
- "nomics-io",
- "nomics-mem",
- "rayon",
-]
-
-[[package]]
-name = "nomics-simd"
-version = "0.1.0"
-
-[[package]]
-name = "nomics-solo"
-version = "0.1.0"
-dependencies = [
- "nomics-io",
- "nomics-mem",
-]
-
-[[package]]
-name = "nomics-somatic"
-version = "0.1.0"
-dependencies = [
- "nomics-hc",
- "nomics-io",
- "nomics-mem",
-]
-
-[[package]]
-name = "nomics-splitncigar"
-version = "0.1.0"
-dependencies = [
- "nomics-io",
- "nomics-mem",
- "rayon",
-]
-
-[[package]]
-name = "nomics-star"
-version = "0.1.0"
-dependencies = [
- "clap",
- "nomics-gpu",
- "nomics-io",
- "nomics-mem",
- "nomics-solo",
- "rayon",
 ]
 
 [[package]]

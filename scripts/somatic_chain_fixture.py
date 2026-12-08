@@ -11,8 +11,8 @@ import tempfile
 
 binary = sys.argv[1]
 home = Path.home()
-fixture = Path(os.environ.get('NOMICS_CHAIN_FIXTURE', home / 'omics/runs/somatic/m2-multi'))
-ref = Path(os.environ.get('NOMICS_CHAIN_REFERENCE', home / 'omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta'))
+fixture = Path(os.environ.get('BMB_CHAIN_FIXTURE', home / 'omics/runs/somatic/m2-multi'))
+ref = Path(os.environ.get('BMB_CHAIN_REFERENCE', home / 'omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta'))
 if not fixture.is_dir() or not ref.is_file():
     print('SKIP chain fixture: m2-multi or reference absent')
     sys.exit(0)
@@ -38,7 +38,7 @@ def changed_fields(left_tar, right_tar):
         for a, b in zip(lrow.split(b'\t'), rrow.split(b'\t'))
     )
 
-with tempfile.TemporaryDirectory(prefix='nomics-chain-fixture-') as tmp:
+with tempfile.TemporaryDirectory(prefix='bmb-chain-fixture-') as tmp:
     tmp = Path(tmp)
     fai_lengths = {}
     fai_path = Path(f'{ref}.fai')

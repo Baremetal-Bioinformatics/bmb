@@ -3,13 +3,13 @@
 # fastp counts duplicates with two atomic updates that are not one transaction, so with sarek's
 # 12 workers the duplication rate varies from run to run. With one worker there is no race. This
 # runs the pinned fastp 1.1.0 container twice with `--thread 1` on one paired FASTQ and
-# `nomics prep --reports-only --fastp-threads 1` on the same reads, and requires all three JSON
+# `bmb prep --reports-only --fastp-threads 1` on the same reads, and requires all three JSON
 # reports to be the same bytes. Needs docker. On the Spark, run it under the resource lock.
 #
-#   scripts/fastp_thread1_check.sh FQ1 FQ2 [OUT_DIR]      NOMICS=path/to/nomics to pick the binary
+#   scripts/fastp_thread1_check.sh FQ1 FQ2 [OUT_DIR]      BMB=path/to/bmb to pick the binary
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$REPO/target/release/nomics}
+bin=${BMB:-$REPO/target/release/bmb}
 fq1=$(realpath "$1"); fq2=$(realpath "$2"); out=${3:-$(mktemp -d "${TMPDIR:-/tmp}/fastp-thread1.XXXXXX")}
 img=community.wave.seqera.io/library/fastp:1.1.0--5650575a9fd255b5
 p=SAMPLE-L1   # sarek stages the reads as <sample>-<lane>_R{1,2}.fastq.gz; the names go into the command line
@@ -28,12 +28,12 @@ done
 mkdir -p "$out/ours"
 cl=$(python3 -I -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1]))["command"])' "$out/ref-a/$p.fastp.json")
 (cd "$out/ours" && "$bin" prep --reports-only --fastq1 "$fq1" --fastq2 "$fq2" --outdir . --prefix "$p" --fastp-threads 1 \
-   --json "$p.fastp.json" --html "$p.fastp.html" --log "$p.fastp.log" --report-command "$cl") || { echo "nomics prep failed"; exit 1; }
+   --json "$p.fastp.json" --html "$p.fastp.html" --log "$p.fastp.log" --report-command "$cl") || { echo "bmb prep failed"; exit 1; }
 
 rate() { sed -n 's/.*"rate": *\([-+.0-9eE]*\).*/\1/p' "$1" | head -n 1; }
-echo "duplication rate: fastp $(rate "$out/ref-a/$p.fastp.json") and $(rate "$out/ref-b/$p.fastp.json"), nomics $(rate "$out/ours/$p.fastp.json")"
+echo "duplication rate: fastp $(rate "$out/ref-a/$p.fastp.json") and $(rate "$out/ref-b/$p.fastp.json"), bmb $(rate "$out/ours/$p.fastp.json")"
 ok=0
 cmp -s "$out/ref-a/$p.fastp.json" "$out/ref-b/$p.fastp.json" && echo "fastp --thread 1, two runs: json identical" || { echo "fastp --thread 1, two runs: json DIFFERS"; ok=1; }
-cmp -s "$out/ours/$p.fastp.json" "$out/ref-a/$p.fastp.json" && echo "nomics against fastp --thread 1: json identical" || { echo "nomics against fastp --thread 1: json DIFFERS"; ok=1; }
+cmp -s "$out/ours/$p.fastp.json" "$out/ref-a/$p.fastp.json" && echo "bmb against fastp --thread 1: json identical" || { echo "bmb against fastp --thread 1: json DIFFERS"; ok=1; }
 echo "outputs in $out"
 exit $ok

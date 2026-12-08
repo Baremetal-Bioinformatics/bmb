@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Gate `nomics qc fastqc` and the fastp reports of `nomics prep` against every sarek run under
+# Gate `bmb qc fastqc` and the fastp reports of `bmb prep` against every sarek run under
 # the given directories (default ~/omics/runs). Inputs come from each run's samplesheet.csv
 # (patient,sex,status,sample,lane,fastq_1,fastq_2); a row whose FASTQs are gone is skipped.
 #   FastQC  reports/fastqc/<sample>-<lane>/<sample>-<lane>_{1,2}_fastqc.zip
@@ -10,11 +10,11 @@
 # Each fastp file is first compared as it is, then with the named fields blanked, and the
 # output says which of the two it took.
 #
-#   scripts/qc_reads_gate.sh [RUNS_DIR ...]     NOMICS=path/to/nomics to pick the binary
+#   scripts/qc_reads_gate.sh [RUNS_DIR ...]     BMB=path/to/bmb to pick the binary
 set -uo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/fixture_policy.sh"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$REPO/target/release/nomics}
+bin=${BMB:-$REPO/target/release/bmb}
 roots=("$@"); (( ${#roots[@]} )) || roots=("$HOME/omics/runs")
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/qc-reads-gate.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
 pass=0 fail=0 skip=0 exact=0 exempt=0

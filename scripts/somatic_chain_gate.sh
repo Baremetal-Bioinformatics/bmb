@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The Mutect2 tumour-normal chain end to end against a sarek run, from the run's two
-# recalibrated BAMs to the filtered VCF. Every nomics step reads nomics outputs, never the
+# recalibrated BAMs to the filtered VCF. Every bmb step reads bmb outputs, never the
 # golden's: only the BAMs, the interval groups, the resources and the order of inputs that
 # sarek's tasks used come from the run.
 #
@@ -11,7 +11,7 @@
 #   GetPileupSummaries .. CalculateContamination    scripts/somatic_boundary1_gate.sh
 #   FilterMutectCalls                 records, header but ##GATKCommandLine; filteringStats bytes
 #
-#   scripts/somatic_chain_gate.sh [RUN] [OUT_DIR]     NOMICS=path/to/nomics
+#   scripts/somatic_chain_gate.sh [RUN] [OUT_DIR]     BMB=path/to/bmb
 #   defaults: RUN=~/omics/runs/somatic/S1-r1, REF=~/omics/ref/GATK.GRCh38
 #   CHAIN_ONE=1 runs the single BAM chain command and requires every comparison (16/16 for the two-group HCC1395 run).
 #   CHAIN_REUSE=1 keeps the per-group Mutect2 outputs already in OUT_DIR (the long step) and
@@ -19,7 +19,7 @@
 # Linux (GNU time). On the Spark, run it under the resource lock. Rules: docs/GATES.md.
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$REPO/target/release/nomics}
+bin=${BMB:-$REPO/target/release/bmb}
 R=${1:-$HOME/omics/runs/somatic/S1-r1}; G=$R/golden
 O=${2:-$(mktemp -d "${TMPDIR:-/tmp}/somatic-chain.XXXXXX")}; mkdir -p "$O"
 REF=${REF:-$HOME/omics/ref/GATK.GRCh38}; FA=$REF/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta
@@ -153,7 +153,7 @@ if [[ ${CHAIN_ONE:-0} == 1 ]]; then
   done
   if (( b1_bad == 0 )); then ok "pileup, contamination and segmentation tables"; else bad "pileup, contamination and segmentation tables"; fi
 else
-if NOMICS=$bin REF=$REF bash "$REPO/scripts/somatic_boundary1_gate.sh" "$R" "$O/b1" > "$O/b1.log" 2>&1
+if BMB=$bin REF=$REF bash "$REPO/scripts/somatic_boundary1_gate.sh" "$R" "$O/b1" > "$O/b1.log" 2>&1
 then ok "pileup, contamination and segmentation tables ($(tail -n 1 "$O/b1.log"))"
 else bad "pileups and contamination ($(tail -n 1 "$O/b1.log"))"; fi
 

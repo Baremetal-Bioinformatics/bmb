@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay a golden nf-core/sarek work dir task by task through the nomics shims.
+"""Replay a golden nf-core/sarek work dir task by task through the bmb shims.
 
 No Nextflow and no containers. For every task (a work dir with .command.sh):
 
@@ -10,27 +10,27 @@ No Nextflow and no containers. For every task (a work dir with .command.sh):
 2. Run the task's script (the part before Nextflow's "capture process
    environment" tail, which only records tool versions) with
    `bash -C -e -u -o pipefail` and a shim bin dir (fastp, bwa, gatk, samtools
-   -> nomics) first on PATH. The real tools are whatever else is on PATH.
+   -> bmb) first on PATH. The real tools are whatever else is on PATH.
 3. Compare every output file the golden task wrote with ours, using the
    docs/GATES.md comparators:
-     *.fastp.fastq.gz  nomics dev gate-chunks (decompressed content, per chunk)
-     *.bam             nomics dev gate-bam (records + header except @PG)
-     *.table           nomics dev gate-report (GATKReport bytes, then cells)
-     *.vcf.gz          nomics dev gate-vcf (records + header except command lines)
+     *.fastp.fastq.gz  bmb dev gate-chunks (decompressed content, per chunk)
+     *.bam             bmb dev gate-bam (records + header except @PG)
+     *.table           bmb dev gate-report (GATKReport bytes, then cells)
+     *.vcf.gz          bmb dev gate-vcf (records + header except command lines)
      *.metrics         bytes except lines 2 and 4
-     *.bai / *.tbi     handled tasks: htsjdk layout (nomics dev htsjdk-index
+     *.bai / *.tbi     handled tasks: htsjdk layout (bmb dev htsjdk-index
                        reproduces the golden index from the golden data file,
                        and ours from our data file); otherwise bytes
      anything else     bytes
    Outputs that GATES.md does not gate (fastp JSON/HTML/log) are listed as such.
 
-The shim's stderr line (`nomics-shim: handled ...` / `delegated ...`) gives
+The shim's stderr line (`bmb-shim: handled ...` / `delegated ...`) gives
 the mode. Exactness bar: every *handled* task must PASS. Delegated and native
 tasks are run when the real tool is installed and reported for information
 ("needs real tool" otherwise).
 
 Usage:
-  scripts/nfcore/replay_tasks.py [--golden DIR] [--scratch DIR] [--nomics BIN]
+  scripts/nfcore/replay_tasks.py [--golden DIR] [--scratch DIR] [--bmb BIN]
                                  [--only PATTERN ...] [--skip PATTERN ...]
 """
 
@@ -46,7 +46,7 @@ from pathlib import Path
 
 HOME = Path.home()
 # Home directory of the machine the golden sarek run happened on.
-GOLDEN_HOME = os.environ.get("NOMICS_GOLDEN_HOME", os.path.expanduser("~"))
+GOLDEN_HOME = os.environ.get("BMB_GOLDEN_HOME", os.path.expanduser("~"))
 REPO = Path(__file__).resolve().parents[2]
 
 # Spark path prefix -> local path (first match wins). {golden} is --golden.
@@ -117,8 +117,8 @@ def golden_outputs(task):
     return outs
 
 
-def run_gate(nomics, sub, ours, golden):
-    r = subprocess.run([nomics, "dev", sub, "--ours", str(ours), "--golden", str(golden)],
+def run_gate(bmb, sub, ours, golden):
+    r = subprocess.run([bmb, "dev", sub, "--ours", str(ours), "--golden", str(golden)],
                        capture_output=True, text=True)
     tail = (r.stdout + r.stderr).strip().splitlines()
     return r.returncode == 0, (tail[-1] if tail else "")
@@ -130,8 +130,8 @@ def metrics_equal(a, b):
     return keep(la) == keep(lb)
 
 
-def htsjdk_index(nomics, data, out):
-    r = subprocess.run([nomics, "dev", "htsjdk-index", "--input", str(data), "--output", str(out)],
+def htsjdk_index(bmb, data, out):
+    r = subprocess.run([bmb, "dev", "htsjdk-index", "--input", str(data), "--output", str(out)],
                        capture_output=True, text=True)
     return r.returncode == 0
 
@@ -147,7 +147,7 @@ def index_data_file(index_path):
     return None
 
 
-def compare(nomics, rel, ours_dir, golden_dir, handled, scratch_tmp):
+def compare(bmb, rel, ours_dir, golden_dir, handled, scratch_tmp):
     """Return (status, note) for one output; status in PASS/FAIL/MISSING/NOT GATED."""
     ours, golden = ours_dir / rel, golden_dir / rel
     name = rel.name
@@ -157,16 +157,16 @@ def compare(nomics, rel, ours_dir, golden_dir, handled, scratch_tmp):
         return ("MISSING", "")
     if name.endswith(".sorted.bam"):
         # GATES.md: samtools merge draws random @RG/@PG ID suffixes; not gated.
-        ok, note = run_gate(nomics, "gate-bam", ours, golden)
+        ok, note = run_gate(bmb, "gate-bam", ours, golden)
         return ("NOT GATED", "samtools merge random ID suffixes" + (", records identical" if ok else ""))
     if name.endswith(".bam"):
-        ok, note = run_gate(nomics, "gate-bam", ours, golden)
+        ok, note = run_gate(bmb, "gate-bam", ours, golden)
         return ("PASS" if ok else "FAIL", "gate-bam" + ("" if ok else f": {note}"))
     if name.endswith(".table"):
-        ok, note = run_gate(nomics, "gate-report", ours, golden)
+        ok, note = run_gate(bmb, "gate-report", ours, golden)
         return ("PASS" if ok else "FAIL", "gate-report" + ("" if ok else f": {note}"))
     if name.endswith(".vcf.gz"):
-        ok, note = run_gate(nomics, "gate-vcf", ours, golden)
+        ok, note = run_gate(bmb, "gate-vcf", ours, golden)
         return ("PASS" if ok else "FAIL", "gate-vcf" + ("" if ok else f": {note}"))
     if name.endswith(".metrics"):
         ok = metrics_equal(ours, golden)
@@ -179,8 +179,8 @@ def compare(nomics, rel, ours_dir, golden_dir, handled, scratch_tmp):
             return ("PASS", "bytes")
         g = scratch_tmp / ("golden-layout-" + name)
         o = scratch_tmp / ("ours-layout-" + name)
-        layout_ok = htsjdk_index(nomics, data_golden, g) and g.read_bytes() == golden.read_bytes()
-        ours_ok = htsjdk_index(nomics, data_ours, o) and o.read_bytes() == ours.read_bytes()
+        layout_ok = htsjdk_index(bmb, data_golden, g) and g.read_bytes() == golden.read_bytes()
+        ours_ok = htsjdk_index(bmb, data_ours, o) and o.read_bytes() == ours.read_bytes()
         if layout_ok and ours_ok:
             return ("PASS", "htsjdk layout (golden index reproduced from golden data)")
         return ("FAIL", f"htsjdk layout: golden {'ok' if layout_ok else 'NOT reproduced'}, "
@@ -225,8 +225,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--golden", type=Path, default=HOME / "omics-fixtures/sarek-tier0/r1")
     ap.add_argument("--scratch", type=Path,
-                    default=Path(os.environ.get("TMPDIR", "/tmp")) / "nomics-replay")
-    ap.add_argument("--nomics", type=Path, default=REPO / "target/release/nomics")
+                    default=Path(os.environ.get("TMPDIR", "/tmp")) / "bmb-replay")
+    ap.add_argument("--bmb", type=Path, default=REPO / "target/release/bmb")
     ap.add_argument("--only", action="append", default=[],
                     help="regex on 'hash process'; repeatable")
     ap.add_argument("--skip", action="append", default=[], help="regex; repeatable")
@@ -237,15 +237,15 @@ def main():
     args = ap.parse_args()
 
     golden = args.golden.resolve()
-    nomics = str(args.nomics.resolve())
-    if not os.access(nomics, os.X_OK):
-        sys.exit(f"no nomics binary at {nomics} (cargo build --release -p nomics)")
+    bmb = str(args.bmb.resolve())
+    if not os.access(bmb, os.X_OK):
+        sys.exit(f"no bmb binary at {bmb} (cargo build --release -p bmb)")
     shim = args.scratch / "shim-bin"
     if shim.exists():
         shutil.rmtree(shim)
     shim.mkdir(parents=True)
     for t in SHIM_TOOLS:
-        os.symlink(nomics, shim / t)
+        os.symlink(bmb, shim / t)
     bash = shutil.which("bash") or "/bin/bash"
 
     tasks = sorted(p.parent for p in (golden / "work").glob("*/*/.command.sh"))
@@ -287,8 +287,8 @@ def main():
         err = (work / ".command.err").read_text(errors="replace")
         # Concurrent processes in one pipe (bwa | samtools sort) can interleave
         # their stderr mid-line, so find every shim decision anywhere in the text.
-        decisions = re.findall(r"nomics-shim: (handled|delegated) ([^\n]*?)(?=nomics-shim:|\n|$)", err)
-        row["shim"] = [f"nomics-shim: {m} {rest.strip()}" for m, rest in decisions]
+        decisions = re.findall(r"bmb-shim: (handled|delegated) ([^\n]*?)(?=bmb-shim:|\n|$)", err)
+        row["shim"] = [f"bmb-shim: {m} {rest.strip()}" for m, rest in decisions]
         modes = {m for m, _ in decisions}
         # A task whose output passes through any handled call is held to the
         # exactness bar (e.g. bwa handled | samtools sort delegated).
@@ -301,14 +301,14 @@ def main():
         tmp.mkdir(exist_ok=True)
         chunk_files = [o for o in outs if o.name.endswith(".fastp.fastq.gz")]
         if chunk_files:
-            ok, note = run_gate(nomics, "gate-chunks", work, task)
+            ok, note = run_gate(bmb, "gate-chunks", work, task)
             row["outputs"].append({"file": f"{len(chunk_files)} x *.fastp.fastq.gz",
                                    "status": "PASS" if ok else "FAIL",
                                    "note": "gate-chunks" + ("" if ok else f": {note}")})
         for rel in outs:
             if rel in chunk_files:
                 continue
-            status, note = compare(nomics, rel, work, task, handled, tmp)
+            status, note = compare(bmb, rel, work, task, handled, tmp)
             row["outputs"].append({"file": str(rel), "status": status, "note": note})
         gated = [o for o in row["outputs"] if o["status"] != "NOT GATED"]
         all_pass = gated and all(o["status"] == "PASS" for o in gated)

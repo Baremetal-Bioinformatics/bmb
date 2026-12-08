@@ -47,9 +47,10 @@ def load_entries(evidence_dir: Path) -> tuple[list[dict], list[dict]]:
             raise SystemExit(f"FAIL {path}: {'; '.join(errs)}")
         data = check_evidence.load_record(text)
         schema = data["schema"]
+        tool_key = "bmb" if schema.startswith("bmb-") else "nomics"
         host = data["host"]
         profile = data["profile"]
-        nomics = data["nomics"]
+        bmb = data[tool_key]
         identity = {
             "pipeline": data["pipeline"],
             "descriptor_sha256": data["descriptor_sha256"],
@@ -60,7 +61,7 @@ def load_entries(evidence_dir: Path) -> tuple[list[dict], list[dict]]:
             "profile_sha256": profile["sha256"],
             "energy_source_class": data["energy_source_class"],
         }
-        if schema == check_evidence.BENCH_SCHEMA:
+        if schema in check_evidence.BENCH_SCHEMAS:
             workload = data["workload"]
             metrics = data["metrics"]
             energy = metrics.get("energy") or {}
@@ -74,7 +75,7 @@ def load_entries(evidence_dir: Path) -> tuple[list[dict], list[dict]]:
                     "account": None,
                     "rerun_of": None,
                     "machine_fingerprint": data["machine_fingerprint"],
-                    "artifact_digests": {a["name"]: a["nomics"]["sha256"] for a in data["artifacts"]},
+                    "artifact_digests": {a["name"]: a[tool_key]["sha256"] for a in data["artifacts"]},
                     "pairs": workload.get("pairs"),
                     "cpu": host.get("cpu"),
                     "arch": host.get("arch"),
@@ -91,9 +92,9 @@ def load_entries(evidence_dir: Path) -> tuple[list[dict], list[dict]]:
                     "stages_s": metrics.get("stages_s") or {},
                     "artifacts_pass": summary.get("pass"),
                     "artifacts_total": summary.get("artifacts"),
-                    "nomics_version": nomics.get("version"),
-                    "nomics_commit": nomics.get("commit"),
-                    "build_profile": nomics.get("build_profile"),
+                    "bmb_version": bmb.get("version"),
+                    "bmb_commit": bmb.get("commit"),
+                    "build_profile": bmb.get("build_profile"),
                     "report_sha256": data.get("report_sha256"),
                 }
             )
@@ -136,7 +137,7 @@ def make_board(evidence_rows: list[dict], doctor_rows: list[dict]) -> dict:
             "benchmarks": [{k: v for k, v in row.items() if k != "artifact_digests"} for row in rows],
             "hardware_classes": hardware_classes(rows),
         }
-    return {"schema": "nomics-board/2", "pipelines": pipelines, "probes": doctor_rows}
+    return {"schema": "bmb-board/2", "pipelines": pipelines, "probes": doctor_rows}
 
 
 def render_markdown(board: dict) -> str:

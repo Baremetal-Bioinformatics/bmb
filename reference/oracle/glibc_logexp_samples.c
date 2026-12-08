@@ -1,4 +1,4 @@
-/* Fixtures for nomics' glibc-exact log/exp: "<fn> <hex x> <hex result>" per line.
+/* Fixtures for bmb' glibc-exact log/exp: "<fn> <hex x> <hex result>" per line.
  * Built and run on the Spark (Ubuntu glibc 2.39, aarch64):
  *   cc -O2 glibc_logexp_samples.c -lm -o s && ./s N | gzip -9 > glibc_logexp.tsv.gz */
 #include <math.h>

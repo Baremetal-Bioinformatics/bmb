@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Spark, from the committed tree synced to NOMICS_SPARK_DIR.
+# Spark, from the committed tree synced to BMB_SPARK_DIR.
 # Usage: rnaseq_spark_gate.sh OUT_DIR FASTQC_SOURCE STOCK_PERTURB_TRIM TESTED_COMMIT
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,7 +15,7 @@ UR=${UR:-$HOME/omics/data/rnaseq}
 export UR
 gold=$HOME/omics/runs
 perturb=$HOME/omics/val-rnaseq/perturb/rnaseq
-bin=$repo/target/release/nomics
+bin=$repo/target/release/bmb
 qc=$repo/target/release/examples/rnaseq_qc_dev
 pins=$repo/docs/validation/rnaseq-residuals
 declare -A status
@@ -56,17 +56,17 @@ seeded() {
 }
 
 cd "$repo"
-exec 8>"${NOMICS_LOCK:-$HOME/.cache/nomics-resource.lock}"
+exec 8>"${BMB_LOCK:-$HOME/.cache/bmb-resource.lock}"
 flock 8
 printf 'gate\tresult\tcommit\n' > "$out/summary.tsv"
 [[ $(git -C "$fastqc" rev-parse HEAD) == 4ec92636f07cb4d7e2045f052e10a8e955eb288c ]]
 "$fastqc/target/release/fastqc" --version
 sha256sum "$fastqc/target/release/fastqc"
 rustc --version
-nice -n 19 cargo build --release --locked -j 6 -p nomics --features cuda
-nice -n 19 cargo build --release --locked -j 6 -p nomics-rnaseq-qc --example rnaseq_qc_dev
-run_gate rng-tests cargo test --locked -j 6 -p nomics-rnaseq-qc cpython_
-run_gate rust-residual-test cargo test --locked -j 6 -p nomics-rnaseq-qc --example rnaseq_qc_dev
+nice -n 19 cargo build --release --locked -j 6 -p bmb --features cuda
+nice -n 19 cargo build --release --locked -j 6 -p bmb-rnaseq-qc --example rnaseq_qc_dev
+run_gate rng-tests cargo test --locked -j 6 -p bmb-rnaseq-qc cpython_
+run_gate rust-residual-test cargo test --locked -j 6 -p bmb-rnaseq-qc --example rnaseq_qc_dev
 run_gate python-tests python3 -m unittest discover -s scripts -p test_rnaseq_val_compare.py
 run_gate fastqc-oracle-tier0 fastqc_oracle tier0 "$gold"/rnaseq-tier0/t1/work/c1/ae39346c739c4d84ddcec071e710a6/*_val_[12].fq.gz
 run_gate fastqc-oracle-na12716 fastqc_oracle na12716 "$gold"/expr-decision/rnaseq-r1/work/2b/aba7a3a0f9e44d7a6bdeb2bdd8edeb/*_val_[12].fq.gz
@@ -79,7 +79,7 @@ na_fq=$UR/samples/ERR188140_20M
 run_gate run-tier0 rnaseq tier0 TIER0 star_chr20_22 chr20_22.fa chr20_22.gtf \
     --r1 "$t0_fq/tier0_1.fastq.gz" --r2 "$t0_fq/tier0_2.fastq.gz" --emit-star-bams
 run_gate tier0 compare "$gold/rnaseq-tier0/t1/results" "$out/tier0/out" \
-    --nomics "$bin" --accepted-residuals "$pins/tier0.tsv"
+    --bmb "$bin" --accepted-residuals "$pins/tier0.tsv"
 run_gate fastqc-tier0 compare "$out/fastqc/tier0" "$out/tier0/out/fastqc/trim" --fastqc-dup-v1.1.0
 
 run_gate run-na12716 rnaseq na12716 NA12716_20M star_full GRCh38.primary_assembly.genome.fa \
@@ -89,7 +89,7 @@ run_gate na12716 compare "$gold/expr-decision/rnaseq-r1/results" "$out/na12716/o
     --r1r2 "$gold/expr-decision/rnaseq.diff.txt" --accepted-residuals "$pins/na12716.tsv"
 run_gate fastqc-na12716 compare "$out/fastqc/na12716" "$out/na12716/out/fastqc/trim" --fastqc-dup-v1.1.0
 
-run_gate perturb env NOMICS="$bin" NOMICS_ARGS="--threads 20 --gpu" GATE_OUT="$out/perturb" \
+run_gate perturb env BMB="$bin" BMB_ARGS="--threads 20 --gpu" GATE_OUT="$out/perturb" \
     FASTQC_DUP_V110_DIR="$out/fastqc" bash "$repo/scripts/rnaseq_perturb_gate.sh" "$perturb"
 
 run_gate annotation-tier0 "$qc" ref-prep "$UR/reference/chr20_22.gtf" "$UR/reference/chr20_22.fa" "$out/chr20_22"

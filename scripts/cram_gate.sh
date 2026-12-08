@@ -3,22 +3,22 @@
 # decodes to, under the same decoder: htslib (samtools 1.24 on PATH), htsjdk
 # 5.0.0 (Picard 3.5.0, local) and htsjdk 4.2.0 (GATK 4.6.2.0 in sarek's
 # container). Headers must match after dropping @SQ UR (a path) and @PG
-# lines (provenance: ours records nomics, sarek's the tools it ran; the
+# lines (provenance: ours records bmb, sarek's the tools it ran; the
 # md.bam gate drops @PG the same way). Our .crai
 # must equal `samtools index`'s, and region queries must match the
 # reference's (htslib and htsjdk).
 #
 #   scripts/cram_gate.sh <in.bam> <ref.fa> <reference> <profile> [workdir]
 #
-# <profile> is a `nomics dev bam-to-cram --profile`: sarek-md / sarek-recal
+# <profile> is a `bmb dev bam-to-cram --profile`: sarek-md / sarek-recal
 # with <reference> = sarek's md.cram / recal.cram (scripts/cram_reference.sh
 # builds them), or lossless with <reference> = <in.bam> (then @SQ M5 is
 # dropped too, since a BAM has none). The reference needs an index.
 # Every decoder's exit status is checked, and a decode with no records fails
-# the gate. Env: NOMICS (nomics binary), THREADS, JAVA/PICARD_JAR, GATK_IMAGE,
+# the gate. Env: BMB (bmb binary), THREADS, JAVA/PICARD_JAR, GATK_IMAGE,
 # BASELINE=0 to skip the samtools view -C size/time baseline, CRAM_GROUPS=<n>
 # to encode <in.bam> as the merge of n interval groups (--groups), OURS=<cram>
-# to gate an existing CRAM (e.g. from `nomics run --save-output-as-bam
+# to gate an existing CRAM (e.g. from `bmb run --save-output-as-bam
 # false`, with its .crai) instead of encoding <in.bam>. STREAM=1 compares
 # decodes by record count and SHA-256 instead of keeping the decoded SAM
 # (whole genomes).
@@ -39,9 +39,9 @@ THREADS=${THREADS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}
 JAVA=${JAVA:-$HOME/miniconda3/envs/rnaseq/lib/jvm/bin/java}
 PICARD_JAR=${PICARD_JAR:-$HOME/miniconda3/envs/rnaseq/share/picard-3.5.0-0/picard.jar}
 GATK_IMAGE=${GATK_IMAGE:-community.wave.seqera.io/library/gatk4_htslib_samtools:6fd46722be032bdd}
-if [[ -z ${NOMICS:-} ]]; then
-  cargo build --manifest-path "$REPO/Cargo.toml" --release -q -p nomics
-  NOMICS=$REPO/target/release/nomics
+if [[ -z ${BMB:-} ]]; then
+  cargo build --manifest-path "$REPO/Cargo.toml" --release -q -p bmb
+  BMB=$REPO/target/release/bmb
 fi
 name=$(basename "$BAM" .bam)
 CRAM=${OURS:+$(abs "$OURS")}
@@ -74,10 +74,10 @@ recs_of() { awk '!/^@/' "$1" >"$2"; }
 hdr_of() { awk '/^@/' "$1" | norm >"$2"; }
 nrec() { awk 'END{print NR}' "$1"; }
 if [[ -z ${OURS:-} ]]; then
-  "$NOMICS" dev bam-to-cram "$BAM" "$REF" "$CRAM" --profile "$PROFILE" ${CRAM_GROUPS:+--groups "$CRAM_GROUPS"} --threads "$THREADS" 2>"$W/encode.log" \
+  "$BMB" dev bam-to-cram "$BAM" "$REF" "$CRAM" --profile "$PROFILE" ${CRAM_GROUPS:+--groups "$CRAM_GROUPS"} --threads "$THREADS" 2>"$W/encode.log" \
     || { cat "$W/encode.log"; bad "encode failed"; exit 1; }
   cat "$W/encode.log"
-  "$NOMICS" dev bam-to-cram "$BAM" "$REF" "$W/$name.t1.cram" --profile "$PROFILE" ${CRAM_GROUPS:+--groups "$CRAM_GROUPS"} --threads 1 2>"$W/encode1.log" \
+  "$BMB" dev bam-to-cram "$BAM" "$REF" "$W/$name.t1.cram" --profile "$PROFILE" ${CRAM_GROUPS:+--groups "$CRAM_GROUPS"} --threads 1 2>"$W/encode1.log" \
     || { cat "$W/encode1.log"; bad "1-thread encode failed"; exit 1; }
   cat "$W/encode1.log"
   # The file id and header (whose @PG records the command line) differ;
@@ -93,7 +93,7 @@ if [[ -z ${OURS:-} ]]; then
   rm -f "$W/data.n" "$W/data.1"
   if [[ $PROFILE != lossless ]]; then
     # Our own lossless encode must decode to the BAM (records via htslib).
-    "$NOMICS" dev bam-to-cram "$BAM" "$REF" "$W/$name.lossless.cram" --profile lossless --threads "$THREADS" 2>/dev/null \
+    "$BMB" dev bam-to-cram "$BAM" "$REF" "$W/$name.lossless.cram" --profile lossless --threads "$THREADS" 2>/dev/null \
       || bad "lossless encode failed"
     if to "$W/lossless.sam" samtools view --no-PG -T "$REF" "$W/$name.lossless.cram" \
        && to "$W/bam.sam" samtools view --no-PG "$BAM"; then

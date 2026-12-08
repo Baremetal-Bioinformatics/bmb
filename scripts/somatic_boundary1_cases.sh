@@ -5,8 +5,8 @@
 #
 #   scripts/somatic_boundary1_cases.sh make [DIR] [GOLDEN]   run GATK 4.6.2.0 in sarek's container
 #                                                            (docker; on the Spark, under the lock)
-#   scripts/somatic_boundary1_cases.sh gate [DIR]            the nomics ports against those outputs,
-#                                                            bytes; NOMICS=path/to/nomics
+#   scripts/somatic_boundary1_cases.sh gate [DIR]            the bmb ports against those outputs,
+#                                                            bytes; BMB=path/to/bmb
 #   defaults: DIR=~/omics/runs/somatic/b1-cases, GOLDEN=~/omics/runs/somatic/S1-r1/golden
 set -uo pipefail
 mode=${1:?usage: somatic_boundary1_cases.sh make|gate [DIR] [GOLDEN]}
@@ -63,7 +63,7 @@ if [[ $mode == make ]]; then
 fi
 
 [[ $mode == gate ]] || { echo "mode must be make or gate"; exit 2; }
-bin=${NOMICS:-$REPO/target/release/nomics}
+bin=${BMB:-$REPO/target/release/bmb}
 T=$(mktemp -d "${TMPDIR:-/tmp}/somatic-b1-cases.XXXXXX"); trap 'rm -rf "$T"' EXIT
 pass=0 fail=0
 ok() { pass=$((pass + 1)); echo "PASS $1"; }

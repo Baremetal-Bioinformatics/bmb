@@ -2,7 +2,7 @@
 """Integrate PDU outlet power over each wgs30 run window (timeline.tsv; all times UTC epoch seconds).
 
 outlet.tsv: epoch_s<TAB>watts, every Home Assistant state row for the outlet (about one per 67 s).
-timeline.tsv: run<TAB>start_epoch<TAB>end_epoch (run.log birth .. time.txt write, i.e. the nomics process).
+timeline.tsv: run<TAB>start_epoch<TAB>end_epoch (run.log birth .. time.txt write, i.e. the bmb process).
 Prints sample-and-hold and trapezoid Wh per run and the mean of the harness runs."""
 import os
 

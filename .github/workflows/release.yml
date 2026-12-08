@@ -1,6 +1,6 @@
 # Build self-contained release archives (including macOS arm64 with embedded
-# Metal kernels) and smoke-test every binary with `nomics doctor` and
-# `nomics bench --tier quick` before publishing.
+# Metal kernels) and smoke-test every binary with `bmb doctor` and
+# `bmb bench --tier quick` before publishing.
 name: release
 on:
   push:
@@ -14,7 +14,7 @@ permissions:
 jobs:
   build:
     name: build (${{ matrix.target }})
-    if: github.repository == 'Baremetal-Bioinformatics/nomics' || github.event_name == 'workflow_dispatch'
+    if: github.repository == 'Baremetal-Bioinformatics/bmb' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -35,18 +35,18 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release -p nomics ${{ matrix.features }} --locked
+        run: cargo build --release -p bmb ${{ matrix.features }} --locked
       - name: Smoke test binary (doctor + quick 41/41 gate)
         run: |
-          target/release/nomics doctor --no-bench
-          target/release/nomics bench --tier quick --out smoke-evidence.json
+          target/release/bmb doctor --no-bench
+          target/release/bmb bench --tier quick --out smoke-evidence.json
           python3 scripts/check_evidence.py smoke-evidence.json
       - name: Package tarball and SHA-256
         run: |
           tag="${GITHUB_REF_NAME:-dev}"
-          name="nomics-${tag}-${{ matrix.target }}"
+          name="bmb-${tag}-${{ matrix.target }}"
           mkdir -p "dist/${name}"
-          cp target/release/nomics README.md LICENSE THIRD_PARTY.md "dist/${name}/"
+          cp target/release/bmb README.md LICENSE THIRD_PARTY.md "dist/${name}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           shasum -a 256 "dist/${name}.tar.gz" | tee "dist/${name}.tar.gz.sha256"
       - uses: actions/upload-artifact@v4
@@ -59,7 +59,7 @@ jobs:
   publish:
     name: publish GitHub release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'Baremetal-Bioinformatics/nomics'
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'Baremetal-Bioinformatics/bmb'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -72,5 +72,5 @@ jobs:
         run: |
           gh release create "${GITHUB_REF_NAME}" artifacts/* \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "nomics ${GITHUB_REF_NAME}" \
+            --title "bmb ${GITHUB_REF_NAME}" \
             --generate-notes

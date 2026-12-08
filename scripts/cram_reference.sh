@@ -19,7 +19,7 @@
 #   cram,version=3.0`) and only runs `samtools index` (samtools 1.24).
 # BaseRecalibrator's table and the interval BED are taken from the golden.
 set -euo pipefail
-G=${1:-${NOMICS_FIXTURES:-$HOME/omics-fixtures}/sarek-tier0/r1}
+G=${1:-${BMB_FIXTURES:-$HOME/omics-fixtures}/sarek-tier0/r1}
 OUT=${2:-$HOME/omics/ref-cram/tier0}
 ID=HG002_WES
 REFDIR=$HOME/omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta

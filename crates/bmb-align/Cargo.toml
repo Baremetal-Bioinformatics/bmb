@@ -1,0 +1,27 @@
+[package]
+name = "bmb-align"
+description = "Short-read aligner matching BWA-MEM 0.7.19"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Exercise the portable striped SW kernels on ARM as well as other hosts.
+portable = []
+cuda = ["bmb-gpu/cuda"]
+hip = ["cuda", "bmb-gpu/hip"]
+metal = ["bmb-gpu/metal"]
+
+[dependencies]
+bmb-io.workspace = true
+bmb-mem.workspace = true
+bmb-gpu.workspace = true
+bmb-simd.workspace = true
+
+[dev-dependencies]
+rayon.workspace = true
+
+[lints]
+workspace = true

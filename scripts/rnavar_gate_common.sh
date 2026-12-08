@@ -2,8 +2,8 @@
 # Comparison functions used by the starter and perturbation gates.
 GATE_SCRIPTS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$GATE_SCRIPTS/rnavar_oracle_common.sh"
-BIN=${NOMICS:-$GATE_SCRIPTS/../target/release/nomics}
-THREADS=${NOMICS_THREADS:-20}
+BIN=${BMB:-$GATE_SCRIPTS/../target/release/bmb}
+THREADS=${BMB_THREADS:-20}
 fail=0
 
 measure() {

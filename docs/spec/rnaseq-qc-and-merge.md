@@ -4,8 +4,8 @@ Status: specification (source- and golden-verified; ready for implementation).
 
 This document specifies the exact behavior of the remaining deterministic published
 outputs of `nf-core/rnaseq v3.27.0` (`--aligner star_salmon --gencode`) not already
-covered by `nomics-quant` (`quant.sf` / `quant.genes.sf`), `nomics-count`
-(`featureCounts` + biotype MQCs), `nomics-qc` (`FastQC`, `samtools stats` /
+covered by `bmb-quant` (`quant.sf` / `quant.genes.sf`), `bmb-count`
+(`featureCounts` + biotype MQCs), `bmb-qc` (`FastQC`, `samtools stats` /
 `flagstat` / `idxstats`), or `docs/spec/star.md`:
 
 1. **Reference preparation**: `CUSTOM_GTFFILTER` (filtered GTF), `MAKE_TRANSCRIPTS_FASTA`
@@ -74,7 +74,7 @@ golden suites on the Spark:
 
 ## 1. Reference preparation (raw FASTA + raw GTF → in-memory / on-disk inputs)
 
-To allow single-process `nomics rnaseq` to accept raw `GRCh38.fa` and raw
+To allow single-process `bmb rnaseq` to accept raw `GRCh38.fa` and raw
 `gencode.v49.gtf` directly without external preprocessing, three deterministic
 transforms are required.
 
@@ -431,7 +431,7 @@ Verified against `TIER0.bigWig` (3.10 MB) and `NA12716_20M.bigWig`:
     - `itemCount` × 12-byte records: `(start: u32, end: u32, val: f32)`.
   - Each section is zlib-compressed independently with **classic zlib level 6**
     (`78 9c` header; verified `zlib.compress(dec, 6) == raw` on every inspected
-    block of `TIER0.bigWig` — achievable byte-for-byte with `nomics-io`'s
+    block of `TIER0.bigWig` — achievable byte-for-byte with `bmb-io`'s
     zlib-exact deflater!).
 - **Full-resolution R-tree** (`fullIndexOffset`, magic `0x2468ACE0`):
   - `blockSize = 256`, `itemsPerSlot = 1`, `itemCount = sectionCount`.
@@ -453,7 +453,7 @@ Verified against `TIER0.bigWig` (3.10 MB) and `NA12716_20M.bigWig`:
 - **Gate recommendation**:
   - Primary gate: **exact decoded per-base `(chrom, start, end, val)` intervals +
     exact `totalSummary`** (guarantees zero coverage discrepancy).
-  - Byte-exact gate: achievable with `nomics-io` zlib-exact level 6 + exact Kent
+  - Byte-exact gate: achievable with `bmb-io` zlib-exact level 6 + exact Kent
     `bbiWrite` B+/R-tree/zoom layout.
 
 ---
@@ -883,7 +883,7 @@ Published file `dupradar/gene_data/<sample>_dupMatrix.txt`:
 
 ## 6. Single-pass in-memory BAM fusion architecture
 
-In `nomics rnaseq`, `STAR` + `MarkDuplicates` already hold the coordinate-sorted,
+In `bmb rnaseq`, `STAR` + `MarkDuplicates` already hold the coordinate-sorted,
 duplicate-flagged genomic alignments resident in `HostBuf` memory. Instead of
 spawning 13 separate tools (`bedtools`, `bedClip`, `bedGraphToBigWig`,
 `featureCounts`, 4× `dupRadar/Rsubread`, `samtools stats/flagstat/idxstats`, and
@@ -896,7 +896,7 @@ In one linear pass over `(tid, pos, flag, mapq, cigar, seq, rnext, mpos, qname)`
 
 | Consumer | Reads included | Per-record state |
 |---|---|---|
-| `samtools stats` / `flagstat` / `idxstats` | All records | Fixed counters & histograms (`nomics-qc`) |
+| `samtools stats` / `flagstat` / `idxstats` | All records | Fixed counters & histograms (`bmb-qc`) |
 | **bigWig coverage** | `mapped` (incl. secondary & dup) | Per-contig diff array / event stream on `M/=/X` (skip `D`, `N`) |
 | `RSeQC bam_stat` | All records (cascade filter) | 15 `u64` counters |
 | `RSeQC infer_experiment` | First 200k usable (`!qcfail & !dup & !sec & mapped & mapq>=30`) | 2 strand-combo arrays (`[u64; 10]`) + BED12 transcript span tree |
@@ -906,21 +906,21 @@ In one linear pass over `(tid, pos, flag, mapq, cigar, seq, rnext, mpos, qname)`
 | `RSeQC read_distribution` | `!qcfail & !dup & !sec & mapped` (any MAPQ) | 13 `u64` counters + 10 purified BED12 interval arrays (open-interval binary search `(a, b)`) |
 | `RSeQC read_duplication` | `mapped & !qcfail & mapq>=30` (incl. dup!) | Hash map on `seq` (hash/bytes) + hash map on `(tid, pos, fetch_exon_blocks)` |
 
-### 6.2 Pair-level exon-counting consumers (fused `nomics-count` pass)
+### 6.2 Pair-level exon-counting consumers (fused `bmb-count` pass)
 
 `SUBREAD_FEATURECOUNTS` (with `-B -C -p --countReadPairs`) and `dupRadar` (4×
 `Rsubread::featureCounts` with `requireBothEndsMapped = FALSE, countChimericFragments = TRUE`)
 both need **mate-pair resolution** (`qname` grouping of coordinate-sorted PE reads)
 against the exact same GTF exon-to-gene index (`<filtered.gtf>`):
 
-- Run ONE mate-pairing sweep (matching `nomics-count`'s existing open-mate hash
+- Run ONE mate-pairing sweep (matching `bmb-count`'s existing open-mate hash
   table) over the in-memory markdup records:
   - Accumulate `SUBREAD_FEATURECOUNTS` (biotype + gene counts) **and** all 4
     `dupRadar` vectors (`mhdup`, `mhnodup`, `nomhdup`, `nomhnodup`) + their 4
     `Unassigned_*` stat totals simultaneously!
   - Because `bedtools` bigWig + all 7 RSeQC tools + `samtools` stats only inspect
     each record once in coordinate order, they can either share the exact same
-    outer loop as `nomics-count` (1 total pass over the markdup BAM in memory!)
+    outer loop as `bmb-count` (1 total pass over the markdup BAM in memory!)
     or run in parallel across per-contig / thread-local accumulators (for the
     order-independent consumers: bigWig, `bam_stat`, `read_distribution`,
     `read_duplication`, `junction_annotation` totals, `dupRadar`, `featureCounts`).
@@ -932,7 +932,7 @@ against the exact same GTF exon-to-gene index (`<filtered.gtf>`):
 
 ### 6.3 Post-quantification merge (zero BAM reads)
 
-Immediately after `nomics-quant` finishes `quant.sf` for all samples:
+Immediately after `bmb-quant` finishes `quant.sf` for all samples:
 - Build `salmon.merged.tx2gene.tsv` directly from the already-parsed filtered GTF
   (or raw GTF + FASTA contig filter).
 - Run `tximport` summarization in memory in <50 ms (509k transcripts → 79k genes),

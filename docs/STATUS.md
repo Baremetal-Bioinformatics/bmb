@@ -1,6 +1,6 @@
 # Status
 
-What nomics reproduces today, how far each piece has been gated, and what it does not do.
+What bmb reproduces today, how far each piece has been gated, and what it does not do.
 Measurements behind these rows are in [RESULTS.md](../RESULTS.md).
 
 ## Pipelines
@@ -10,11 +10,11 @@ Measurements behind these rows are in [RESULTS.md](../RESULTS.md).
 | sarek germline, single sample (VCF, GVCF, CRAM or BAM output) | **Exact** on all test tiers up to a 30× genome, and on eleven datasets from seven individuals |
 | sarek `--joint_germline` (GenotypeGVCFs) | **Exact**, exome |
 | Multi-lane input with optical duplicates | **Exact** |
-| sarek's default QC reports (`nomics run --reports`): fastp, FastQC data, samtools stats, mosdepth, bcftools, vcftools | **Exact** but for FastQC's rendered pages; `samtools stats` and `mosdepth` fuse directly into live MarkDuplicates and BQSR/HC streams across `none`, `bam`, and `cram` alignment modes (Spark tier gates verified on `none` and `bam` modes; CRAM report parity verified in CRAM-decode unit/pipeline tests, with full-tier Spark CRAM report gating open per [GATES.md](GATES.md)) |
-| sarek tumour-normal (`nomics somatic chain`, individual tools; experimental `nomics run --samplesheet`) | BAM chain **exact** on two pairs (16 comparisons each); default `somatic chain` fuses intermediates in memory with bounded RNG permits and zero `work/` disk round-trips (`--keep-intermediates` restores the file-backed path). FASTQ to filtered VCF: gated on one pair and one run (HCC1395), where both samples are identical to sarek at every preprocessing boundary and the 16 chain comparisons pass. The tumour is aligned with BWA's mismatch penalty 3, as sarek does. `--samplesheet` pair mode skips `md.bam` unless `--write-intermediates` is set. With the default archive order the orientation-priors table can differ from sarek's in its last digits; the filtered VCF does not. Serial normal then tumour preprocessing; BAM output; no pair resume. See [design and limitations](spec/somatic-run-design.md). |
-| nf-core/rnaseq (`nomics rnaseq`: Trim Galore 2.3.0, STAR 2.7.11b GPU/CPU, zero-BAM Salmon 2.7.0, tximport, Picard 3.5.0 MarkDuplicates, bigWig, RSeQC, dupRadar, featureCounts) | Gated with documented residuals ([GATES.md](GATES.md)): review-fix rerun matches 42/43 reference-stable files on NA12716_20M; earlier warm validation medians measured 210.4 s GPU / 255.3 s CPU vs 43–45 min reference ([RESULTS.md](../RESULTS.md)); `--spill` mode matches in-memory across 63 output files |
-| nf-core/scrnaseq (`nomics scrnaseq`: STAR 2.7.11b alignment core + STARsolo counting) | **Exact** on PBMC 1k v3 against the standalone STAR 2.7.10b arm64 oracle (10/10 counting files, 126,092 junctions, normalized STAR log; 216.6 s GPU / 310.8 s CPU) |
-| RNA variant calling (`nomics split-n-cigar`, `nomics rnavar`) | **Exact** GATK 4.6.2.0 `SplitNCigarReads` (64.96M records, both BAI sides); `nomics rnavar` matches GATK BAM/recal/VCF records on tier0 (2,200 VCF records) and the NA12716 chr20 slice (documented STAR `@CO` command-line header residual), and matches CPU vs GPU across full GRCh38 NA12716_20M (333.1 s GPU / 379.5 s CPU medians; [RESULTS.md](../RESULTS.md)) |
+| sarek's default QC reports (`bmb run --reports`): fastp, FastQC data, samtools stats, mosdepth, bcftools, vcftools | **Exact** but for FastQC's rendered pages; `samtools stats` and `mosdepth` fuse directly into live MarkDuplicates and BQSR/HC streams across `none`, `bam`, and `cram` alignment modes (Spark tier gates verified on `none` and `bam` modes; CRAM report parity verified in CRAM-decode unit/pipeline tests, with full-tier Spark CRAM report gating open per [GATES.md](GATES.md)) |
+| sarek tumour-normal (`bmb somatic chain`, individual tools; experimental `bmb run --samplesheet`) | BAM chain **exact** on two pairs (16 comparisons each); default `somatic chain` fuses intermediates in memory with bounded RNG permits and zero `work/` disk round-trips (`--keep-intermediates` restores the file-backed path). FASTQ to filtered VCF: gated on one pair and one run (HCC1395), where both samples are identical to sarek at every preprocessing boundary and the 16 chain comparisons pass. The tumour is aligned with BWA's mismatch penalty 3, as sarek does. `--samplesheet` pair mode skips `md.bam` unless `--write-intermediates` is set. With the default archive order the orientation-priors table can differ from sarek's in its last digits; the filtered VCF does not. Serial normal then tumour preprocessing; BAM output; no pair resume. See [design and limitations](spec/somatic-run-design.md). |
+| nf-core/rnaseq (`bmb rnaseq`: Trim Galore 2.3.0, STAR 2.7.11b GPU/CPU, zero-BAM Salmon 2.7.0, tximport, Picard 3.5.0 MarkDuplicates, bigWig, RSeQC, dupRadar, featureCounts) | Gated with documented residuals ([GATES.md](GATES.md)): review-fix rerun matches 42/43 reference-stable files on NA12716_20M; earlier warm validation medians measured 210.4 s GPU / 255.3 s CPU vs 43–45 min reference ([RESULTS.md](../RESULTS.md)); `--spill` mode matches in-memory across 63 output files |
+| nf-core/scrnaseq (`bmb scrnaseq`: STAR 2.7.11b alignment core + STARsolo counting) | **Exact** on PBMC 1k v3 against the standalone STAR 2.7.10b arm64 oracle (10/10 counting files, 126,092 junctions, normalized STAR log; 216.6 s GPU / 310.8 s CPU) |
+| RNA variant calling (`bmb split-n-cigar`, `bmb rnavar`) | **Exact** GATK 4.6.2.0 `SplitNCigarReads` (64.96M records, both BAI sides); `bmb rnavar` matches GATK BAM/recal/VCF records on tier0 (2,200 VCF records) and the NA12716 chr20 slice (documented STAR `@CO` command-line header residual), and matches CPU vs GPU across full GRCh38 NA12716_20M (333.1 s GPU / 379.5 s CPU medians; [RESULTS.md](../RESULTS.md)) |
 
 ## Platforms
 
@@ -43,7 +43,7 @@ come next, are in [strategy/](strategy/).
 ## Equivalence, not accuracy
 
 Matching sarek says nothing about which caller is closer to the truth. Where another
-pipeline disagrees with nomics, it disagrees with sarek too: that is a difference from the
-reference, not evidence of an error in either. nomics is research software and is not
+pipeline disagrees with bmb, it disagrees with sarek too: that is a difference from the
+reference, not evidence of an error in either. bmb is research software and is not
 clinically validated; how much revalidation a migration needs is your laboratory's
 decision.

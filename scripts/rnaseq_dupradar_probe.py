@@ -56,7 +56,7 @@ def replace_once(source, old, new):
 
 def trace(matrix, system_math):
     repo = Path(__file__).resolve().parents[1]
-    qc = repo / "crates/nomics-rnaseq-qc/src"
+    qc = repo / "crates/bmb-rnaseq-qc/src"
     source = (qc / "dupradar.rs").read_text().split("fn log10_rpk(", 1)[1]
     source = "fn log10_rpk(" + source.split("// Output structs & writers", 1)[0]
     source = replace_once(source, "for _ in 0..25 {", "for iter in 1..=25 {\n"
@@ -75,7 +75,7 @@ def trace(matrix, system_math):
         main = main.replace("libm::exp(b0), libm::exp(b1)", "b0.exp(), b1.exp()")
     lock = (repo / "Cargo.lock").read_text()
     version = re.search(r'name = "libm"\nversion = "([^\"]+)"', lock)[1]
-    with tempfile.TemporaryDirectory(prefix="nomics-dupradar-probe-") as temp:
+    with tempfile.TemporaryDirectory(prefix="bmb-dupradar-probe-") as temp:
         temp = Path(temp)
         (temp / "src").mkdir()
         (temp / "src/r_fmt.rs").write_text((qc / "r_fmt.rs").read_text())

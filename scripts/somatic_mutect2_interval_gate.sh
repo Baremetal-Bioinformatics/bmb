@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # Usage: somatic_mutect2_interval_gate.sh <cases-dir>
-# NOMICS, JAVA (an executable, including the acceptance docker wrapper), GATK_JAR,
-# NOMICS_M2_REFERENCE as in the oracle scripts. M2_INTERVAL_CASES is an optional
+# BMB, JAVA (an executable, including the acceptance docker wrapper), GATK_JAR,
+# BMB_M2_REFERENCE as in the oracle scripts. M2_INTERVAL_CASES is an optional
 # comma-separated subset. Reference results are reused only with matching provenance.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
-export NOMICS=${NOMICS:-$repo/target/release/nomics}
+export BMB=${BMB:-$repo/target/release/bmb}
 export JAVA=${JAVA:-/opt/homebrew/opt/openjdk@17/bin/java}
 export GATK_JAR=${GATK_JAR:-$HOME/omics/oracle/gatk-4.6.2.0/gatk-package-4.6.2.0-local.jar}
-export NOMICS_M2_REFERENCE=${NOMICS_M2_REFERENCE:-$HOME/omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta}
+export BMB_M2_REFERENCE=${BMB_M2_REFERENCE:-$HOME/omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta}
 python3 -I -u - "${1:?cases directory required}" "$repo" <<'PY'
 import gzip, hashlib, itertools, json, os, pathlib, platform, re, shutil, subprocess, sys
 out,repo=map(lambda s:pathlib.Path(s).resolve(),sys.argv[1:]); m=json.loads((out/'manifest.json').read_text())
-for key in ('NOMICS','JAVA'):
+for key in ('BMB','JAVA'):
     value=os.environ[key]
     os.environ[key]=shutil.which(value) or str(pathlib.Path(value).resolve())
-for key in ('GATK_JAR','NOMICS_M2_REFERENCE'):
+for key in ('GATK_JAR','BMB_M2_REFERENCE'):
     os.environ[key]=str(pathlib.Path(os.environ[key]).resolve())
 os.chdir(out)
 tmp=pathlib.Path(os.environ.get('TMPDIR',str(out/'tmp'))).resolve()
@@ -24,12 +24,12 @@ tmp=pathlib.Path(os.environ.get('TMPDIR',str(out/'tmp'))).resolve()
 if not tmp.is_relative_to(out): tmp=out/'tmp'
 tmp.mkdir(parents=True,exist_ok=True)
 os.environ['TMPDIR']=str(tmp); os.environ['TMP']=str(tmp); os.environ['TEMP']=str(tmp)
-ref=os.environ['NOMICS_M2_REFERENCE']; inputs=m['inputs']
-nomics=os.environ['NOMICS']; java=os.environ['JAVA']; jar=os.environ['GATK_JAR']
+ref=os.environ['BMB_M2_REFERENCE']; inputs=m['inputs']
+bmb=os.environ['BMB']; java=os.environ['JAVA']; jar=os.environ['GATK_JAR']
 for p in [ref,ref+'.fai',str(pathlib.Path(ref).with_suffix('.dict')),*inputs.values(),
-          inputs['normal']+'.bai',inputs['tumour']+'.bai',inputs['pon']+'.tbi',inputs['germline']+'.tbi',nomics]:
+          inputs['normal']+'.bai',inputs['tumour']+'.bai',inputs['pon']+'.tbi',inputs['germline']+'.tbi',bmb]:
     if not pathlib.Path(p).is_file(): sys.exit(f'missing prerequisite {p} (no indexes or binaries are built by this gate)')
-if platform.system()=='Darwin': lock=['lockf','-k','/tmp/nomics-heavy.lock']
+if platform.system()=='Darwin': lock=['lockf','-k','/tmp/bmb-heavy.lock']
 else: lock=['flock',str(out/'heavy.lock')]
 def run(cmd,d):
     d.mkdir(parents=True,exist_ok=True)
@@ -93,7 +93,7 @@ fail=0; count=0; rejects=0; nonempty=0; total=0; empty=0; baseline_records=0
 for entry in m['cases']:
     name=entry['name']
     if selected and name not in selected: continue
-    count+=1; case=out/name; a=case/'gatk'; b=case/'nomics'; sig=signature(case)
+    count+=1; case=out/name; a=case/'gatk'; b=case/'bmb'; sig=signature(case)
     if hashlib.sha256((case/'intervals.bed').read_bytes()).hexdigest()!=entry['sha256']:
         print(f'FAIL {name}: BED differs from manifest'); fail+=1; continue
     cache=a/'signature.txt'
@@ -103,7 +103,7 @@ for entry in m['cases']:
         # Do not cache infrastructure failures.
         if ar==0 or rejected(a,ar): cache.write_text(sig)
         elif cache.exists(): cache.unlink()
-    br=run([nomics,'somatic','mutect2',*common,'--intervals',str(case/'intervals.bed'),
+    br=run([bmb,'somatic','mutect2',*common,'--intervals',str(case/'intervals.bed'),
             '--output',str(b/'calls.vcf.gz'),'--f1r2-tar-gz',str(b/'f1r2.tar.gz')],b)
     good=False; records=other_records=0
     if ar==0 and br==0:
@@ -111,12 +111,12 @@ for entry in m['cases']:
         total+=records
         if not name.startswith('invalid-') and records and other_records: nonempty+=1
         if name=='baseline': baseline_records=records
-    record_note=f' records compared={records} (GATK={records}, nomics={other_records})' if ar==br==0 else ' records compared=0'
+    record_note=f' records compared={records} (GATK={records}, bmb={other_records})' if ar==br==0 else ' records compared=0'
     if good and records==0: empty+=1
     if rejected(a,ar) and br in (1,2):
         good=True; rejects+=1
     if good:
-        print(f"PASS{' (empty)' if ar==0 and records==0 else ''} {name}: GATK={ar} nomics={br}"+(' (both reject)' if ar else ' (records/header/stats/f1r2)')+record_note)
+        print(f"PASS{' (empty)' if ar==0 and records==0 else ''} {name}: GATK={ar} bmb={br}"+(' (both reject)' if ar else ' (records/header/stats/f1r2)')+record_note)
     else:
         fail+=1
         # Every failure gets a second independent GATK invocation, including failures
@@ -125,7 +125,7 @@ for entry in m['cases']:
         if ar==rr==0: stability='identical' if compare(a,repeat,case/'reference-repeat.log')[0] else 'DIFFERENT'
         elif rejected(a,ar) and rejected(repeat,rr): stability='both reject'
         else: stability='failed/inconsistent'
-        print(f'FAIL {name}: GATK={ar} nomics={br}; GATK repeat={rr} ({stability}); logs={case}'+record_note)
+        print(f'FAIL {name}: GATK={ar} bmb={br}; GATK repeat={rr} ({stability}); logs={case}'+record_note)
         if (case/'compare.log').exists():
             print((case/'compare.log').read_text().strip())
 if baseline_records==0:

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Compare a nomics output tree with a golden nf-core results tree, file by file.
+"""Compare a bmb output tree with a golden nf-core results tree, file by file.
 
     python3 -I scripts/rnaseq_val_compare.py GOLDEN_RESULTS OURS [--r1r2 DIFF_TXT]
         [--map OURS_REL=GOLDEN_REL ...] [--samtools PATH] > table.tsv
-        [--accepted-residuals TSV --nomics PATH]
-    python3 -I scripts/rnaseq_val_compare.py FASTQC_V110_REPORTS NOMICS_TRIM_REPORTS
+        [--accepted-residuals TSV --bmb PATH]
+    python3 -I scripts/rnaseq_val_compare.py FASTQC_V110_REPORTS BMB_TRIM_REPORTS
         --fastqc-dup-v1.1.0 > duplication.tsv
 
 The denominator is the golden tree: every file under GOLDEN_RESULTS gets one row, and every
@@ -20,8 +20,8 @@ used to decide a verdict: files are compared with plain bytes, gzip decoding (Py
                  except @PG command-line fields and STAR's command-line @CO
     norm:<rule>  identical after a GATES normalization (log-final, picard-metrics)
     DIFF         differs (first differing line in the detail column)
-    MISSING      golden file nomics does not write
-    EXTRA        nomics file with no golden counterpart
+    MISSING      golden file bmb does not write
+    EXTRA        bmb file with no golden counterpart
 
 --r1r2 takes the reference's own r1-vs-r2 listing (lines "SAME ./path" / "DIFF ./path") and
 adds that column, so a reader can see which golden files are stable between reference runs.
@@ -148,7 +148,7 @@ def compare_lines(golden, ours, pins):
     for number, (left, right) in enumerate(zip_longest(g, o), 1):
         if number in pins:
             if left is None or right != pins[number]:
-                return "DIFF", f"line {number} does not match the pinned nomics bytes"
+                return "DIFF", f"line {number} does not match the pinned bmb bytes"
             if left != right:
                 accepted.append(number)
         elif left != right:
@@ -160,11 +160,11 @@ def compare_lines(golden, ours, pins):
     return "bytes", f"{len(ours)} B"
 
 
-def bai_two_sided(nomics, golden, ours):
+def bai_two_sided(bmb, golden, ours):
     with tempfile.TemporaryDirectory() as scratch:
         rebuilt = os.path.join(scratch, "rebuilt.bai")
         for side in (golden, ours):
-            subprocess.run([nomics, "dev", "samtools-bai", side.removesuffix(".bai"), rebuilt],
+            subprocess.run([bmb, "dev", "samtools-bai", side.removesuffix(".bai"), rebuilt],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
             if not filecmp.cmp(side, rebuilt, shallow=False):
                 return False
@@ -187,7 +187,7 @@ def saturation_endpoint(plot):
     return lines
 
 
-def compare(rel, g, o, samtools, reference_repeat=False, nomics=None, pins=None, gate=False):
+def compare(rel, g, o, samtools, reference_repeat=False, bmb=None, pins=None, gate=False):
     if rel.endswith(".bam"):
         _, _, ghead = bam_stream(samtools, g, True)
         _, _, ohead = bam_stream(samtools, o, True)
@@ -207,7 +207,7 @@ def compare(rel, g, o, samtools, reference_repeat=False, nomics=None, pins=None,
         return compare_lines(gd, od, pins)
     if gd == od:
         return "bytes", f"{len(gd)} B"
-    if nomics and rel.endswith(".bam.bai") and bai_two_sided(nomics, g, o):
+    if bmb and rel.endswith(".bam.bai") and bai_two_sided(bmb, g, o):
         return "bai-two-sided", "our indexer reproduced each published index from its own BAM"
     if gate and rel.endswith(".junctionSaturation_plot.r"):
         if saturation_endpoint(gd) != saturation_endpoint(od):
@@ -333,8 +333,8 @@ def main():
     ap.add_argument("--samtools", default="samtools")
     ap.add_argument("--reference-repeat", action="store_true", help="both BAMs are STAR reference outputs")
     ap.add_argument("--accepted-residuals", metavar="TSV",
-                    help="gate comparable stable files, using exact nomics pins for listed lines")
-    ap.add_argument("--nomics", help="enable two-sided BAI reproduction using this executable")
+                    help="gate comparable stable files, using exact bmb pins for listed lines")
+    ap.add_argument("--bmb", help="enable two-sided BAI reproduction using this executable")
     ap.add_argument("--fastqc-dup-v1.1.0", dest="fastqc_dup", action="store_true",
                     help="compare only duplication module and summary bytes for two trimmed FastQC reports")
     a = ap.parse_args()
@@ -372,7 +372,7 @@ def main():
                 used.update(x for x in ours if x.startswith(os.path.join(os.path.dirname(rel), os.path.basename(rel)[:-4])))
             elif orel in ours:
                 used.add(orel)
-                v, d = compare(rel, g, o, a.samtools, a.reference_repeat, a.nomics, pins,
+                v, d = compare(rel, g, o, a.samtools, a.reference_repeat, a.bmb, pins,
                                gate=bool(a.accepted_residuals))
             else:
                 v, d = "MISSING", ""

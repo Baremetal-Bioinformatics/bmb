@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Gate `nomics rnaseq` against nf-core/rnaseq 3.27.0 on the cases made by
+# Gate `bmb rnaseq` against nf-core/rnaseq 3.27.0 on the cases made by
 # scripts/rnaseq_perturb_cases.sh. No reference tool is run here.
 #
-#   scripts/rnaseq_perturb_gate.sh [CASES_DIR]      NOMICS=path/to/nomics, NOMICS_ARGS="--no-gpu" etc.
+#   scripts/rnaseq_perturb_gate.sh [CASES_DIR]      BMB=path/to/bmb, BMB_ARGS="--no-gpu" etc.
 #   default CASES_DIR=~/omics/runs/rnaseq-perturb
 #   FASTQC_DUP_V110_DIR defaults to CASES_DIR/fastqc-dup-v1.1.0, with one report directory per case.
 #   The committed exact-output pins are selected by the case name.
@@ -11,15 +11,15 @@
 # members, BAM record streams, or a docs/GATES.md normalization):
 #   1. the reference against itself: t1a vs t1b. A file that differs between two identical
 #      single-thread reference runs is not gated (reported as unstable).
-#   2. nomics against t1a. Every stable golden file nomics writes must match or have its measured
+#   2. bmb against t1a. Every stable golden file bmb writes must match or have its measured
 #      residual pinned. The trimmed FastQC reports and RSeQC endpoint are checked regardless of
-#      repeat stability. Golden files nomics
+#      repeat stability. Golden files bmb
 #      does not write are counted as not written, never as passes.
-#   3. nomics against d1 (default STAR threads), reported only.
+#   3. bmb against d1 (default STAR threads), reported only.
 #   4. fastqc-dup-v1.1.0 checks exact duplication module and summary line bytes separately.
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$REPO/target/release/nomics}
+bin=${BMB:-$REPO/target/release/bmb}
 C=${1:-$HOME/omics/runs/rnaseq-perturb}
 UR=${UR:-$HOME/omics/data/rnaseq}
 OUT=${GATE_OUT:-$C/gate-$(date +%Y%m%d-%H%M%S)}
@@ -36,8 +36,8 @@ while IFS=$'\t' read -r name sample f1 f2 strand <&3; do
   # shellcheck disable=SC2086
   if ! /usr/bin/time -v -o "$o/time.txt" "$bin" rnaseq --sample "$sample" --r1 "$f1" --r2 "$f2" --strandedness "$strand" \
        --genome-dir "$UR/index/star_chr20_22" --fasta "$UR/reference/chr20_22.fa" --gtf "$UR/reference/chr20_22.gtf" \
-       --outdir "$o/out" ${NOMICS_ARGS:-} > "$o/run.log" 2>&1; then
-    echo "FAIL $name  (nomics failed: $(tail -n 1 "$o/run.log"))"; fail=$((fail + 1)); continue
+       --outdir "$o/out" ${BMB_ARGS:-} > "$o/run.log" 2>&1; then
+    echo "FAIL $name  (bmb failed: $(tail -n 1 "$o/run.log"))"; fail=$((fail + 1)); continue
   fi
   dup_table="$o/fastqc-dup-v1.1.0.tsv"
   if ! cmpy "$FASTQC_DUP/$name" "$o/out/fastqc/trim" --fastqc-dup-v1.1.0 > "$dup_table"; then
@@ -51,7 +51,7 @@ while IFS=$'\t' read -r name sample f1 f2 strand <&3; do
   fi
   awk -F'\t' 'NR > 1 && !/^#/ {print ($1 == "DIFF" || $1 == "MISSING" ? "DIFF" : "SAME") " ./" $3}' "$o/t1a-vs-t1b.tsv" > "$o/stability.txt"
   pins="$REPO/docs/validation/rnaseq-residuals/$name.tsv"
-  if ! cmpy "$G/t1a/results" "$o/out" --r1r2 "$o/stability.txt" --nomics "$bin" \
+  if ! cmpy "$G/t1a/results" "$o/out" --r1r2 "$o/stability.txt" --bmb "$bin" \
        --accepted-residuals "$pins" > "$o/vs-t1a.tsv" 2> "$o/vs-t1a.log"; then
     echo "FAIL $name  (golden comparison failed)"
     awk -F'\t' '$1 == "DIFF" {print}' "$o/vs-t1a.tsv"

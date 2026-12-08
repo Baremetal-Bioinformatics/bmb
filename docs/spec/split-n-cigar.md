@@ -150,7 +150,7 @@ GATK runs two identical passes over the input BAM:
 
 Notice `OverhangFixingManager.java:168` uses `waitingReadGroups.parallelStream().forEach(...)` only to mutate distinct `readGroup`s in place against a single newly added `splice`, and `addReadGroup` iterates `splices` in deterministic `TreeSet` order. The only potential source of tie-break differences in `PriorityQueue` is when two distinct `readGroup`s have identical `ReadCoordinateComparator` keys (same contig, start, strand, name, flag, mapq, mate, tlen), which only affects which one drains first at the 150,000-read high-water mark. We verify `r1` vs `r2` empirically on the Spark before locking the gate in `docs/GATES.md`.
 
-Nomics stores per-contig input and encoded output records in `nomics_mem::HostBuf`.
+Bmb stores per-contig input and encoded output records in `bmb_mem::HostBuf`.
 Its spatial index keeps at most one entry per live group per 16 KiB bin. Draining
 a group removes all of its memberships before its queue slot can be reused.
 The crate inherits the workspace `unsafe_code = "deny"` lint.

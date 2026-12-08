@@ -1,0 +1,22 @@
+# bmb hardware profile: NVIDIA DGX Spark / Grace-Blackwell unified memory (CUDA).
+# Tab-separated: key, then values. Verified against RESULTS.md (GB10 128 GiB).
+format	bmb-profile/1
+id	nvidia-spark-gb10
+title	NVIDIA Unified Memory (CUDA, GB10 / Grace)
+backend	cuda
+match_arch	aarch64
+min_memory_gib	64
+max_memory_gib	0
+status	verified
+# Recommended runtime environment variables.
+env	BMB_GPU_SEED	1
+env	BMB_GPU_EXTEND	fused
+# Recommended `bmb run` flags.
+flag	--dense-sa-interval	2
+# Workload fit guidance.
+fit	quick	recommended	Synthetic mini-gate (<10 s)
+fit	tier0	recommended	Chr20 exome slice (~7-10 s, 41/41 PASS)
+fit	exome	recommended	Full HG002 exome (4m58s, 13.8x vs sarek, 18/18 PASS)
+fit	wgs20	recommended	Full 30x chr20 slice (41/41 PASS)
+fit	wgs30	recommended	Full 30x WGS (1h00m-1h05m, 72.5-77 GB RSS, 11.3x vs sarek, 41/41 PASS)
+evidence	RESULTS.md

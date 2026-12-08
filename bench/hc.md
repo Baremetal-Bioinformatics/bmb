@@ -1,7 +1,7 @@
 # HaplotypeCaller
 
 GATK 4.6.2.0 HaplotypeCaller as sarek 3.10.0 runs it (VCF mode, dbSNP, PCR
-indel model CONSERVATIVE). Port: `crates/nomics-hc`, driver `examples/hc_call.rs`.
+indel model CONSERVATIVE). Port: `crates/bmb-hc`, driver `examples/hc_call.rs`.
 
 ## Exactness (2026-10-09)
 
@@ -20,7 +20,7 @@ dbSNP (both tiers).
 | | wall (excl. 10 s load) | notes |
 |---|---:|---|
 | GATK (sarek trace) | 26 min 27 s | ~1 core (102 % CPU) |
-| nomics, first exact port | 22 min 0 s | 1 thread |
+| bmb, first exact port | 22 min 0 s | 1 thread |
 | + region pool, ordered tail | 114 s | 20 threads; rayon, 4-read likelihood tasks |
 | + finisher thread | 108.7 s | RNG handed over around downsampler draws |
 | + 4-lane rolling-row PairHMM | 65.4 s | likelihoods 1,046 s -> 265 s single-thread, bit-exact |
@@ -61,7 +61,7 @@ Next levers reduce work: PairHMM on the GPU (it must beat this saturated CPU pat
 
 The kernel needs f64 in Java's operand order, without FMA. It uses one warp per pair and an anti-diagonal wavefront. A CPU+GPU split could still add throughput, but memory-bandwidth contention has to be measured first.
 
-**Hybrid CPU+GPU PairHMM: shipped** (`--features cuda`; `NOMICS_GPU=0` disables).
+**Hybrid CPU+GPU PairHMM: shipped** (`--features cuda`; `BMB_GPU=0` disables).
 - `pairhmm_bench` split mode (GPU share, all 20 CPU threads): 25 % → 16.7 s, 35 % → 14.6 s, 45 % → 14.1 s, against 21.1 s CPU-only. All runs bit-exact. Contention slows the CPU's share by about 22 %. Giving the GPU feeder one of the 20 threads was worse.
 - In the pipeline, a region sends its likelihood batch to the GPU thread while the GPU backlog is under a cell budget, and otherwise computes on the CPU. This balances the two dynamically.
 - Tier1 by budget: 0.5e9 → 30.0 s, 1e9 → 29.4 s, 2e9 → 29.3 s, 4e9 → 29.9 s, 8e9 → 31.6 s, 16e9 → 34.5 s. CPU-only takes 35.7 s.
@@ -69,23 +69,23 @@ The kernel needs f64 in Java's operand order, without FMA. It uses one warp per 
 
 ### GVCF mode in parallel (sprint 2, 2026-10-16)
 
-`nomics hc --emit-gvcf` on the tier1 recal.bam (Spark, 20 threads; harness: g.vcf gate + `joint-genotype` + joint VCF gate, all IDENTICAL at every step):
+`bmb hc --emit-gvcf` on the tier1 recal.bam (Spark, 20 threads; harness: g.vcf gate + `joint-genotype` + joint VCF gate, all IDENTICAL at every step):
 
 | change | HC wall | peak RSS | ordered tail busy (ref. confidence) |
 |---|---:|---:|---:|
-| before: every region in order on one thread (`NOMICS_GVCF_SERIAL=1`) | 392.5 s | 31.6 GB | n/a (ref. confidence 111.7 s) |
+| before: every region in order on one thread (`BMB_GVCF_SERIAL=1`) | 392.5 s | 31.6 GB | n/a (ref. confidence 111.7 s) |
 | S-01 regions prepared on the pool, genotyping + ref. confidence + blocks in order | 134.0 s | 46.3 GB | 116.5 s (91.0 s) |
 | S-05 whole-region ref. confidence on the pool when nothing is prepared | 80.2 s | 65.4 GB | 60.7 s (31.4 s) |
 | S-06 compact `RefSite` into the block combiner (no per-locus `Record`) | 65.6 s | 43.7 GB | 47.6 s (18.5 s) |
 | S-07 flank ref. confidence on the pool too; the tail keeps only variant spans | 45.3 s | 31.6 GB | 23.0 s (6.4 s) |
 
-All rows ran with `NOMICS_TIMING=1`, which on the wgs30s VCF-mode harness costs ~25% of HC wall (286 vs 220 s, same binary; board S-11), so absolute times here are pessimistic; the ratios are like for like.
+All rows ran with `BMB_TIMING=1`, which on the wgs30s VCF-mode harness costs ~25% of HC wall (286 vs 220 s, same binary; board S-11), so absolute times here are pessimistic; the ratios are like for like.
 
 GVCF annotations draw no QD jitter, so region work needs no RNG hand-off (the downsampler's draws stay in the traversal). Rejected: dropping ended reads from the per-locus scan (S-03), exact but 91.0 → 89.4 s.
 
-### Sprint 2 kernel and allocator changes (wgs30s VCF-mode HC harness, Spark, `NOMICS_TIMING` off)
+### Sprint 2 kernel and allocator changes (wgs30s VCF-mode HC harness, Spark, `BMB_TIMING` off)
 
-`nomics run --resume-from hc` on the wgs30s recal.bam (whole-genome intervals), VCF gated against the x86 Java-mode golden: IDENTICAL on every run.
+`bmb run --resume-from hc` on the wgs30s recal.bam (whole-genome intervals), VCF gated against the x86 Java-mode golden: IDENTICAL on every run.
 
 | build | runs | HC wall |
 |---|---|---:|

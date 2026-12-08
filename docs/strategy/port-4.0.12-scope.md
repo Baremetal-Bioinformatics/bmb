@@ -47,7 +47,7 @@ the scatter boundaries.
    this in 4.1.4.0 (#6195). A follow-up `wgs30s` probe (see [KNOWLEDGE.md](../KNOWLEDGE.md))
    measured 0 symmetric-difference lines between `r1` and `r2` across 140.3M `-ERC GVCF` records
    in both Java and GKL AVX2 modes on one HG002 slice and one AVX2 host/JVM (while Java vs GKL
-   differed at ~900 records, ~0.0006%). Because `scripts/cloud/gatk4012_determinism.sh` compares
+   differed at ~900 records, ~0.0006%). Because the probe compared
    per-chromosome sets of headerless records, that establishes headerless record-set equality
    only (not record order, multiplicities, or full headers) on one slice/host/JVM (AVX-512
    unverified) — evidence rather than proof. Every future 4.0.12.0 golden (and full 30× /
@@ -93,7 +93,7 @@ below.
 | htsjdk 2.18 output formatting (VCF encoder, headers) | 3 | 8 | |
 | Picard MarkDuplicates, queryname input (2.18/2.20 semantics) | 6 | 17 | Our port takes coordinate-sorted input only |
 | BWA 0.7.17 mode (MQ tag, `@HD`, `@PG`) | 1 | 1 | Engine unchanged |
-| Alt-aware alignment (`.alt` loading, `AH:*` headers, gating) | 4 | 10 | Logic mostly present in nomics-align, disabled |
+| Alt-aware alignment (`.alt` loading, `AH:*` headers, gating) | 4 | 10 | Logic mostly present in bmb-align, disabled |
 | samblaster mate tags (possible duplicate MC tags), samtools 1.9 sort and merge order, raw FASTQ entry, CRAM gated on records | 8 | 20 | |
 | **Java-mode subtotal** | **75** | **167** | |
 | GKL 0.8.6 PairHMM (float/double fallback, FTZ, column order) | 16 | 33 | Needed to match x86 production output |

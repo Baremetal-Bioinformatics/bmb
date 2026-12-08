@@ -94,12 +94,12 @@ file, `chr1_12146-12310.bed`, spanning all Agilent v7 targets; passing the full
 scripts/gvcf_tier0_gate.sh "$HOME/omics-fixtures/gvcf-tier0" /tmp/tier0.g.vcf.gz
 ```
 
-Or use `nomics hc --emit-gvcf --input X.recal.bam --intervals group.bed
+Or use `bmb hc --emit-gvcf --input X.recal.bam --intervals group.bed
 --reference ref.fasta --dbsnp dbsnp.vcf.gz --output X.haplotypecaller.g.vcf.gz`.
-Repeat `--intervals` for already-scattered groups. `nomics run --emit-gvcf`
+Repeat `--intervals` for already-scattered groups. `bmb run --emit-gvcf`
 uses the pipeline's existing scatter/gather and chooses the `.g.vcf.gz` suffix.
-`nomics dev gate-gvcf` is an alias for the bytewise VCF gate, not a relaxed gate.
-No new normalization is introduced. Output is BGZF through nomics-io.
+`bmb dev gate-gvcf` is an alias for the bytewise VCF gate, not a relaxed gate.
+No new normalization is introduced. Output is BGZF through bmb-io.
 
 ## Tier0 measured result (2026-10-15)
 
@@ -121,13 +121,13 @@ No new normalization is introduced. Output is BGZF through nomics-io.
 - Normal mode on the same BAM/BED: 1,047/1,047 records and the entire compressed
   VCF are byte-identical to a clean build of pre-change HEAD
   `8dc0be903eae9aacd2c21f8f758c04f3f455fd2e`.
-- `cargo test -p nomics-hc -p nomics-gate -p nomics`: the existing
+- `cargo test -p bmb-hc -p bmb-gate -p bmb`: the existing
   `tier0_gatk_default_annotations` test fails because its external
-  fixture (`$NOMICS_FIXTURES/hc_finalize/t0_calls.tsv.gz`) is absent.
+  fixture (`$BMB_FIXTURES/hc_finalize/t0_calls.tsv.gz`) is absent.
   Re-running with `-- --skip tier0_gatk_default_annotations` passes: 40 tests,
   nine already-ignored external/heavy oracle tests, one explicitly filtered
   missing-fixture test. No test was changed to hide this absence.
-- `cargo clippy -p nomics-hc -p nomics-gate -p nomics --all-targets` passes with
+- `cargo clippy -p bmb-hc -p bmb-gate -p bmb --all-targets` passes with
   existing workspace warnings. The pre-existing non-CUDA empty GPU read-length
   range is now selected with `cfg`, avoiding the new toolchain's denied lint;
   CUDA eligibility behavior is unchanged.
@@ -137,7 +137,7 @@ No new normalization is introduced. Output is BGZF through nomics-io.
 
 The full exome reproduction initially had 1,713,849 records against
 1,713,854 golden records. Aligning unchanged records isolated 112 differing
-nomics lines and 117 golden lines: 91 versus 96 reference blocks, 19 no-call
+bmb lines and 117 golden lines: 91 versus 96 reference blocks, 19 no-call
 records on each side, and two called variants on each side. The positional gate correctly reported
 many more mismatches after the first block-count shift; no gate normalization
 was changed to accommodate it. The deletion at chr1:84574341 is present and
@@ -189,25 +189,25 @@ and FORMAT omission, and the retained-allele median with a global best allele.
 ### Tier1 follow-up validation (2026-10-15)
 
 - Full Agilent v7 BED in **one HC task**, exact tier1 recal BAM:
-  `nomics dev gate-gvcf` reports **IDENTICAL**, normalized header identical,
+  `bmb dev gate-gvcf` reports **IDENTICAL**, normalized header identical,
   **1,713,854/1,713,854 records, zero mismatches**. Output:
-  `/tmp/nomics-gvcf-tier1-fixed.g.vcf.gz`; gate log:
-  `/tmp/nomics-gvcf-tier1-fixed-gate.log`.
+  `/tmp/bmb-gvcf-tier1-fixed.g.vcf.gz`; gate log:
+  `/tmp/bmb-gvcf-tier1-fixed-gate.log`.
 - Tier0 rerun: **IDENTICAL**, normalized header identical,
   **251,885/251,885 records, zero mismatches**. Output:
-  `/tmp/nomics-gvcf-tier0-fixed.g.vcf.gz`.
+  `/tmp/bmb-gvcf-tier0-fixed.g.vcf.gz`.
 - Normal-mode tier0 against the clean pre-GVCF baseline: **IDENTICAL**,
   normalized header and **1,047/1,047 records**. The user's full normal-mode
   tier1/WGS gates were already 18/18 each before this follow-up; those full
   normal-mode runs were not repeated here.
-- `cargo test -p nomics-hc -p nomics-gate -p nomics -- --skip tier0_gatk_default_annotations`:
+- `cargo test -p bmb-hc -p bmb-gate -p bmb -- --skip tier0_gatk_default_annotations`:
   **43 passed**, nine existing ignored tests, one explicitly skipped external
   fixture test (same absent external fixture described above).
-- `cargo clippy -p nomics-hc -p nomics-gate -p nomics --all-targets`: passes
+- `cargo clippy -p bmb-hc -p bmb-gate -p bmb --all-targets`: passes
   with existing warnings. Touched Rust files pass rustfmt; `git diff --check`
   passes. No new dependencies or unsafe code.
-- Follow-up files: `crates/nomics-hc/src/{refconfidence,call,annotate,vcf}.rs`,
-  `crates/nomics-hc/tests/gvcf.rs`, `docs/spec/gvcf.md`, `docs/GATES.md`.
+- Follow-up files: `crates/bmb-hc/src/{refconfidence,call,annotate,vcf}.rs`,
+  `crates/bmb-hc/tests/gvcf.rs`, `docs/spec/gvcf.md`, `docs/GATES.md`.
   The stack map was verified byte-identical to its state at follow-up start;
   no publication was attempted.
 

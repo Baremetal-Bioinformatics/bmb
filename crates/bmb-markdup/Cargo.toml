@@ -1,0 +1,23 @@
+[package]
+name = "bmb-markdup"
+description = "Duplicate marking matching GATK MarkDuplicates 4.6.2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+cuda = ["bmb-gpu/cuda"]
+hip = ["cuda", "bmb-gpu/hip"]
+# Test-only fault for `bmb verify`'s negative gate: among duplicates with
+# equal scores, keep the last instead of the first. Never in a release build.
+fault-tiebreak = []
+
+[dependencies]
+rayon.workspace = true
+bmb-io.workspace = true
+bmb-gpu.workspace = true
+
+[lints]
+workspace = true

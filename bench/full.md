@@ -1,8 +1,8 @@
 # Full exome, FASTQ → VCF (tier1, HG002 WES, 40.9M read pairs)
 
-`scripts/full_exome.sh tier1` on the Spark (2026-10-09, run `nomics-full-tier1-20261009-1747`). Every stage consumes our own previous output, and every boundary is then gated against the sarek 3.10.0 reference run (`tier1-wes-20261008-r1`).
+`scripts/full_exome.sh tier1` on the Spark (2026-10-09, run `bmb-full-tier1-20261009-1747`). Every stage consumes our own previous output, and every boundary is then gated against the sarek 3.10.0 reference run (`tier1-wes-20261008-r1`).
 
-| Stage | nomics wall | peak RSS | Gate |
+| Stage | bmb wall | peak RSS | Gate |
 |---|---:|---:|---|
 | prep (fastp 1.1.0) | 47.6 s | 30.7 GB | 24/24 chunk FASTQs IDENTICAL |
 | align, 12 chunks (BWA-MEM 0.7.19 + samtools sort; GPU seeds, dense SA) | 614.3 s (49–65 s each) | 23.5 GB | 12/12 chunk BAMs IDENTICAL |
@@ -17,15 +17,15 @@ Alignment is now 78 % of the total: 12 chunks run one after another, with the 5.
 - feeding prep's chunks straight into alignment, which also drops prep's chunk writes;
 - HaplotypeCaller reading `recal.bam` from memory instead of reloading it.
 
-## One process: `nomics run` (2026-10-09, run `nomics-fused-tier1-20261009-r1`)
+## One process: `bmb run` (2026-10-09, run `bmb-fused-tier1-20261009-r1`)
 
-`scripts/full_exome.sh tier1` now calls `nomics run --write-intermediates` once:
+`scripts/full_exome.sh tier1` now calls `bmb run --write-intermediates` once:
 - the index and dense SA are loaded once;
 - prep chunks are aligned from memory;
 - chunk BAMs, md.bam and recal.bam are written in the background;
 - markdup reads the chunk record sets, and HaplotypeCaller reads BQSR's records, from memory.
 
-| Stage | separate commands | `nomics run` |
+| Stage | separate commands | `bmb run` |
 |---|---:|---:|
 | prep | 47.6 s | 29.7 s |
 | align (12 chunks) | 614.3 s | 575.4 s |

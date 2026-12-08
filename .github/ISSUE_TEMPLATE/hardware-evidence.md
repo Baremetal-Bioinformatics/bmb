@@ -1,6 +1,6 @@
 ---
 name: Hardware profile or benchmark evidence
-about: Share a `nomics doctor` probe, tuned hardware profile, or verified benchmark run
+about: Share a `bmb doctor` probe, tuned hardware profile, or verified benchmark run
 title: "[hardware] <chip / GPU> (<RAM> GiB) — <workload>"
 labels: ["hardware-evidence"]
 ---
@@ -8,10 +8,10 @@ labels: ["hardware-evidence"]
 ### Hardware & Build
 - **Machine / Chip:** (e.g. Apple M4 Pro 24 GiB, M5 Max Mac Studio 128 GiB, DGX Spark GB10, AMD Strix Halo)
 - **OS & Backend:** (e.g. macOS 15.x `--features metal`, Ubuntu 24.04 `--features cuda` / `hip` / CPU)
-- **nomics commit:** (from `nomics doctor`)
+- **bmb commit:** (from `bmb doctor`)
 
-### `nomics doctor` Output
-Paste the output of `target/release/nomics doctor` (or attach the sealed `--json` file):
+### `bmb doctor` Output
+Paste the output of `target/release/bmb doctor` (or attach the sealed `--json` file):
 
 ```text
 

@@ -1,24 +1,24 @@
 # mosdepth QC: source port and release gates
 
-`nomics qc mosdepth --bam X.bam --prefix DIR/PREFIX --by targets.bed`
+`bmb qc mosdepth --bam X.bam --prefix DIR/PREFIX --by targets.bed`
 implements sarek's exome invocation of mosdepth 0.3.14.
 `--by 500 --no-per-base --fast-mode` implements its genome invocation.
 Window sizes and BED contents are inputs, not fixture-specific constants.
 `--threads` defaults to four and controls BAM decompression only.
-`nomics qc csi --bed-gz X.bed.gz --out X.csi [--levels 5]` rebuilds the
+`bmb qc csi --bed-gz X.bed.gz --out X.csi [--levels 5]` rebuilds the
 on-the-fly index layout independently from the BED's own virtual offsets.
 
-The production path is fresh safe Rust. It reads BAM with `nomics-io`, uses
+The production path is fresh safe Rust. It reads BAM with `bmb-io`, uses
 its existing BGZF writer and `FastDeflater`, and allocates the chromosome
-array through `nomics-mem::HostArray<u32>` (HostBuf). Wrapping u32 differences
+array through `bmb-mem::HostArray<u32>` (HostBuf). Wrapping u32 differences
 represent the source's int32 difference array without unsafe casts. The only
-added dependency edge is to the existing workspace `nomics-mem`; its lockfile
-entry is updated. No external dependency or `nomics-io` change is needed.
+added dependency edge is to the existing workspace `bmb-mem`; its lockfile
+entry is updated. No external dependency or `bmb-io` change is needed.
 No upstream source is vendored, linked, or executed by production code.
 
 ## Source ledger
 
-Sources were fetched outside the repository under `/tmp/nomics-*`.
+Sources were fetched outside the repository under `/tmp/bmb-*`.
 Line references below are to these tags, not moving branches.
 
 | Entry point | Source and lines | Confirmed behavior |
@@ -190,9 +190,9 @@ against their respective published indexes. It separately reports rebuilt-index
 block-size equality and cross-file index block sizes/within-block fields.
 No provenance, coordinates, bin, statistic or formatting field is masked.
 
-`NOMICS_RUNS` defaults to `~/omics/runs`; `NOMICS_QC_BIN` selects a release binary;
-`NOMICS_MOSDEPTH_BED` overrides `~/omics/data/Agilent_v7.bed`.
-`NOMICS_MOSDEPTH_ONLY` optionally selects one run for iteration. Missing inputs
+`BMB_RUNS` defaults to `~/omics/runs`; `BMB_QC_BIN` selects a release binary;
+`BMB_MOSDEPTH_BED` overrides `~/omics/data/Agilent_v7.bed`.
+`BMB_MOSDEPTH_ONLY` optionally selects one run for iteration. Missing inputs
 or goldens explicitly skip that BAM; present BAM sizes must match the six
 specified completed-copy sizes before use. Failed gates retain outputs in the
 test's temporary directory and report the first differing byte.
@@ -276,9 +276,9 @@ shapes arise from the source's compressed-distance compaction described above.
 | tier1 / HG002_WES.recal | per-base.bed.gz.csi | 79424 | 174 / 233 | 519642 / 520074 |
 | tier1 / HG002_WES.recal | regions.bed.gz.csi | 223 | 22 / 181 | 1474893 / 1474893 |
 
-Validation: `cargo build --release -p nomics`, `cargo test -p nomics-qc`
+Validation: `cargo build --release -p bmb`, `cargo test -p bmb-qc`
 (13 unit tests, the existing eight VCF gates, and all **18 text + 10 BED +
-10 two-sided CSI** mosdepth gates), and `cargo clippy -p nomics-qc -p nomics`.
+10 two-sided CSI** mosdepth gates), and `cargo clippy -p bmb-qc -p bmb`.
 An additional `--all-targets --no-deps` clippy run checks the new test code.
 There are no new warnings; existing warnings in other workspace crates remain.
-`nomics-io` was untouched. None of the six BAMs or any golden was modified.
+`bmb-io` was untouched. None of the six BAMs or any golden was modified.

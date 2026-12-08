@@ -1,0 +1,21 @@
+[package]
+name = "bmb-gpu"
+description = "GPU kernels behind a C ABI: CUDA (`cuda`), HIP (`hip`), Metal (`metal`), or a stub backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+cuda = []
+# AMD (ROCm): shim/*.cu built with hipcc through shim/hip/; implies `cuda`.
+hip = ["cuda"]
+metal = []
+
+[dependencies]
+bmb-mem.workspace = true
+rayon.workspace = true
+
+[lints]
+workspace = true

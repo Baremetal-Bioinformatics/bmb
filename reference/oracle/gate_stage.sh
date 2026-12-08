@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gate_stage.sh EXAMPLE TAGS... : run a nomics-align dump example on every tier0
+# gate_stage.sh EXAMPLE TAGS... : run a bmb-align dump example on every tier0
 # chunk and compare each tag's lines with the oracle dumps (~/omics/oracle/dumps).
 set -uo pipefail
 EX=$1; shift

@@ -1,0 +1,26 @@
+# bmb hardware profile: Apple Silicon (16-48 GiB unified memory, Metal).
+# Tab-separated: key, then values. Verified against bench/metal.md (M4 Pro 24 GiB).
+format	bmb-profile/1
+id	apple-metal-compact
+title	Apple Silicon Compact (Metal, <=48 GiB)
+backend	metal
+match_arch	aarch64
+min_memory_gib	16
+max_memory_gib	48
+status	experimental
+# Recommended runtime environment variables.
+env	BMB_GPU_SEED	1
+env	BMB_GPU_EXTEND	fused
+env	BMB_GPU_EXTEND_LANES	3
+env	BMB_GPU_EXTEND_READS	8192
+env	BMB_HC_PER_CONTIG	1
+# Recommended `bmb run` flags.
+flag	--dense-sa-interval	0
+flag	--spill-prep	true
+# Workload fit guidance: tier, rating (recommended|fits|tight|insufficient), note.
+fit	quick	recommended	Synthetic mini-gate (<15 s, <1 GiB RAM)
+fit	tier0	recommended	Chr20 exome slice (~10.2 s, ~10.3 GB RSS on 24 GiB M4 Pro, 41/41 PASS)
+fit	exome	fits	Use --spill-prep and per-contig HC to stay under 16 GiB RAM
+fit	wgs20	fits	Full 30x chr20 slice (~9m13s, 13.9 GB RSS on 24 GiB M4 Pro, 41/41 PASS)
+fit	wgs30	tight	64+ GiB unified memory recommended for full 30x WGS speed
+evidence	bench/metal.md

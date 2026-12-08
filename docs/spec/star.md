@@ -146,7 +146,7 @@ Relevant for `nf-core/rnavar` or custom runs (`Genome_genomeLoad.cpp` L382–410
 
 ### 1.3 Notes for downstream pipeline reuse (`scrnaseq` / `rnavar`) **[source]**
 
-* **`nf-core/scrnaseq 4.2.0` (STARsolo)**: single-end cDNA read (`readNmates = 1`, `readNends = 2` with barcode read in R1), `Lread = readLength[0]` (no spacer base; note the `(Lread - 1)` quirk in §§3.2, 4.5!), `--outSAMtype BAM SortedByCoordinate` (uses `BAMoutput::coordOneAlign` / `bamSortByCoordinate`), `--soloType CB_UMI_Simple`, and `Transcriptome` gene/exon tables feed `nomics-solo`.
+* **`nf-core/scrnaseq 4.2.0` (STARsolo)**: single-end cDNA read (`readNmates = 1`, `readNends = 2` with barcode read in R1), `Lread = readLength[0]` (no spacer base; note the `(Lread - 1)` quirk in §§3.2, 4.5!), `--outSAMtype BAM SortedByCoordinate` (uses `BAMoutput::coordOneAlign` / `bamSortByCoordinate`), `--soloType CB_UMI_Simple`, and `Transcriptome` gene/exon tables feed `bmb-solo`.
 * **`nf-core/rnavar`**: paired-end STAR 2.7.11b with `--twopassMode Basic` and typically `--outSAMtype BAM SortedByCoordinate`, no `TranscriptomeSAM`, often `--outSAMattrRGline` and `--outSAMunmapped Within`.
 
 ### 1.4 High-level execution flow (`STAR.cpp` L135–312) **[source]**
@@ -808,7 +808,7 @@ if (P.quant.trSAM.bamYes) {
 | `Aligned.out.bam` | **record-identical** (and byte-identical with same BGZF level) | **identical record multiset**, different chunk order | Threads grab ~14.9 MB FASTQ chunks under `mutexInRead` and flush 50 MB BAM buffers under `mutexOutSAM` in completion order (`BAMoutput.cpp` L56–63). Every single record's fields (including `0x100`, `HI`, `AS`, `NM`, `MD`, `XS`) are **100% identical**! |
 | `Aligned.toTranscriptome.out.bam` | **record-identical** | **identical records except chunk order & `0x100` primary bit on `nAlignT > 1`** | Each thread seeds its own `mt19937(0)` (`ReadAlign.cpp` L11); which thread draws for which read depends on chunk racing. Every other field (`refID`, `pos`, `MAPQ`, `CIGAR`, `SEQ`, `QUAL`, `NH`, `HI`, `RG`, and alignment order per read) is **100% identical**! |
 
-**How parallel Rust (`nomics-star`) achieves BOTH byte-exactness vs `--runThreadN 1` AND full gate pass vs 12-thread STAR**:
+**How parallel Rust (`bmb-star`) achieves BOTH byte-exactness vs `--runThreadN 1` AND full gate pass vs 12-thread STAR**:
 1. **Deterministic parallel chunking**: split the FASTQ pair stream into fixed-count read batches (e.g., 16,384 read pairs per batch). Map every batch in parallel across all CPU cores (and optionally GPU-batch seed search).
 2. **Deterministic global RNG schedule for `toTranscriptome` primary bit**: because `quantTranscriptome` consumes **exactly 1** `uniform_real_distribution<double>` draw per mapped read (`unmapType < 0`), once a batch finishes alignment in parallel, a cheap sequential ordered commit step (walking batches in input order `0, 1, 2, ...`) steps a single `mt19937(runRNGseed)` across the mapped reads in input order to assign `primaryFlag`, emits BAM records in input read order, and folds `Stats` + `OutSJ`!
 3. **Result**:
@@ -817,18 +817,18 @@ if (P.quant.trSAM.bamYes) {
      * `SJ.out.tab`: **byte-identical**.
      * `Log.final.out` (excl. timestamps/speed): **byte-identical**.
      * `Aligned.out.bam`: **100% record-identical** after sorting by `(QNAME, HI, FLAG&0xc0)` (same record set, zero field differences).
-     * `Aligned.toTranscriptome.out.bam`: **100% record-identical** after sorting by `(QNAME, HI, FLAG&0xc0)` and normalizing `FLAG & ~0x100` (and downstream `nomics-quant` / Salmon alignment mode ignores `0x100` completely!).
+     * `Aligned.toTranscriptome.out.bam`: **100% record-identical** after sorting by `(QNAME, HI, FLAG&0xc0)` and normalizing `FLAG & ~0x100` (and downstream `bmb-quant` / Salmon alignment mode ignores `0x100` completely!).
 
 ---
 
 ## 8. Implementation architecture & phased build plan
 
-### 8.1 Crate layout (`crates/nomics-star/`)
+### 8.1 Crate layout (`crates/bmb-star/`)
 
-Follow workspace rules: fresh Rust code, no bioinformatics/compression crate dependencies (`nomics-io` for FASTQ gzip inflate and BGZF/BAM writing, `nomics-mem::HostBuf` for hugepage-backed 2 MiB-aligned large buffers, `nomics-gpu` for optional CUDA kernels behind `--features cuda`).
+Follow workspace rules: fresh Rust code, no bioinformatics/compression crate dependencies (`bmb-io` for FASTQ gzip inflate and BGZF/BAM writing, `bmb-mem::HostBuf` for hugepage-backed 2 MiB-aligned large buffers, `bmb-gpu` for optional CUDA kernels behind `--features cuda`).
 
 ```
-crates/nomics-star/
+crates/bmb-star/
 ├── Cargo.toml
 └── src/
     ├── lib.rs              // Public API: StarConfig, StarIndex, StarPipeline, AlignOutputSink
@@ -845,14 +845,14 @@ crates/nomics-star/
     ├── transcriptome.rs    // Transcriptome tables, quantAlign, alignToTranscript, mt19937 primary draw
     ├── bam.rs              // BAM header + record encoder (compact BAM int tags, NM/MD, XS, RG, reg2bin)
     ├── stats.rs            // Log.final.out counters & exact formatting
-    ├── sink.rs             // Output sinks: DiskBamSink, InMemoryQuantSink (fused nomics-quant), CoordSortSink (STARsolo/rnavar)
+    ├── sink.rs             // Output sinks: DiskBamSink, InMemoryQuantSink (fused bmb-quant), CoordSortSink (STARsolo/rnavar)
     └── runner.rs           // Two-pass orchestrator: batch reader -> parallel align/seed -> ordered commit
 ```
 
 ### 8.2 Memory layout & GPU seed batching (`HostBuf` + `SeedBatcher`)
 
 * **Zero-copy unified memory on Spark (GB10)**:
-  * `Genome` (~3.27 GB), `SA` (~25.4 GB), and `SAindex` (~1.57 GB) live in `nomics_mem::HostBuf` (2 MiB aligned, `MADV_HUGEPAGE` before first touch). Never `cudaHostRegister`, never large `cudaMalloc`.
+  * `Genome` (~3.27 GB), `SA` (~25.4 GB), and `SAindex` (~1.57 GB) live in `bmb_mem::HostBuf` (2 MiB aligned, `MADV_HUGEPAGE` before first touch). Never `cudaHostRegister`, never large `cudaMalloc`.
   * For Pass 2, `SApass2` (~25.5 GB with headroom for `limitSjdbInsertNsj` novel junctions) is pre-allocated in a single `HostBuf` using STAR's exact tail-aligned layout (`SA` sits at the end of `SApass2`, then Pass-2 merge writes linearly from the front of `SApass2` without allocating a second 25 GB copy!).
 * **`SeedBatcher` trait (`seed.rs`)**:
   ```rust
@@ -873,7 +873,7 @@ crates/nomics-star/
   }
   ```
   * **Why seeding is the ideal GPU target**: `maxMappableLength2strands` (`SAi` lookup + `SA` binary search over 25 GB) accounts for **~65–75% of STAR's mapping time**, is purely read-only over `(G, SA, SAi)`, and is latency-bound on random DRAM accesses (~25–35 random reads per MMP query).
-  * **Wavefront batching**: for a batch of 65,536 read pairs (~131k mates), Wave 0 launches all initial `(ip, iDir, istart)` queries simultaneously in one CUDA kernel (`crates/nomics-gpu/shim/star_seed.cu`) reading `HostBuf` pointers in place; queries whose `Lmapped + L + seedMapMin < split_len` advance into Wave 1, Wave 2, ... (typically 2–4 waves finish >99% of reads).
+  * **Wavefront batching**: for a batch of 65,536 read pairs (~131k mates), Wave 0 launches all initial `(ip, iDir, istart)` queries simultaneously in one CUDA kernel (`crates/bmb-gpu/shim/star_seed.cu`) reading `HostBuf` pointers in place; queries whose `Lmapped + L + seedMapMin < split_len` advance into Wave 1, Wave 2, ... (typically 2–4 waves finish >99% of reads).
   * **CPU vs GPU equivalence**: `star_seed.cu` executes the exact `SAi` + `maxMappableLength` + `findMultRange` integer loop from §3.3, producing **bit-for-bit identical** `(sa_start, sa_end, max_len)` tuples to `CpuSeedBatcher`—and must beat saturated multi-core CPU `CpuSeedBatcher` on Spark before shipping.
 
 ### 8.3 In-memory pipeline fusion (eliminating 14 GB of intermediate BAM I/O)
@@ -883,11 +883,11 @@ On `NA12716_20M` (20M read pairs), STAR writes:
 * `NA12716_20M.Aligned.toTranscriptome.out.bam`: **10.09 GB** (BGZF level 1)
 
 Via `AlignOutputSink` (`sink.rs`):
-* **Fused RNA-seq (`nomics rnaseq`)**:
-  * Projected transcriptome alignments (`alignT[0..nAlignT-1]`) stream directly in memory into `nomics-quant` (Salmon alignment-mode equivalence-class / fragment-length / bias accumulator), avoiding **10.09 GB** of BGZF compression, disk write, disk read, and BGZF decompression!
-  * Genomic alignments stream directly into coordinate sorting + `nomics-markdup` + `nomics-count` (`featureCounts`) + QC metrics without round-tripping the **3.98 GB** unsorted BAM through disk (while still supporting `--emit-bam` for standalone parity gating).
-* **Fused STARsolo (`nomics scrnaseq`)**:
-  * Single-end cDNA alignments stream directly into `nomics-solo` gene/exon classification + CB/UMI counting without materializing intermediate unsorted BAMs.
+* **Fused RNA-seq (`bmb rnaseq`)**:
+  * Projected transcriptome alignments (`alignT[0..nAlignT-1]`) stream directly in memory into `bmb-quant` (Salmon alignment-mode equivalence-class / fragment-length / bias accumulator), avoiding **10.09 GB** of BGZF compression, disk write, disk read, and BGZF decompression!
+  * Genomic alignments stream directly into coordinate sorting + `bmb-markdup` + `bmb-count` (`featureCounts`) + QC metrics without round-tripping the **3.98 GB** unsorted BAM through disk (while still supporting `--emit-bam` for standalone parity gating).
+* **Fused STARsolo (`bmb scrnaseq`)**:
+  * Single-end cDNA alignments stream directly into `bmb-solo` gene/exon classification + CB/UMI counting without materializing intermediate unsorted BAMs.
 
 ### 8.4 Phased build & verification plan
 
@@ -908,7 +908,7 @@ Each phase is gated against a pinned **STAR 2.7.11b `--runThreadN 1` oracle** bu
 * **Phase 4 — Transcriptome Projection & Full 20M Golden Gate (`transcriptome.rs`, `runner.rs`, `sink.rs`)**:
   * Implement `Transcriptome::quantAlign`, `alignToTranscript`, exact `mt19937` draw schedule, `Aligned.toTranscriptome.out.bam` writer.
   * Gate against `--runThreadN 1` oracle: **100% record-identical** on both BAMs, `SJ.out.tab`, `Log.final.out`.
-  * Gate on the Spark against full 20M `nf-core/rnaseq` golden (`NA12716_20M`): **byte-identical** `SJ.out.tab` and `Log.final.out` counts, **100% record-identical** genomic BAM (modulo record order) and transcriptome BAM (modulo record order & `0x100`), plus **byte-identical** `quant.sf` when fused directly into `nomics-quant`.
+  * Gate on the Spark against full 20M `nf-core/rnaseq` golden (`NA12716_20M`): **byte-identical** `SJ.out.tab` and `Log.final.out` counts, **100% record-identical** genomic BAM (modulo record order) and transcriptome BAM (modulo record order & `0x100`), plus **byte-identical** `quant.sf` when fused directly into `bmb-quant`.
 * **Phase 5 — Optional CUDA Seed Batching (`star_seed.cu`) & Pipeline Fusion**:
   * Implement `GpuSeedBatcher` reading `HostBuf` (`Genome`, `SA`, `SAindex`) in place via wavefront batches.
   * Verify **bit-for-bit identical** `SeedHit` output vs `CpuSeedBatcher`, benchmark against saturated 20-core CPU on the Spark, and ship only if GPU beats saturated CPU end-to-end.

@@ -8,7 +8,7 @@ For each candidate VCF:
 - vs GIAB v4.2.1 inside (truth bed AND targets): TP/FP/FN on exact
   (chrom, pos, ref, alt, GT-class) matches. No allele normalization, so this
   is a coarse, comparable proxy, not a hap.py replacement; it is applied
-  identically to the golden (== nomics, which is identical to the golden).
+  identically to the golden (== bmb, which is identical to the golden).
 """
 import argparse
 import bisect
@@ -92,7 +92,7 @@ def main():
     region = (read_bed(a.truth_bed), read_bed(a.targets))
     _, truth = read_vcf(a.truth)
     g_lines, g_calls = read_vcf(a.golden)
-    print(f"golden (sarek == nomics): {len(g_lines)} records")
+    print(f"golden (sarek == bmb): {len(g_lines)} records")
     tp, fp, fn, p, r, f1 = vs_truth(g_calls, truth, region)
     print(f"  vs GIAB (truth bed AND targets): TP {tp} FP {fp} FN {fn}  precision {p:.5f} recall {r:.5f} F1 {f1:.5f}")
     for spec in a.vcf:

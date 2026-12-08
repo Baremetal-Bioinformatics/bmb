@@ -1,6 +1,6 @@
 # Reproducing the results
 
-There are two levels of checking. The first needs only nomics, the public 30× FASTQs and
+There are two levels of checking. The first needs only bmb, the public 30× FASTQs and
 the digest manifest shipped in `reference/`. The second regenerates the sarek goldens
 themselves, which takes about 12 hours of compute for the 30× genome.
 
@@ -10,8 +10,8 @@ The scripts assume this fixed layout under `$HOME/omics`:
 ~/omics/
   data/     FASTQs and the exome BED
   ref/      GATK.GRCh38 (iGenomes layout) and sarek-3.10.0
-  cache/    nomics' index caches (built on first use)
-  runs/     sarek goldens and nomics runs
+  cache/    bmb' index caches (built on first use)
+  runs/     sarek goldens and bmb runs
   new_omics/  this repository
 ```
 
@@ -29,15 +29,15 @@ Put the FASTQs at the paths in `reference/samplesheet.*.csv` (`data/fastq/` for 
 `aria2c -x 16`); a single HTTPS stream from ENA can be very slow. Verify the md5s: one
 early download had the right size and the wrong content.
 
-The smaller tiers are derived from these. tier0 needs the tier1 golden first: `nomics dev
-tier0` selects its pairs from sarek's tier1 md.bam (see `crates/nomics/src/tier0.rs`).
+The smaller tiers are derived from these. tier0 needs the tier1 golden first: `bmb dev
+tier0` selects its pairs from sarek's tier1 md.bam (see `crates/bmb/src/tier0.rs`).
 tier0nv is made from tier0 with `reference/make_tier0nv.py`, and the 1/12 genome slice is the
 first 1/12 of the 30× read pairs.
 
 ## 2. Build
 
 ```bash
-cargo build --release -p nomics --features cuda
+cargo build --release -p bmb --features cuda
 ```
 
 ```bash
@@ -46,29 +46,38 @@ cargo test --workspace
 
 Without `--features cuda` you get the CPU-only build (any Linux or macOS machine); the tests
 run in either. Some tests need large fixtures that are not in the repository; they skip
-unless `NOMICS_FIXTURES` points at a directory holding them.
+unless `BMB_FIXTURES` points at a directory holding them.
 
 ## 3. Check a run against the shipped digests (no sarek needed)
 
 `reference/wgs30-x86-r1.digest.tsv` (and, for the exomes, `reference/tier1-wes-20261008-r1.digest.tsv` and
 `reference/tier0-wes-20261008-r1.digest.tsv`) holds a normalized SHA-256 digest and record count for every artifact sarek published in the
-golden run, computed with the normalizations in [docs/GATES.md](docs/GATES.md). A nomics run whose
+golden run, computed with the normalizations in [docs/GATES.md](docs/GATES.md). A bmb run whose
 digests match has the same content as sarek's, artifact by artifact.
 
-30× whole genome (about an hour on a DGX Spark; peak memory about 77 GB):
+30× whole genome in the default fused mode, the headline run (about 52 minutes on a DGX
+Spark; peak memory about 77 GB):
+
+```bash
+BMB_NO_INTERMEDIATES=1 scripts/full_exome.sh wgs30
+```
+
+The script evicts page caches (and compacts memory if a sudoers rule allows `tee
+/proc/sys/vm/compact_memory`; otherwise that step is skipped), then runs `bmb run` with GPU
+seeding and the golden run's scatter order and read-group `DS`. It writes only the final VCF
+and gates it: against the manifest's `vcf` row (`bmb dev digest --final-only`, then
+`bmb dev digest-compare`), or record by record against sarek's VCF when that golden is at
+`~/omics/runs/wgs30-x86-hcjava/`. It prints the stage timings, `PASS vcf` and a verdict. If
+GPU buffers or the index fall back to small pages because memory is fragmented, it writes
+`timing_suspect.txt`: the output is still exact, but the time is not comparable. A fresh
+boot gives the best times.
+
+The same genome with every stage boundary written and gated (about an hour; one PASS line
+per artifact, 41):
 
 ```bash
 scripts/full_exome.sh wgs30
 ```
-
-The script evicts page caches (and compacts memory if a sudoers rule allows `tee
-/proc/sys/vm/compact_memory`; otherwise that step is skipped), runs `nomics run` with GPU
-seeding and the golden run's scatter order and read-group `DS`, then runs `nomics dev digest`
-and `nomics dev digest-compare` against the manifest. It prints the stage timings, one PASS
-line per artifact (41) and a verdict. If GPU
-buffers or the index fall back to small pages because memory is fragmented, it writes
-`timing_suspect.txt`: the outputs are still exact, but the time is not comparable. A fresh
-boot gives the best times.
 
 tier0, on any machine (a few minutes; `cpu` or `metal`), once you have the tier0 FASTQs
 in `~/omics/data/tier0/`:
@@ -81,7 +90,7 @@ The full tier1 exome, without sarek, on any machine with the ENA FASTQs (md5-che
 Agilent v7 BED. Its golden's bwa `@RG DS` is the FASTA path on the Spark, so pass that path:
 
 ```bash
-nomics verify --against reference/tier1-wes-20261008-r1.digest.tsv \
+bmb verify --against reference/tier1-wes-20261008-r1.digest.tsv \
   --fastq1 SRR14724482_1.fastq.gz --fastq2 SRR14724482_2.fastq.gz --targets Agilent_v7.bed \
   --read-group-ds <the golden's FASTA path> --reference /path/to/GATK.GRCh38 --outdir verify-tier1/
 ```
@@ -115,14 +124,15 @@ Notes:
   of HaplotypeCaller is the same on both platforms.
 - **Record the scatter order.** Whole-genome outputs depend on the order in which sarek's
   parallel tasks finish. `reference/*.scatter-order.txt` holds it for each golden, and
-  `nomics run --scatter-order` reproduces it.
-- `scripts/full_exome.sh <tier>` gates every artifact of a nomics run against a golden
+  `bmb run --scatter-order` reproduces it.
+- `scripts/full_exome.sh <tier>` gates every artifact of a bmb run against a golden
   directory (`tier1`, `tier1joint`, `tier0`, `tier0nv`, `wgs20`) or, for `wgs30`, against the
-  digest manifest.
+  digest manifest. With `BMB_NO_INTERMEDIATES=1` it runs the default fused mode and gates
+  the final VCF only.
 
 ## 5. Benchmarks
 
-`scripts/bakeoff/spark_campaign.sh` runs the sarek and nomics timings in [RESULTS.md](RESULTS.md):
+`scripts/bakeoff/spark_campaign.sh` runs the sarek and bmb timings in [RESULTS.md](RESULTS.md):
 one run at a time, page caches evicted between runs, a 5-second CPU/GPU/memory sampler
 alongside. It can also time third-party pipelines on the same inputs; those need their own
 containers and licenses, and their results are not published here.

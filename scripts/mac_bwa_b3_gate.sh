@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run under lockf -k /tmp/nomics-heavy.lock; builds only this checkout's target.
+# Run under lockf -k /tmp/bmb-heavy.lock; builds only this checkout's target.
 # Every path uses the same two unmodified BWA -B 3 fixtures; SAM records must
 # match literally, and BAMs use the existing GATES.md normalization.
 # Paths: neon and portable (CPU scoring), then metal-fused (Metal seeding, fused
@@ -11,29 +11,29 @@ set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 export CARGO_TARGET_DIR="$REPO/target"
 OUT=${1:-$CARGO_TARGET_DIR/b3-validation}
-FIX=${NOMICS_B3_FIXTURE:-$HOME/omics-fixtures/bwa-b3-tier0}
-IDX=${NOMICS_BWA_INDEX:-$HOME/omics/ref/GATK.GRCh38/Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64}
-DENSE=${NOMICS_DENSE_SA:-$HOME/omics/cache/sa4.GATK.GRCh38.nsa}
-: "${NOMICS_RG_DS:?set NOMICS_RG_DS to the read-group DS path of the goldens (see scripts/mac_tier0.sh)}"; export NOMICS_RG_DS
+FIX=${BMB_B3_FIXTURE:-$HOME/omics-fixtures/bwa-b3-tier0}
+IDX=${BMB_BWA_INDEX:-$HOME/omics/ref/GATK.GRCh38/Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64}
+DENSE=${BMB_DENSE_SA:-$HOME/omics/cache/sa4.GATK.GRCh38.nsa}
+: "${BMB_RG_DS:?set BMB_RG_DS to the read-group DS path of the goldens (see scripts/mac_tier0.sh)}"; export BMB_RG_DS
 mkdir -p "$OUT"
 for path in ${PATHS:-neon portable metal-fused}; do
-    features=(); gpu_env=(NOMICS_GPU_EXTEND=fused)
+    features=(); gpu_env=(BMB_GPU_EXTEND=fused)
     case $path in
         neon) ;;
-        portable) features=(--features nomics-align/portable) ;;
-        metal-fused) features=(--features nomics/metal,nomics-align/metal); gpu_env=(NOMICS_GPU_SEED=1 NOMICS_TIMING=1 NOMICS_GPU_EXTEND=fused) ;;
+        portable) features=(--features bmb-align/portable) ;;
+        metal-fused) features=(--features bmb/metal,bmb-align/metal); gpu_env=(BMB_GPU_SEED=1 BMB_TIMING=1 BMB_GPU_EXTEND=fused) ;;
         *) echo "unknown path $path" >&2; exit 2 ;;
     esac
-    /usr/bin/time -l cargo build --manifest-path "$REPO/Cargo.toml" --release -p nomics -p nomics-align --bin nomics --example align_chunk ${features[@]+"${features[@]}"} > "$OUT/build-$path.log" 2>&1
+    /usr/bin/time -l cargo build --manifest-path "$REPO/Cargo.toml" --release -p bmb -p bmb-align --bin bmb --example align_chunk ${features[@]+"${features[@]}"} > "$OUT/build-$path.log" 2>&1
     for chunk in 0001 0002; do
         prefix="$OUT/$path-$chunk"
         # The CPU paths still ask for GPU extension: a build without a GPU
         # must fall back to the CPU and give the same records.
-        /usr/bin/time -l env "${gpu_env[@]}" NOMICS_SAM_OUTPUT="$prefix.sam" \
+        /usr/bin/time -l env "${gpu_env[@]}" BMB_SAM_OUTPUT="$prefix.sam" \
             "$CARGO_TARGET_DIR/release/examples/align_chunk" "$IDX" \
             "$FIX/$chunk.HG002_WES-L1_R1.fastp.fastq.gz" \
             "$FIX/$chunk.HG002_WES-L1_R2.fastp.fastq.gz" \
-            "$prefix.bam" "${NOMICS_THREADS:-8}" "$DENSE" 3 > "$prefix.log" 2>&1
+            "$prefix.bam" "${BMB_THREADS:-8}" "$DENSE" 3 > "$prefix.log" 2>&1
         python3 - "$FIX/$chunk.B3.sam.gz" "$prefix.sam" <<'PY'
 import gzip, sys
 with gzip.open(sys.argv[1], 'rb') as f:
@@ -43,7 +43,7 @@ with open(sys.argv[2], 'rb') as f:
 assert actual == expected, f'SAM differs: {sys.argv[2]}'
 print(f'PASS literal SAM: {sys.argv[2]}, {actual.count(bytes([10]))} records')
 PY
-        /usr/bin/time -l "$CARGO_TARGET_DIR/release/nomics" dev gate-bam \
+        /usr/bin/time -l "$CARGO_TARGET_DIR/release/bmb" dev gate-bam \
             --ours "$prefix.bam" --golden "$FIX/HG002_WES.$chunk.B3.bam" > "$prefix.gate.log" 2>&1
         cat "$prefix.gate.log"
         if [[ $path == metal-* ]]; then

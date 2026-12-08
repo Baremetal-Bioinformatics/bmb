@@ -4,7 +4,7 @@
 # runtime), and a perf CPU profile. Writes summary.txt with align time, GPU
 # busy share and per-kernel GPU time (nsys), and the top CPU symbols (perf).
 #
-#   nohup flock "${NOMICS_LOCK:-$HOME/.cache/nomics-resource.lock}" timeout 3h scripts/profile_chunk.sh [out] &   (Spark)
+#   nohup flock "${BMB_LOCK:-$HOME/.cache/bmb-resource.lock}" timeout 3h scripts/profile_chunk.sh [out] &   (Spark)
 #   CHUNKS=1 (default) picks the chunk(s), as for wgs30_align_gate.sh.
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -18,7 +18,7 @@ align() { grep -m1 "align-only" "$1/run.log" | sed 's/.*: //'; }
 "$REPO/scripts/wgs30_align_gate.sh" "$OUT/plain" > "$OUT/plain.log" 2>&1
 say "plain: align $(align "$OUT/plain"); $(gates "$OUT/plain")"
 
-NOMICS_WRAP="nsys profile --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none --force-overwrite=true -o $OUT/nsys/chunk" \
+BMB_WRAP="nsys profile --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none --force-overwrite=true -o $OUT/nsys/chunk" \
   "$REPO/scripts/wgs30_align_gate.sh" "$OUT/nsys-run" > "$OUT/nsys-run.log" 2>&1
 say "nsys: align $(align "$OUT/nsys-run"); $(gates "$OUT/nsys-run")"
 if [ -f "$OUT/nsys/chunk.nsys-rep" ]; then
@@ -58,7 +58,7 @@ if tr:
 PY
 fi
 
-NOMICS_WRAP="perf record -F 199 -g -o $OUT/perf/perf.data --" \
+BMB_WRAP="perf record -F 199 -g -o $OUT/perf/perf.data --" \
   "$REPO/scripts/wgs30_align_gate.sh" "$OUT/perf-run" > "$OUT/perf-run.log" 2>&1
 say "perf: align $(align "$OUT/perf-run"); $(gates "$OUT/perf-run")"
 if [ -f "$OUT/perf/perf.data" ]; then

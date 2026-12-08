@@ -50,7 +50,7 @@ class SummaryTests(unittest.TestCase):
 case "$1" in
   --version) echo 'cargo mock';;
   build) exit "${MOCK_BUILD_EXIT:-0}";;
-  test) printf 'example\\tmock\\t%s\\tfixture\\n' "${MOCK_DECISION:-executed}" >> "$NOMICS_FIXTURE_LOG"; exit "${MOCK_TEST_EXIT:-0}";;
+  test) printf 'example\\tmock\\t%s\\tfixture\\n' "${MOCK_DECISION:-executed}" >> "$BMB_FIXTURE_LOG"; exit "${MOCK_TEST_EXIT:-0}";;
 esac
 """)
             cargo.chmod(0o755)

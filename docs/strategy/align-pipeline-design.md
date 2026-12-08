@@ -26,7 +26,7 @@ only moves work from CPU to GPU, so it pays only if one side ends up clearly hea
 
 | # | Barrier or overhead | Where |
 |---|---|---|
-| B1 | Only chunk 0 aligns while prep runs: `FollowReader` reads chunks in order, so alignment runs at 1/12 of prep's output rate for the first ~330–460 s | `nomics/src/pipeline.rs:139-179, 1077-1092` |
+| B1 | Only chunk 0 aligns while prep runs: `FollowReader` reads chunks in order, so alignment runs at 1/12 of prep's output rate for the first ~330–460 s | `bmb/src/pipeline.rs:139-179, 1077-1092` |
 | B2 | GPU seeding runs on the single producer thread, which blocks on `cudaEventSynchronize` before reading the next batch | `mem.rs:1439-1464`, `seed.cu:594` |
 | B3 | Seeding and rescue both use the legacy default stream, so they serialize on the GPU; rescue also holds a global mutex across in-flight batches | `mem.rs:400-405`, `ksw.cu:623` |
 | B4 | Each tile runs five barriers in sequence (chains → plan → GPU, blocking → post → replay). A lane's CPU idles during its own kernel; only two lanes overlap | `mem.rs:904-1030`, `fused.cu:343-370` |
@@ -108,11 +108,11 @@ measured first**, not a free-for-all.
 ### 5. Output (B7, small)
 
 `sort_bam` gets a parallel key sort. BGZF deflate threads during alignment follow free CPU
-(`NOMICS_MARKDUP_OVERLAP_THREADS`); only measure, since deflate is ~1.4% of CPU here.
+(`BMB_MARKDUP_OVERLAP_THREADS`); only measure, since deflate is ~1.4% of CPU here.
 
 ### 6. Knobs for the follow-up levers
 
-- **Two-pass GPU seeding (G-08)** becomes an S1 option (`NOMICS_GPU_SEED_TWO_PASS`), so
+- **Two-pass GPU seeding (G-08)** becomes an S1 option (`BMB_GPU_SEED_TWO_PASS`), so
   "CPU-bound vs GPU-bound" is decided by measurement.
 - **The CPU-lane share in S2** stays.
 
@@ -126,7 +126,7 @@ The 30× peak is 80 GB today; the budget is ≤ 90 GB. Per live batch:
 
 Three live batches plus four in-flight tiles is about 9 GB, close to today's set (2 in
 flight + 2 queued + 1 reading). The open question is the chunk-0 fix (section 4). Measure
-peak RSS on every full run, and add a sum of live-batch bytes under `NOMICS_TIMING`.
+peak RSS on every full run, and add a sum of live-batch bytes under `BMB_TIMING`.
 
 ## Delivery, in gated steps (each kept only if exact and not slower)
 
@@ -166,7 +166,7 @@ What changed:
 - **Engines:** fused, two-pass and rescue engines are pooled and reused across batches,
   keeping their HostBufs and streams.
 - **Streams:** stream creates per 30× chunk fell from 970 to 7.
-- **Async GPU calls:** a `*_launch` → ticket → `nomics_ticket_wait` ABI. A ticket owns its
+- **Async GPU calls:** a `*_launch` → ticket → `bmb_ticket_wait` ABI. A ticket owns its
   engine until it is waited; every error path after a launch drains.
 - **Seeding:** a seeder thread between reader and aligners, with seeding on its own stream.
 - **Rescue:** its own stream, with no global mutex.
@@ -190,7 +190,7 @@ Results:
   same way.
 - **Audit (GPT-6 Astra):** every production GPU buffer is now a HostBuf, with no in-flight
   lifetime, ordering or pool-deadlock defect. PairHMM's post-launch error path now drains.
-- **Stress gate (`NOMICS_SEED_VERIFY=1`):**
+- **Stress gate (`BMB_SEED_VERIFY=1`):**
   - full 30× run: 41/41 identical, 1,068 batches with 0 seed differences, peak 84.8 GB;
   - 4 wgs20 runs: 18/18 each, 144 batches with 0 differences.
 - **Unproven root cause.** A HostBuf only *requests* 2 MiB pages. Follow-up: warn when
@@ -204,7 +204,7 @@ evict caches first.
 
 Double-buffered fused lanes were built on branch `shelved/align-double-buffered-lanes`
 (0f202cf). Each lane chains and plans tile k+1 and replays tile k−1 while tile k's kernel
-runs, with `NOMICS_GPU_LANE_DEPTH` (1 = serial). Exactness held on every gate that ran: Mac
+runs, with `BMB_GPU_LANE_DEPTH` (1 = serial). Exactness held on every gate that ran: Mac
 tier0 with ~120 interleaved tiles, the kernel dumps, tier1 and wgs20 fused 18/18, and the 30×
 chunk in all four modes. The default-path and seed-verify runs did not happen because the
 disk was full.
@@ -266,7 +266,7 @@ Evidence:
 
 ## Memory headroom and a third batch in flight (2026-10-21)
 
-Measured on 30× chunk 1 (align-only) with `[mem]` lines under `NOMICS_TIMING` (RssAnon,
+Measured on 30× chunk 1 (align-only) with `[mem]` lines under `BMB_TIMING` (RssAnon,
 live HostBuf bytes, seed sets, chunk record bytes) and the system sampler.
 
 Where the memory went (fused, 2 batches in flight, before):
@@ -291,7 +291,7 @@ Changes, all exact by construction (same records in the same order):
   `SEED_POOL_KEEP` 6 → 2. `GpuSeeds::get` returns a slice, so the per-read clone is gone.
   A batch's seeds are dropped right after align1 (rescue and pairing only need "GPU-seeded").
 - **Chunk records by reference.** A batch's records are regrouped by reference id on its own
-  thread (`BamRecords::into_bins`) into one mapping of their own (`nomics_mem::PageBuf`), each
+  thread (`BamRecords::into_bins`) into one mapping of their own (`bmb_mem::PageBuf`), each
   reference page-aligned with its sort keys in front; the chunk keeps every reference's bins
   in batch order (`ChunkRecords`): no growing 20 GB buffer. `sort_chunk` sorts one reference
   at a time and returns its pages at once (`MADV_DONTNEED`), so the chunk is held about once.
@@ -314,7 +314,7 @@ Changes, all exact by construction (same records in the same order):
   `samsort::write_sorted_chunk`): records stream from the chunk's pages into the BGZF writer,
   each reference freed once written, so no sorted copy exists. BGZF blocks are cut by byte
   count, so the file is the one `RecordSet::write` gave (unit-tested byte for byte). The
-  writer uses 2 threads while later chunks align (`NOMICS_MARKDUP_OVERLAP_THREADS`, the same
+  writer uses 2 threads while later chunks align (`BMB_MARKDUP_OVERLAP_THREADS`, the same
   CPU work done in half the time) and all threads for the last chunk; exomes keep the
   in-memory path, whose writer also widens by one share per chunk waiting behind.
 
@@ -353,12 +353,12 @@ Both final runs flagged small GPU buffers partly on 4 KiB pages (a 22 MiB rescue
 64–256 MiB fused engine buffers); timing-suspect by the harness rule, so read the times as
 indicative.
 
-**Decision: `NOMICS_BATCH_INFLIGHT` stays 2.** A third batch makes the fused path much faster
+**Decision: `BMB_BATCH_INFLIGHT` stays 2.** A third batch makes the fused path much faster
 (30× chunk −10%, whole genome 4,374 s), but a fused whole genome then peaks at 92.3 GB system
 (84.3 GB process), over the 90 GB budget; its memory also creeps up across chunks (80 → 90 GB)
 rather than cycling as the default path does. On the CPU-extension path a third batch gains
 nothing (CPU-saturated), and exomes do not need it (tier1 fused 306.0 s at 2 vs 313–319 s at
-3). `NOMICS_BATCH_INFLIGHT=3` is the switch to flip for fused whole genomes once ~3 GB more is
+3). `BMB_BATCH_INFLIGHT=3` is the switch to flip for fused whole genomes once ~3 GB more is
 freed. With the final default the fused gate gave tier1/wgs20 fused 18/18 (306.0 / 203.5 s)
 and the 30× chunk identical in all four modes (cpu 297.7, two-pass 254.0, fused 230.2 s).
 
@@ -407,8 +407,8 @@ MPAM: the kernel has MPAM and resctrl built in, but the GB10's firmware lists no
 
 ## A third batch in flight for fused whole genomes (2026-10-23)
 
-`NOMICS_BATCH_INFLIGHT` now defaults to 3 for the fused extension on whole genomes (chunk BAMs
-streamed to files: spilled `nomics run`, and `--resume-from align`), 2 everywhere else; the
+`BMB_BATCH_INFLIGHT` now defaults to 3 for the fused extension on whole genomes (chunk BAMs
+streamed to files: spilled `bmb run`, and `--resume-from align`), 2 everywhere else; the
 variable still overrides. `gpu_warm_up` takes the same flag, so a fused whole genome warms 10
 streams (seeding, 3 rescue, 6 fused lanes). Output is byte-identical: the changes below only
 move or drop buffers, and every gate passed.
@@ -417,10 +417,10 @@ Where the memory went (30× chunks 1-3, fused, 3 in flight, align-only, `[mem]` 
 HostBuf 42.1 GB before, 27.4 GB after (the index is 21.7 of it). Changes:
 - **Rescue buffers the kernel never read.** The default (wavefront) mate-rescue kernel keeps
   rows in shared memory and ignores `row_maxima`; the scratch buffer is only for the striped
-  kernel (`NOMICS_KSW_STRIPED=1`). Each rescue engine still mapped both, ~3.9 GB of its ~5 GB
+  kernel (`BMB_KSW_STRIPED=1`). Each rescue engine still mapped both, ~3.9 GB of its ~5 GB
   at 1/4 headroom, one engine per batch in flight. They are now mapped only for the striped
-  kernel, and the wavefront launch gets NULL (both shims ignore it; noted in `nomics_gpu.h`).
-- **Bounded rescue launches** (`GpuKswAlign2::compute_bounded`, `NOMICS_RESCUE_LAUNCH_MB`):
+  kernel, and the wavefront launch gets NULL (both shims ignore it; noted in `bmb_gpu.h`).
+- **Bounded rescue launches** (`GpuKswAlign2::compute_bounded`, `BMB_RESCUE_LAUNCH_MB`):
   consecutive slices of the calls, results in input order (unit-tested against one launch on
   CUDA and Metal; tier0 Metal BAMs identical at 1 MiB). At 256 MiB per launch (4 per 30×
   batch) the chunk was ~10% slower (224.8 / 222.0 s vs 203.9 s one launch), because rescue is
@@ -450,7 +450,7 @@ aligns in ~230 s and the writer keeps up; at 3 (~200 s) it never caught up: in t
 run each chunk BAM was created the moment the previous one was closed, sorted chunks waited
 longer and longer for it, and the process floor rose ~1.5 GB per chunk (60 → 70 GB over chunks
 3-11). The writer now gets one thread per batch in flight on whole genomes (3 for fused, still
-2 for the default path; `NOMICS_MARKDUP_OVERLAP_THREADS` overrides). BGZF blocks are cut by
+2 for the default path; `BMB_MARKDUP_OVERLAP_THREADS` overrides). BGZF blocks are cut by
 byte count, so the files do not depend on the thread count. With it, chunk BAMs take
 ~146–217 s with idle gaps between them, and the process floor stays flat (52–55 GB) through
 all 12 chunks; the system peak (78.2 GB) moved to the end of alignment and markdup's start,
@@ -493,5 +493,5 @@ The default run is clean. The fused run carries only the "GPU buffers on small p
 for a few small engine buffers; the index was fully on 2 MiB pages.
 
 **Comparison on the same box:**
-- sarek: 41,044 s, so nomics is 10.3× faster.
-- The bake-off's nomics time was 6,349 s, so today's run is 37% faster than that.
+- sarek: 41,044 s, so bmb is 10.3× faster.
+- The bake-off's bmb time was 6,349 s, so today's run is 37% faster than that.

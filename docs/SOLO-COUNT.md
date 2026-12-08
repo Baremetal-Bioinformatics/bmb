@@ -1,12 +1,12 @@
 # STARsolo oracle counting milestone
 
-Implemented 2026-10-16 in `nomics-solo`, exposed by `nomics solo-count`.
+Implemented 2026-10-16 in `bmb-solo`, exposed by `bmb solo-count`.
 The reference is STAR **2.7.10b**, using nf-core/scrnaseq **4.2.0**'s
 10x v3 command. This is a counting milestone: no STAR aligner is implemented.
 
 ## Measured gate
 
-Fixture: `$NOMICS_FIXTURES/starsolo-pbmc1k/`. The regenerated oracle
+Fixture: `$BMB_FIXTURES/starsolo-pbmc1k/`. The regenerated oracle
 includes `NH HI AS nM CR CY UR UY GX GN gx gn CB UB` and unmapped reads
 (`--outSAMunmapped Within`). The lead confirmed its Solo outputs equal the
 independent decision-run goldens. The original uppercase-only oracle was
@@ -49,20 +49,20 @@ These are individual observations, not saturated CPU benchmarks or speedup claim
 - UMIs in called cells: **9,389,330**.
 
 Verified output retained at
-`/var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T/nomics-solo-gate-80141`.
+`/var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T/bmb-solo-gate-80141`.
 
 ## Usage and input contract
 
 ```sh
-cargo build --release -p nomics
-fixture=$NOMICS_FIXTURES/starsolo-pbmc1k
+cargo build --release -p bmb
+fixture=$BMB_FIXTURES/starsolo-pbmc1k
 # Run only after this marker exists; never read a partially copied BAM.
 test -f "$fixture/ORACLE-READY"
-target/release/nomics solo-count \
+target/release/bmb solo-count \
   --bam "$fixture/oracle.bam" \
   --whitelist "$fixture/10x_V3_barcode_whitelist.txt.gz" \
   --features "$fixture/golden-Solo.out/Gene/raw/features.tsv" \
-  --output /private/tmp/nomics-pbmc1k-Solo.out \
+  --output /private/tmp/bmb-pbmc1k-Solo.out \
   --threads 6
 ```
 
@@ -92,12 +92,12 @@ and preserves the supplied three-column feature list.
 
 ## Design and source ledger
 
-Fresh safe Rust; only `nomics-io` and `nomics-mem` dependencies. No external
+Fresh safe Rust; only `bmb-io` and `bmb-mem` dependencies. No external
 bioinformatics/compression library or reference executable is invoked.
 The large whitelist, prior counts, packed read array, per-cell numeric arrays,
 and filtered barcode ranks use `HostArray` backed by `HostBuf`.
 
-1. Stream the BAM through `nomics-io::bamstream::BamStream`. Primary alignment
+1. Stream the BAM through `bmb-io::bamstream::BamStream`. Primary alignment
    flags select one copy of each read's raw barcode/UMI and RNA qualities for
    statistics. `NH` determines genomic uniqueness. Lowercase `gx` supplies
    per-alignment gene evidence; the union across all alignments gives the read's
@@ -159,14 +159,14 @@ Pinned source specifications:
 ## Validation
 
 ```sh
-cargo test -p nomics-solo --lib --test synthetic
-cargo test --release -p nomics-solo --test fixture -- --nocapture
-cargo clippy -p nomics-solo --all-targets --no-deps -- -D warnings
-cargo clippy -p nomics-solo -p nomics --all-targets --no-deps
+cargo test -p bmb-solo --lib --test synthetic
+cargo test --release -p bmb-solo --test fixture -- --nocapture
+cargo clippy -p bmb-solo --all-targets --no-deps -- -D warnings
+cargo clippy -p bmb-solo -p bmb --all-targets --no-deps
 ```
 
 The full fixture test automatically runs when the default fixture has
-`ORACLE-READY`; set `NOMICS_SOLO_FIXTURE` to use another location. Missing/not-ready
+`ORACLE-READY`; set `BMB_SOLO_FIXTURE` to use another location. Missing/not-ready
 optional fixtures are reported as skipped. On differences, it prints the first
 differing line of **every** requested file and retains the generated outputs.
 It never uses golden counts as inputs.
@@ -179,8 +179,8 @@ multi-gene exclusion, single-mismatch correction, unmapped reads, and CB/UB
 independence. All pass. The full ten-file fixture gate passes.
 
 Strict Clippy passes for the new crate (`--no-deps`). Clippy for the new crate
-and CLI passes with an existing `nomics-hc` deprecated `fetch_update` warning.
+and CLI passes with an existing `bmb-hc` deprecated `fetch_update` warning.
 Running strict Clippy through dependencies also encounters existing
-`nomics-io` `manual_is_multiple_of` and `type_complexity` warnings; those
+`bmb-io` `manual_is_multiple_of` and `type_complexity` warnings; those
 unrelated source files are unchanged. Release CLI build and `solo-count --help`
 were verified.

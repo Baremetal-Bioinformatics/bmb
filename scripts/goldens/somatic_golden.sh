@@ -7,7 +7,7 @@
 # The pair is SEQC2's HCC1395 (tumour, SRR7890918) and HCC1395BL (normal, SRR7890919, which is
 # sample-matrix exome E5), whole exome, Agilent V6 + UTR targets: sarek's own `test_full` pair,
 # with a published truth set. It runs sarek twice with `tools: mutect2` and compares r1 with r2
-# at every published boundary (reference/compare_runs.sh). There is no nomics gate yet: this
+# at every published boundary (reference/compare_runs.sh). There is no bmb gate yet: this
 # decides whether an exact port has a stable target, and r1 becomes its golden.
 #
 # r1 keeps its work tree (the f1r2 tars and per-group VCFs are only there); r2's is dropped
@@ -79,7 +79,7 @@ sed -e "s|\${HOME}/omics/data/Agilent_v7.bed|$BED|" \
 } >> "$params"
 grep -q "^intervals: $BED\$" "$params" && grep -qx 'tools: mutect2' "$params" || { echo "::error::params not set"; exit 2; }
 cp "$sheet" "$params" "$art/"
-export NOMICS_SAREK_CONFIG=$REPO/reference/spark.config
+export BMB_SAREK_CONFIG=$REPO/reference/spark.config
 for r in r1 r2; do
   run=$RUNS/$id-$r
   if grep -qx 'EXIT=0' "$run/exit_status" 2>/dev/null; then log "sarek $r already done"; continue; fi

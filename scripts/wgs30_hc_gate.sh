@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Whole-genome HaplotypeCaller gate (tier "wgs30hc"): nomics run --hc-only on the
+# Whole-genome HaplotypeCaller gate (tier "wgs30hc"): bmb run --hc-only on the
 # 30x recal.bam (identical to sarek's, digest-gated) and the merged VCF compared
 # record by record with the 30x golden. Catches caller bugs in regions the exome
 # and chr20 tiers never reach, in ~25 min instead of a 3 h full run.
@@ -7,10 +7,10 @@
 #   scripts/wgs30_hc_gate.sh [output-dir]   (on the Spark, under the resource lock)
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-BIN=$REPO/target/release/nomics
+BIN=$REPO/target/release/bmb
 REF=$HOME/omics/ref/GATK.GRCh38
 P=HG002_WGS30
-SRC=${WGS30_RUN:-$HOME/omics/runs/nomics-wgs30-20261115}
+SRC=${WGS30_RUN:-$HOME/omics/runs/bmb-wgs30-20261115}
 GOLD_VCF=$HOME/omics/runs/wgs30-x86-hcjava/$P.haplotypecaller.vcf.gz
 OUT=${1:-$HOME/omics/runs/wgs30hc-$(date +%Y%m%d-%H%M)}
 mkdir -p "$OUT"

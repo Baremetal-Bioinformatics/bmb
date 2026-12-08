@@ -1,6 +1,6 @@
 # VCF QC: implemented and gated
 
-Status: **implemented in `nomics-qc`, eight release-CLI gates pass**. The
+Status: **implemented in `bmb-qc`, eight release-CLI gates pass**. The
 previous worker stopped at commit `433d696` because the original byte-only
 contract could not define upstream heap contents. The project lead subsequently
 authorized exactly the `.TsTv.qual` field exemptions now recorded in
@@ -8,7 +8,7 @@ authorized exactly the `.TsTv.qual` field exemptions now recorded in
 `output_TsTv_by_count`'s invalid maximum-count write. No other normalization is
 used. The source/golden evidence that established that blocker is retained below.
 
-CLI: `nomics qc vcf-stats --vcf X.vcf.gz --outdir DIR [--prefix P]`.
+CLI: `bmb qc vcf-stats --vcf X.vcf.gz --outdir DIR [--prefix P]`.
 The default prefix removes `.vcf.gz`. All four reports are written under DIR;
 bcftools' command and ID lines use the input basename, including `.vcf.gz`,
 regardless of P. No changes to pipeline execution or other QC tools are included.
@@ -101,7 +101,7 @@ None of these rules explains away the subnormals.
 
 ## Defined implementation and gate state
 
-`nomics-qc/src/vcftools.rs` mirrors the three `variant_file_output.cpp`
+`bmb-qc/src/vcftools.rs` mirrors the three `variant_file_output.cpp`
 entry points. `vcf_entry::parse_basic_entry` uppercases alleles, missing QUAL is
 `-1.0` (`header::str2double`), `set_ALT` drops `.`, and `set_FILTER` sorts the
 individual flags before `get_FILTER` joins them. TsTv uses only recognized
@@ -111,7 +111,7 @@ rejects polyploid GTs. FILTER summary counts all sites and the first ALT's
 substitution, including on multiallelic sites. Numeric keys compare signed zeros
 as equal and retain the first spelling, as C++ maps do.
 
-`nomics-qc/src/bcftools.rs` implements these default-mode rules:
+`bmb-qc/src/bcftools.rs` implements these default-mode rules:
 
 * `bcf_set_variant_type` / `bcf_get_variant_types` classify each ALT, then OR
   legacy masks. Prefix and suffix trimming are case-insensitive; the single-base
@@ -143,7 +143,7 @@ as equal and retain the first spelling, as C++ maps do.
   not the total VCF records. No per-sample sections are printed. Section order:
   ID, SN, TSTV, SiS, AF, QUAL, IDD, ST, DP. Every header and separator is retained.
 
-Inputs are streamed through `nomics_io::bgzf::BgzfReader`. QC does not run or
+Inputs are streamed through `bmb_io::bgzf::BgzfReader`. QC does not run or
 link any upstream tool. Invalid column counts, polyploid biallelic GTs, invalid
 biallelic allele indices, non-finite vcftools quality keys, and qualities outside
 bcftools' defined histogram integer range return errors, not normalized output.
@@ -157,7 +157,7 @@ bcftools' defined histogram integer range return errors, not normalized output.
 
 Exempt field ledger (one-based file lines, including header):
 
-| Tier | Line | Column | nomics | Golden |
+| Tier | Line | Column | bmb | Golden |
 |---|---:|---:|---|---|
 | tier0 | 800 | 5 | `0` | `3.17042e-320` |
 | tier0 | 800 | 7 | `0` | `3.17042e-320` |
@@ -180,16 +180,16 @@ headers, row counts and newlines. It never selects exemptions from golden values
 Build the release binary before the integration gate:
 
 ```sh
-cargo build --release -p nomics
-cargo test -p nomics-qc -- --nocapture
-cargo clippy -p nomics-qc
-cargo clippy -p nomics-qc --all-targets --no-deps -- -D warnings
+cargo build --release -p bmb
+cargo test -p bmb-qc -- --nocapture
+cargo clippy -p bmb-qc
+cargo clippy -p bmb-qc --all-targets --no-deps -- -D warnings
 ```
 
 `tests/goldens.rs` executes the release CLI for both tiers and performs all eight
-comparisons (six also invoke `cmp`). `NOMICS_RUNS` selects the runs root, default
+comparisons (six also invoke `cmp`). `BMB_RUNS` selects the runs root, default
 `~/omics/runs`; missing VCF/reports produce an explicit per-tier skip message.
-`NOMICS_QC_BIN` can select a release binary in a different target directory.
+`BMB_QC_BIN` can select a release binary in a different target directory.
 Seven unit tests cover source-derived classification tables, decimal histogram
 boundaries, stream formatting, the normalization's scope, and inline VCFs with
 missing/negative QUAL, zero upper counts, multiple samples, haploid/partially
@@ -208,8 +208,8 @@ source/golden gates for other samples or record distributions.
 
 Validation passes: seven unit tests, one integration test (8/8 release gates),
 release build, and clippy with no warnings in the new crate. Plain clippy reports
-three pre-existing `nomics-io` warnings; the release build reports the existing
-`nomics-hc` deprecated `fetch_update` warning. Those crates are outside scope.
+three pre-existing `bmb-io` warnings; the release build reports the existing
+`bmb-hc` deprecated `fetch_update` warning. Those crates are outside scope.
 
 ## Architecture: `nan` and `-nan`
 
@@ -218,7 +218,7 @@ NaN's sign. `0.0/0.0` yields the platform's default NaN: sign bit set on x86 (`-
 on arm64 (`nan`). The gate over every golden on the Spark (2026-11-11) passed on all 79 arm64
 runs and failed on the four x86 goldens (wgs20-x86-r1, wgs30s-x86 r1 and r2, wgs30-x86-r1) at
 exactly these fields, in `.TsTv.count` and `.TsTv.qual`. `ReferenceArch` carries the choice;
-`nomics qc vcf-stats --reference-arch` defaults to the host, which is what sarek on the same
+`bmb qc vcf-stats --reference-arch` defaults to the host, which is what sarek on the same
 machine writes. `.FILTER.summary` and the bcftools report had no such field in any golden.
 
 ## Gate over every golden (Spark, 2026-11-11)

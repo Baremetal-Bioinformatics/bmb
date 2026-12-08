@@ -32,10 +32,10 @@ check 'GATK table changes when original qualities are used' distinct_tables
 gatk ApplyBQSR "${args[@]}" --use-original-qualities --add-output-sam-program-record \
     --bqsr-recal-file "$out/recal.table" -O "$out/recal.bam" > apply.log 2>&1
 
-measure nomics "$BIN" rnavar --sample tier0 --fasta "$ref" "${known[@]}" --dbsnp "$DBSNP" \
+measure bmb "$BIN" rnavar --sample tier0 --fasta "$ref" "${known[@]}" --dbsnp "$DBSNP" \
     --threads "$THREADS" --intervals "$bed" --split-bam "$out/input.oq.bam" \
-    --known-sites-cache "$out/tier0.cache" --outdir "$out/nomics/out"
-pre=$out/nomics/out/preprocessing/tier0
+    --known-sites-cache "$out/tier0.cache" --outdir "$out/bmb/out"
+pre=$out/bmb/out/preprocessing/tier0
 check 'OQ recal.table bytes' cmp -s "$out/recal.table" "$pre/tier0.recal.table"
 bam_compare 'OQ recal.bam' "$out/recal.bam" "$pre/tier0.recal.bam" exact raw_digest
 bai_compare "$pre/tier0.recal.bam"

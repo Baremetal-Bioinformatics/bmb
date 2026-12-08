@@ -18,7 +18,7 @@ STAR_IMAGE=community.wave.seqera.io/library/htslib_samtools_star_gawk:79184b9cb2
 # Hold one lock around the entire invocation. The wrappers do not acquire it
 # again when a gate sources the comparison functions below.
 rna_lock() {
-    exec 9>"${NOMICS_LOCK:-$HOME/.cache/nomics-resource.lock}"
+    exec 9>"${BMB_LOCK:-$HOME/.cache/bmb-resource.lock}"
     flock 9
 }
 container() {

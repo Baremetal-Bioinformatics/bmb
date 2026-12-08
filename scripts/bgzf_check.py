@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent BGZF check with Python's zlib (not nomics' inflate).
+"""Independent BGZF check with Python's zlib (not bmb' inflate).
 
     scripts/bgzf_check.py file.bam [more.bam ...]
 

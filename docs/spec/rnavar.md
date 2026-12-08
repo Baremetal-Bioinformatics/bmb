@@ -1,4 +1,4 @@
-# RNA-seq variant calling specification (`nomics rnavar`)
+# RNA-seq variant calling specification (`bmb rnavar`)
 
 The tool sources specify the individual stages.
 - `nf-core/rnavar` v1.3.0 (`nextflow.config`, `workflows/rnavar.nf`, `conf/modules.config`)
@@ -11,7 +11,7 @@ The tool sources specify the individual stages.
 
 ## 1. End-to-end single-process stages
 
-`nomics rnavar` runs the short-variant chain inside one process. It publishes results under
+`bmb rnavar` runs the short-variant chain inside one process. It publishes results under
 `<outdir>/preprocessing/<sample>/` and `<outdir>/variant_calling/<sample>/`.
 
 1. **STAR 2.7.11b two-pass alignment** (no Trim Galore, no `TranscriptomeSAM`):
@@ -20,25 +20,25 @@ The tool sources specify the individual stages.
    - Index is dropped immediately after Pass 2 to release ~32 GiB before downstream stages.
 2. **Coordinate sort + `MarkDuplicates`**:
    - Parallel in-memory coordinate sort matching `samtools 1.24` (`(tid as u32, pos + 1, reverse_flag, ordinal)`).
-   - `nomics_markdup::mark_sets_with_compat(..., MarkdupCompat::Gatk4620)`.
+   - `bmb_markdup::mark_sets_with_compat(..., MarkdupCompat::Gatk4620)`.
    - Publishes `<sample>.md.bam` and its samtools-layout index while `SplitNCigarReads` runs on the in-memory `RecordSet`.
-3. **`SplitNCigarReads`** (`crates/nomics-splitncigar/`):
+3. **`SplitNCigarReads`** (`crates/bmb-splitncigar/`):
    - The FASTQ and `--bam` paths select reads overlapping the unpadded targets before both passes. The query uses the aligned span including `N` and the assigned position for placed unmapped reads.
    - `--intervals` takes precedence. With `--gtf` alone, the pipeline extracts exons, drops contigs absent from the BAM header, and writes merged targets in BAM dictionary order. With neither option, the split traverses the whole input and downstream stages use whole-contig targets.
    - The FASTA is normalized to uppercase ACGTN with the same code as standalone `split-n-cigar`. The RNA entry points reject non-IUPAC bases during the eager reference load.
    - Split output writes read groups before program records and comments, as htsjdk does after reading a BAM whose read group was appended by samtools.
    - `md_set` is dropped immediately once `split_set` and the concurrent `md.bam` writer finish.
    - `--save-split-bam` publishes the selected split reads with a samtools-layout index.
-4. **`BaseRecalibrator` + `ApplyBQSR`** (`crates/nomics-bqsr/`):
+4. **`BaseRecalibrator` + `ApplyBQSR`** (`crates/bmb-bqsr/`):
    - The in-memory RNA path uses `--known-sites` and the target intervals. Both passes restore nonempty `OQ` before computing covariates and fall back to `QUAL` when `OQ` is absent or empty.
    - ApplyBQSR writes auxiliary tags and the header in htsjdk order. It takes the last duplicate tag and chooses each scalar integer BAM type by value. It publishes the recalibration table, recalibrated BAM and samtools-layout index.
-5. **`HaplotypeCaller`** (`crates/nomics-hc/`):
+5. **`HaplotypeCaller`** (`crates/bmb-hc/`):
    - GATK 4.6.2.0 `HaplotypeCaller` with these flags:
      - `--dont-use-soft-clipped-bases`: in `AssemblyBasedCallerUtils.finalizeRegion` (L141), `dontUseSoftClippedBases || !hasWellDefinedFragmentSize(read)` always routes to `ReadClipper.hardClipSoftClippedBases` instead of `revertSoftClippedBases`. Active-region discovery is unchanged.
      - `--standard-min-confidence-threshold-for-calling 20` (default `30.0`): `GenotypingEngine::with_calling_confidence(20.0)`. Active-region discovery uses `min(4.0, stand_call_conf)` = `4.0`, so traversal is unchanged for any `call_conf >= 4.0`.
    - Defaults to CPU PairHMM. `--hc-gpu` opts in to GPU PairHMM.
    - Emits `<sample>.haplotypecaller.vcf.gz` + htsjdk `.tbi`.
-6. **`VariantFiltration`** (`crates/nomics-hc/src/variant_filtration.rs`):
+6. **`VariantFiltration`** (`crates/bmb-hc/src/variant_filtration.rs`):
    - Runs directly in memory on the `HaplotypeCaller` record vector; emits `<sample>.haplotypecaller.filtered.vcf.gz` + htsjdk `.tbi`.
    - Defaults match `nf-core/rnavar 1.3.0`: `--cluster-size 3`, `--cluster-window-size 35`, `FS > 30.0`, `QD < 2.0`.
 
@@ -99,7 +99,7 @@ End-to-end parity with a stock Nextflow run remains open.
 |---|---|
 | Standalone SplitNCigarReads | [`build_splitncigar_goldens.sh`](../../scripts/build_splitncigar_goldens.sh) runs on the tier0 and NA12716_20M RNA-seq MarkDuplicates BAMs and the matching chr20–22 or primary-assembly GRCh38 FASTA. |
 | Split-resume tier0 | [`build_rnavar_goldens.sh`](../../scripts/build_rnavar_goldens.sh) adds `ID:tier0 SM:tier0 PL:illumina` to the tier0 split BAM and runs the RNA calling chain twice against `chr20_22.exons.bed`. |
-| OQ-altered split-resume tier0 | [`rnavar_oq_gate.sh`](../../scripts/rnavar_oq_gate.sh) appends distinct, length-matched original qualities to a deterministic subset of the tier0 split records. It runs GATK 4.6.2.0 BaseRecalibrator and ApplyBQSR with `--use-original-qualities`, checks that the QUAL-only control changes the recalibration table, and compares the table and raw recalibrated records against nomics. |
+| OQ-altered split-resume tier0 | [`rnavar_oq_gate.sh`](../../scripts/rnavar_oq_gate.sh) appends distinct, length-matched original qualities to a deterministic subset of the tier0 split records. It runs GATK 4.6.2.0 BaseRecalibrator and ApplyBQSR with `--use-original-qualities`, checks that the QUAL-only control changes the recalibration table, and compares the table and raw recalibrated records against bmb. |
 | Unrestricted split | The same maker splits the hand-run 20-thread STAR tier0 MarkDuplicates BAM without `-L`. This BAM already has a read group. |
 | NA12716_20M chr20 | The same maker uses the existing unsampled chr20 slice of the NA12716_20M MarkDuplicates BAM and chr20 exon BED from `rnavar-goldens/m20/chr20_gate`. It runs SplitNCigarReads and all downstream stages with that BED. |
 | Tier0 FASTQ and stock BAM-resume | [`rnavar_perturb_cases.sh`](../../scripts/rnavar_perturb_cases.sh) makes two single-thread STAR FASTQ oracles and an oracle using the hand-run 20-thread STAR MarkDuplicates BAM. All three use the exon BED for the split and downstream stages. |

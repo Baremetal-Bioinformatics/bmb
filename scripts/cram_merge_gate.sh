@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Multi-group recal.cram gate on tier0 (the 30x case in small): a `nomics run
+# Multi-group recal.cram gate on tier0 (the 30x case in small): a `bmb run
 # --save-output-as-bam false` over targets that split into several interval
 # groups, against sarek 3.10.0's CRAM-mode chain built from that run's own
 # md.bam and recal table (built on an x86 cloud instance):
 #   samtools 1.21 `view -Ch` md.bam -> md.cram; GATK 4.6.2.0 ApplyBQSR per
 #   group from md.cram (htsjdk 4.2.0 CRAM); samtools 1.24 `merge --output-fmt
 #   cram,version=3.0 -s <the run's merge seed>` in the run's merge order.
-# Then scripts/cram_gate.sh on our recal.cram (OURS) and on `nomics dev
+# Then scripts/cram_gate.sh on our recal.cram (OURS) and on `bmb dev
 # bam-to-cram --groups N` of our recal.bam (dev mode, 1-vs-N threads).
 #
 #   scripts/cram_merge_gate.sh [out-dir] [run-extra]
@@ -22,19 +22,19 @@ BUNDLE=$REF/Annotation/GATKBundle
 DBSNP=$BUNDLE/dbsnp_146.hg38.vcf.gz
 CACHE=$HOME/omics/cache
 P=HG002_WES
-RG_DS=${NOMICS_RG_DS:-${NOMICS_REF:-$HOME/omics/ref/GATK.GRCh38}/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta}
+RG_DS=${BMB_RG_DS:-${BMB_REF:-$HOME/omics/ref/GATK.GRCh38}/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta}
 GATK_IMG=community.wave.seqera.io/library/gatk4_htslib_samtools:6fd46722be032bdd # GATK 4.6.2.0 / htsjdk 4.2.0, samtools 1.21
 SAM_IMG=community.wave.seqera.io/library/htslib_samtools:1.24--1523e39b702f9721
-THREADS=${NOMICS_THREADS:-$(sysctl -n hw.ncpu)}
+THREADS=${BMB_THREADS:-$(sysctl -n hw.ncpu)}
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
-export CARGO_TARGET_DIR=${NOMICS_BUILD_DIR:-$HOME/omics/build/cpu}
-cargo build --manifest-path "$REPO/Cargo.toml" --release -q -p nomics
-BIN=$CARGO_TARGET_DIR/release/nomics
+export CARGO_TARGET_DIR=${BMB_BUILD_DIR:-$HOME/omics/build/cpu}
+cargo build --manifest-path "$REPO/Cargo.toml" --release -q -p bmb
+BIN=$CARGO_TARGET_DIR/release/bmb
 
 # Targets in three interval groups (~120 Mb each at sarek's 200,000 nt/s).
 T=$OUT/targets.bed
 printf 'chr1\t0\t125000000\nchr1\t125000000\t248956422\nchr20\t0\t64444167\n' > "$T"
-echo "== nomics run (CRAM mode, --keep-bams $EXTRA) -> $OUT" >&2
+echo "== bmb run (CRAM mode, --keep-bams $EXTRA) -> $OUT" >&2
 "$BIN" run \
   --fastq1 "$HOME/omics/data/tier0/tier0_1.fastq.gz" --fastq2 "$HOME/omics/data/tier0/tier0_2.fastq.gz" \
   --reference "$REF" --targets "$T" --outdir "$OUT" \
@@ -78,9 +78,9 @@ done
 
 OURS_RECAL=$OUT/preprocessing/recalibrated/$P/$P.recal.cram
 samtools index "$OUT/$P.recal.bam" # region counts vs the BAM
-OURS=$OURS_RECAL BASELINE=0 NOMICS=$BIN "$REPO/scripts/cram_gate.sh" "$OUT/$P.recal.bam" "$FA" \
+OURS=$OURS_RECAL BASELINE=0 BMB=$BIN "$REPO/scripts/cram_gate.sh" "$OUT/$P.recal.bam" "$FA" \
   "$CH/$P.recal.cram" sarek-recal "$OUT/gate-run" > "$OUT/gate-run.txt" 2>&1 || true
-CRAM_GROUPS=${#ORDER[@]} BASELINE=0 NOMICS=$BIN "$REPO/scripts/cram_gate.sh" "$OUT/$P.recal.bam" "$FA" \
+CRAM_GROUPS=${#ORDER[@]} BASELINE=0 BMB=$BIN "$REPO/scripts/cram_gate.sh" "$OUT/$P.recal.bam" "$FA" \
   "$CH/$P.recal.cram" sarek-recal "$OUT/gate-dev" > "$OUT/gate-dev.txt" 2>&1 || true
 for g in run dev; do
   echo "== gate ($g)"; grep -E "^(PASS|FAIL|==)" "$OUT/gate-$g.txt"

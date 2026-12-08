@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # VCF-mode HC harness on the wgs30s slice: resume from hc, gate the VCF.
 # Usage (on the Spark, under the resource lock): scripts/hc_wgs30s_gate.sh OUT [perf]
-# SRC: a wgs30s run dir with HG002_WGS30S.recal.bam; BIN: the nomics binary.
+# SRC: a wgs30s run dir with HG002_WGS30S.recal.bam; BIN: the bmb binary.
 set -euo pipefail
-SRC=${SRC:-$HOME/omics/runs/nomics-wgs30s-r1}
+SRC=${SRC:-$HOME/omics/runs/bmb-wgs30s-r1}
 OUT=$1; MODE=${2:-}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-BIN=${BIN:-$REPO/target/release/nomics}
+BIN=${BIN:-$REPO/target/release/bmb}
 REF=$HOME/omics/ref/GATK.GRCh38
 P=HG002_WGS30S
 mkdir -p "$OUT"; ln -sf "$SRC/$P.recal.bam" "$OUT/$P.recal.bam"

@@ -1,5 +1,5 @@
 # Nextflow for linux/arm64. nextflow/nextflow publishes linux/amd64 only, so on
-# arm64 `nomics verify fetch` builds this instead: the pinned image's own launcher
+# arm64 `bmb verify fetch` builds this instead: the pinned image's own launcher
 # and entry script (copied, not run), on the same JDK and OS it ships
 # (Amazon Corretto 21.0.11, Amazon Linux 2023), with a static Docker CLI.
 # NXF_IMAGE is the descriptor's pinned Nextflow image.

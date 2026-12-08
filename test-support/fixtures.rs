@@ -15,7 +15,7 @@ pub fn check(present: bool, wanted: impl std::fmt::Display) -> bool {
         thread.name().unwrap_or("unnamed-test")
     );
     let status = if present { "executed" } else { "skipped" };
-    if let Some(path) = std::env::var_os("NOMICS_FIXTURE_LOG") {
+    if let Some(path) = std::env::var_os("BMB_FIXTURE_LOG") {
         let escape = |s: &str| {
             s.replace('\\', "\\\\")
                 .replace('\t', "\\t")
@@ -32,17 +32,17 @@ pub fn check(present: bool, wanted: impl std::fmt::Display) -> bool {
             .create(true)
             .append(true)
             .open(&path)
-            .unwrap_or_else(|e| panic!("open NOMICS_FIXTURE_LOG {path:?}: {e}"));
+            .unwrap_or_else(|e| panic!("open BMB_FIXTURE_LOG {path:?}: {e}"));
         // One append write, also across independent libtest processes. Never
         // retry a short write as a second fragment that could interleave.
         let written = file
             .write(line.as_bytes())
-            .expect("append NOMICS_FIXTURE_LOG");
-        assert_eq!(written, line.len(), "short NOMICS_FIXTURE_LOG append");
+            .expect("append BMB_FIXTURE_LOG");
+        assert_eq!(written, line.len(), "short BMB_FIXTURE_LOG append");
     }
     if !present {
         assert!(
-            std::env::var_os("NOMICS_REQUIRE_FIXTURES").as_deref()
+            std::env::var_os("BMB_REQUIRE_FIXTURES").as_deref()
                 != Some(std::ffi::OsStr::new("1")),
             "required fixture/oracle/binary missing: {wanted}. Provide the named files/tool or configure the indicated environment variable."
         );

@@ -6,7 +6,7 @@
 # Usage: somatic_mutect2_interval_cases.sh <slice-name-or-directory> <out-dir>
 set -euo pipefail
 slice=${1:?slice required}; out=${2:?output directory required}
-[[ -d $slice ]] || slice=${NOMICS_M2_CALLS_GOLDENS:-$HOME/omics/runs/somatic}/m2-${slice#m2-}
+[[ -d $slice ]] || slice=${BMB_M2_CALLS_GOLDENS:-$HOME/omics/runs/somatic}/m2-${slice#m2-}
 mkdir -p "$out"
 python3 -I - "$slice" "$out" "${SAMTOOLS:-samtools}" <<'PY'
 import bisect, collections, gzip, hashlib, json, os, pathlib, random, subprocess, sys
@@ -70,7 +70,7 @@ for sample in ('normal','tumour'):
     record(last,count)
     if p.wait(): sys.exit(f'samtools scan failed: {sample}')
 if set(peaks)!=set(by): sys.exit('at least one BED contig has no eligible covered alignment start')
-# Prefer r1, then the oracle layout used by multi; never use nomics outputs.
+# Prefer r1, then the oracle layout used by multi; never use bmb outputs.
 golden=None
 for directory in ('r1','oracle','.'):
     candidates=sorted((src/directory).glob(f'*.mutect2.{name}.vcf.gz'))

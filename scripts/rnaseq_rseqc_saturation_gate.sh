@@ -18,11 +18,11 @@ for seed; do
         -v "$script_dir/rnaseq_rseqc_seed.py:/seed.py:ro" "$image" \
         python /seed.py "$seed" /opt/conda/bin/junction_saturation.py \
         -i /input.bam -r /reference.bed -o "$sample" > "$work/reference.log" 2>&1
-    "$qc" bam-qc "$bam" "$gtf" "$bed" "$sample" "$work/nomics" \
-        --saturation-seed "$seed" > "$work/nomics.log" 2>&1
+    "$qc" bam-qc "$bam" "$gtf" "$bed" "$sample" "$work/bmb" \
+        --saturation-seed "$seed" > "$work/bmb.log" 2>&1
     stem=$sample.junctionSaturation
     plot=$work/reference/${stem}_plot.r
-    cmp "$plot" "$work/nomics/rseqc/junction_saturation/rscript/${stem}_plot.r"
+    cmp "$plot" "$work/bmb/rseqc/junction_saturation/rscript/${stem}_plot.r"
     python3 - "$plot" > "$work/reference/${stem}_summary.txt" <<'PY'
 import re
 import sys
@@ -34,6 +34,6 @@ print("percent\tknown\tall\tnovel")
 for row in zip(*(vectors[k].split(",") for k in "xyzw"), strict=True):
     print(*row, sep="\t")
 PY
-    cmp "$work/reference/${stem}_summary.txt" "$work/nomics/rseqc/junction_saturation/${stem}_summary.txt"
+    cmp "$work/reference/${stem}_summary.txt" "$work/bmb/rseqc/junction_saturation/${stem}_summary.txt"
     echo "PASS $sample seed $seed: exact R script and all 20 TSV points"
 done

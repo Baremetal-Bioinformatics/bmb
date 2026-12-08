@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize the tab-separated NOMICS_FIXTURE_LOG (stdlib only)."""
+"""Summarize the tab-separated BMB_FIXTURE_LOG (stdlib only)."""
 import argparse
 from collections import Counter, defaultdict
 from pathlib import Path

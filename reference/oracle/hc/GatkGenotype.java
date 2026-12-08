@@ -1,4 +1,4 @@
-// Oracle for nomics-hc genotyping: GATK 4.6.2.0's HaplotypeCallerGenotypingEngine on synthetic
+// Oracle for bmb-hc genotyping: GATK 4.6.2.0's HaplotypeCallerGenotypingEngine on synthetic
 // per-event read x allele likelihood matrices (single sample, ploidy 2, HC defaults).
 //   javac -cp gatk.jar -d cls GatkGenotype.java
 //   java -cp gatk.jar:cls org.broadinstitute.hellbender.tools.walkers.haplotypecaller.GatkGenotype N SEED

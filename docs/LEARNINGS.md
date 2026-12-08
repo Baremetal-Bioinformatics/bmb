@@ -98,13 +98,13 @@ rules these lessons produced are in [METHODOLOGY.md](METHODOLOGY.md).
   across that upgrade.
   ([spec/markdup.md](spec/markdup.md), [strategy/sample-matrix.md](strategy/sample-matrix.md))
 - **One machine hides real bugs too, and one of them was the compiler's.** The first
-  `nomics verify` on a Graviton3 instance failed at `md_bam` with the duplicate counts
-  intact: nomics kept a different read of a tied set. The build uses `target-cpu=native`,
+  `bmb verify` on a Graviton3 instance failed at `md_bam` with the duplicate counts
+  intact: bmb kept a different read of a tied set. The build uses `target-cpu=native`,
   which on that CPU turns on 256-bit SVE, and rustc 1.98.1 (LLVM 22.1.8) miscompiled the
   duplicate score, a filtered sum over signed bytes, for arrays of 32 or more. Twenty lines
   of safe Rust reproduce it; `-C target-cpu=generic` and rustc 1.99.1 are both correct. The
   Spark (128-bit SVE2), x86 and macOS never showed it. The pin is now 1.99.1 and
-  `nomics selftest` checks that sum first. ([VERIFY.md](VERIFY.md))
+  `bmb selftest` checks that sum first. ([VERIFY.md](VERIFY.md))
 - **Small inputs hide real bugs.** A reduced interval file reproduced the loci under study
   but skipped earlier random draws, changing downsampling elsewhere; only the full run
   decides. A CRAM index edge case (unplaced slices with span 0, which htslib's query then
@@ -130,7 +130,7 @@ rules these lessons produced are in [METHODOLOGY.md](METHODOLOGY.md).
 - **The GPU reads host memory in place at near-device speed, given the right allocation.**
   A host buffer that is 2 MiB-aligned with `MADV_HUGEPAGE` sums at 154 GiB/s from the GB10
   GPU, with no copy and no registration. ([strategy/metal-sprint.md](strategy/metal-sprint.md),
-  [crates/nomics-mem](../crates/nomics-mem/src/lib.rs))
+  [crates/bmb-mem](../crates/bmb-mem/src/lib.rs))
 - **Unified memory is shared, even when nothing is bandwidth-bound.** The aligner moves
   9–14 GB/s, a tenth of the ceiling, yet a CPU-path chunk took 60% longer next to a
   saturating GPU copy: the GPU wins arbitration and CPU latency rises.
@@ -175,7 +175,7 @@ rules these lessons produced are in [METHODOLOGY.md](METHODOLOGY.md).
 - **Some kernels can only get faster by doing less work.** FM-index seeding is bound by
   random-memory requests: about 2.6 G random requests per second, the memory fabric's
   random-miss ceiling, whatever the request size. Occupancy,
-  prefetching and read reordering were all flat; to stay exact, nomics must make the same
+  prefetching and read reordering were all flat; to stay exact, bmb must make the same
   lookups BWA does. ([strategy/gpu-alignment-scope.md](strategy/gpu-alignment-scope.md))
 - **A silent wrong-memory read was caught only by the gates.** One run gave 64 consecutive
   reads the seeds of the read 2,048 positions earlier. The inputs involved were the only

@@ -1,5 +1,5 @@
 {
-  "schema": "nomics-board/2",
+  "schema": "bmb-board/2",
   "pipelines": {
     "sarek-3.10.0-germline": {
       "benchmarks": [
@@ -44,8 +44,8 @@
           },
           "artifacts_pass": 41,
           "artifacts_total": 41,
-          "nomics_version": "0.1.0",
-          "nomics_commit": "b4d48b11c4eb4606b4a0be15cc0ba0746838fd64",
+          "bmb_version": "0.1.0",
+          "bmb_commit": "b4d48b11c4eb4606b4a0be15cc0ba0746838fd64",
           "build_profile": "release",
           "report_sha256": "fd147c22617f3f8a7192e8cac64ab8c7c79d414871efc2739e7a6b3280f6ed1a"
         },
@@ -90,8 +90,8 @@
           },
           "artifacts_pass": 41,
           "artifacts_total": 41,
-          "nomics_version": "0.1.0",
-          "nomics_commit": "8424b8739d7dd5edf070c029e98c0773627de75f",
+          "bmb_version": "0.1.0",
+          "bmb_commit": "8424b8739d7dd5edf070c029e98c0773627de75f",
           "build_profile": "release",
           "report_sha256": "4e48eb61ea095fa8da3ad137ffb067765bf2f47661c502077659fcc0a05c2827"
         },
@@ -136,8 +136,8 @@
           },
           "artifacts_pass": 41,
           "artifacts_total": 41,
-          "nomics_version": "0.1.0",
-          "nomics_commit": "f133eba46ff7f5ad053fe2111bfdc45ef0bba726",
+          "bmb_version": "0.1.0",
+          "bmb_commit": "f133eba46ff7f5ad053fe2111bfdc45ef0bba726",
           "build_profile": "release",
           "report_sha256": "7f6274c9dda6f2e74ba21fe65500f14a1728803aa2e37e11225535959a778bcc"
         },
@@ -182,8 +182,8 @@
           },
           "artifacts_pass": 41,
           "artifacts_total": 41,
-          "nomics_version": "0.1.0",
-          "nomics_commit": "8424b8739d7dd5edf070c029e98c0773627de75f",
+          "bmb_version": "0.1.0",
+          "bmb_commit": "8424b8739d7dd5edf070c029e98c0773627de75f",
           "build_profile": "release",
           "report_sha256": "b6053b6ce0808de71fe29d7139b8345c2452a6dd246c5d5209eab55d0053c930"
         },
@@ -228,8 +228,8 @@
           },
           "artifacts_pass": 41,
           "artifacts_total": 41,
-          "nomics_version": "0.1.0",
-          "nomics_commit": "b4d48b11c4eb4606b4a0be15cc0ba0746838fd64",
+          "bmb_version": "0.1.0",
+          "bmb_commit": "b4d48b11c4eb4606b4a0be15cc0ba0746838fd64",
           "build_profile": "release",
           "report_sha256": "69bb625f808fc7c0123e443bff69e2010477a19812a63d43069b6eb59ed221d3"
         },
@@ -274,8 +274,8 @@
           },
           "artifacts_pass": 41,
           "artifacts_total": 41,
-          "nomics_version": "0.1.0",
-          "nomics_commit": "f133eba46ff7f5ad053fe2111bfdc45ef0bba726",
+          "bmb_version": "0.1.0",
+          "bmb_commit": "f133eba46ff7f5ad053fe2111bfdc45ef0bba726",
           "build_profile": "release",
           "report_sha256": "c120344a1c022de861576e9a7955b4d7b7acb7ab78a0cd12314e2b6c037dc2de"
         },
@@ -320,8 +320,8 @@
           },
           "artifacts_pass": 41,
           "artifacts_total": 41,
-          "nomics_version": "0.1.0",
-          "nomics_commit": "f133eba46ff7f5ad053fe2111bfdc45ef0bba726",
+          "bmb_version": "0.1.0",
+          "bmb_commit": "f133eba46ff7f5ad053fe2111bfdc45ef0bba726",
           "build_profile": "release",
           "report_sha256": "842458eed3cf363ccbcc842277e69037da535f85d31714c20ea484bfb15c4130"
         },
@@ -366,8 +366,8 @@
           },
           "artifacts_pass": 41,
           "artifacts_total": 41,
-          "nomics_version": "0.1.0",
-          "nomics_commit": "8424b8739d7dd5edf070c029e98c0773627de75f",
+          "bmb_version": "0.1.0",
+          "bmb_commit": "8424b8739d7dd5edf070c029e98c0773627de75f",
           "build_profile": "release",
           "report_sha256": "3a40fd05a0f3d0afe0dcbc8f67e2520f01c0a5e11fe9182a2f0deb78500fd747"
         }

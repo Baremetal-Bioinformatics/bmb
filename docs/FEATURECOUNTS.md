@@ -1,7 +1,7 @@
 # featureCounts 2.1.1 / nf-core/rnaseq 3.27.0
 
-`nomics-count` implements the alignment-counting path used for biotype QC by
-nf-core/rnaseq 3.27.0. The binary entry point is `nomics featurecounts`; the
+`bmb-count` implements the alignment-counting path used for biotype QC by
+nf-core/rnaseq 3.27.0. The binary entry point is `bmb featurecounts`; the
 library supports reusable annotations, streamed BAM counting, and TSV writers.
 
 ## The counting unit matters
@@ -9,7 +9,7 @@ library supports reusable annotations, streamed BAM counting, and TSV writers.
 The actual pipeline invocation is:
 
 ```sh
-nomics featurecounts -B -C -g gene_biotype -t exon -p -T 6 \
+bmb featurecounts -B -C -g gene_biotype -t exon -p -T 6 \
   -a genome_gfp.gtf -s 2 -o SAMPLE.featureCounts.tsv SAMPLE.markdup.sorted.bam
 ```
 
@@ -57,7 +57,7 @@ Grouping supports `gene_biotype`, `gene_id`, or another attribute. Attribute nam
 are matched exactly; spaces and GFF `=` separators, quoted semicolons, repeated
 keys (last wins), and the feature-name length limit are handled. Malformed
 annotation or BAM input returns an error; C crashes on some malformed inputs
-are not reproduced. Input is uncompressed GTF and BGZF BAM through `nomics-io`.
+are not reproduced. Input is uncompressed GTF and BGZF BAM through `bmb-io`.
 
 Group rows follow first encounter in the annotation, chromosomes follow first
 encounter, and exons are ordered by start using the reference's tie rule
@@ -79,7 +79,7 @@ The comment is exactly `# Program:featureCounts v2.1.1; Command:` followed by
 **every argument double-quoted and followed by a space**, including the final
 argument. Subread does not escape quotes inside arguments. The CLI uses the
 compatibility executable label `featureCounts`, then preserves its arguments
-in order, omitting only the nomics-specific `--mqc-prefix` option and value.
+in order, omitting only the bmb-specific `--mqc-prefix` option and value.
 Paths in the comment and count/summary column headers are emitted as supplied.
 See `GATES.md` for the narrowly allowed path normalization. Staging the same
 basenames gives fully identical files without normalization.
@@ -97,7 +97,7 @@ the pipeline's `mqc_features_stat.py`: first and seventh columns, default maximu
 100 categories, rRNA percentage over assigned biotype counts, missing rRNA
 rendered as integer `0`, no rRNA table for zero total counts.
 `src/biotypes_header.txt` is the verbatim MIT-licensed nf-core asset; its
-notice is retained in `crates/nomics-count/THIRD_PARTY.md`.
+notice is retained in `crates/bmb-count/THIRD_PARTY.md`.
 
 Library entry points:
 
@@ -112,7 +112,7 @@ Library entry points:
 
 ## Validation (2026-10-15, Mac fixture)
 
-Fixture: `$NOMICS_FIXTURES/rnaseq-test/`, read-only.
+Fixture: `$BMB_FIXTURES/rnaseq-test/`, read-only.
 
 | Sample | Assigned | featureCounts TSV | Summary | Both MultiQC TSVs |
 |---|---:|---|---|---|
@@ -135,15 +135,15 @@ No differences in counts, annotation metadata, or row order.
 Tests:
 
 ```sh
-cargo test -p nomics-count -- --nocapture
-cargo test -p nomics --test featurecounts -- --nocapture
-cargo clippy -p nomics-count --all-targets --no-deps -- -D warnings
+cargo test -p bmb-count -- --nocapture
+cargo test -p bmb --test featurecounts -- --nocapture
+cargo clippy -p bmb-count --all-targets --no-deps -- -D warnings
 # Optional source oracle (not linked, called, or shipped by production code):
-NOMICS_FEATURECOUNTS_ORACLE=/path/to/subread-2.1.1/featureCounts \
-  cargo test -p nomics-count --test oracle -- --nocapture
+BMB_FEATURECOUNTS_ORACLE=/path/to/subread-2.1.1/featureCounts \
+  cargo test -p bmb-count --test oracle -- --nocapture
 ```
 
-Set `NOMICS_RNASEQ_FIXTURE` to override the fixture directory. An absent default
+Set `BMB_RNASEQ_FIXTURE` to override the fixture directory. An absent default
 fixture skips with a message; an explicitly configured absent directory fails.
 The optional differential test constructs its own BAM/GTF and checks both
 biotype/gene grouping at -s 0, 1, 2 against the C oracle, including equal-start
@@ -157,10 +157,10 @@ installed only under `/tmp` because this Mac's system Cargo uses Rust 1.99.0
 and has no rustup. No toolchain configuration was changed.
 
 Broader workspace checks expose existing issues outside this change:
-`cargo test --workspace` fails in `nomics-hc/tests/annotate.rs:158` because its
-external `t0_calls.tsv.gz` fixture (under `$NOMICS_FIXTURES`) is absent. Workspace clippy
+`cargo test --workspace` fails in `bmb-hc/tests/annotate.rs:158` because its
+external `t0_calls.tsv.gz` fixture (under `$BMB_FIXTURES`) is absent. Workspace clippy
 reports an empty `1..=GPU_MAX_READ_LEN` range in the non-CUDA HaplotypeCaller
-stub at `nomics-hc/src/caller.rs:328`. The changed crate and CLI pass strict
+stub at `bmb-hc/src/caller.rs:328`. The changed crate and CLI pass strict
 clippy with `--no-deps`; these unrelated files are unchanged.
 
 ## Source provenance
@@ -170,7 +170,7 @@ The spec and test-only oracle used the official
 [Subread 2.1.1 source release](https://sourceforge.net/projects/subread/files/subread-2.1.1/subread-2.1.1-source.tar.gz/download),
 SHA-256 `6392d7c66831cdd767e58251892a79a51b6fab8ed0ba9671ad5e85ff1ab01eaa`.
 GPL source was read as a behavioral specification; no C implementation is
-vendored, linked or invoked by nomics. Fresh Rust uses only `std` and `nomics-io`.
+vendored, linked or invoked by bmb. Fresh Rust uses only `std` and `bmb-io`.
 
 Relevant release source locations:
 

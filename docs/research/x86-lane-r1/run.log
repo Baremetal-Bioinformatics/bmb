@@ -1,6 +1,6 @@
 index: 21.7 GB, 21.7 GB on 2 MiB pages
 align setup: index loaded in 114.1s alongside prep; waited 0.0s after prep
-prep L1 (spilled to /data/omics/runs/nomics-wgs30-x86-r1/spill): Stats { pairs_in: 355791257, pairs_out: 350264978, passed_reads: 700529956, low_quality_reads: 10845842, too_many_n_reads: 206716, too_short_reads: 0 }
+prep L1 (spilled to /data/omics/runs/bmb-wgs30-x86-r1/spill): Stats { pairs_in: 355791257, pairs_out: 350264978, passed_reads: 700529956, low_quality_reads: 10845842, too_many_n_reads: 206716, too_short_reads: 0 }
 align chunk 0001: 29187718 pairs, 58621557 records
 align chunk 0002: 29189180 pairs, 58623792 records
 align chunk 0003: 29189960 pairs, 58624594 records

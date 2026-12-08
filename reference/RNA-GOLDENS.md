@@ -15,7 +15,7 @@ configurations, traces and task commands remain with the runs.
 | `omics/runs/expr-decision/solo/{s1,s2}` | 10x PBMC 1k v3, 66,601,887 reads in lanes L001 and L002, R2 cDNA and R1 barcode/UMI. The run uses the 10x v3 whitelist, filtered GENCODE v49 GTF and GRCh38 index from `scrna-r1/work/87/6bfe810075d9ed06ce82b752d77bb7/star` | Standalone **STAR 2.7.10b**, `local/star:2.7.10b-arm64` (image ID `sha256:bdca9f62f859e031d941287dbe6f4bd41f231ad206dd03be420f5a7e60cdedf0`), built from the release tag with `CXXFLAGS_SIMD=""`. The index producer was STAR 2.7.11b. `command.sh` in each run replays the nf-core/scrnaseq 4.2.0 STAR_ALIGN command at 12 threads with `CB_UMI_Simple`, UMI length 12 and `CellRanger2.2 1000 0.99 10`. The nf-core alignment task failed to obtain an arm64 image for STAR 2.7.10b. |
 
 The full-depth ERR188140 completion run has no stock golden. The committed
-`crates/nomics/tests/fixtures/rnaseq-spill` data is a synthetic internal fixture
+`crates/bmb/tests/fixtures/rnaseq-spill` data is a synthetic internal fixture
 for comparing execution modes.
 
 ## Bulk stage images
@@ -78,22 +78,22 @@ for each case. Set `r1` and `r2` to the resulting stock trimmed FASTQs and
 `case_name` to the directory key from the table.
 
 ```bash
-scratch=$HOME/omics/tmp/rna133-r3
+scratch=$HOME/omics/tmp/rnaseq-oracle
 scripts/rnaseq_fastqc_dup_oracle.sh build "$scratch/fastqc-source"
 scripts/rnaseq_fastqc_dup_oracle.sh run "$scratch/fastqc-source" \
   "$scratch/oracle/$case_name" "$r1" "$r2"
 python3 -I scripts/rnaseq_val_compare.py "$scratch/oracle/$case_name" \
-  "$nomics_out/fastqc/trim" --fastqc-dup-v1.1.0
+  "$bmb_out/fastqc/trim" --fastqc-dup-v1.1.0
 ```
 
 For the four perturbations, `FASTQC_DUP_V110_DIR="$scratch/oracle"` supplies
 those report directories to `scripts/rnaseq_perturb_gate.sh`. The Spark run
-stores the oracle reports and trimmed FASTQ hashes under `rna133-r3/oracle/`
-and the named gate tables at `rna133-r3/{tier0,perturb/*,na12716}/fastqc-dup-v1.1.0.tsv`.
+stores the oracle reports and trimmed FASTQ hashes under `$scratch/oracle/`
+and the named gate tables at `$scratch/{tier0,perturb/*,na12716}/fastqc-dup-v1.1.0.tsv`.
 The Spark AArch64 `fastqc` binary built with Rust 1.99.1 had SHA-256
 `281a56160235a3013fc1b8ecc02a74f95c584155b53ea25d6580cf68890229f6`.
-The earlier tier0, odd and NA12716_20M audit used the source build and reports
-in `~/omics/tmp/rna133-r2/{FastQC-Rust-1.1.0,fastqc}/`.
+The earlier tier0, odd and NA12716_20M audit used a separate source build and
+report directory.
 
 ## dupRadar fit probe
 
@@ -114,7 +114,7 @@ From the Spark checkout, use each golden's `dupradar/gene_data/*_dupMatrix.txt`:
 ```bash
 image=community.wave.seqera.io/library/bioconductor-dupradar@sha256:580b3f21ef80cf4ec955a3d71f17221177a1d403717a378eef90c812d121a2ea
 matrix=$(realpath "$MATRIX")
-scratch=$HOME/omics/tmp/rna133-r2
+scratch=$HOME/omics/tmp/dupradar-probe
 mkdir -p "$scratch"
 docker run --rm -v "$PWD/scripts:/probe:ro" -v "$matrix:/matrix:ro" \
   "$image" Rscript /probe/rnaseq_dupradar_probe.R /matrix \
@@ -127,10 +127,10 @@ Repeat the container command with `-e OPENBLAS_NUM_THREADS=1` for the
 single-thread run. For Netlib, also mount its `libblas.so.3.12.0` and set
 `LD_PRELOAD` to the mounted path. For the glibc diagnostic, add `--system-math`
 to the Rust invocation on Spark. Keep the pinned 1.99.1 cargo on `PATH`, and
-run the macOS Rust command under `lockf -k /tmp/nomics-heavy.lock`.
+run the macOS Rust command under `lockf -k /tmp/bmb-heavy.lock`.
 
 Raw R and Rust traces, runtime metadata, golden outputs and per-stage
-comparisons are in `~/omics/tmp/rna133-r2/dupradar/` on Spark. Each stock
+comparisons were kept in that scratch directory on Spark. Each stock
 trace reprints the same coefficients as its golden. The stock trace SHA-256
 digests below identify the complete dumps.
 

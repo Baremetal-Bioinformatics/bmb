@@ -1,40 +1,40 @@
 --- GATK/tier0.md.bam
-+++ nomics-cpu/tier0.md.bam
++++ bmb-cpu/tier0.md.bam
 @@ -3,4 +3,3 @@
  @SQ	SN:chr21	LN:46709983
  @SQ	SN:chr22	LN:50818468
  @RG	ID:tier0	SM:tier0	PL:illumina
 -@CO	user command line: STAR --runThreadN 1 --genomeDir <RNA_REFERENCE>/index/star_chr20_22 --readFilesIn ~/omics/data/rnaseq_tier0/tier0_1.fastq.gz ~/omics/data/rnaseq_tier0/tier0_2.fastq.gz --readFilesCommand zcat --outFileNamePrefix ~/omics/val-rnaseq/perturb/rnavar2/e2e_t1/r1/tier0. --outSAMtype BAM Unsorted --outSAMattrRGline ID:tier0 SM:tier0 PL:illumina --sjdbGTFfile <RNA_REFERENCE>/reference/chr20_22.gtf --twopassMode Basic
 --- GATK/recal.bam
-+++ nomics-cpu/tier0.recal.bam
++++ bmb-cpu/tier0.recal.bam
 @@ -3,4 +3,3 @@
  @SQ	SN:chr21	LN:46709983
  @SQ	SN:chr22	LN:50818468
  @RG	ID:tier0	SM:tier0	PL:illumina
 -@CO	user command line: STAR --runThreadN 1 --genomeDir <RNA_REFERENCE>/index/star_chr20_22 --readFilesIn ~/omics/data/rnaseq_tier0/tier0_1.fastq.gz ~/omics/data/rnaseq_tier0/tier0_2.fastq.gz --readFilesCommand zcat --outFileNamePrefix ~/omics/val-rnaseq/perturb/rnavar2/e2e_t1/r1/tier0. --outSAMtype BAM Unsorted --outSAMattrRGline ID:tier0 SM:tier0 PL:illumina --sjdbGTFfile <RNA_REFERENCE>/reference/chr20_22.gtf --twopassMode Basic
 --- GATK/tier0.split.bam
-+++ nomics-cpu/tier0.splitncigarreads.bam
++++ bmb-cpu/tier0.splitncigarreads.bam
 @@ -3,4 +3,3 @@
  @SQ	SN:chr21	LN:46709983
  @SQ	SN:chr22	LN:50818468
  @RG	ID:tier0	SM:tier0	PL:illumina
 -@CO	user command line: STAR --runThreadN 1 --genomeDir <RNA_REFERENCE>/index/star_chr20_22 --readFilesIn ~/omics/data/rnaseq_tier0/tier0_1.fastq.gz ~/omics/data/rnaseq_tier0/tier0_2.fastq.gz --readFilesCommand zcat --outFileNamePrefix ~/omics/val-rnaseq/perturb/rnavar2/e2e_t1/r1/tier0. --outSAMtype BAM Unsorted --outSAMattrRGline ID:tier0 SM:tier0 PL:illumina --sjdbGTFfile <RNA_REFERENCE>/reference/chr20_22.gtf --twopassMode Basic
 --- GATK/tier0.md.bam
-+++ nomics-gpu/tier0.md.bam
++++ bmb-gpu/tier0.md.bam
 @@ -3,4 +3,3 @@
  @SQ	SN:chr21	LN:46709983
  @SQ	SN:chr22	LN:50818468
  @RG	ID:tier0	SM:tier0	PL:illumina
 -@CO	user command line: STAR --runThreadN 1 --genomeDir <RNA_REFERENCE>/index/star_chr20_22 --readFilesIn ~/omics/data/rnaseq_tier0/tier0_1.fastq.gz ~/omics/data/rnaseq_tier0/tier0_2.fastq.gz --readFilesCommand zcat --outFileNamePrefix ~/omics/val-rnaseq/perturb/rnavar2/e2e_t1/r1/tier0. --outSAMtype BAM Unsorted --outSAMattrRGline ID:tier0 SM:tier0 PL:illumina --sjdbGTFfile <RNA_REFERENCE>/reference/chr20_22.gtf --twopassMode Basic
 --- GATK/recal.bam
-+++ nomics-gpu/tier0.recal.bam
++++ bmb-gpu/tier0.recal.bam
 @@ -3,4 +3,3 @@
  @SQ	SN:chr21	LN:46709983
  @SQ	SN:chr22	LN:50818468
  @RG	ID:tier0	SM:tier0	PL:illumina
 -@CO	user command line: STAR --runThreadN 1 --genomeDir <RNA_REFERENCE>/index/star_chr20_22 --readFilesIn ~/omics/data/rnaseq_tier0/tier0_1.fastq.gz ~/omics/data/rnaseq_tier0/tier0_2.fastq.gz --readFilesCommand zcat --outFileNamePrefix ~/omics/val-rnaseq/perturb/rnavar2/e2e_t1/r1/tier0. --outSAMtype BAM Unsorted --outSAMattrRGline ID:tier0 SM:tier0 PL:illumina --sjdbGTFfile <RNA_REFERENCE>/reference/chr20_22.gtf --twopassMode Basic
 --- GATK/tier0.split.bam
-+++ nomics-gpu/tier0.splitncigarreads.bam
++++ bmb-gpu/tier0.splitncigarreads.bam
 @@ -3,4 +3,3 @@
  @SQ	SN:chr21	LN:46709983
  @SQ	SN:chr22	LN:50818468

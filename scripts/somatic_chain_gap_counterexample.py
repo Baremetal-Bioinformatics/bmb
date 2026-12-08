@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Audit fixture: compare one traversal with independent left/right traversals.
-Run under lockf -k /tmp/nomics-heavy.lock. Requires samtools, bgzip and tabix only
+Run under lockf -k /tmp/bmb-heavy.lock. Requires samtools, bgzip and tabix only
 for fixture construction. Fresh output directory required. No source-data writes.
 """
 import argparse

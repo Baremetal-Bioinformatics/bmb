@@ -4,11 +4,11 @@
 # a pair of them, and a set with a records-free VCF. GATK runs here, in sarek's container, so
 # this needs docker; the golden itself is the test `merge_goldens`.
 #
-#   scripts/somatic_merge_cases.sh [OUT]     NOMICS=path/to/nomics, M2_GOLDENS (~/omics/runs/somatic),
+#   scripts/somatic_merge_cases.sh [OUT]     BMB=path/to/bmb, M2_GOLDENS (~/omics/runs/somatic),
 #                                            REF (~/omics/ref/GATK.GRCh38)
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$REPO/target/release/nomics}
+bin=${BMB:-$REPO/target/release/bmb}
 R=${M2_GOLDENS:-$HOME/omics/runs/somatic}; O=${1:-$R/merge-cases}; rm -rf "$O"; mkdir -p "$O"; cd "$O"
 GK=community.wave.seqera.io/library/gatk4_htslib_samtools:6fd46722be032bdd; U="-u $(id -u):$(id -g)"
 DICT=${REF:-$HOME/omics/ref/GATK.GRCh38}/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.dict

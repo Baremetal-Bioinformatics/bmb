@@ -1,5 +1,5 @@
-// Oracle for nomics-hc stage 4: GATK 4.6.2.0's AssemblyBasedCallerUtils.finalizeRegion
-// on given assembly regions and read memberships (from nomics' traversal).
+// Oracle for bmb-hc stage 4: GATK 4.6.2.0's AssemblyBasedCallerUtils.finalizeRegion
+// on given assembly regions and read memberships (from bmb' traversal).
 //   java -cp gatk-package-4.6.2.0-local.jar GatkFinalize.java <recal.bam> <regions.tsv> > finalized.tsv
 // regions.tsv: "contig<TAB>start<TAB>end<TAB>name:flag..." (active regions, members in region order).
 // Output per region: "R contig start end n" then per finalized read, in region order after

@@ -392,7 +392,7 @@ Our implementation must reproduce this exact counting behavior when emulating `-
   - Report outputs: `<input_basename>_trimming_report.txt` and `<input_basename>_trimming_report.json` (uses full input basename including `.fastq.gz`, NOT the stripped stem!).
 - **Compression framing (`parallel.rs:331-381`, `fastq.rs:28`)**:
   - Each 4,096-pair batch is compressed independently into one RFC 1952 gzip member (default level 1) and written in strict batch sequence order `0, 1, 2, ...`.
-  - **Decompressed FASTQ gate**: 100% byte-identical decompressed stream (`gzip -dc`) to `NA12716_20M_trimmed_{1,2}_val_{1,2}.fq.gz` (exact records, exact read order). Compressed `.gz` container bytes are not gated because Trim Galore uses `zlib-rs` level 1 multi-member blocks while `nomics-io` uses its own deflate/BGZF encoder.
+  - **Decompressed FASTQ gate**: 100% byte-identical decompressed stream (`gzip -dc`) to `NA12716_20M_trimmed_{1,2}_val_{1,2}.fq.gz` (exact records, exact read order). Compressed `.gz` container bytes are not gated because Trim Galore uses `zlib-rs` level 1 multi-member blocks while `bmb-io` uses its own deflate/BGZF encoder.
 
 ---
 
@@ -507,7 +507,7 @@ Verified directly on the Spark:
 - `diff -u rnaseq-r1/results/trimgalore/NA12716_20M_trimmed_2.fastq.gz_trimming_report.txt rnaseq-r2/...`: **0 bytes differ (100% byte-identical)**.
 - MultiQC-derived `multiqc_trim_galore.txt`, `trim_galore_adapter_length_plot.txt`, `trim_galore_filtered_reads_plot.txt`, `trim_galore_pair_validation_table.txt`: all **SAME** in `rnaseq.diff.txt`.
 - Neither `.txt` nor `.json` contains timestamps, hostnames, or absolute work-directory paths (only input basenames).
-- The **only** invocation-dependent metadata field is `"command_line"` in `.json` (raw space-joined `argv`). For `nomics` standalone/fused runs, passing `--command-line` (or normalizing `"command_line"` in the JSON gate when invoked via `nomics`) allows 100% byte-identical `.txt` reports with **no normalization** and 100% byte-identical `.json` reports (or exact match on every key except `"command_line"`).
+- The **only** invocation-dependent metadata field is `"command_line"` in `.json` (raw space-joined `argv`). For `bmb` standalone/fused runs, passing `--command-line` (or normalizing `"command_line"` in the JSON gate when invoked via `bmb`) allows 100% byte-identical `.txt` reports with **no normalization** and 100% byte-identical `.json` reports (or exact match on every key except `"command_line"`).
 
 ---
 
@@ -522,9 +522,9 @@ Instead, when `--fastqc` or `--fastqc_args` is passed (`src/main.rs:1169-1182`, 
 - Translates `--fastqc_args '-t 8'` into `FastQCConfig { threads: 8, quiet: true, output_dir, ..default() }`.
 - Emits `##FastQC	0.12.1` format `*_fastqc.zip` and `*_fastqc.html` (PNG images only, no `.svg` unless `--svg` is passed).
 
-### 7.2 Empirical Verification: `nomics-qc` vs Trim Galore 2.3.0 Golden FastQC
+### 7.2 Empirical Verification: `bmb-qc` vs Trim Galore 2.3.0 Golden FastQC
 
-We ran our existing `nomics qc fastqc` (which implements Java FastQC 0.12.1 byte-identically; see `docs/spec/qc-fastqc.md`) on the exact Spark golden trimmed files `NA12716_20M_trimmed_1_val_1.fq.gz` and `NA12716_20M_trimmed_2_val_2.fq.gz` and diffed against `NA12716_20M_trimmed_{1,2}_val_{1,2}_fastqc.zip`:
+We ran our existing `bmb qc fastqc` (which implements Java FastQC 0.12.1 byte-identically; see `docs/spec/qc-fastqc.md`) on the exact Spark golden trimmed files `NA12716_20M_trimmed_1_val_1.fq.gz` and `NA12716_20M_trimmed_2_val_2.fq.gz` and diffed against `NA12716_20M_trimmed_{1,2}_val_{1,2}_fastqc.zip`:
 
 | Output Member | R1 (`val_1`) | R2 (`val_2`) | Notes |
 |---|---|---|---|
@@ -532,19 +532,19 @@ We ran our existing `nomics qc fastqc` (which implements Java FastQC 0.12.1 byte
 | `fastqc_data.txt` (10 of 11 modules) | **4,009 / 4,024 lines byte-identical** | **4,015 / 4,029 lines byte-identical** | Basic Stats, Per base qual, Per tile qual, Per seq qual, Per base content, Per seq GC, Per base N, Length dist, Overrepresented seqs, Adapter Content: **0 diffs** |
 | `fastqc_data.txt` (`>>Sequence Duplication Levels`) | 15 lines differ at $\le 3.6 \times 10^{-15}$ rel. | 14 lines differ at $\le 1.0 \times 10^{-15}$ rel. | Exact same lines that vary between `rnaseq-r1` and `rnaseq-r2`! |
 
-#### Measured Non-Determinism of `fastqc-rust 1.0.1` (`rnaseq-r1` vs `rnaseq-r2`) vs `nomics-qc`
+#### Measured Non-Determinism of `fastqc-rust 1.0.1` (`rnaseq-r1` vs `rnaseq-r2`) vs `bmb-qc`
 
-| Mate & Line | `rnaseq-r1` (`fastqc-rust 1.0.1`) | `rnaseq-r2` (`fastqc-rust 1.0.1`) | `nomics-qc` (Java 0.12.1 exact) |
+| Mate & Line | `rnaseq-r1` (`fastqc-rust 1.0.1`) | `rnaseq-r2` (`fastqc-rust 1.0.1`) | `bmb-qc` (Java 0.12.1 exact) |
 |---|---|---|---|
 | R1 `#Total Deduplicated Percentage` | `54.282763109101296` | `54.28276310910134` | `54.2827631091011` |
 | R1 bin `1` | `45.23973931185816` | `45.23973931185819` | `45.23973931185805` |
 | R2 `#Total Deduplicated Percentage` | `49.86256066258961` | `49.86256066258964` | `49.86256066258956` |
 | R2 bin `1` | `40.38162197303142` | `40.38162197303147` | `40.381621973031415` |
 
-**Root cause**: `fastqc-rust 1.0.1` accumulates `f64` extrapolated duplication counts by iterating a standard Rust `HashMap` (whose SipHash seed is randomized per process), producing non-deterministic ULP-level drift (~$10^{-15}$ relative) between runs — already visible in `rnaseq.diff.txt` as `DIFF ./multiqc/star_salmon/multiqc_report_data/fastqc_trimmed_sequence_duplication_levels_plot.txt`. By contrast, `nomics-qc` replays OpenJDK 17 `java.util.HashMap` iteration order and is 100% deterministic.
+**Root cause**: `fastqc-rust 1.0.1` accumulates `f64` extrapolated duplication counts by iterating a standard Rust `HashMap` (whose SipHash seed is randomized per process), producing non-deterministic ULP-level drift (~$10^{-15}$ relative) between runs — already visible in `rnaseq.diff.txt` as `DIFF ./multiqc/star_salmon/multiqc_report_data/fastqc_trimmed_sequence_duplication_levels_plot.txt`. By contrast, `bmb-qc` replays OpenJDK 17 `java.util.HashMap` iteration order and is 100% deterministic.
 
 **Conclusion**:
-- **Zero new FastQC implementation is required.** Existing `nomics-qc` reproduces post-trim FastQC directly.
+- **Zero new FastQC implementation is required.** Existing `bmb-qc` reproduces post-trim FastQC directly.
 - **Gate rule**. Both decoded members, `summary.txt` and `fastqc_data.txt`, are compared byte for byte. The gate reports changes to the v1.0.1 duplication percentages as residuals. The upstream v1.1.0 build matches the duplication module and its summary status line for both mates on tier0, odd, reverse-stranded, trunc75, NA11832 and NA12716_20M. See [GATES.md](../GATES.md#rna-seq-exactness-diagnostics).
 
 ---
@@ -553,9 +553,9 @@ We ran our existing `nomics qc fastqc` (which implements Java FastQC 0.12.1 byte
 
 ### 8.1 Placement and Module Structure
 
-Place Trim Galore inside the existing `crates/nomics-prep/` crate (which already owns read-prep/filtering, depends only on `nomics-io` and `nomics-mem`, and carries `#![forbid(unsafe_code)]` via workspace lints). No new external dependencies, no bioinformatics crates, and no external compression libraries are needed.
+Place Trim Galore inside the existing `crates/bmb-prep/` crate (which already owns read-prep/filtering, depends only on `bmb-io` and `bmb-mem`, and carries `#![forbid(unsafe_code)]` via workspace lints). No new external dependencies, no bioinformatics crates, and no external compression libraries are needed.
 
-Proposed module tree under `crates/nomics-prep/src/trimgalore/`:
+Proposed module tree under `crates/bmb-prep/src/trimgalore/`:
 
 | Module | Responsibility | Est. LoC |
 |---|---|---:|
@@ -587,7 +587,7 @@ Trim Galore 2.3.0 does several per-read heap allocations that we avoid without c
                ▼            ▼                       ▼            ▼
           [Worker 0]   [Worker 1]     ...      [Worker N-1]
           (trim_read R1+R2, filter_paired_end, accumulate local TrimStats,
-           optional per-batch gzip compress via nomics_io::deflate)
+           optional per-batch gzip compress via bmb_io::deflate)
                │            │                       │            │
                └────────────┴───────────┬───────────┴────────────┘
                                         ▼
@@ -598,13 +598,13 @@ Trim Galore 2.3.0 does several per-read heap allocations that we avoid without c
 ```
 
 - **Determinism**: Because every pair's trimming and filtering is purely independent of other pairs, and batches are reassembled by `seq = 0, 1, 2, ...`, the decompressed output stream and every report counter are **bit-for-bit identical** for any worker count `N >= 1`.
-- **Standalone gzip compression**: Each worker compresses its surviving R1 and R2 batch buffers into RFC 1952 gzip members using `nomics_io::deflate` (fast level 1 or configurable), so compression scales linearly across all `N` workers and the collector only does sequential `write_all`.
+- **Standalone gzip compression**: Each worker compresses its surviving R1 and R2 batch buffers into RFC 1952 gzip members using `bmb_io::deflate` (fast level 1 or configurable), so compression scales linearly across all `N` workers and the collector only does sequential `write_all`.
 
-### 8.4 In-Memory Streaming Interface for Fused `nomics rnaseq`
+### 8.4 In-Memory Streaming Interface for Fused `bmb rnaseq`
 
-For standalone `nomics trimgalore`, outputs are written to `*_val_{1,2}.fq.gz`, `*_trimming_report.{txt,json}`, and (with `--fastqc`) `*_val_{1,2}_fastqc/{fastqc_data,summary}.txt`.
+For standalone `bmb trimgalore`, outputs are written to `*_val_{1,2}.fq.gz`, `*_trimming_report.{txt,json}`, and (with `--fastqc`) `*_val_{1,2}_fastqc/{fastqc_data,summary}.txt`.
 
-For fused `nomics rnaseq`, writing, gzip-compressing, and re-decompressing `3.3 GB` of intermediate `val_{1,2}.fq.gz` (plus re-reading them twice for post-trim FastQC and STAR) is completely avoided via a streaming batch callback:
+For fused `bmb rnaseq`, writing, gzip-compressing, and re-decompressing `3.3 GB` of intermediate `val_{1,2}.fq.gz` (plus re-reading them twice for post-trim FastQC and STAR) is completely avoided via a streaming batch callback:
 
 ```rust
 pub struct TrimmedBatch {
@@ -619,10 +619,10 @@ pub trait PairBatchSink {
 }
 ```
 
-In fused `nomics rnaseq` mode:
-1. **Optional fast auto-detection pass**: When adapter/poly-G are auto-detected, scan the first 999,999 records of R1 via `nomics_io::gzip::GzReader` (~0.25 s on the Spark, ~0 heap memory), then reopen R1 and R2 for the parallel trim pass.
+In fused `bmb rnaseq` mode:
+1. **Optional fast auto-detection pass**: When adapter/poly-G are auto-detected, scan the first 999,999 records of R1 via `bmb_io::gzip::GzReader` (~0.25 s on the Spark, ~0 heap memory), then reopen R1 and R2 for the parallel trim pass.
 2. **In-memory fan-out in `PairBatchSink::on_batch`**:
-   - Feeds surviving `(id, seq, qual)` records directly into R1 and R2 `nomics_qc::fastqc` accumulators (requires exposing a small streaming `FastqcAccumulator::{new, push, render}` wrapper over the existing private `Stats` struct in `crates/nomics-qc/src/fastqc.rs`, ~15 LoC — zero duplication of FastQC logic).
+   - Feeds surviving `(id, seq, qual)` records directly into R1 and R2 `bmb_qc::fastqc` accumulators (requires exposing a small streaming `FastqcAccumulator::{new, push, render}` wrapper over the existing private `Stats` struct in `crates/bmb-qc/src/fastqc.rs`, ~15 LoC — zero duplication of FastQC logic).
    - Feeds the same surviving `(r1, r2)` slabs directly into the downstream STAR aligner queue in exact input order.
 3. **At EOF**: Writes `*_trimming_report.{txt,json}` and trimmed `fastqc_data.txt` + `summary.txt` directly from the merged accumulators — zero intermediate trimmed FASTQ disk I/O unless `--keep-trimmed` is explicitly requested.
 

@@ -1,6 +1,6 @@
 # Community Hardware Profiles & Gated Evidence
 
-`nomics` treats hardware configurations and benchmark claims the same way it treats pipeline
+`bmb` treats hardware configurations and benchmark claims the same way it treats pipeline
 outputs: **declarative, reproducible, and gated by exactness.**
 
 Benchmark rows report a `PASS` exactness gate and self-reported timings. The
@@ -11,10 +11,10 @@ field set to the empty string. The seal is tamper-evident, not proof of executio
 
 | Path | Format | Purpose |
 |---|---|---|
-| `crates/nomics/profiles/*.tsv` | `nomics-profile/1` | Built-in hardware tuning profiles selected automatically by `nomics doctor`, `nomics run --profile auto`, and `nomics bench` |
-| `crates/nomics/descriptors/*.tsv` | `nomics-descriptor/1` | Pinned reference pipeline definitions used by `nomics verify` and `nomics bench` |
-| `reference/quick-synthetic-v1.digest.tsv` | Digest manifest | Canonical 41-artifact gate for the zero-download `nomics bench --tier quick` synthetic mini-genome |
-| `community/evidence/*.json` | `nomics-doctor/2`, `nomics-evidence/2` | Sealed community hardware probes and timed benchmark evidence |
+| `crates/bmb/profiles/*.tsv` | `bmb-profile/1` | Built-in hardware tuning profiles selected automatically by `bmb doctor`, `bmb run --profile auto`, and `bmb bench` |
+| `crates/bmb/descriptors/*.tsv` | `bmb-descriptor/1` | Pinned reference pipeline definitions used by `bmb verify` and `bmb bench` |
+| `reference/quick-synthetic-v1.digest.tsv` | Digest manifest | Canonical 41-artifact gate for the zero-download `bmb bench --tier quick` synthetic mini-genome |
+| `community/evidence/*.json` | `bmb-doctor/2`, `bmb-evidence/2` | Sealed community hardware probes and timed benchmark evidence |
 | `community/benchmarks.json` & `community/LEADERBOARD.md` | Generated board | Built from accepted v2 records via `scripts/build_board.py`, with benchmarks and hardware classes under `pipelines` |
 | `community/provenance.json` | Maintained JSON object | Introducing PR author and optional maintainer re-run attestation by benchmark filename |
 | `scripts/check_evidence.py` | Validator | Verifies SHA-256 seals, schema compliance, and `PASS` verdicts in CI and locally |
@@ -31,10 +31,10 @@ field set to the empty string. The seal is tamper-evident, not proof of executio
 | `hardware_class` | `chip_model` (GPU model if present, otherwise CPU model), `memory_tier_gib` (probed whole GiB), and `backend` (`metal`, `cuda`, `hip`, or `none`) |
 | `profile.id`, `profile.sha256` | Selected profile ID and SHA-256 of its TSV |
 | `energy_source_class` | `wall-meter`, `soc-telemetry`, `package-telemetry`, `gpu-only`, or `null` without a measurement |
-| `machine_fingerprint` | Salted SHA-256 of a random per-install ID stored in `~/.config/nomics/machine-id`, or `unavailable` when it can be neither read nor created |
+| `machine_fingerprint` | Salted SHA-256 of a random per-install ID stored in `~/.config/bmb/machine-id`, or `unavailable` when it can be neither read nor created |
 
 The fingerprint reads no hardware identifier: it hashes 32 random bytes that
-nomics writes once per install, so it cannot be linked to a serial number or
+bmb writes once per install, so it cannot be linked to a serial number or
 platform UUID. Evidence carries only the hash. Like every field it is
 self-reported. The board requires v2 records. To upgrade an archived bench or doctor record, run
 `python3 scripts/migrate_evidence.py <file.json> [...]`. The migration retains
@@ -59,7 +59,7 @@ to collect samples.
 
 To record a wall-meter reading, pass the measured Watt-hours with
 `--wall-meter-wh` and optionally describe the measurement with `--wall-meter-note`.
-Nomics marks the main energy block with `"attached": "user"` and derives average
+Bmb marks the main energy block with `"attached": "user"` and derives average
 watts from the benchmark's `wall_s`. When `--energy` also collects telemetry,
 the report stores it separately under `metrics.energy.telemetry` with its own
 source and class.
@@ -108,33 +108,33 @@ comparison alone cannot establish which output is correct.
 
 ```bash
 # Apple Silicon (Metal):
-cargo build --release -p nomics --features metal
+cargo build --release -p bmb --features metal
 
 # NVIDIA CUDA (DGX Spark / Linux):
-cargo build --release -p nomics --features cuda
+cargo build --release -p bmb --features cuda
 
 # AMD ROCm / HIP (RDNA wave32):
-cargo build --release -p nomics --features hip
+cargo build --release -p bmb --features hip
 ```
 
 ### 1. Probe your machine & inspect the recommended profile
 ```bash
-target/release/nomics doctor
-target/release/nomics doctor --list-profiles
+target/release/bmb doctor
+target/release/bmb doctor --list-profiles
 ```
 
 ### 2. Run the zero-download end-to-end pipeline benchmark & exactness gate
 ```bash
-target/release/nomics bench --tier quick --out community/evidence/my-machine-quick.json
+target/release/bmb bench --tier quick --out community/evidence/my-machine-quick.json
 ```
 This generates a deterministic 32 KiB mini-genome + BWA index + 3,200 paired reads on the
-fly, runs the full `nomics run` pipeline (prep → BWA-MEM → MarkDuplicates → BQSR →
+fly, runs the full `bmb run` pipeline (prep → BWA-MEM → MarkDuplicates → BQSR →
 HaplotypeCaller), gates all **41/41 stage artifacts** (including all 14 planted SNPs & indels),
-and writes a SHA-256-sealed `nomics-evidence/2` report.
+and writes a SHA-256-sealed `bmb-evidence/2` report.
 
 ### 3. Run real datasets with auto-selected hardware profiles
 ```bash
-target/release/nomics run --profile auto \
+target/release/bmb run --profile auto \
   --fastq1 R1.fastq.gz --fastq2 R2.fastq.gz \
   --reference /path/to/GATK.GRCh38 --targets targets.bed \
   --sample SAMPLE --prefix SAMPLE --outdir out/
@@ -142,7 +142,7 @@ target/release/nomics run --profile auto \
 Or benchmark any committed tier manifest (`tier0`, `wgs20`, `wgs30`) natively on macOS or Linux
 with no Docker required:
 ```bash
-target/release/nomics bench --tier manifest \
+target/release/bmb bench --tier manifest \
   --manifest reference/tier0-wes-20261008-r1.digest.tsv \
   --fastq1 tier0_1.fastq.gz --fastq2 tier0_2.fastq.gz \
   --reference /path/to/GATK.GRCh38 --targets Agilent_v7.bed \

@@ -4,7 +4,7 @@
 # A run whose directory already exists is never re-run (the lane refuses it); stops if disk < 400 GiB.
 set -uo pipefail
 L=${L:-$HOME/omics/runs/lanes-20261202}; PLAN=${1:-$L/wave1.txt}
-BEST=(NOMICS_GPU_SEED=1 NOMICS_GPU_EXTEND=fused NOMICS_FOLLOW_CHUNKS=3 NOMICS_GPU_EXTEND_CPU_LANES=2 NOMICS_GPU_RESCUE_SHARE=1.0)
+BEST=(BMB_GPU_SEED=1 BMB_GPU_EXTEND=fused BMB_FOLLOW_CHUNKS=3 BMB_GPU_EXTEND_CPU_LANES=2 BMB_GPU_RESCUE_SHARE=1.0)
 echo "$(date "+%F %T") wave start $(basename $PLAN)" >> $L/wave.log
 i=0
 while :; do

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Audit stock trimmed FastQC reports against nomics without changing the gate.
+"""Audit stock trimmed FastQC reports against bmb without changing the gate.
 
 Build upstream FastQC-Rust v1.1.0 with `cargo build --release --locked`, then
 run `fastqc -t 8 --extract -o STOCK_DIR READ1_val_1.fq.gz READ2_val_2.fq.gz`
-on Trim Galore's own trimmed FASTQs. Compare STOCK_DIR to nomics' fastqc/trim.
+on Trim Galore's own trimmed FASTQs. Compare STOCK_DIR to bmb' fastqc/trim.
 STOCK_DIR may also be an nf-core fastqc/trim directory containing ZIP files.
 """
 
@@ -54,11 +54,11 @@ def ulps(a, b):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stock", type=Path)
-    parser.add_argument("nomics", type=Path)
+    parser.add_argument("bmb", type=Path)
     args = parser.parse_args()
-    stock, ours = reports(args.stock), reports(args.nomics)
+    stock, ours = reports(args.stock), reports(args.bmb)
     if not stock or stock.keys() != ours.keys():
-        parser.error(f"report names differ or are empty: stock={sorted(stock)}, nomics={sorted(ours)}")
+        parser.error(f"report names differ or are empty: stock={sorted(stock)}, bmb={sorted(ours)}")
     exact = True
     for name in stock:
         stock_data, stock_summary = stock[name]
@@ -76,7 +76,7 @@ def main():
         for label in lv:
             for i, (a, b) in enumerate(zip(lv[label], rv[label]), 1):
                 if a != b:
-                    print(f"  {label.decode()} field {i}: stock={a.decode()} nomics={b.decode()} "
+                    print(f"  {label.decode()} field {i}: stock={a.decode()} bmb={b.decode()} "
                           f"({ulps(a, b)} ULP)")
     return 0 if exact else 1
 

@@ -30,14 +30,14 @@ class BamHeaderGateTest(unittest.TestCase):
             return gate_header(golden, actual, mode)
 
     def test_fastq_requires_one_star_comment_difference(self):
-        nomics = self.bam("ours.bam", HEADER + b"@PG\tID:nomics\n")
+        bmb = self.bam("ours.bam", HEADER + b"@PG\tID:bmb\n")
         golden = self.bam("ref.bam", HEADER + b"@PG\tID:GATK\n" + STAR)
-        self.assertTrue(self.gate("star-missing", golden, nomics))
-        self.assertFalse(self.gate("exact", golden, nomics))
-        self.assertFalse(self.gate("star-missing", nomics, nomics))
+        self.assertTrue(self.gate("star-missing", golden, bmb))
+        self.assertFalse(self.gate("exact", golden, bmb))
+        self.assertFalse(self.gate("star-missing", bmb, bmb))
         for suffix in [STAR, b"@CO\talgorithm detail\n"]:
             extra = self.bam("extra.bam", HEADER + STAR + suffix)
-            self.assertFalse(self.gate("star-missing", extra, nomics))
+            self.assertFalse(self.gate("star-missing", extra, bmb))
         for source, changed in [
             (b"VN:1.6", b"VN:1.4"), (b"LN:200", b"LN:199"), (b"ID:rg", b"ID:another"),
         ]:

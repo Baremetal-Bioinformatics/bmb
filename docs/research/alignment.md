@@ -1,6 +1,6 @@
 # Alignment: where the time goes and what could cut it (2026-10-09)
 
-Alignment is 575 s of the 704 s tier1 `nomics run` (82 %). These notes are research only; nothing here has been tried yet.
+Alignment is 575 s of the 704 s tier1 `bmb run` (82 %). These notes are research only; nothing here has been tried yet.
 
 ## Measurements (tier1 chunk 0001, 3.37M pairs, Spark)
 
@@ -76,7 +76,7 @@ Rough ceiling if 1–5 land: alignment from ~575 s to ~300 s, and FASTQ → VCF 
 | 5 | Markdup overlapped with alignment | chunk-local preparation (6–12 s per chunk) now hides behind alignment. The global merge (13.0 s), selection (7.4 s) and flags/metrics (8.3 s) remain, and the stage is still ~42 s. | kept (exact); next: parallelize the global steps |
 | 6 | k-mer table + GPU cap | the table is exact, but CPU seeding only gains 6–9 % on the ~3 % fallback, and the GPU gets 4–15 % slower. Caps 96/128 make the kernel 7.6–9.0 s per batch instead of 2.0 s. CPU contention from seeding is only 1.07–1.10×. | ruled out |
 | 7 | Dense SA interval 1 | chaining 15.5 → 6.9 µs per read, exact. Tier0 passes, but on tier1 GPU seeding fails with CUDA error 400 when the 30 GB SA is resident. **2026-10-13:** interval 2 kept (30× chunk 430 → 414.5 s); interval 1 ran without the CUDA error but was slower overall (475.6 s, 79% huge pages). | interval 2 kept |
-| 8 | NEON rows for the striped `ksw_u8`/`ksw_i16` (`nomics-simd`), replacing array lanes | exact on the 62k-call dump and on a 70k-call WGS dump; 1.5× single-threaded (Spark 4.60e9 cells/s); a shorter F dependency chain (exact rewrite) gains nothing further in the full kernel | kept: tier1 align 521 → 468 s, wgs20 398 → 254 s |
+| 8 | NEON rows for the striped `ksw_u8`/`ksw_i16` (`bmb-simd`), replacing array lanes | exact on the 62k-call dump and on a 70k-call WGS dump; 1.5× single-threaded (Spark 4.60e9 cells/s); a shorter F dependency chain (exact rewrite) gains nothing further in the full kernel | kept: tier1 align 521 → 468 s, wgs20 398 → 254 s |
 | 9 | Extension rows in NEON (F as a prefix max of `t[m] + (m+1)·e_ins`, H and E per column; argmax per lane) | exact on 1.96M dumped calls (exome + WGS), but no faster: 623 vs 653 Mcell/s (exome), 661 vs 675 (WGS) on Apple M; rows average ~40 cells and the wide scalar cores already run bwa's loop near the vector rate | ruled out |
 | 10 | Two rescue alignments interleaved per thread (resumable u8 pass; across a pair's two independent rescue streams, and speculatively across consecutive calls of one stream) | exact (dumps and 18/18 gates), 1.45× per alignment on Apple M, but only 1.08× on the Spark's cores, and rescue per WGS read stayed at ~90 µs | ruled out; reverted |
 
@@ -120,9 +120,9 @@ Best fully gated tier1 end to end is now 660.6 s (2026-10-10, below).
 - **Caveat.** GPU seeding is 7× slower when the index lands on 4 KiB pages; rescue launches then queue behind it (one 30× chunk took 1,688 s). Timing runs now refuse to start below 90% huge-page coverage.
 - **Next lever.** Seed extension (~6 s per 30× batch, CPU). A row-at-a-time warp kernel (prefix-max F, ballot band trim, per-row z-drop) could be exact. First measure how much speculative work `chain2aln`'s containment skips and band retries would waste.
 
-## GPU seed extension (2026-10-13; exact, neutral, opt-in `NOMICS_GPU_EXTEND=1`)
+## GPU seed extension (2026-10-13; exact, neutral, opt-in `BMB_GPU_EXTEND=1`)
 
-- **Workload (30× chunk 1, counters under `NOMICS_TIMING`).** Per record: 10.0 chains, 13.1 seeds, 10.1 extended (77% of seeds), 4.9 left + 5.7 right `ksw_extend2` calls, ~0 band retries. Speculating every seed's first-band extension therefore costs ~1.3× the executed work.
+- **Workload (30× chunk 1, counters under `BMB_TIMING`).** Per record: 10.0 chains, 13.1 seeds, 10.1 extended (77% of seeds), 4.9 left + 5.7 right `ksw_extend2` calls, ~0 band retries. Speculating every seed's first-band extension therefore costs ~1.3× the executed work.
 - **CPU profile per record** (CPU path, 40 oversubscribed threads, so wall per thread): chaining 42 µs; `chain2aln` 100 µs, of which `ksw_extend2` is 85 µs. Extension is ~60% of align1. The older single-thread profile above understated chaining.
 - **Kernel.** One warp per call, one target row at a time. F is an exclusive warp prefix-max of `max(M − oe_ins, 0) + (k+1)·e_ins`. E and M are per lane. H/E persist in shared memory exactly like BWA's `eh[]`, including stale cells beyond the band. The band trim comes from registers; the row argmax (ties to the last column) is a packed `redux.sync`; z-drop is a per-row break. Exact on its first run: 0 mismatches in all six fields over 1,956,277 dumped calls.
 - **Integration.** Per batch: chains for every read, then all left extensions in one launch, then all right extensions (h0 = left score) in a second, then `chain2aln` with lookups by (chain, seed, side, band, h0) and CPU fallback. tier1 and wgs20 18/18; 403M lookups, 0 misses.
@@ -153,7 +153,7 @@ extension sides, and final extension replay ran as whole-batch barriers. Right
 h0 really depends on the left score; those calls cannot simply run together.
 
 The opt-in path now schedules independent tiles of **65,536 reads**, with **two
-lanes per in-flight batch** by default. Lanes divide `NOMICS_ALIGN_WORKERS` (or
+lanes per in-flight batch** by default. Lanes divide `BMB_ALIGN_WORKERS` (or
 its existing default) rather than each taking another full CPU thread budget.
 Each lane owns one reusable engine, with no global extension mutex. The CUDA
 shim uses a private nonblocking stream and synchronizes it even after errors
@@ -172,7 +172,7 @@ remaining copy. Engine capacities grow to a lane's largest tile and are freed
 at batch completion. A read-count tile limit is not a hard byte limit on
 repeat-heavy input.
 
-`NOMICS_TIMING` retains the `gpu extend` lines and adds execution wall time and
+`BMB_TIMING` retains the `gpu extend` lines and adds execution wall time and
 post time (conversion plus planner cleanup). `lock-wait none (private engine)`
 means the old GPU mutex no longer exists, not a sampled zero. `execute` includes
 GPU scheduling/event/stream overhead; `kernel` is the CUDA-event interval and
@@ -197,8 +197,8 @@ Spark follow-up:
   CPU-seconds, peak RSS, summed calls, and distributions of plan/pack/kernel/
   execute/post/total. Concurrent streams can contend with seeding and rescue;
   inspect those timings too.
-- Sweep `NOMICS_GPU_EXTEND_READS=32768,65536,131072` and
-  `NOMICS_GPU_EXTEND_LANES=1,2`. Read limits round up to 512-read blocks. Lanes
+- Sweep `BMB_GPU_EXTEND_READS=32768,65536,131072` and
+  `BMB_GPU_EXTEND_LANES=1,2`. Read limits round up to 512-read blocks. Lanes
   cap at the worker count and available tiles. A large read limit with one
   lane gives whole-batch barriers for isolating the tiling effect. More tiles
   trade retained memory and CPU/GPU overlap for more launches/thread creation;

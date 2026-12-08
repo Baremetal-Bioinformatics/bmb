@@ -1,9 +1,9 @@
-# Apple Silicon / Metal: `nomics run` on an M4 Max (2026-10-25/26)
+# Apple Silicon / Metal: `bmb run` on an M4 Max (2026-10-25/26)
 
 24 h on an EC2 `mac-m4max.metal` (Apple M4 Max, 16 cores, 40-core GPU, 128 GiB,
 macOS **15.8**), branch `metal/phase-b`. Plan, log and caveats:
 `docs/strategy/metal-sprint.md`. Every run below is gated against the sarek 3.10.0
-reference run by `nomics dev digest` and the committed manifests: 41 normalized artifact
+reference run by `bmb dev digest` and the committed manifests: 41 normalized artifact
 digests (24 chunk FASTQs, 12 chunk BAMs, md.bam, metrics, recal table, recal.bam, VCF).
 No run failed a gate.
 
@@ -17,7 +17,7 @@ No run failed a gate.
 | PairHMM | — | stays on the CPU: FP64, and Metal has no double |
 
 Host memory is read in place (`newBufferWithBytesNoCopy`). Long-lived buffers (the
-3.2 GB BWT, seed and engine buffers) are registered once (`nomics_gpu::GpuHostBuf`). The
+3.2 GB BWT, seed and engine buffers) are registered once (`bmb_gpu::GpuHostBuf`). The
 kit carries the kernels prebuilt (minimum macOS 15.0), because EC2's macOS images have no
 Metal compiler.
 
@@ -47,9 +47,9 @@ and the gate is `reference/wgs30-x86-r1.digest.tsv`.
 |---|---:|---:|---:|---:|---:|---:|---:|
 | CPU arm | 10,421 s (2 h 54 m) | 487 | 8,903 | 283 | 212 | 1,010 | 90 GB |
 | **Metal, fused extension** | **4,973 s (1 h 23 m)** | 502 | 3,465 | 284 | 214 | 997 | 105 GB |
-| Metal, same, `NOMICS_TIMING=1` | 5,592 s | 444 | 4,072 | 284 | 215 | 1,009 | 105 GB |
+| Metal, same, `BMB_TIMING=1` | 5,592 s | 444 | 4,072 | 284 | 215 | 1,009 | 105 GB |
 
-**Metal is 2.10× the CPU arm end to end (align 2.57×).** `NOMICS_TIMING=1` itself costs
+**Metal is 2.10× the CPU arm end to end (align 2.57×).** `BMB_TIMING=1` itself costs
 ~15% of alignment at 30×, because its per-lookup counters contend across 16 threads, so
 profiles taken with it overstate CPU time.
 
@@ -72,15 +72,15 @@ Matched configuration, dense SA interval 2 (every run 41/41):
 |---|---:|---:|---:|---:|---:|---:|---:|
 | CPU arm | 10,161 s (2 h 49 m) | 489 | 8,647 | 283 | 213 | 998 | 96 GB |
 | Metal, fused, 6 GPU lanes | 5,015 s | 502 | 3,444 | 284 | 216 | 997 | 108 GB |
-| **Metal, fused, 6 GPU + 2 CPU extension lanes** (`NOMICS_GPU_EXTEND_CPU_LANES=2`) | **4,707 s (1 h 18 m)** | 502 | **3,191** | 283 | 216 | 997 | 108 GB |
-| Metal, fused, 6 GPU lanes, a quarter of mate rescue on the CPU (`NOMICS_GPU_RESCUE_SHARE=0.75`) | 4,707 s | 500 | 3,190 | 283 | 216 | 997 | 108 GB |
+| **Metal, fused, 6 GPU + 2 CPU extension lanes** (`BMB_GPU_EXTEND_CPU_LANES=2`) | **4,707 s (1 h 18 m)** | 502 | **3,191** | 283 | 216 | 997 | 108 GB |
+| Metal, fused, 6 GPU lanes, a quarter of mate rescue on the CPU (`BMB_GPU_RESCUE_SHARE=0.75`) | 4,707 s | 500 | 3,190 | 283 | 216 | 997 | 108 GB |
 | **Metal, fused, 6 GPU + 2 CPU lanes and rescue share 0.75 (best)** | **4,592 s (1 h 17 m)** | 388 | **3,080** | 283 | 215 | 997 | 99 GB |
 
 **At matched configuration, Metal is 2.21× the CPU arm end to end (align 2.81×)** with
-both levers: `NOMICS_GPU_EXTEND=fused NOMICS_GPU_EXTEND_CPU_LANES=2
-NOMICS_GPU_RESCUE_SHARE=0.75` (4,592 vs 10,161 s). With
+both levers: `BMB_GPU_EXTEND=fused BMB_GPU_EXTEND_CPU_LANES=2
+BMB_GPU_RESCUE_SHARE=0.75` (4,592 vs 10,161 s). With
 the GPU saturated, CPU lanes that steal extension tiles add throughput at 30×, while on the
-GPU-light exome they did not. `NOMICS_GPU_RESCUE_SHARE` (`16dc7c7`) moves a fraction of mate
+GPU-light exome they did not. `BMB_GPU_RESCUE_SHARE` (`16dc7c7`) moves a fraction of mate
 rescue back to idle cores. A quarter of rescue on the CPU gives the same −7% align as the
 CPU extension lanes: both relieve the saturated GPU, and together they give another −3.5%.
 
@@ -99,8 +99,8 @@ chunk gates (`--write-intermediates`), so production runs skip it.
 
 ## Recommended Metal invocation
 
-`nomics run` built with `--features metal`, plus `NOMICS_GPU_SEED=1 NOMICS_GPU_EXTEND=fused`.
-For whole genomes, also `NOMICS_GPU_EXTEND_CPU_LANES=2 NOMICS_GPU_RESCUE_SHARE=0.75`
+`bmb run` built with `--features metal`, plus `BMB_GPU_SEED=1 BMB_GPU_EXTEND=fused`.
+For whole genomes, also `BMB_GPU_EXTEND_CPU_LANES=2 BMB_GPU_RESCUE_SHARE=0.75`
 (30×: 4,592 s, 41/41). Exomes keep the defaults: on the exome the GPU is not saturated, and
 the in-memory run peaks at ~125 GB on a 128 GB machine. Defaults stay conservative; the
 whole-genome knobs were measured on one machine and one sample.
@@ -146,12 +146,12 @@ start of align, at ~+55 GB peak RSS. Comparison: M4 Max 4,592 s (2.7×), Spark 4
 Main now carries the code stack measured in the 2026-12-03 release check: the markdup lanes,
 the parallel BQSR scan and HaplotypeCaller overlap. It also has the later failure-path fixes,
 which cost nothing measurable. Three wgs30 runs used `apple-metal-ultra` settings
-(`NOMICS_GPU_SEED=1 NOMICS_GPU_EXTEND=fused NOMICS_GPU_EXTEND_LANES=6
-NOMICS_GPU_EXTEND_CPU_LANES=2 NOMICS_GPU_RESCUE_SHARE=1.0 NOMICS_FOLLOW_CHUNKS=3`, SA interval
+(`BMB_GPU_SEED=1 BMB_GPU_EXTEND=fused BMB_GPU_EXTEND_LANES=6
+BMB_GPU_EXTEND_CPU_LANES=2 BMB_GPU_RESCUE_SHARE=1.0 BMB_FOLLOW_CHUNKS=3`, SA interval
 2) with the same inputs, caches and flags as the table above. They ran back to back on an
 otherwise idle machine. Each run passed 41/41 against `reference/wgs30-x86-r1.digest.tsv`,
 with Metal warm-up and zero GPU fallbacks. Wall times are `stages.tsv` TOTAL. Peak RSS is
-from `/usr/bin/time -l` (nomics' own counter reads 157.6–158.0 GB). Wall Wh is from the same
+from `/usr/bin/time -l` (bmb' own counter reads 157.6–158.0 GB). Wall Wh is from the same
 PDU outlet: Home Assistant readings about every 67 s, trapezoid-integrated over each run
 (`bench/m5-ultra-wall-20261204`). SoC Wh is `powermetrics` CPU + GPU + ANE at 1 s. It is
 telemetry, not a wall measurement.
@@ -170,10 +170,10 @@ draws more average power (≈290 W).
 
 A fourth back-to-back run produced the sealed record
 `community/evidence/2026-12-04-apple-m5-ultra-512g-metal-wgs30-wall.json` through
-`nomics bench --tier manifest`. It ran the same build, profile and identity flags and took
+`bmb bench --tier manifest`. It ran the same build, profile and identity flags and took
 1,602.9 s: prep 252.6, align 1,065.5, markdup 138.1, BQSR 65.4, HC 331.3. It passed 41/41
 with 4,773,797 VCF records, Metal warm-up and zero GPU fallbacks. Peak RSS was 159.1 GB by
-the nomics counter and 170.8 GB by `/usr/bin/time`. Bench passes no known-sites cache, so
+the bmb counter and 170.8 GB by `/usr/bin/time`. Bench passes no known-sites cache, so
 this run parsed the three VCFs (32.5 s), but markdup hid the parse. A wall reading has to
 be supplied before a run starts, so the record carries the mean of the three harness runs
 (129.2 Wh, labelled as a batch mean). Its own window integrates to 130.5 Wh. Its
@@ -201,7 +201,7 @@ With the default fused VCF-only germline hot path (`--alignments none`: no chunk
 chunk BAMs, no `md.bam`, no `recal.bam`; transient `.nspill` streams deleted on completion;
 `ApplyBQSR` streamed on the fly into HaplotypeCaller at overlap depth 4 on 512 GiB), the same
 Mac Studio M5 Ultra (macOS 27.2.1, `apple-metal-ultra` settings, 36 threads, warm caches) ran
-one clean run per tier and passed final-VCF exactness (`nomics dev digest --final-only`) and
+one clean run per tier and passed final-VCF exactness (`bmb dev digest --final-only`) and
 zero GPU fallbacks on every run:
 
 | Workload (fused default, `--alignments none`) | wall (s) | prep | align | markdup | BQSR | HC | peak RSS (`/usr/bin/time` / counter) | output on disk | gate |
@@ -255,8 +255,8 @@ Both arms use 14 threads on this machine. The Metal arm runs two-pass seeding,
 mate rescue and fused extension. HaplotypeCaller uses the CPU’s FP64 PairHMM
 implementation. The harness enables stage intermediates and checks the committed
 sarek manifest. It leaves the contended per-lookup timing counters off unless
-`NOMICS_TIMING` is set. Use `NOMICS_DENSE_SA_INTERVAL=4` to compare the existing
-dense cache and `NOMICS_GPU_EXTEND=0` to measure Metal seeding and rescue alone.
+`BMB_TIMING` is set. Use `BMB_DENSE_SA_INTERVAL=4` to compare the existing
+dense cache and `BMB_GPU_EXTEND=0` to measure Metal seeding and rescue alone.
 
 ### FASTQ to VCF
 
@@ -286,7 +286,7 @@ The earlier M4 Max whole-genome measurements used a different host and sample.
 ### Calling a full exome from a recalibrated BAM
 
 For one BED group read from a BAM, on hosts with at most 32 GiB of memory or
-with `NOMICS_HC_PER_CONTIG=1` (`=0` turns it off), the caller collects and consumes
+with `BMB_HC_PER_CONTIG=1` (`=0` turns it off), the caller collects and consumes
 one contig at a time in BAM dictionary order. The collector writes the header
 directly into the batch it hands to `RecordSet`. VCF downsampling and QD
 annotations share the Java RNG across contigs, including its cached Gaussian.
@@ -464,7 +464,7 @@ peak gVCF RSS was 4.64–4.95 GB at baseline and 5.01–5.28 GB with the final
 caller. Streaming bounds the standalone writer's retained output. Peak
 process RSS on this exome increased slightly.
 
-The tier0 integrated `nomics run --emit-gvcf` path also completed from FASTQ.
+The tier0 integrated `bmb run --emit-gvcf` path also completed from FASTQ.
 Its 251,885 gVCF records matched the independent GATK fixture. Its 1,047
 joint records matched standalone genotyping of that fixture. The separate
 full-exome joint comparison above uses the independent Sarek joint VCF.
@@ -489,7 +489,7 @@ A subsequent 6-run idle alternating A/B on `1fb177f` (2026-11-24, 14 threads, de
 | CPU | 1, 4, 5 | 513.83, 528.58, 567.74 | **528.58** | 410.42, 416.19, 456.82 | **416.19** | 81.81, 87.73, 90.76 | 15.4–15.7 | 41/41 each |
 | Metal | 2, 3, 6 | 544.22, 519.43, 650.59 | **544.22** | 436.11, 410.30, 540.91 | **436.11** | 84.58, 85.57, 87.25 | 16.7–17.5 | 41/41 each |
 
-At the medians (`528.58 s` CPU vs `544.22 s` Metal; `stages.tsv` `TOTAL` medians `528.23 s` vs `543.83 s`), Metal shows no end-to-end speedup over CPU on the 24 GiB M4 Pro `wgs20` fixture under the memory-bounded recipe (`NOMICS_BATCH_INFLIGHT=1`, 3 extension lanes, 8,192 reads/tile, 64 MiB rescue). Three runs per arm cannot resolve a difference this small. The arms overlap (`514–568 s` CPU, `519–651 s` Metal), wall time rose across the campaign (launches 5 and 6 were the slowest), and Metal held the last slot. The finding is that no Metal advantage is resolvable here, not that Metal is slower.
+At the medians (`528.58 s` CPU vs `544.22 s` Metal; `stages.tsv` `TOTAL` medians `528.23 s` vs `543.83 s`), Metal shows no end-to-end speedup over CPU on the 24 GiB M4 Pro `wgs20` fixture under the memory-bounded recipe (`BMB_BATCH_INFLIGHT=1`, 3 extension lanes, 8,192 reads/tile, 64 MiB rescue). Three runs per arm cannot resolve a difference this small. The arms overlap (`514–568 s` CPU, `519–651 s` Metal), wall time rose across the campaign (launches 5 and 6 were the slowest), and Metal held the last slot. The finding is that no Metal advantage is resolvable here, not that Metal is slower.
 
 Each Metal log recorded GPU warm-up and no `GPU FALLBACK` line, so the Metal arm ran on the GPU throughout. It used about a third of the CPU arm's processor time (`1,952–2,003` against `5,723–6,033` user + system seconds), so under this one-batch recipe it leaves cores idle and does not finish sooner.
 
@@ -498,7 +498,7 @@ The campaign measured the `wgs20` recipe, which selects dense SA interval 4. The
 ### Default fused hot path on the M4 Pro (`--alignments none`, 2026-12-08, `09f3d3e`)
 
 Single clean runs of the default fused VCF-only path on the same 24 GiB M4 Pro (14 threads,
-`nomics dev digest --final-only`, zero GPU fallbacks):
+`bmb dev digest --final-only`, zero GPU fallbacks):
 
 | Workload (fused default, `--alignments none`) | wall (s) | prep | align | markdup | BQSR | HC | peak RSS (`/usr/bin/time` / counter) | output on disk | gate |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|

@@ -76,7 +76,7 @@ reference run. The gate therefore exempts **only the numeric token at
 
 Checked on the Spark, 2026-11-12: two `--thread 1` runs of the pinned fastp
 1.1.0 image on the tier1 exome write the same JSON as each other and as
-`nomics prep --reports-only --fastp-threads 1`, byte for byte, rate
+`bmb prep --reports-only --fastp-threads 1`, byte for byte, rate
 **0.0977929**. So serial order is fastp's own one-worker result. Over the 60
 samplesheet rows of `scripts/qc_reads_gate.sh`, 47 JSON files equal the
 12-worker golden outright and 13 differ in this number alone; in all 13 the
@@ -87,7 +87,7 @@ Cost, measured on the Spark on the 30x slice (4.9 GB of FASTQ.gz): reports alone
 56.8 s wall (89 s of CPU: the statistics are collected in pair order on one
 thread), against 39.8 s for chunking without reports on 12 threads. The whole
 30x genome took 1,256 s for both FastQC mates and the fastp reports, one after
-the other. So writing the reports from `nomics run` needs them off the main
+the other. So writing the reports from `bmb run` needs them off the main
 path's critical thread before it is free.
 
 ## HTML and log (only after JSON validation)
@@ -115,9 +115,9 @@ seconds happened to agree) and 46 identical outside them.
 
 - `run` and `run_to_dir` remain unchanged. `Report::new` plus `run_with_report`
   collects in the existing pass. Its 1 GiB zero-filled Bloom allocation uses
-  `nomics_mem::HostBuf`; all new code is safe Rust and no new external crate
+  `bmb_mem::HostBuf`; all new code is safe Rust and no new external crate
   was added. The file-backed pipeline API does not yet collect reports.
-- `nomics prep --json PATH --html PATH --log PATH` writes any requested subset.
+- `bmb prep --json PATH --html PATH --log PATH` writes any requested subset.
   `--report-command TEXT` supplies exact fastp argv provenance, including trailing
   space. Otherwise provenance describes the equivalent fastp operation with
   the supplied paths. A caller controls report destinations; they are not
@@ -158,16 +158,16 @@ Commands (all exit 0 unless explicitly noted):
 # the sandbox succeeded, as did the requested branch creation.
 git fetch origin && git switch -c qc/fastp-report origin/main
 git clone --depth 1 --branch v1.1.0 https://github.com/OpenGene/fastp.git /tmp/fastp-src
-cargo test -p nomics-prep -p nomics  # before: 61 tests; after: 68 tests
-cargo build --release -p nomics
-cargo clippy -p nomics-prep -p nomics --no-deps -- -D warnings
-cargo clippy -p nomics-prep -p nomics --all-targets --no-deps -- -D warnings
-cargo test --release -p nomics-prep --test reports -- --nocapture
-NOMICS_FASTP_FIXTURES=/tmp/nomics-fastp-absent cargo test -p nomics-prep --test reports -- --nocapture
-NOMICS_FASTP_FIXTURES=/tmp/nomics-fastp-absent cargo test -p nomics --test fastp_reports -- --nocapture
+cargo test -p bmb-prep -p bmb  # before: 61 tests; after: 68 tests
+cargo build --release -p bmb
+cargo clippy -p bmb-prep -p bmb --no-deps -- -D warnings
+cargo clippy -p bmb-prep -p bmb --all-targets --no-deps -- -D warnings
+cargo test --release -p bmb-prep --test reports -- --nocapture
+BMB_FASTP_FIXTURES=/tmp/bmb-fastp-absent cargo test -p bmb-prep --test reports -- --nocapture
+BMB_FASTP_FIXTURES=/tmp/bmb-fastp-absent cargo test -p bmb --test fastp_reports -- --nocapture
 python3 /tmp/check-fastp-json.py
 python3 /tmp/bench-fastp-report.py
-cmp /tmp/nomics-fastp-tier0-final/all/HG002_WES-L1.fastp.json "$HOME/omics/runs/tier0-wes-20261008-r1/results/reports/fastp/HG002_WES/HG002_WES-L1.fastp.json"
+cmp /tmp/bmb-fastp-tier0-final/all/HG002_WES-L1.fastp.json "$HOME/omics/runs/tier0-wes-20261008-r1/results/reports/fastp/HG002_WES/HG002_WES-L1.fastp.json"
 git diff --check
 ```
 
@@ -181,7 +181,7 @@ all other bytes identical and still fails. Intermediate HTML testing found four 
 mismatches in the N curve's color literal; correcting the literal made the
 complete comparison pass. Initial clippy findings in new code (checked integer
 division and a test-only unnecessary Vec) were fixed. Build/test/clippy retain
-one pre-existing dependency warning in `nomics-hc` about deprecated
+one pre-existing dependency warning in `bmb-hc` about deprecated
 `AtomicU64::fetch_update`; no unrelated code was changed.
 
 Timing: five interleaved release CLI repetitions per mode, alternating order
@@ -200,9 +200,9 @@ claim is made. Median wall seconds:
 Raw repetitions (seconds): off `[0.729326,0.763344,0.764898,0.754934,0.777495]`,
 JSON `[1.520741,1.513583,1.540386,1.514566,2.424779]`,
 all `[1.519196,1.566802,1.531299,1.510693,1.650545]`.
-The benchmark runs `target/release/nomics prep --fastq1
+The benchmark runs `target/release/bmb prep --fastq1
 $HOME/omics/data/tier0/tier0_1.fastq.gz --fastq2
-$HOME/omics/data/tier0/tier0_2.fastq.gz --outdir /tmp/nomics-fastp-tier0-final/MODE
+$HOME/omics/data/tier0/tier0_2.fastq.gz --outdir /tmp/bmb-fastp-tier0-final/MODE
 --prefix HG002_WES-L1`, adding `--json .../HG002_WES-L1.fastp.json
 --report-command <golden command including trailing space>` in JSON mode and
 also `--html .../HG002_WES-L1.fastp.html --log .../HG002_WES-L1.fastp.log`
@@ -217,7 +217,7 @@ keys, 151/151 cycles, and 512 histogram bins. Their rates are 0.0977926 and
 Deviations/limits: HTML wall-clock values default to UTC; the API can take the
 reference's literal local timestamps. Standalone shim logs are inferred from
 JSON paths, whereas fastp itself logs to stderr; shim stderr diagnostics remain.
-Reports are not yet wired into `nomics run` or its spill path (the requested
+Reports are not yet wired into `bmb run` or its spill path (the requested
 prep command/API and fastp shim are wired). The stack map is updated locally;
 its private hosted artifact is not republished under this local-only brief.
 No push, PR, merge, new delegation, external reference dependency, unsafe code,

@@ -1,16 +1,16 @@
-# nomics-align (BWA-MEM 0.7.19 + samtools sort 1.22.1)
+# bmb-align (BWA-MEM 0.7.19 + samtools sort 1.22.1)
 
-Gate: per-chunk `preprocessing/mapped/*.NNNN.bam` records vs the golden (`nomics dev gate-bam`).
+Gate: per-chunk `preprocessing/mapped/*.NNNN.bam` records vs the golden (`bmb dev gate-bam`).
 Stage gates against an instrumented oracle bwa (docs/GATES.md "Test oracles"): seeds, chains, regions, raw SAM.
 
 ## tier0 (12 chunks, 489k pairs)
 
-| | reference (bwa -t 20 \| samtools sort) | nomics align_chunk, 20 threads |
+| | reference (bwa -t 20 \| samtools sort) | bmb align_chunk, 20 threads |
 |---|---|---|
 | per chunk (40.7k pairs) | 2.1 s realtime at ~530% CPU | load 0.3 s (page cache) + align 0.5 s + sort/write 0.2 s |
 | gate | | **IDENTICAL**, all 12 chunks (978,738 records) |
 
-Single-threaded nomics: 6.3 s per chunk (~13k reads/s/core; bwa ~7.4k reads per CPU-second at tier0).
+Single-threaded bmb: 6.3 s per chunk (~13k reads/s/core; bwa ~7.4k reads per CPU-second at tier0).
 
 ## tier1 (12 chunks, 40.9M pairs, ~10 `-K` batches per chunk)
 
@@ -47,7 +47,7 @@ Decision: port `collect_intv` to the GPU (CPU path stays the reference; GPU path
 
 | ksw.rs allocation/bounds-check removal (Codex, gpt-5.6-sol; align2 1.79x, extend2 1.18x per call) | chunk 0001 align 63.7 -> 55.3 s (~60 s wall) | IDENTICAL (tier0 x12 + tier1 0001) |
 
-### GPU seed search (`crates/nomics-gpu/shim/seed.cu`)
+### GPU seed search (`crates/bmb-gpu/shim/seed.cu`)
 
 Line-for-line CUDA port of `seed.rs` (one thread per read; BWT and reads read in place from host memory; up to 64 intervals
 per read, overflowing reads recomputed on the CPU). Gate: GPU intervals equal the oracle's `M` dump for all 978,738 tier0 reads.

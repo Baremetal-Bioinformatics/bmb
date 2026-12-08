@@ -6,11 +6,11 @@
 # RUN is the sarek run directory with results/ and the promoted golden/ task directories.
 # On the Spark, run it under the resource lock.
 #
-#   scripts/somatic_boundary1_gate.sh [RUN] [OUT_DIR]     NOMICS=path/to/nomics to pick the binary
+#   scripts/somatic_boundary1_gate.sh [RUN] [OUT_DIR]     BMB=path/to/bmb to pick the binary
 #   defaults: RUN=~/omics/runs/somatic/S1-r1, reference bundle REF=~/omics/ref/GATK.GRCh38
 set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$REPO/target/release/nomics}
+bin=${BMB:-$REPO/target/release/bmb}
 R=${1:-$HOME/omics/runs/somatic/S1-r1}; G=$R/golden
 O=${2:-$(mktemp -d "${TMPDIR:-/tmp}/somatic-boundary1.XXXXXX")}; mkdir -p "$O"
 REF=${REF:-$HOME/omics/ref/GATK.GRCh38}

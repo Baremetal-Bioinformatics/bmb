@@ -2,12 +2,12 @@
 # GATK 4.6.2.0 collector payload gate; no Java. Default all seven slice goldens.
 # Compared under the f1r2 rule in docs/GATES.md (scripts/somatic_f1r2_cmp.py): member
 # names as a set, alt_histogram by column label, every other byte as it is.
-# NOMICS, M2_GOLDENS and REF have the same meanings as the regions gate.
+# BMB, M2_GOLDENS and REF have the same meanings as the regions gate.
 # M2_F1R2_OUT optionally keeps generated archives for downstream checks.
 set -uo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/fixture_policy.sh"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$REPO/target/release/nomics}
+bin=${BMB:-$REPO/target/release/bmb}
 root=${M2_GOLDENS:-$HOME/omics/runs/somatic}
 ref=${REF:-$HOME/omics/ref/GATK.GRCh38}/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta
 contigs=("$@"); (( ${#contigs[@]} )) || contigs=(chr21 chr22 chr19 chr20 chr13 chr16 chr12)

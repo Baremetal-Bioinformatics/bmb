@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Gate `nomics qc vcf-stats` against every sarek run under the given directories
+# Gate `bmb qc vcf-stats` against every sarek run under the given directories
 # (default ~/omics/runs): for each published HaplotypeCaller VCF that has vcftools
 # and bcftools reports beside it, compute the four reports and compare them with
 # sarek's (bytes; .TsTv.qual under the normalization in docs/GATES.md). vcftools
 # spells 0/0 differently on x86 and arm64, so the run's architecture is passed.
 #
-#   scripts/qc_vcf_gate.sh [RUNS_DIR ...]      NOMICS=path/to/nomics to pick the binary
+#   scripts/qc_vcf_gate.sh [RUNS_DIR ...]      BMB=path/to/bmb to pick the binary
 set -uo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/fixture_policy.sh"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-bin=${NOMICS:-$REPO/target/release/nomics}
+bin=${BMB:-$REPO/target/release/bmb}
 roots=("$@"); (( ${#roots[@]} )) || roots=("$HOME/omics/runs")
 pass=0 fail=0
 while IFS= read -r qual; do

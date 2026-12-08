@@ -14,21 +14,21 @@ The commands below are as the worker ran them.
 2026-11-12, local arm64 Mac. Source revision GATK tag 4.6.2.0,
 `76edc75c26504da94bbaee66584e107e76ee15de`; htsjdk 4.2.0
 `4cc010022ac038fb30f26e6f9717fabff3e808c1`. Both sources are outside the repo.
-No reference code is linked into or called by nomics. Stack map was not edited.
+No reference code is linked into or called by bmb. Stack map was not edited.
 
 ## Exact commands
 
 From the repository root (the fixture paths default to `$HOME/omics`):
 
 ```sh
-cargo build --release -p nomics
-NOMICS_M2_ORACLE_PREFIX=/tmp/nomics-m2-oracle/dump \
-  cargo test --release -p nomics-somatic -p nomics-io -p nomics-hc
-cargo clippy --release --no-deps -p nomics-somatic -p nomics --all-targets -- -D warnings
-NOMICS_M2_ORACLE_PREFIX=/tmp/nomics-m2-oracle/dump \
-  scripts/somatic_mutect2_regions_gate.sh /tmp/nomics-m2-port
+cargo build --release -p bmb
+BMB_M2_ORACLE_PREFIX=/tmp/bmb-m2-oracle/dump \
+  cargo test --release -p bmb-somatic -p bmb-io -p bmb-hc
+cargo clippy --release --no-deps -p bmb-somatic -p bmb --all-targets -- -D warnings
+BMB_M2_ORACLE_PREFIX=/tmp/bmb-m2-oracle/dump \
+  scripts/somatic_mutect2_regions_gate.sh /tmp/bmb-m2-port
 grep -rnE '\.(powf|powi|ln|exp|log10|log2|ln_1p|exp_m1)\(' \
-  crates/nomics-somatic/src/mutect2_regions \
+  crates/bmb-somatic/src/mutect2_regions \
   reference/oracle/mutect2/MutectRegions.java \
   reference/oracle/mutect2/MutectNumerics.java
 ```
@@ -36,7 +36,7 @@ grep -rnE '\.(powf|powi|ln|exp|log10|log2|ln_1p|exp_m1)\(' \
 The CLI gate script executes this command, with no stdout filtering:
 
 ```sh
-target/release/nomics somatic mutect2-regions \
+target/release/bmb somatic mutect2-regions \
   --input "$HOME/omics/runs/somatic/m2-chr21/HCC1395BL_WES.chr21.bam" \
   --input "$HOME/omics/runs/somatic/m2-chr21/HCC1395_WES.chr21.bam" \
   --normal-sample HCC1395_HCC1395BL_WES \
@@ -44,16 +44,16 @@ target/release/nomics somatic mutect2-regions \
   --panel-of-normals "$HOME/omics/runs/somatic/m2-chr21/1000g_pon.chr21.vcf.gz" \
   --germline-resource "$HOME/omics/runs/somatic/m2-chr21/af-only-gnomad.chr21.vcf.gz" \
   --intervals "$HOME/omics/runs/somatic/m2-chr21/chr21.bed" \
-  --assembly-region-out /tmp/nomics-m2-port/regions.igv \
-  --stats /tmp/nomics-m2-port/X.stats \
-  --dump-prefix /tmp/nomics-m2-port/dump \
-  2> /tmp/nomics-m2-port/filters.txt
-cmp /tmp/nomics-m2-port/regions.igv "$HOME/omics/runs/somatic/m2-chr21/oracle/regions.igv"
-cmp /tmp/nomics-m2-port/X.stats "$HOME"/omics/runs/somatic/m2-chr21/r1/*.vcf.gz.stats
-diff -u /tmp/nomics-m2-port/reference-filters.txt /tmp/nomics-m2-port/filters.txt
-cmp /tmp/nomics-m2-port/dump.activity.tsv /tmp/nomics-m2-oracle/dump.activity.tsv
-cmp /tmp/nomics-m2-port/dump.reads.tsv /tmp/nomics-m2-oracle/dump.reads.tsv
-cmp /tmp/nomics-m2-port/dump.prepared.bin /tmp/nomics-m2-oracle/dump.prepared.bin
+  --assembly-region-out /tmp/bmb-m2-port/regions.igv \
+  --stats /tmp/bmb-m2-port/X.stats \
+  --dump-prefix /tmp/bmb-m2-port/dump \
+  2> /tmp/bmb-m2-port/filters.txt
+cmp /tmp/bmb-m2-port/regions.igv "$HOME/omics/runs/somatic/m2-chr21/oracle/regions.igv"
+cmp /tmp/bmb-m2-port/X.stats "$HOME"/omics/runs/somatic/m2-chr21/r1/*.vcf.gz.stats
+diff -u /tmp/bmb-m2-port/reference-filters.txt /tmp/bmb-m2-port/filters.txt
+cmp /tmp/bmb-m2-port/dump.activity.tsv /tmp/bmb-m2-oracle/dump.activity.tsv
+cmp /tmp/bmb-m2-port/dump.reads.tsv /tmp/bmb-m2-oracle/dump.reads.tsv
+cmp /tmp/bmb-m2-port/dump.prepared.bin /tmp/bmb-m2-oracle/dump.prepared.bin
 ```
 
 `reference-filters.txt` is extracted by the script from the first numeric count
@@ -66,11 +66,11 @@ The integration test performs its own extraction and exact comparison.
 All commands succeed; `grep` has zero hits (exit 1, as expected). The Rust suite
 reports **157 passed, zero failed, 10 existing ignored**. None were newly ignored.
 The new Mutect2 integration test executes, rather than skipping, and compares
-all six boundaries when `NOMICS_M2_ORACLE_PREFIX` is set. The 42 Java-produced LLR
+all six boundaries when `BMB_M2_ORACLE_PREFIX` is set. The 42 Java-produced LLR
 bit patterns, smoothing/cut fixture and joint-sample reservoir fixture all pass.
 The only build/lint warning is the preexisting HC `Atomic::fetch_update`
 deprecation; the test build additionally warns about existing `unused_mut` in
-`nomics-hc/tests/dbsnp.rs`. No unrelated code was changed to silence them.
+`bmb-hc/tests/dbsnp.rs`. No unrelated code was changed to silence them.
 
 ```text
 regions cmp: PASS (7167, 699 active)
@@ -136,7 +136,7 @@ To reproduce this qualification and the dumps:
 ```sh
 JAVA=/opt/homebrew/opt/openjdk@17/bin/java \
 JAVAC=/opt/homebrew/opt/openjdk@17/bin/javac \
-  reference/oracle/mutect2/run_oracle.sh /tmp/nomics-m2-oracle
+  reference/oracle/mutect2/run_oracle.sh /tmp/bmb-m2-oracle
 ```
 
 This script records the same commands as the original runs; its baseline
@@ -172,7 +172,7 @@ after branch setup (22:44:00 UTC). All six gates pass on the final code.
 `origin/somatic/caller-a`. No subagents, push, PR or merge. Stack map unchanged.
 The pinned source was fetched outside the repository with
 `git -C /tmp/mutect2-spec-gatk fetch origin tag 4.6.2.0`; HEAD is
-`76edc75c26504da94bbaee66584e107e76ee15de`. No oracle code is linked into nomics.
+`76edc75c26504da94bbaee66584e107e76ee15de`. No oracle code is linked into bmb.
 
 ## Oracle qualification, before trusting assembly dumps
 
@@ -181,7 +181,7 @@ Executed:
 ```sh
 JAVA=/opt/homebrew/opt/openjdk@17/bin/java \
 JAVAC=/opt/homebrew/opt/openjdk@17/bin/javac \
-  reference/oracle/mutect2/run_oracle.sh /tmp/nomics-m2-stage2-oracle \
+  reference/oracle/mutect2/run_oracle.sh /tmp/bmb-m2-stage2-oracle \
   > /tmp/m2-stage2-qualification.log 2>&1
 ```
 
@@ -206,20 +206,20 @@ The assembly harness was compiled with:
 
 ```sh
 JAR=$HOME/omics/oracle/gatk-4.6.2.0/gatk-package-4.6.2.0-local.jar
-/opt/homebrew/opt/openjdk@17/bin/javac -cp "$JAR" -d /tmp/nomics-m2-stage2-oracle \
+/opt/homebrew/opt/openjdk@17/bin/javac -cp "$JAR" -d /tmp/bmb-m2-stage2-oracle \
   reference/oracle/mutect2/MutectAssembly.java \
   reference/oracle/mutect2/AdaptivePruner.java \
   reference/oracle/mutect2/ArtificialHaplotypes.java
 D=$HOME/omics/runs/somatic/m2-chr21
 /usr/bin/time -p /opt/homebrew/opt/openjdk@17/bin/java -Xmx4g -XX:-UsePerfData \
-  -cp "/tmp/nomics-m2-stage2-oracle:$JAR" MutectAssembly \
+  -cp "/tmp/bmb-m2-stage2-oracle:$JAR" MutectAssembly \
   --input "$D/HCC1395BL_WES.chr21.bam" --input "$D/HCC1395_WES.chr21.bam" \
   --reference "$HOME/omics/ref/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta" \
   --panel-of-normals "$D/1000g_pon.chr21.vcf.gz" \
   --germline-resource "$D/af-only-gnomad.chr21.vcf.gz" --intervals "$D/chr21.bed" \
   --normal-sample HCC1395_HCC1395BL_WES \
-  --dump-prefix /tmp/nomics-m2-stage2-oracle/final-assembly \
-  --assembly-region-out /tmp/nomics-m2-stage2-oracle/final-assembly.igv \
+  --dump-prefix /tmp/bmb-m2-stage2-oracle/final-assembly \
+  --assembly-region-out /tmp/bmb-m2-stage2-oracle/final-assembly.igv \
   > /tmp/m2-stage2-final-oracle.log 2>&1
 ```
 
@@ -235,11 +235,11 @@ for reproduction, writing the same format under `assembly.assembly.tsv`.
 Required build/test/lint and stage-one commands:
 
 ```sh
-cargo build --release -p nomics > /tmp/m2-stage2-final-build.log 2>&1
-NOMICS_M2_ASSEMBLY_ORACLE=/tmp/nomics-m2-stage2-oracle/final-assembly.assembly.tsv \
-  cargo test --release -p nomics-somatic -p nomics-io -p nomics-hc \
+cargo build --release -p bmb > /tmp/m2-stage2-final-build.log 2>&1
+BMB_M2_ASSEMBLY_ORACLE=/tmp/bmb-m2-stage2-oracle/final-assembly.assembly.tsv \
+  cargo test --release -p bmb-somatic -p bmb-io -p bmb-hc \
   > /tmp/m2-stage2-final-tests.log 2>&1
-cargo clippy --release --no-deps -p nomics-somatic -p nomics-hc -p nomics --all-targets -- -D warnings \
+cargo clippy --release --no-deps -p bmb-somatic -p bmb-hc -p bmb --all-targets -- -D warnings \
   > /tmp/m2-stage2-final-clippy.log 2>&1
 bash scripts/somatic_mutect2_regions_gate.sh > /tmp/m2-stage2-regions-gate.log 2>&1
 ```
@@ -247,29 +247,29 @@ bash scripts/somatic_mutect2_regions_gate.sh > /tmp/m2-stage2-regions-gate.log 2
 The three-contig CLI/external gate executed:
 
 ```sh
-NOMICS_M2_ASSEMBLY_ORACLE=/tmp/nomics-m2-stage2-oracle/assembly.assembly.tsv \
-  bash scripts/somatic_mutect2_haplotypes_gate.sh /tmp/nomics-m2-stage2-gate \
+BMB_M2_ASSEMBLY_ORACLE=/tmp/bmb-m2-stage2-oracle/assembly.assembly.tsv \
+  bash scripts/somatic_mutect2_haplotypes_gate.sh /tmp/bmb-m2-stage2-gate \
   > /tmp/m2-stage2-haplotypes-gate.log 2>&1
 ```
 
 That script spells out the CLI for each contig and uses the independent Java
 `ArtificialHaplotypes` reader on the original BAM. After extending D rows, chr21
 was rerun with the same script CLI arguments, using output prefix
-`/tmp/nomics-m2-stage2-port/chr21`, and these final comparisons succeeded:
+`/tmp/bmb-m2-stage2-port/chr21`, and these final comparisons succeeded:
 
 ```sh
-cmp /tmp/nomics-m2-stage2-port/chr21.assembly.tsv \
-    /tmp/nomics-m2-stage2-oracle/final-assembly.assembly.tsv
-cmp /tmp/nomics-m2-stage2-port/chr21.artificial.tsv \
-    /tmp/nomics-m2-stage2-oracle/chr21.artificial.tsv
-cmp /tmp/nomics-m2-stage2-oracle/final-assembly.igv \
+cmp /tmp/bmb-m2-stage2-port/chr21.assembly.tsv \
+    /tmp/bmb-m2-stage2-oracle/final-assembly.assembly.tsv
+cmp /tmp/bmb-m2-stage2-port/chr21.artificial.tsv \
+    /tmp/bmb-m2-stage2-oracle/chr21.artificial.tsv
+cmp /tmp/bmb-m2-stage2-oracle/final-assembly.igv \
     "$HOME/omics/runs/somatic/m2-chr21/oracle/regions.igv"
-cmp /tmp/nomics-m2-stage2-oracle/final-assembly.stats \
-    /tmp/nomics-m2-stage2-oracle/X.vcf.gz.stats
+cmp /tmp/bmb-m2-stage2-oracle/final-assembly.stats \
+    /tmp/bmb-m2-stage2-oracle/X.vcf.gz.stats
 ```
 
 All cmp commands exit zero with no output. Final internal file: 202,832,436 bytes. The integration test repeats the
-three external comparisons with nomics-io's own BAM reader and, when the env
+three external comparisons with bmb-io's own BAM reader and, when the env
 variable above is set, compares the final chr21 internal dump too. It never
 calls Java. Missing golden directories skip with a message.
 
@@ -325,13 +325,13 @@ pairhmm_trie, reads and refconfidence. The first is `annotate.rs:625`
 `Atomic::fetch_update`. No lint finding references a modified HC file.
 These unrelated files were not edited or suppressed to manufacture a pass.
 The supplemental command
-`cargo clippy --release --no-deps -p nomics-somatic -p nomics --all-targets -- -D warnings`
+`cargo clippy --release --no-deps -p bmb-somatic -p bmb --all-targets -- -D warnings`
 **passes** (2.13 s), checking the new implementation, CLI and integration test.
 
 The requested forbidden-transcendental grep was executed over every touched or
 added Rust implementation/test and Java harness source (graph.rs, assembly/mod.rs,
 finalize.rs, trim.rs, somatic/lib.rs, mutect2_regions/numerics.rs,
-mutect2_assembly/, mutect2_haplotypes_goldens.rs, nomics/main.rs, and the three
+mutect2_assembly/, mutect2_haplotypes_goldens.rs, bmb/main.rs, and the three
 new .java files). Pattern:
 `\.(powf|powi|ln|exp|log10|log2|ln_1p|exp_m1)\(`. **Zero hits**, exit 1 as expected;
 `/tmp/m2-stage2-transcendentals.log` is empty. The compact final command was:
@@ -451,25 +451,25 @@ input difference bits, chosen allele, informative flag and confidence bits;
 the exact ln-window endpoint and adjacent doubles are included. Fixtures are
 committed under `mutect2_likelihoods/numerics.tsv` and HC's
 `tests/fixtures/mutect2-ties.tsv`. JVM outputs compare exactly to those files.
-The fixture generation calls Java `Math` functions; nomics uses its existing
+The fixture generation calls Java `Math` functions; bmb uses its existing
 Java-exact math ports, never platform Rust transcendental functions.
 
 ### Rust commands and exact gate commands
 
 ```sh
-cargo build --release -p nomics > /tmp/m2-lk-build-final.log 2>&1
-NOMICS_M2_LIKELIHOODS_ORACLE=/tmp/m2-likelihood-oracle/likelihood.likelihoods.tsv \
-  cargo test --release -p nomics-somatic -p nomics-io -p nomics-hc -- --nocapture \
+cargo build --release -p bmb > /tmp/m2-lk-build-final.log 2>&1
+BMB_M2_LIKELIHOODS_ORACLE=/tmp/m2-likelihood-oracle/likelihood.likelihoods.tsv \
+  cargo test --release -p bmb-somatic -p bmb-io -p bmb-hc -- --nocapture \
   > /tmp/m2-lk-tests-final.log 2>&1
-cargo clippy --release --no-deps -p nomics-somatic -p nomics --all-targets -- -D warnings \
+cargo clippy --release --no-deps -p bmb-somatic -p bmb --all-targets -- -D warnings \
   > /tmp/m2-lk-clippy-final.log 2>&1
 bash scripts/somatic_mutect2_regions_gate.sh > /tmp/m2-lk-regions-gate.log 2>&1
 bash scripts/somatic_mutect2_haplotypes_gate.sh /tmp/m2-lk-haplotypes \
   > /tmp/m2-lk-haplotypes-gate.log 2>&1
-NOMICS_BUILD_DIR="$PWD/target" \
-NOMICS_RG_DS=<reference path of the golden run> \
+BMB_BUILD_DIR="$PWD/target" \
+BMB_RG_DS=<reference path of the golden run> \
   scripts/mac_tier0.sh cpu /tmp/m2-lk-tier0 > /tmp/m2-lk-tier0.log 2>&1
-NOMICS_M2_LIKELIHOODS_ORACLE=/tmp/m2-likelihood-oracle/likelihood.likelihoods.tsv \
+BMB_M2_LIKELIHOODS_ORACLE=/tmp/m2-likelihood-oracle/likelihood.likelihoods.tsv \
   bash scripts/somatic_mutect2_likelihoods_gate.sh /tmp/m2-lk-port-final \
   > /tmp/m2-lk-gates-final.log 2>&1
 cmp /tmp/m2-lk-port-final/chr21.likelihoods.tsv \
@@ -483,7 +483,7 @@ using `BiologicalReads.java` and compares bytes:
 ```sh
 d=$HOME/omics/runs/somatic/m2-$c
 out=/tmp/m2-lk-port-final
-/usr/bin/time -p target/release/nomics somatic mutect2-likelihoods \
+/usr/bin/time -p target/release/bmb somatic mutect2-likelihoods \
   --input "$d/HCC1395BL_WES.$c.bam" --input "$d/HCC1395_WES.$c.bam" \
   --normal-sample HCC1395_HCC1395BL_WES --reference "$ref" --intervals "$d/$c.bed" \
   --panel-of-normals "$d/1000g_pon.$c.vcf.gz" --germline-resource "$d/af-only-gnomad.$c.vcf.gz" \
@@ -501,10 +501,10 @@ collected with `git diff --name-only` plus `git ls-files --others
 
 ```sh
 grep -rnE '\.(powf|powi|ln|exp|log10|log2|ln_1p|exp_m1)\(' \
-  crates/nomics-io/src/bam_query.rs crates/nomics-hc/src/{finalize,readprep,realign}.rs \
-  crates/nomics-somatic/src/{lib.rs,mutect2_assembly/mod.rs,mutect2_regions/mod.rs,mutect2_regions/reads.rs} \
-  crates/nomics-somatic/src/mutect2_likelihoods \
-  crates/nomics-somatic/tests/mutect2_likelihoods_goldens.rs crates/nomics/src/main.rs
+  crates/bmb-io/src/bam_query.rs crates/bmb-hc/src/{finalize,readprep,realign}.rs \
+  crates/bmb-somatic/src/{lib.rs,mutect2_assembly/mod.rs,mutect2_regions/mod.rs,mutect2_regions/reads.rs} \
+  crates/bmb-somatic/src/mutect2_likelihoods \
+  crates/bmb-somatic/tests/mutect2_likelihoods_goldens.rs crates/bmb/src/main.rs
 ```
 
 No hits; exit 1 as expected. `/tmp/m2-lk-transcendentals.log` is empty.
@@ -657,7 +657,7 @@ PASS chr13 artificial
 assembly: AssemblyStats { assembled: 1166, non_reference: 777, before: 7810, after: 5244, artificial: 5244 }
 real 18.46
 chr13 golden artificial records:     5244
-SKIP chr21 internal: set NOMICS_M2_ASSEMBLY_ORACLE to qualified Java dump
+SKIP chr21 internal: set BMB_M2_ASSEMBLY_ORACLE to qualified Java dump
 ```
 
 The script skipped its optional internal dump check because that environment
@@ -665,7 +665,7 @@ variable was not set. It was then checked explicitly, successfully:
 
 ```sh
 cmp /tmp/m2-lk-haplotypes/chr21.assembly.tsv \
-  /tmp/nomics-m2-stage2-oracle/final-assembly.assembly.tsv
+  /tmp/bmb-m2-stage2-oracle/final-assembly.assembly.tsv
 ```
 
 The final stage-three CLI regions/stats/filter summaries were also compared
@@ -761,10 +761,10 @@ documentation records the commands and outputs.
 
 2026-11-12, local arm64 Mac, branch `somatic/mutect2-calls` based on
 `origin/somatic/caller-c`. **The requested final caller is not complete.**
-There is no `nomics somatic mutect2`, VCF writer, f1r2 collector/archive writer,
+There is no `bmb somatic mutect2`, VCF writer, f1r2 collector/archive writer,
 index or XA implementation. The new command is explicitly named
 `mutect2-genotyping`, and its output is a diagnostic dump, not a VCF. No final
-output parity or full internal annotation gate is claimed. No push or PR was made. No reference tool is invoked by nomics.
+output parity or full internal annotation gate is claimed. No push or PR was made. No reference tool is invoked by bmb.
 
 ## Oracle qualification, fixtures and exact internal commands
 
@@ -824,7 +824,7 @@ Exact Rust diagnostic command and comparison:
 
 ```sh
 mkdir -p /tmp/m2-stage4-port
-/usr/bin/time -p target/release/nomics somatic mutect2-genotyping \
+/usr/bin/time -p target/release/bmb somatic mutect2-genotyping \
  --input "$HOME/omics/runs/somatic/m2-chr21/HCC1395BL_WES.chr21.bam" \
  --input "$HOME/omics/runs/somatic/m2-chr21/HCC1395_WES.chr21.bam" \
  --normal-sample HCC1395_HCC1395BL_WES \
@@ -896,36 +896,36 @@ recorded in `docs/REFERENCE-VARIABILITY.md` and reported with the partial port.
 ## Required verification commands
 
 ```sh
-cargo build --release -p nomics > /tmp/m2-stage4-build-final.log 2>&1
-NOMICS_M2_CALLS_ORACLE=/tmp/m2-stage4-final-oracle \
-NOMICS_M2_LIKELIHOODS_ORACLE=/tmp/m2-likelihood-oracle/likelihood.likelihoods.tsv \
-NOMICS_M2_ASSEMBLY_ORACLE=/tmp/nomics-m2-stage2-oracle/final-assembly.assembly.tsv \
-NOMICS_M2_ORACLE_PREFIX=/tmp/nomics-m2-oracle/dump \
- RUST_TEST_THREADS=1 cargo test --release -p nomics-somatic -p nomics-io -p nomics-hc -- --nocapture \
+cargo build --release -p bmb > /tmp/m2-stage4-build-final.log 2>&1
+BMB_M2_CALLS_ORACLE=/tmp/m2-stage4-final-oracle \
+BMB_M2_LIKELIHOODS_ORACLE=/tmp/m2-likelihood-oracle/likelihood.likelihoods.tsv \
+BMB_M2_ASSEMBLY_ORACLE=/tmp/bmb-m2-stage2-oracle/final-assembly.assembly.tsv \
+BMB_M2_ORACLE_PREFIX=/tmp/bmb-m2-oracle/dump \
+ RUST_TEST_THREADS=1 cargo test --release -p bmb-somatic -p bmb-io -p bmb-hc -- --nocapture \
  > /tmp/m2-stage4-tests.log 2>&1
-cargo clippy --release --no-deps -p nomics-somatic -p nomics --all-targets -- -D warnings \
+cargo clippy --release --no-deps -p bmb-somatic -p bmb --all-targets -- -D warnings \
  > /tmp/m2-stage4-clippy-final.log 2>&1
 bash scripts/somatic_mutect2_gate.sh
 bash scripts/somatic_mutect2_regions_gate.sh > /tmp/m2-stage4-regions-gate.log 2>&1
-NOMICS_M2_ASSEMBLY_ORACLE=/tmp/nomics-m2-stage2-oracle/assembly.assembly.tsv \
+BMB_M2_ASSEMBLY_ORACLE=/tmp/bmb-m2-stage2-oracle/assembly.assembly.tsv \
  bash scripts/somatic_mutect2_haplotypes_gate.sh /tmp/m2-stage4-haplotypes \
  > /tmp/m2-stage4-haplotypes-gate.log 2>&1
-NOMICS_M2_ASSEMBLY_ORACLE=/tmp/nomics-m2-stage2-oracle/final-assembly.assembly.tsv \
+BMB_M2_ASSEMBLY_ORACLE=/tmp/bmb-m2-stage2-oracle/final-assembly.assembly.tsv \
  bash scripts/somatic_mutect2_haplotypes_gate.sh /tmp/m2-stage4-haplotypes chr21 \
  > /tmp/m2-stage4-haplotypes-corrected.log 2>&1
 cmp /tmp/m2-stage4-haplotypes/chr21.assembly.tsv \
- /tmp/nomics-m2-stage2-oracle/final-assembly.assembly.tsv
-NOMICS_M2_LIKELIHOODS_ORACLE=/tmp/m2-likelihood-oracle/likelihood.likelihoods.tsv \
+ /tmp/bmb-m2-stage2-oracle/final-assembly.assembly.tsv
+BMB_M2_LIKELIHOODS_ORACLE=/tmp/m2-likelihood-oracle/likelihood.likelihoods.tsv \
  bash scripts/somatic_mutect2_likelihoods_gate.sh /tmp/m2-stage4-likelihoods \
  > /tmp/m2-stage4-likelihoods-gate.log 2>&1
-NOMICS_RG_DS=<reference path of the golden run> \
+BMB_RG_DS=<reference path of the golden run> \
  bash scripts/mac_tier0.sh cpu /tmp/m2-stage4-tier0 > /tmp/m2-stage4-tier0.log 2>&1
 grep -nE '\.(powf|powi|ln|exp|log10|log2|ln_1p|exp_m1)\(' \
- crates/nomics-hc/src/call.rs crates/nomics-hc/src/trim.rs \
- crates/nomics-somatic/src/lib.rs crates/nomics-somatic/src/mutect2_assembly/mod.rs \
- crates/nomics-somatic/src/mutect2_likelihoods/mod.rs \
- crates/nomics-somatic/src/mutect2_calls/*.rs \
- crates/nomics-somatic/tests/mutect2_calls_goldens.rs crates/nomics/src/main.rs \
+ crates/bmb-hc/src/call.rs crates/bmb-hc/src/trim.rs \
+ crates/bmb-somatic/src/lib.rs crates/bmb-somatic/src/mutect2_assembly/mod.rs \
+ crates/bmb-somatic/src/mutect2_likelihoods/mod.rs \
+ crates/bmb-somatic/src/mutect2_calls/*.rs \
+ crates/bmb-somatic/tests/mutect2_calls_goldens.rs crates/bmb/src/main.rs \
  > /tmp/m2-stage4-transcendentals.log
 ```
 
@@ -993,7 +993,7 @@ mistake. The full-suite rerun uses the final fixture.
 Standalone integration command:
 
 ```sh
-cargo test --release -p nomics-somatic --test mutect2_calls_goldens -- --nocapture \
+cargo test --release -p bmb-somatic --test mutect2_calls_goldens -- --nocapture \
  > /tmp/m2-stage4-integration.log 2>&1
 ```
 
@@ -1151,17 +1151,17 @@ methods, and public best-allele, coordinate and median helpers. Raw output bits
 are committed in `mutect2_calls/annotations.tsv`. `MutectPhasing.java` invokes
 the private constructPhaseSetMapping on 120 deterministic set graphs; output
 group IDs and slots are in `mutect2_calls/phasing.tsv`. These test oracles are
-never invoked or linked by nomics. Regeneration commands:
+never invoked or linked by bmb. Regeneration commands:
 
 ```sh
 jar=$HOME/omics/oracle/gatk-4.6.2.0/gatk-package-4.6.2.0-local.jar
 jdk=/opt/homebrew/opt/openjdk@17/bin
 out=/tmp/m2-stage4-final-oracle
 "$jdk/javac" -cp "$jar" -d "$out" reference/oracle/mutect2/MutectAnnotationNumerics.java reference/oracle/mutect2/MutectPhasing.java
-"$jdk/java" -cp "$out:$jar" MutectAnnotationNumerics crates/nomics-somatic/src/mutect2_calls/evidence.tsv > /tmp/m2-vcf-annotation-fixture.tsv
-cmp /tmp/m2-vcf-annotation-fixture.tsv crates/nomics-somatic/src/mutect2_calls/annotations.tsv
+"$jdk/java" -cp "$out:$jar" MutectAnnotationNumerics crates/bmb-somatic/src/mutect2_calls/evidence.tsv > /tmp/m2-vcf-annotation-fixture.tsv
+cmp /tmp/m2-vcf-annotation-fixture.tsv crates/bmb-somatic/src/mutect2_calls/annotations.tsv
 "$jdk/java" -cp "$out:$jar" MutectPhasing > /tmp/m2-vcf-phasing-fixture.tsv
-cmp /tmp/m2-vcf-phasing-fixture.tsv crates/nomics-somatic/src/mutect2_calls/phasing.tsv
+cmp /tmp/m2-vcf-phasing-fixture.tsv crates/bmb-somatic/src/mutect2_calls/phasing.tsv
 ```
 
 Source refinements, not normalizations: matrix-row order after HashMap
@@ -1211,7 +1211,7 @@ archive order remains significant and is not normalized. Intended fixed writer
 order for a future collector is ref_histogram, alt_histogram, alt_table; **no
 Rust archive is written by this continuation**.
 
-Reader check: the nomics learner was run on the chr21 golden archive and a tar
+Reader check: the bmb learner was run on the chr21 golden archive and a tar
 permutation containing exactly the same member bytes. Their prior-member sets
 and payload bytes are identical: `./HCC1395_HCC1395_WES.orientation_priors`,
 15,362 bytes, SHA256
@@ -1280,18 +1280,18 @@ fixture root; the full-suite run above supplies all seven.
 Commands (all from this worktree; default seven-contig lists):
 
 ```sh
-cargo build --release -p nomics
-NOMICS_M2_CALLS_ORACLE=/tmp/m2-stage4-final-oracle \
-NOMICS_M2_LIKELIHOODS_ORACLE=/tmp/m2-likelihood-oracle/likelihood.likelihoods.tsv \
-NOMICS_M2_ASSEMBLY_ORACLE=/tmp/nomics-m2-stage2-oracle/final-assembly.assembly.tsv \
-NOMICS_M2_ORACLE_PREFIX=/tmp/nomics-m2-oracle/dump \
-RUST_TEST_THREADS=1 cargo test --release -p nomics-somatic -p nomics-io -p nomics-hc -- --nocapture
-cargo clippy --release --no-deps -p nomics-somatic -p nomics --all-targets -- -D warnings
+cargo build --release -p bmb
+BMB_M2_CALLS_ORACLE=/tmp/m2-stage4-final-oracle \
+BMB_M2_LIKELIHOODS_ORACLE=/tmp/m2-likelihood-oracle/likelihood.likelihoods.tsv \
+BMB_M2_ASSEMBLY_ORACLE=/tmp/bmb-m2-stage2-oracle/final-assembly.assembly.tsv \
+BMB_M2_ORACLE_PREFIX=/tmp/bmb-m2-oracle/dump \
+RUST_TEST_THREADS=1 cargo test --release -p bmb-somatic -p bmb-io -p bmb-hc -- --nocapture
+cargo clippy --release --no-deps -p bmb-somatic -p bmb --all-targets -- -D warnings
 bash scripts/somatic_mutect2_gate.sh
 bash scripts/somatic_mutect2_regions_gate.sh
-NOMICS_M2_ASSEMBLY_ORACLE=/tmp/nomics-m2-stage2-oracle/final-assembly.assembly.tsv \
+BMB_M2_ASSEMBLY_ORACLE=/tmp/bmb-m2-stage2-oracle/final-assembly.assembly.tsv \
  bash scripts/somatic_mutect2_haplotypes_gate.sh /tmp/m2-vcf-haplotypes
-NOMICS_M2_LIKELIHOODS_ORACLE=/tmp/m2-likelihood-oracle/likelihood.likelihoods.tsv \
+BMB_M2_LIKELIHOODS_ORACLE=/tmp/m2-likelihood-oracle/likelihood.likelihoods.tsv \
  bash scripts/somatic_mutect2_likelihoods_gate.sh /tmp/m2-vcf-likelihoods
 ```
 
@@ -1348,14 +1348,14 @@ were not replaced. These CLI walls are verification timings, not benchmarks.
 The **final caller gate fails on all seven**, exit **1**. Actual stdout:
 
 ```text
-Outputs: /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//nomics-m2-calls.qsLR67
-FAIL chr21: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//nomics-m2-calls.qsLR67/chr21.log)
-FAIL chr22: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//nomics-m2-calls.qsLR67/chr22.log)
-FAIL chr19: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//nomics-m2-calls.qsLR67/chr19.log)
-FAIL chr20: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//nomics-m2-calls.qsLR67/chr20.log)
-FAIL chr13: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//nomics-m2-calls.qsLR67/chr13.log)
-FAIL chr16: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//nomics-m2-calls.qsLR67/chr16.log)
-FAIL chr12: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//nomics-m2-calls.qsLR67/chr12.log)
+Outputs: /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//bmb-m2-calls.qsLR67
+FAIL chr21: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//bmb-m2-calls.qsLR67/chr21.log)
+FAIL chr22: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//bmb-m2-calls.qsLR67/chr22.log)
+FAIL chr19: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//bmb-m2-calls.qsLR67/chr19.log)
+FAIL chr20: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//bmb-m2-calls.qsLR67/chr20.log)
+FAIL chr13: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//bmb-m2-calls.qsLR67/chr13.log)
+FAIL chr16: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//bmb-m2-calls.qsLR67/chr16.log)
+FAIL chr12: caller failed (see /var/folders/26/rpv6m28d2_g1xf44f1f58h5r0000gp/T//bmb-m2-calls.qsLR67/chr12.log)
 ```
 
 Every per-contig first error is `error: unrecognized subcommand 'mutect2'`.
@@ -1394,14 +1394,14 @@ than guessing an unproved order. No GPU path or speedup claim is made.
 
 ## HaplotypeCaller unchanged: tier0 CPU check
 
-No files under `crates/nomics-hc` differ from base 81658dc:
-`git diff --exit-code somatic/mutect2-calls -- crates/nomics-hc` exits **0**.
+No files under `crates/bmb-hc` differ from base 81658dc:
+`git diff --exit-code somatic/mutect2-calls -- crates/bmb-hc` exits **0**.
 Its release tests pass as part of the full suite above. The requested tier0
 command, with the existing workspace build directory reused, exits **0**:
 
 ```sh
-NOMICS_BUILD_DIR=$PWD/target \
-NOMICS_RG_DS=<reference path of the golden run> \
+BMB_BUILD_DIR=$PWD/target \
+BMB_RG_DS=<reference path of the golden run> \
  bash scripts/mac_tier0.sh cpu /tmp/m2-vcf-tier0
 ```
 
@@ -1429,10 +1429,10 @@ Mutect2 parity; no final-output gate failure has been converted to a skip.
 
 ## Complete raw-VCF record gate continuation (2026-11-13)
 
-Implemented `nomics somatic mutect2` on base 1ba2d7b: complete default raw VCF
+Implemented `bmb somatic mutect2` on base 1ba2d7b: complete default raw VCF
 schema, resource annotations, stored LODs, ECNT/ECNTH, tandem repeats, BGZF and
 caller stats. The stage-three projection now includes genotype-dependent XA,
-including its existing input prefix. No reference tool is used by nomics.
+including its existing input prefix. No reference tool is used by bmb.
 
 | Contig | Records identical | Header* | Stats bytes | Biological records incl. XA | Caller wall s |
 |---|---:|---|---|---:|---:|
@@ -1451,7 +1451,7 @@ The gate preserves record line endings and reports per-key differences and
 header order. BGZF framing/EOF was checked; no `.tbi` is generated.
 
 The final caller walls above were measured in a serial run under
-`lockf -k /tmp/nomics-heavy.lock`. They are verification times, not speedup or
+`lockf -k /tmp/bmb-heavy.lock`. They are verification times, not speedup or
 saturated-CPU benchmarks. `/usr/bin/time -l` on **chr12**, the longest golden
 contig, reported peak RSS **6,518,816,768 bytes (6.071 GiB)**. The timed
 caller's VCF is itself the chr12 output passing the final gate. After the lead's
@@ -1462,22 +1462,22 @@ the previously observed other-worker unlocked test to exit.
 
 Verification:
 
-* `cargo build --release -p nomics`: PASS.
-* `RUST_TEST_THREADS=1 cargo test --release -p nomics-somatic -p nomics-io -p nomics-hc`:
+* `cargo build --release -p bmb`: PASS.
+* `RUST_TEST_THREADS=1 cargo test --release -p bmb-somatic -p bmb-io -p bmb-hc`:
   167 passed, zero failed, 10 existing ignored, 32 summaries. The two subsequently
   added focused VCF tests also pass in release mode (mixed-site eligibility and
   missing versus malformed AF). No new ignored tests. The golden tests now
   remove each contig's artifacts only after its checks pass, retaining failures.
-* `cargo clippy --release --no-deps -p nomics-somatic -p nomics --all-targets -- -D warnings`:
+* `cargo clippy --release --no-deps -p bmb-somatic -p bmb --all-targets -- -D warnings`:
   PASS; inherited HC dependency warnings are unchanged.
 * `scripts/somatic_mutect2_gate.sh`: all seven PASS, final source, under the lock.
 * Region gate: 7 pass, 0 fail, 0 skipped. Assembly and likelihood CLI gates:
   all seven pass, with XA included. Their initially skipped optional chr21
   internal checks were resolved by fresh qualified jar dumps: assembly and
   likelihood dumps compare byte-for-byte, and the region integration test
-  passes with `NOMICS_M2_ORACLE_PREFIX` set to the regenerated dump.
+  passes with `BMB_M2_ORACLE_PREFIX` set to the regenerated dump.
 * HC source has no diff from `somatic/mutect2-vcf`. Requested tier0 CPU command
-  with the recorded `NOMICS_RG_DS` ends `verdict: PASS`: all 41 digests match.
+  with the recorded `BMB_RG_DS` ends `verdict: PASS`: all 41 digests match.
 * Requested transcendental scan: zero changed Rust/Java source hits. Scanning
   every changed text file also finds two unchanged mathematical formulas in
   the spec (FastMath.exp and Math.log10); neither is executable port code.
@@ -1524,7 +1524,7 @@ outside the repo at `/tmp/mutect2-spec-gatk`, verified tag 4.6.2.0 / HEAD
 `76edc75c26504da94bbaee66584e107e76ee15de`, and htsjdk 4.2.0. Audited the
 collector and its histogram/table/filter helpers, Mutect2Engine.isActive,
 ReadPileup/PileupElement, ReadUtils/GATKRead, MathUtils.median and htsjdk
-MetricsFile/FormatUtil. No reference code is linked or executed by nomics.
+MetricsFile/FormatUtil. No reference code is linked or executed by bmb.
 The prior JDK17 qualification above remains applicable. No collector mismatch
 required a new Java run or internal per-locus dump.
 
@@ -1564,20 +1564,20 @@ finding already exists in docs/REFERENCE-VARIABILITY.md and was not duplicated.
 Commands (logs under `/tmp/m2-f1r2-*`):
 
 ```sh
-cargo build --release -p nomics > /tmp/m2-f1r2-build.log 2>&1
-cargo test --release -p nomics-somatic -p nomics-io > /tmp/m2-f1r2-tests.log 2>&1
-cargo clippy --release --no-deps -p nomics-somatic -p nomics --all-targets -- -D warnings > /tmp/m2-f1r2-clippy.log 2>&1
-M2_F1R2_OUT=/tmp/nomics-m2-f1r2-gate \
+cargo build --release -p bmb > /tmp/m2-f1r2-build.log 2>&1
+cargo test --release -p bmb-somatic -p bmb-io > /tmp/m2-f1r2-tests.log 2>&1
+cargo clippy --release --no-deps -p bmb-somatic -p bmb --all-targets -- -D warnings > /tmp/m2-f1r2-clippy.log 2>&1
+M2_F1R2_OUT=/tmp/bmb-m2-f1r2-gate \
   bash scripts/somatic_mutect2_f1r2_gate.sh > /tmp/m2-f1r2-gates.log 2>&1
 bash scripts/somatic_mutect2_regions_gate.sh > /tmp/m2-f1r2-regions-gates.log 2>&1
-mkdir -p /tmp/nomics-m2-f1r2-priors
-target/release/nomics somatic learn-read-orientation-model \
-  --input /tmp/nomics-m2-f1r2-gate/chr21.f1r2.tar.gz \
-  --output /tmp/nomics-m2-f1r2-priors/port.tar.gz
-target/release/nomics somatic learn-read-orientation-model \
+mkdir -p /tmp/bmb-m2-f1r2-priors
+target/release/bmb somatic learn-read-orientation-model \
+  --input /tmp/bmb-m2-f1r2-gate/chr21.f1r2.tar.gz \
+  --output /tmp/bmb-m2-f1r2-priors/port.tar.gz
+target/release/bmb somatic learn-read-orientation-model \
   --input "$HOME/omics/runs/somatic/m2-chr21/oracle/HCC1395_WES_vs_HCC1395BL_WES.mutect2.chr21.f1r2.tar.gz" \
-  --output /tmp/nomics-m2-f1r2-priors/golden.tar.gz
-cmp /tmp/nomics-m2-f1r2-priors/port.tar.gz /tmp/nomics-m2-f1r2-priors/golden.tar.gz
+  --output /tmp/bmb-m2-f1r2-priors/golden.tar.gz
+cmp /tmp/bmb-m2-f1r2-priors/port.tar.gz /tmp/bmb-m2-f1r2-priors/golden.tar.gz
 ```
 
 The integration test repeats chr21 archive/prior comparisons without Java,
@@ -1614,7 +1614,7 @@ collector gate remained active. The final test/regions checks were restarted
 serially. No other worktree's process was stopped.
 
 The chr21 prior CLI check passes on the final code, including complete
-nomics-produced tar.gz bytes. Both contain the 15,362-byte
+bmb-produced tar.gz bytes. Both contain the 15,362-byte
 `./HCC1395_HCC1395_WES.orientation_priors`, SHA256
 `67087bb44890f3f59c6deeb4ecb4b5035e7a588a60ad8a136db9026bb7924e38`.
 
@@ -1639,7 +1639,7 @@ oracle dumps were not supplied; no new internal-dump verification is claimed.
 The lead's machine-wide-lock directive arrived while this final `cargo test`
 command was already running. It was allowed to finish as explicitly directed;
 no second heavy job was started. The CLI gate runs above also predate that
-directive. All subsequent heavy commands use `lockf -k /tmp/nomics-heavy.lock`;
+directive. All subsequent heavy commands use `lockf -k /tmp/bmb-heavy.lock`;
 future reproductions of the test/gate commands above must use that prefix too.
 
 Peak memory, `/usr/bin/time -l`, with one traversal at a time under the global
@@ -1657,11 +1657,11 @@ failed at `sysctl kern.clockrate: Operation not permitted` inside the sandbox,
 without reporting RSS. The successful measurements above reran with sandbox
 escalation approved, still holding the same machine-wide lock. No memory
 optimization or source change was made. Actual command: `lockf -k
-/tmp/nomics-heavy.lock bash /tmp/nomics-m2-f1r2-memory.sh
-"$PWD/target/release/nomics"`; the helper loops over chr19/chr12 serially, using
+/tmp/bmb-heavy.lock bash /tmp/bmb-m2-f1r2-memory.sh
+"$PWD/target/release/bmb"`; the helper loops over chr19/chr12 serially, using
 `/usr/bin/time -l` on the exact collector CLI from the gate script, writing
-`/tmp/nomics-m2-f1r2-memory/CONTIG.{f1r2.tar.gz,time.txt}` and comparing each
-archive with `/tmp/nomics-m2-f1r2-gate/CONTIG.f1r2.tar.gz`. Its exit status is 0.
+`/tmp/bmb-m2-f1r2-memory/CONTIG.{f1r2.tar.gz,time.txt}` and comparing each
+archive with `/tmp/bmb-m2-f1r2-gate/CONTIG.f1r2.tar.gz`. Its exit status is 0.
 The lock was released when the helper finished. No heavy process from this
 worker remains running. No required gate failed; there are no residual
 collector payload or downstream-prior differences under the two proposed order
@@ -1676,25 +1676,25 @@ All heavy commands ran serially under the machine lock; outputs/logs are in `tar
 ```sh
 C=(chr21 chr22 chr19 chr20 chr13 chr16 chr12 multi)
 O="$PWD/target/streaming/accept"
-lockf -k /tmp/nomics-heavy.lock env NOMICS_M2_CALLS_OUT="$O/caller" scripts/somatic_mutect2_gate.sh "${C[@]}"
-lockf -k /tmp/nomics-heavy.lock scripts/somatic_mutect2_regions_gate.sh "${C[@]}"
-lockf -k /tmp/nomics-heavy.lock env M2_F1R2_OUT="$O/f1r2" scripts/somatic_mutect2_f1r2_gate.sh "${C[@]}"
-lockf -k /tmp/nomics-heavy.lock scripts/somatic_mutect2_haplotypes_gate.sh "$O/haplotypes" "${C[@]}"
-lockf -k /tmp/nomics-heavy.lock scripts/somatic_mutect2_likelihoods_gate.sh "$O/likelihoods" "${C[@]}"
-lockf -k /tmp/nomics-heavy.lock cargo test --release -p nomics-somatic -p nomics-hc -p nomics-io -p nomics
-lockf -k /tmp/nomics-heavy.lock env NOMICS_BUILD_DIR="$PWD/target" NOMICS_RG_DS="$RG_DS" scripts/mac_tier0.sh cpu "$O/tier0"
-cargo clippy --release -p nomics-somatic -p nomics
+lockf -k /tmp/bmb-heavy.lock env BMB_M2_CALLS_OUT="$O/caller" scripts/somatic_mutect2_gate.sh "${C[@]}"
+lockf -k /tmp/bmb-heavy.lock scripts/somatic_mutect2_regions_gate.sh "${C[@]}"
+lockf -k /tmp/bmb-heavy.lock env M2_F1R2_OUT="$O/f1r2" scripts/somatic_mutect2_f1r2_gate.sh "${C[@]}"
+lockf -k /tmp/bmb-heavy.lock scripts/somatic_mutect2_haplotypes_gate.sh "$O/haplotypes" "${C[@]}"
+lockf -k /tmp/bmb-heavy.lock scripts/somatic_mutect2_likelihoods_gate.sh "$O/likelihoods" "${C[@]}"
+lockf -k /tmp/bmb-heavy.lock cargo test --release -p bmb-somatic -p bmb-hc -p bmb-io -p bmb
+lockf -k /tmp/bmb-heavy.lock env BMB_BUILD_DIR="$PWD/target" BMB_RG_DS="$RG_DS" scripts/mac_tier0.sh cpu "$O/tier0"
+cargo clippy --release -p bmb-somatic -p bmb
 ```
 
 `RG_DS` was read from the golden recalibrated BAM's `@RG DS` field.
-Qualified chr21 internal oracles were also supplied: `NOMICS_M2_ORACLE_PREFIX`,
-`NOMICS_M2_ASSEMBLY_ORACLE`, `NOMICS_M2_LIKELIHOODS_ORACLE` point into
+Qualified chr21 internal oracles were also supplied: `BMB_M2_ORACLE_PREFIX`,
+`BMB_M2_ASSEMBLY_ORACLE`, `BMB_M2_LIKELIHOODS_ORACLE` point into
 `/tmp/m2-records-oracle-assembly` and `/tmp/m2-records-oracle-likelihood`.
 Caller (including headers, stats, archives and priors), regions, f1r2, haplotypes
 and likelihoods: **8/8 each, no skipped slices**. Internal activity, membership,
 prepared reads, assembly and likelihoods: exact. Release tests: **235 passed,
 0 failed, 10 existing ignored**. Tier0: **41 PASS, verdict: PASS**.
-No `nomics-hc` changes; no new Clippy warnings in changed files.
+No `bmb-hc` changes; no new Clippy warnings in changed files.
 
 Measurements: `/usr/bin/time -l` on the caller with the exact gate arguments and
 `--f1r2-tar-gz`; preserved baseline binary then final binary, all five slices

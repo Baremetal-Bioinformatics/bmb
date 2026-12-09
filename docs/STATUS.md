@@ -8,6 +8,7 @@ Measurements behind these rows are in [RESULTS.md](../RESULTS.md).
 | Pipeline | Status |
 |---|---|
 | sarek germline, single sample (VCF, GVCF, CRAM or BAM output) | **Exact** on all test tiers up to a 30× genome, and on eleven datasets from seven individuals |
+| Native germline DeepVariant (`bmb germline --caller deepvariant`, Track 2 [ADR-0001](adr/0001-two-gate-native-pipelines.md)) | **Science- & systems-gated** (non-exact): clean-room GPU minimizer aligner + DeepVariant 1.10.0 Small Model MLP + Inception-v3 on CUDA (FP8 Graph) and Metal 3.1 (FP16 `MPSGraph`). 30× HG002 in **4 min 20 s** on M5 Ultra (full 30× 2× bit-identical) / **9 min 32 s** on DGX Spark (`chr20` 2× bit-identical; earlier `578 s` run drew `25.2 Wh` AC wall) — **F1 0.9945** GIAB v4.2.1 `chr1–22`; held-out 20× HG001 in **8 min 07 s** (**F1 0.9924** / `0.9926` @ Q5). Outputs `.vcf.gz` + `.tbi` (`##source=bmb-dv`, primary contigs); requires DeepVariant 1.10.0 WGS weights exported via `scripts/export_dv110_models.py` |
 | sarek `--joint_germline` (GenotypeGVCFs) | **Exact**, exome |
 | Multi-lane input with optical duplicates | **Exact** |
 | sarek's default QC reports (`bmb run --reports`): fastp, FastQC data, samtools stats, mosdepth, bcftools, vcftools | **Exact** but for FastQC's rendered pages; `samtools stats` and `mosdepth` fuse directly into live MarkDuplicates and BQSR/HC streams across `none`, `bam`, and `cram` alignment modes (Spark tier gates verified on `none` and `bam` modes; CRAM report parity verified in CRAM-decode unit/pipeline tests, with full-tier Spark CRAM report gating open per [GATES.md](GATES.md)) |
@@ -21,7 +22,7 @@ Measurements behind these rows are in [RESULTS.md](../RESULTS.md).
 | Platform | Status |
 |---|---|
 | NVIDIA DGX Spark (GB10, CUDA) | **Primary platform**; the headline numbers |
-| Apple Silicon (Metal) | Experimental: exact (`4,773,797` VCF records in 25 min 34 s fused default / 231 MB output and 2 min 31 s fused exome on an M5 Ultra; 41/41 sealed diagnostic median 26 min 47 s, 129 Wh wall meter; 1 h 17 min 41/41 on an M4 Max); on a 24 GB M4 Pro, 345 s fused `wgs20` (41/41 diagnostic exact, no end-to-end Metal gain over CPU on diagnostic `wgs20`), and fused `--reports --wes` passes 26/26 on M5 Ultra and M4 Pro ([bench/metal.md](../bench/metal.md)) |
+| Apple Silicon (Metal) | Experimental: exact germline (`4,773,797` VCF records in 25 min 34 s fused default / 231 MB output and 2 min 31 s fused exome on an M5 Ultra; 41/41 sealed diagnostic median 26 min 47 s, 129 Wh wall meter; 1 h 17 min 41/41 on an M4 Max); native `--caller deepvariant` in **4 min 20 s** (30× HG002, F1 `0.9945`, 30× 2× bit-identical) on M5 Ultra; on a 24 GB M4 Pro, 345 s fused `wgs20` (41/41 diagnostic exact, no end-to-end Metal gain over CPU on diagnostic `wgs20`), and fused `--reports --wes` passes 26/26 on M5 Ultra and M4 Pro ([bench/metal.md](../bench/metal.md)) |
 | AMD GPUs (HIP/ROCm, RDNA) | Experimental: exact (41/41, exome) on a Radeon 890M iGPU; 1.08× over the CPU-only build at the medians of three runs per arm ([HIP.md](HIP.md)) |
 | x86-64, CPU only | Exact at 30× (4 h 46 min, [research/x86-lane-r1](research/x86-lane-r1/)); no GPU path |
 

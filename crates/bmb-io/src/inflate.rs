@@ -35,7 +35,7 @@ impl fmt::Display for InflateError {
 
 impl std::error::Error for InflateError {}
 
-const FAST_BITS: u32 = 10;
+const FAST_BITS: u32 = 11;
 const MAX_BITS: usize = 15;
 
 const LEN_BASE: [u16; 29] = [
@@ -88,13 +88,23 @@ impl<'a> Bits<'a> {
             self.pos += bytes as usize;
             self.nbits += bytes * 8;
         } else {
-            while self.nbits <= 56 {
+            while self.nbits < 56 {
                 let b = self.data.get(self.pos).copied().unwrap_or(0);
                 self.buf |= (b as u64) << self.nbits;
                 self.nbits += 8;
                 self.pos += 1;
             }
         }
+    }
+
+    /// Branchless refill when caller guarantees `self.pos + 8 <= self.data.len()`
+    /// and `self.nbits < 64`. Leaves `self.nbits` in `56..=63`.
+    #[inline(always)]
+    fn refill_fast(&mut self) {
+        let word = u64::from_le_bytes(self.data[self.pos..self.pos + 8].try_into().unwrap());
+        self.buf |= word << self.nbits;
+        self.pos += ((63 - self.nbits) >> 3) as usize;
+        self.nbits |= 56;
     }
 
     #[inline]
@@ -241,15 +251,28 @@ impl Huffman {
     #[inline]
     fn decode(&self, br: &mut Bits) -> Result<u32, InflateError> {
         br.peek(MAX_BITS as u32);
-        self.decode_buffered(br)
+        let e = self.decode_buffered(br)?;
+        if e & (3 << 8) == LINK {
+            return Err(InflateError::BadSymbol);
+        }
+        Ok(e)
     }
 
-    /// The fast loop has at least 48 bits before starting a symbol, enough
-    /// for the entire literal/length + extras + distance + extras sequence.
-    #[inline]
+    /// The fast loop guarantees at least 15 bits before decoding a symbol.
+    #[inline(always)]
     fn decode_buffered(&self, br: &mut Bits) -> Result<u32, InflateError> {
-        let mut e = self.table[br.buf as usize & ((1 << FAST_BITS) - 1)];
-        if e & 15 == 0 && e & (3 << 8) == LINK {
+        let e = self.table[br.buf as usize & ((1 << FAST_BITS) - 1)];
+        let len = e & 15;
+        if len == 0 {
+            return self.decode_slow(br, e);
+        }
+        br.consume(len);
+        Ok(e)
+    }
+
+    #[cold]
+    fn decode_slow(&self, br: &mut Bits, mut e: u32) -> Result<u32, InflateError> {
+        if e & (3 << 8) == LINK {
             let width = (e >> 4) & 15;
             let suffix = (br.buf >> FAST_BITS) as usize & ((1 << width) - 1);
             e = self.table[(e >> 16) as usize + suffix];
@@ -399,6 +422,33 @@ fn match_distance(br: &mut Bits, dist: &Huffman) -> Result<usize, InflateError> 
     Ok((e >> 16) as usize + br.bits((e >> 4) & 15) as usize)
 }
 
+/// Copy a match when `out.len() >= at + len + 8` (8-byte word copies for `distance >= 8`).
+#[inline(always)]
+fn copy_match_fast(out: &mut [u8], at: usize, distance: usize, len: usize) {
+    if distance >= 8 {
+        let mut s = at - distance;
+        let mut d = at;
+        let end = at + len;
+        while d < end {
+            let w: [u8; 8] = out[s..s + 8].try_into().unwrap();
+            out[d..d + 8].copy_from_slice(&w);
+            s += 8;
+            d += 8;
+        }
+    } else if distance == 1 {
+        let byte = out[at - 1];
+        let w = [byte; 8];
+        let mut d = at;
+        let end = at + len;
+        while d < end {
+            out[d..d + 8].copy_from_slice(&w);
+            d += 8;
+        }
+    } else {
+        copy_match(out, at, distance, len);
+    }
+}
+
 fn inflate_block(
     br: &mut Bits,
     lit: &Huffman,
@@ -409,34 +459,53 @@ fn inflate_block(
     loop {
         w.maybe_flush(out)?;
         // Initialize one output slab, then fill by index: no per-byte Vec
-        // capacity checks. Stop before the largest possible match (258).
-        // Eight real input bytes suffice for a complete length/distance pair
-        // (15+5+15+13 bits), even with an empty bit buffer.
+        // capacity checks. Reserve 268 bytes (up to 2 literals + max match 258
+        // + 8 slop for 8-byte word copies) and 16 input bytes (up to two
+        // branchless 8-byte refills).
         let start = out.len();
-        let room = (w.end - start).min(w.flush_at - start).min(16 * 1024);
-        if room >= 258 && br.data.len().saturating_sub(br.pos) >= 8 {
+        let rem_in = br.data.len().saturating_sub(br.pos);
+        let slab_cap = rem_in.saturating_mul(8).clamp(16 * 1024, 256 * 1024);
+        let room = (w.end - start).min(w.flush_at - start).min(slab_cap);
+        if room >= 268 && rem_in >= 16 {
             out.resize(start + room, 0);
             let mut at = start;
+            let limit = start + room - 268;
+            let in_limit = br.data.len() - 16;
             let result = (|| {
-                while start + room - at >= 258 && br.data.len().saturating_sub(br.pos) >= 8 {
-                    if br.nbits < 48 {
-                        br.refill();
-                    }
-                    let e = lit.decode_buffered(br)?;
-                    match e & (3 << 8) {
-                        0 => {
+                while at <= limit && br.pos <= in_limit {
+                    br.refill_fast();
+                    let mut e = lit.decode_buffered(br)?;
+                    if e & (3 << 8) == 0 {
+                        out[at] = (e >> 16) as u8;
+                        at += 1;
+                        e = lit.decode_buffered(br)?;
+                        if e & (3 << 8) == 0 {
                             out[at] = (e >> 16) as u8;
                             at += 1;
+                            e = lit.decode_buffered(br)?;
+                            if e & (3 << 8) == 0 {
+                                out[at] = (e >> 16) as u8;
+                                at += 1;
+                                continue;
+                            }
+                            br.refill_fast();
+                        } else {
+                            br.refill_fast();
                         }
+                    }
+                    match e & (3 << 8) {
                         END => return Ok(true),
                         LENGTH => {
                             let len = (e >> 16) as usize + br.buffered_bits((e >> 4) & 15) as usize;
                             let de = dist.decode_buffered(br)?;
+                            if de & (3 << 8) == LINK {
+                                return Err(InflateError::BadSymbol);
+                            }
                             let d = (de >> 16) as usize + br.buffered_bits((de >> 4) & 15) as usize;
-                            if d > at - w.base {
+                            if d == 0 || d > at - w.base {
                                 return Err(InflateError::DistanceTooFar);
                             }
-                            copy_match(out, at, d, len);
+                            copy_match_fast(out, at, d, len);
                             at += len;
                         }
                         _ => return Err(InflateError::BadSymbol),
@@ -701,6 +770,39 @@ mod tests {
             inflate(&s, &mut Vec::new(), usize::MAX),
             Err(InflateError::Truncated)
         );
+    }
+
+    #[test]
+    fn copy_match_fast_small_medium_distances_and_refill_tail() {
+        // Exercises `copy_match_fast` for d=1, d=2..=7 (overlapping), d=8..=15
+        // (word-copy boundary), and compressed streams ending right around the
+        // 16-byte fast-loop input margin.
+        let mut raw = Vec::with_capacity(8192);
+        for d in 1usize..=16 {
+            for k in 0..d {
+                raw.push(((d * 17 + k * 31) & 0xff) as u8);
+            }
+            for rep in 0..40 {
+                let b = raw[raw.len() - d];
+                raw.push(b);
+                if rep == 19 {
+                    // Break and restart with a short non-multiple-of-8 tail
+                    raw.push(0xa5 ^ (d as u8));
+                }
+            }
+        }
+        // Test multiple suffix lengths so compressed lengths hit every mod-16 boundary
+        for extra in 0..32usize {
+            let mut input = raw.clone();
+            input.extend((0..extra).map(|i| (i as u8).wrapping_mul(73)));
+            let mut z = crate::deflate::ZlibFast::new(6);
+            let mut comp = Vec::new();
+            z.deflate_finish(&input, &mut comp, usize::MAX);
+            let mut out = Vec::new();
+            let used = inflate(&comp, &mut out, usize::MAX).unwrap();
+            assert_eq!(used, comp.len());
+            assert_eq!(out, input, "mismatch for extra={extra}");
+        }
     }
 }
 

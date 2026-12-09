@@ -10,7 +10,8 @@
 
 | Product | Command | Reference target | Headline result | Status |
 |---|---|---|---|---|
-| **Germline Variant Calling** | `bmb germline` *(alias: `run`)* | `nf-core/sarek 3.10.0` (arm64 / Java PairHMM) | **51 min 43 s** fused 30× WGS on DGX Spark (**13.2×** vs 11 h 24 min sarek); **26 min 47 s** on Mac Studio M5 Ultra (129 Wh) | **Proven** (41/41, 11 datasets, 14 synthetic edge cases) |
+| **Germline Variant Calling (exact)** | `bmb germline` *(alias: `run`)* | `nf-core/sarek 3.10.0` (arm64 / Java PairHMM) | **51 min 43 s** fused 30× WGS on DGX Spark (**13.2×** vs 11 h 24 min sarek); **25 min 34 s** fused on Mac Studio M5 Ultra | **Proven** (41/41, 11 datasets, 14 synthetic edge cases) |
+| **Germline DeepVariant (native)** | `bmb germline --caller deepvariant` | GIAB v4.2.1 truth (Track 2, [ADR-0001](docs/adr/0001-two-gate-native-pipelines.md)) | **4 min 20 s** 30× WGS on Mac Studio M5 Ultra (Metal FP16, 5.9× vs exact `bmb`); **9 min 32 s** on DGX Spark (CUDA FP8, 5.4× vs exact `bmb`); **F1 0.9945** HG002 30×, **0.9924** held-out HG001 20× | **Science- & systems-gated** (30× 2× bit-identical Metal; chr20 2× bit-identical CUDA) |
 | **Bulk RNA-seq** | `bmb rnaseq` | `nf-core/rnaseq 3.27.0` (`star_salmon`) | **3 min 30 s** GPU / **4 min 15 s** CPU warm on NA12716 20M vs 43–45 min reference | **Gated** (42/43 stable files, 63/63 `--spill` parity) |
 | **Somatic Tumour-Normal** | `bmb somatic` | `nf-core/sarek 3.10.0` Mutect2 chain | **3 min 55 s** BAM chain (HCC1395), **1 min 15 s** (HCC1143); **17 min 23 s** FASTQ pair (exp.) | **Exact BAM chain** (16/16 on 2 pairs); exp. FASTQ |
 | **Single-Cell RNA-seq** | `bmb scrnaseq` | `nf-core/scrnaseq 4.2.0` (`STAR_ALIGN` / STARsolo) | **3 min 37 s** GPU (cold index) / **5 min 11 s** CPU (warm index) on PBMC 1k v3 | **Exact** (10/10 `Solo.out` files, 126,092 junctions) |
@@ -52,6 +53,22 @@ target/release/bmb germline --profile auto \
 
 `--reference` is a directory laid out like iGenomes `GATK.GRCh38`, and `--targets` is the BED that sarek gets as `--intervals`. `--profile auto` applies the profile `doctor` chose. By default `bmb germline` runs the fused FASTQ → VCF path with no intermediate BAM/CRAM files (`ApplyBQSR` streams on the fly into HaplotypeCaller). Pass `--alignments bam|cram`, `--write-intermediates`, `--emit-gvcf`, or `--reports` when needed; see [docs/RUNNING.md](docs/RUNNING.md) or `bmb germline --help`.
 
+For Track 2 native GPU minimizer alignment + DeepVariant 1.10.0 calling (requires `--features cuda` or `--features metal` and external DeepVariant 1.10.0 WGS weights exported once with `scripts/export_dv110_models.py`):
+
+```bash
+# One-time export & SHA-256 verification of Google DeepVariant 1.10.0 WGS weights
+# (requires Python 3.9+, numpy, h5py, and tensorflow)
+python3 scripts/export_dv110_models.py --download --outdir ~/.cache/bmb/models/dv110
+
+target/release/bmb germline --caller deepvariant \
+  --fastq1 sample_R1.fastq.gz --fastq2 sample_R2.fastq.gz \
+  --reference /path/to/Homo_sapiens_assembly38.fasta \
+  --model-dir ~/.cache/bmb/models/dv110 \
+  --sample S1 --prefix S1 --outdir out/
+```
+
+See [docs/adr/0001-two-gate-native-pipelines.md](docs/adr/0001-two-gate-native-pipelines.md) and [RESULTS.md](RESULTS.md#native-deepvariant-germline-calling---caller-deepvariant) for the two-gate contract, GIAB truth evaluations, and disclosures.
+
 ## Check it on your own reads
 
 Don't trust our tables. `bmb verify` runs pinned `nf-core/sarek 3.10.0` and `bmb` side by side on a slice of your FASTQs and reports whether every artifact is identical in a SHA-256-sealed `verify.json`. It needs Linux, Docker, and the iGenomes `GATK.GRCh38` directory.
@@ -76,6 +93,7 @@ The reference tools' source code is the spec, bugs included. Every stage boundar
 | [docs/METHODOLOGY.md](docs/METHODOLOGY.md) | Source-as-spec and stage-boundary gating methodology |
 | [docs/RUNNING.md](docs/RUNNING.md) | Output modes, tuning, and hardware profiles |
 | [docs/GATES.md](docs/GATES.md) | Per-artifact diagnostic gates and normalizations |
+| [docs/adr/0001-two-gate-native-pipelines.md](docs/adr/0001-two-gate-native-pipelines.md) | Two-track contract: exact reference parity vs. science-gated native pipelines |
 | [RESULTS.md](RESULTS.md) · [REPRODUCE.md](REPRODUCE.md) | Measurements and how to rerun them |
 
 ## Share your hardware's results

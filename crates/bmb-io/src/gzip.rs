@@ -108,10 +108,16 @@ pub struct GzReader {
 
 impl GzReader {
     pub fn open(path: impl AsRef<Path>) -> io::Result<GzReader> {
+        Self::open_with_depth(path, 8)
+    }
+
+    /// Open a gzip file with a custom background-decode channel depth (each slot
+    /// holds one decompressed chunk, ~1 MiB).
+    pub fn open_with_depth(path: impl AsRef<Path>, depth: usize) -> io::Result<GzReader> {
         // Mapped, not read: the compressed file stays reclaimable page cache
         // (a 30x FASTQ pair is ~60 GB).
         let data = bmb_mem::MappedFile::open(path.as_ref())?;
-        let (tx, rx): (SyncSender<Vec<u8>>, _) = sync_channel(8);
+        let (tx, rx): (SyncSender<Vec<u8>>, _) = sync_channel(depth.max(1));
         let worker = std::thread::spawn(move || {
             gunzip_to(&data, &mut |chunk| {
                 // A closed receiver means the reader was dropped early; stop quietly.

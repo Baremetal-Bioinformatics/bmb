@@ -324,6 +324,89 @@ int bmb_fused_extend_launch(bmb_stream stream, const uint8_t* queries, const uin
                                uint32_t n, uint32_t* order, bmb_fused_result* out,
                                bmb_ticket* ticket);
 
+// ---- DeepVariant fast germline mode: minimizer aligner + FP8 Inception-v3 ----
+
+// Open-addressed minimizer hash table slot (16 bytes, matches bmb-dv index binary).
+typedef struct {
+    uint64_t key_occ;  // ((kmer + 1) << 22) | min(occ, 0x3FFFFF)
+    uint64_t val;      // single-hit packed locus if occ==1, else postings offset
+} bmb_dv_slot;
+
+// Seeded candidate locus (16 bytes).
+typedef struct {
+    uint32_t tid;
+    int32_t  pos;
+    uint16_t score;
+    uint16_t strand;
+    uint32_t pad;
+} bmb_dv_locus;
+
+// Paired-end alignment output from GPU (32 bytes).
+typedef struct {
+    uint32_t tid1, tid2;
+    int32_t  pos1, pos2;
+    int16_t  sc1, sc2;
+    int32_t  tlen;
+    uint8_t  mq1, mq2;
+    uint8_t  strand1, strand2;
+    uint8_t  ungapped1, ungapped2;
+    uint8_t  proper, pad;
+} bmb_dv_pair_out;
+
+// Borrowed index view in huge-page host memory (read in place by the GPU).
+typedef struct {
+    const uint8_t*  ref_flat;
+    const uint64_t* contig_offs;
+    const uint32_t* contig_lens;
+    const bmb_dv_slot* ht;
+    const uint64_t* postings;
+    size_t   ref_len;
+    size_t   postings_len;
+    uint32_t n_contigs;
+    uint32_t ht_bits;
+    uint32_t max_occ;
+    uint32_t read_len;
+} bmb_dv_index;
+
+// Caller-owned HostBuf scratch for one minalign chunk of up to `cap_pairs` pairs.
+typedef struct {
+    bmb_dv_locus* top1;      // cap_pairs * 8
+    bmb_dv_locus* top2;      // cap_pairs * 8
+    uint8_t*      rep1;      // cap_pairs
+    uint8_t*      rep2;      // cap_pairs
+    uint8_t*      mocc1;     // cap_pairs
+    uint8_t*      mocc2;     // cap_pairs
+    uint32_t*     slow_idx;  // cap_pairs (reused for R1 then R2)
+    uint32_t*     slow_cnt;  // 1 u32 counter in host memory
+    uint32_t      cap_pairs;
+} bmb_dv_align_scratch;
+
+// Run split two-stage minimizer seeding + banded SW scoring + paired-end pairing + mate rescue.
+// All pointers refer to huge-page-backed host memory. Blocks until `stream` completes;
+// writes GPU elapsed milliseconds to `*out_ms` (if non-null).
+int bmb_dv_minalign_batch(bmb_stream stream, const bmb_dv_index* idx,
+                          const uint8_t* r1_2b, const uint8_t* r2_2b, uint32_t n_pairs,
+                          const bmb_dv_align_scratch* scratch, bmb_dv_pair_out* out,
+                          float* out_ms);
+
+// Opaque handle for DeepVariant 1.10.0 GPU inference (Small Model MLP + FP8-E4M3 Inception-v3 CUDA Graph).
+typedef struct bmb_dv_engine_s* bmb_dv_engine;
+
+int bmb_dv_engine_create(const char* sm_weights_path, const char* inc_weights_path,
+                         const char* schedule_path, int batch_size, bmb_dv_engine* out);
+void bmb_dv_engine_destroy(bmb_dv_engine engine);
+int bmb_dv_engine_batch_size(bmb_dv_engine engine);
+
+// Evaluate Small Model MLP on `n` examples (`feats`: n * 70 f32s) -> `out_probs` (n * 3 f32 softmax probs).
+int bmb_dv_small_model_batch(bmb_dv_engine engine, const float* feats, uint32_t n, float* out_probs);
+
+// Async double-buffered Inception-v3 submission on one of two internal ping-pong slots (`slot` in {0, 1}).
+// `u8_imgs`: `batch_size * 100 * 221 * 7` uint8 pileup tensor in host memory.
+// Call `bmb_dv_inception_submit(engine, slot, u8_imgs)`, render the next batch on CPU,
+// then call `bmb_dv_inception_sync(engine, slot, out_probs)` to retrieve `batch_size * 3` softmax f32s.
+int bmb_dv_inception_submit(bmb_dv_engine engine, int slot, const uint8_t* u8_imgs);
+int bmb_dv_inception_sync(bmb_dv_engine engine, int slot, float* out_probs);
+
 #ifdef __cplusplus
 }
 #endif

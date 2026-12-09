@@ -208,9 +208,22 @@ impl HostBuf {
         if diag::guards() {
             return Self::with_guards(len);
         }
-        let rounded = len.max(1).next_multiple_of(HUGE_PAGE);
+        if len > isize::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HostBuf length exceeds isize::MAX",
+            ));
+        }
+        let rounded = len
+            .max(1)
+            .checked_next_multiple_of(HUGE_PAGE)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "HostBuf size rounding overflow")
+            })?;
         // Over-map by one huge page so a 2 MiB-aligned start always fits.
-        let map_len = rounded + HUGE_PAGE;
+        let map_len = rounded.checked_add(HUGE_PAGE).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "HostBuf mapping size overflow")
+        })?;
         let base = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -254,11 +267,24 @@ impl HostBuf {
     /// range is split by the tail guard). The buffer is registered for
     /// [`check_all_canaries`] and the fault handler.
     pub fn with_guards(len: usize) -> io::Result<Self> {
+        if len > isize::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HostBuf length exceeds isize::MAX",
+            ));
+        }
         let page = page_size();
-        let rounded = len.max(1).next_multiple_of(HUGE_PAGE);
+        let rounded = len
+            .max(1)
+            .checked_next_multiple_of(HUGE_PAGE)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "HostBuf size rounding overflow")
+            })?;
         // Two huge pages of slack: the aligned start always leaves at least
         // a canary and a guard page before it, and a guard page after.
-        let map_len = rounded + 2 * HUGE_PAGE;
+        let map_len = rounded.checked_add(2 * HUGE_PAGE).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "HostBuf mapping size overflow")
+        })?;
         let base = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -968,6 +994,66 @@ impl MappedFile {
             len,
         })
     }
+
+    /// Advise the kernel that the mapped file pages are no longer needed in the
+    /// page cache (`MADV_DONTNEED` on Linux). Advisory; safe because the mapping
+    /// is read-only file-backed memory.
+    pub fn release_cache(&self) {
+        #[cfg(target_os = "linux")]
+        if self.len > 0 {
+            // SAFETY: read-only file-backed mapping owned by self; MADV_DONTNEED
+            // merely drops clean page-cache pages, which will re-read from disk if touched.
+            unsafe {
+                libc::madvise(self.ptr as *mut libc::c_void, self.len, libc::MADV_DONTNEED);
+            }
+        }
+    }
+}
+
+/// Advisory hint asking the kernel to asynchronously read `path` into the page
+/// cache (`POSIX_FADV_WILLNEED` on Linux; no-op elsewhere).
+pub fn advise_willneed(path: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    if let Ok(file) = std::fs::File::open(path) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: valid open file descriptor; posix_fadvise is advisory only.
+        unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+}
+
+/// Read an entire file sequentially into an anonymous [`PageBuf`] (returned to
+/// the OS immediately on drop), avoiding random 4 KiB mmap page faults on cold
+/// spill files and dropping file page-cache pages afterwards on Linux.
+pub fn read_file_pagebuf(path: &std::path::Path) -> io::Result<PageBuf> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let len = usize::try_from(file.metadata()?.len())
+        .map_err(|_| io::Error::other("file larger than the address space"))?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` is a valid open descriptor; `posix_fadvise` is advisory only.
+        unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        }
+    }
+    let mut buf = PageBuf::new(len)?;
+    if len > 0 {
+        file.read_exact(buf.as_mut_slice())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` is still open and valid; `POSIX_FADV_DONTNEED` is advisory only.
+        unsafe {
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+    Ok(buf)
 }
 
 impl std::ops::Deref for MappedFile {

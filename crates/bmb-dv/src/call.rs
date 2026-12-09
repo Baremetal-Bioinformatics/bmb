@@ -1,0 +1,1134 @@
+//! Pass 2: Overlapped per-contig CPU prep || GPU DeepVariant 1.10.0 calling
+//! (Small Model MLP + double-buffered 7-channel pileup rendering || Blackwell
+//! FP8-E4M3 Inception-v3 CUDA Graph + multiallelic `product` fusion + native
+//! BGZF `.vcf.gz` writer).
+
+use std::fs::{File, TryLockError};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::sync_channel;
+use std::time::Instant;
+
+use bmb_gpu::dv::{DV_IMG_BYTES, DV_IMG_C, DV_IMG_H, DV_IMG_W, DvEngine, dv_backend_label};
+use bmb_io::bgzf::ParallelBgzfWriter;
+use bmb_io::htsjdk_index::write_tbi_htsjdk_vcf;
+use rayon::prelude::*;
+
+use crate::align::ContigManifest;
+use crate::prep::{
+    AltAllele, CompactRead, Example, PreparedContig, Site, prepare_contig, unpack_base_ascii,
+    unpack_bq,
+};
+
+#[derive(Debug, Clone)]
+pub struct Pass2Stats {
+    pub total_examples: usize,
+    pub total_hard: usize,
+    pub total_emitted: usize,
+    pub wall_s: f64,
+    pub gpu_busy_s: f64,
+}
+
+#[inline]
+fn base_color(c: u8) -> u8 {
+    match c {
+        b'A' => 250,
+        b'G' => 180,
+        b'T' => 100,
+        b'C' => 30,
+        _ => 0,
+    }
+}
+
+#[inline]
+fn read_supports_allele(
+    rd: &CompactRead,
+    pslice: &[u8],
+    cig: &[u32],
+    site_pos: u32,
+    al: &AltAllele,
+) -> bool {
+    let mut rp = rd.pos;
+    let mut qp = 0usize;
+    for (ci, &cw) in cig.iter().enumerate() {
+        let clen = (cw >> 4) as usize;
+        let op = cw & 0xF;
+        match op {
+            0 => {
+                // Match DeepVariant AlleleCounter: an immediately following INS/DEL/S
+                // anchored at `rp + clen - 1` supersedes the match base at that position.
+                let last_superseded = cig.get(ci + 1).is_some_and(|&ncw| {
+                    let nop = ncw & 0xF;
+                    let nlen = (ncw >> 4) as usize;
+                    clen > 0 && nlen > 0 && matches!(nop, 1..=3)
+                });
+                let m_end = if last_superseded { clen - 1 } else { clen };
+                if al.kind == 0 && site_pos >= rp && site_pos < rp + m_end as u32 {
+                    let b = unpack_base_ascii(pslice[qp + (site_pos - rp) as usize]);
+                    if b == al.snp_base {
+                        return true;
+                    }
+                }
+                rp += clen as u32;
+                qp += clen;
+            }
+            1 => {
+                if al.kind == 1 && rp == site_pos + 1 && clen == al.indel_len as usize {
+                    let mut eq = true;
+                    for i in 0..clen {
+                        if unpack_base_ascii(pslice[qp + i]) != al.ins_seq[i] {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    if eq {
+                        return true;
+                    }
+                }
+                qp += clen;
+            }
+            2 => {
+                if al.kind == 2 && rp == site_pos + 1 && clen == (-al.indel_len) as usize {
+                    return true;
+                }
+                rp += clen as u32;
+            }
+            3 => qp += clen,
+            4 => rp += clen as u32,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Deterministic splitmix64 PRNG for DeepVariant read downsampling (`> 95` reads).
+#[inline]
+fn next_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Render one 100 x 221 x 7 DeepVariant 1.10.0 pileup tensor (`read_overlap_buffer_bp = 5`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_pileup_image(
+    site: &Site,
+    ex: &Example,
+    refseq: &[u8],
+    reads: &[CompactRead],
+    packed_pool: &[u8],
+    cig_pool: &[u32],
+    read_lo: usize,
+    read_hi: usize,
+    img: &mut [u8],
+) {
+    const H: usize = DV_IMG_H;
+    const W: usize = DV_IMG_W;
+    const C: usize = DV_IMG_C;
+    const HALF: i64 = 110;
+    const REF_H: usize = 5;
+    const MAX_READS: usize = H - REF_H;
+    const OVERLAP_BUF: i64 = 5;
+
+    let img_start = i64::from(site.pos) - HALF;
+    let clen = refseq.len() as i64;
+    let ov_start = i64::from(site.pos) - OVERLAP_BUF;
+    let ov_end = i64::from(site.end_pos) + OVERLAP_BUF;
+
+    // 5-row reference header
+    for col in 0..W {
+        let gp = img_start + col as i64;
+        if gp < 0 || gp >= clen {
+            continue;
+        }
+        let px = [base_color(refseq[gp as usize]), 254, 254, 70, 152, 50, 254];
+        for r in 0..REF_H {
+            let dst = (r * W + col) * C;
+            img[dst..dst + C].copy_from_slice(&px);
+        }
+    }
+
+    let mut cand_reads: Vec<usize> = Vec::with_capacity(128);
+    for (rel, rd) in reads[read_lo..read_hi].iter().enumerate() {
+        if i64::from(rd.pos) >= ov_end {
+            break;
+        }
+        if i64::from(rd.end_pos) <= ov_start || rd.mq < 5 {
+            continue;
+        }
+        cand_reads.push(read_lo + rel);
+    }
+
+    if cand_reads.len() > MAX_READS {
+        let mut rng = 2_101_079_370u64;
+        for i in (1..cand_reads.len()).rev() {
+            let j = (next_u64(&mut rng) as usize) % (i + 1);
+            cand_reads.swap(i, j);
+        }
+        cand_reads.truncate(MAX_READS);
+        cand_reads.sort_unstable_by_key(|&idx| reads[idx].pos);
+    }
+
+    let mut row = REF_H;
+    for ri in cand_reads {
+        if row >= H {
+            break;
+        }
+        let rd = &reads[ri];
+        let slen = rd.seq_len as usize;
+        let pslice = &packed_pool[rd.seq_off as usize..rd.seq_off as usize + slen];
+        let cig = &cig_pool[rd.cig_off as usize..rd.cig_off as usize + rd.n_cig as usize];
+
+        let mut low_bq_at_site = false;
+        let mut rp = rd.pos;
+        let mut qp = 0usize;
+        for &cw in cig {
+            let clen_op = (cw >> 4) as usize;
+            let op = cw & 0xF;
+            match op {
+                0 => {
+                    if site.pos >= rp
+                        && site.pos < rp + clen_op as u32
+                        && unpack_bq(pslice[qp + (site.pos - rp) as usize]) < 10
+                    {
+                        low_bq_at_site = true;
+                    }
+                    rp += clen_op as u32;
+                    qp += clen_op;
+                }
+                1 => {
+                    if rp > 0 && rp - 1 == site.pos && unpack_bq(pslice[qp]) < 10 {
+                        low_bq_at_site = true;
+                    }
+                    qp += clen_op;
+                }
+                2 => {
+                    if rp > 0 && rp - 1 == site.pos && qp > 0 && unpack_bq(pslice[qp - 1]) < 10 {
+                        low_bq_at_site = true;
+                    }
+                    rp += clen_op as u32;
+                }
+                3 => qp += clen_op,
+                4 => rp += clen_op as u32,
+                _ => {}
+            }
+        }
+        if low_bq_at_site {
+            continue;
+        }
+
+        let mut supports = read_supports_allele(rd, pslice, cig, site.pos, &site.alts[ex.a1]);
+        if !supports && ex.a2 >= 0 {
+            supports = read_supports_allele(rd, pslice, cig, site.pos, &site.alts[ex.a2 as usize]);
+        }
+
+        let mq_px = (254.0f32 * (f32::from(rd.mq.min(60)) / 60.0f32)) as u8;
+        let st_px = if rd.is_rev != 0 { 240u8 } else { 70u8 };
+        let sup_px = if supports { 254u8 } else { 152u8 };
+        let isz_px = (254.0f32 * (f32::from(rd.abs_tlen.min(1000)) / 1000.0f32)) as u8;
+        let row_off = row * W * C;
+
+        rp = rd.pos;
+        qp = 0;
+        for &cw in cig {
+            let clen_op = (cw >> 4) as usize;
+            let op = cw & 0xF;
+            match op {
+                0 => {
+                    for i in 0..clen_op {
+                        let gp = i64::from(rp) + i as i64;
+                        let col = gp - img_start;
+                        if col >= 0 && (col as usize) < W && gp >= 0 && gp < clen {
+                            let v = pslice[qp + i];
+                            let rb = unpack_base_ascii(v);
+                            let bq = unpack_bq(v).min(40);
+                            let bq_px = (254.0f32 * (f32::from(bq) / 40.0f32)) as u8;
+                            let p = row_off + (col as usize) * C;
+                            img[p] = base_color(rb);
+                            img[p + 1] = bq_px;
+                            img[p + 2] = mq_px;
+                            img[p + 3] = st_px;
+                            img[p + 4] = sup_px;
+                            img[p + 5] = if rb == refseq[gp as usize] { 50 } else { 254 };
+                            img[p + 6] = isz_px;
+                        }
+                    }
+                    rp += clen_op as u32;
+                    qp += clen_op;
+                }
+                1 => {
+                    let gp = i64::from(rp) - 1;
+                    let col = gp - img_start;
+                    if col >= 0 && (col as usize) < W && gp >= 0 && gp < clen {
+                        let bq = unpack_bq(pslice[qp]).min(40);
+                        let bq_px = (254.0f32 * (f32::from(bq) / 40.0f32)) as u8;
+                        let p = row_off + (col as usize) * C;
+                        img[p] = 0;
+                        img[p + 1] = bq_px;
+                        img[p + 2] = mq_px;
+                        img[p + 3] = st_px;
+                        img[p + 4] = sup_px;
+                        img[p + 5] = 254;
+                        img[p + 6] = isz_px;
+                    }
+                    qp += clen_op;
+                }
+                2 => {
+                    let gp = i64::from(rp) - 1;
+                    let col = gp - img_start;
+                    if col >= 0 && (col as usize) < W && gp >= 0 && gp < clen {
+                        let bq_val = if qp > 0 { unpack_bq(pslice[qp - 1]) } else { 20 };
+                        let bq_px = (254.0f32 * (f32::from(bq_val.min(40)) / 40.0f32)) as u8;
+                        let p = row_off + (col as usize) * C;
+                        img[p] = 0;
+                        img[p + 1] = bq_px;
+                        img[p + 2] = mq_px;
+                        img[p + 3] = st_px;
+                        img[p + 4] = sup_px;
+                        img[p + 5] = 254;
+                        img[p + 6] = isz_px;
+                    }
+                    rp += clen_op as u32;
+                }
+                3 => qp += clen_op,
+                4 => rp += clen_op as u32,
+                _ => {}
+            }
+        }
+        row += 1;
+    }
+}
+
+fn simplify_alleles(ref_s: &mut Vec<u8>, alts: &mut [Vec<u8>]) {
+    while ref_s.len() > 1 {
+        let last = *ref_s.last().unwrap();
+        if alts.iter().any(|a| a.len() <= 1 || *a.last().unwrap() != last) {
+            break;
+        }
+        ref_s.pop();
+        for a in alts.iter_mut() {
+            a.pop();
+        }
+    }
+}
+
+/// Format Phred-scaled genotype likelihoods (VCF 4.2 `PL`, min-normalized to 0).
+fn write_pl(out: &mut String, gprobs: &[f64]) {
+    use std::fmt::Write as _;
+    let mut raw = [0i32; 15];
+    let n = gprobs.len().min(raw.len());
+    let mut min_v = i32::MAX;
+    for (i, &p) in gprobs.iter().take(n).enumerate() {
+        let v = (-10.0 * p.clamp(1e-9, 1.0).log10()).round() as i32;
+        raw[i] = v;
+        if v < min_v {
+            min_v = v;
+        }
+    }
+    if min_v == i32::MAX {
+        min_v = 0;
+    }
+    for (i, &v) in raw.iter().take(n).enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{}", (v - min_v).max(0));
+    }
+}
+
+/// Format Variant Allele Fraction (`VAF`) matching DeepVariant precision (up to 4 decimals).
+fn write_vaf(out: &mut String, alt_cnt: u16, dp: u16) {
+    use std::fmt::Write as _;
+    if dp == 0 || alt_cnt == 0 {
+        out.push('0');
+        return;
+    }
+    let v = (f64::from(alt_cnt) / f64::from(dp)).min(1.0);
+    let mut tmp = String::with_capacity(8);
+    let _ = write!(tmp, "{v:.4}");
+    let trimmed = tmp.trim_end_matches('0').trim_end_matches('.');
+    out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
+}
+
+enum VcfOut {
+    Plain(BufWriter<File>),
+    Bgzf(ParallelBgzfWriter<File>),
+}
+
+impl VcfOut {
+    fn create_staged(stage_path: &Path, is_bgzf: bool) -> io::Result<Self> {
+        if let Some(parent) = stage_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = File::create(stage_path)?;
+        if is_bgzf {
+            Ok(Self::Bgzf(ParallelBgzfWriter::new(file, 4)))
+        } else {
+            Ok(Self::Plain(BufWriter::with_capacity(4 << 20, file)))
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Plain(w) => w.write_all(buf),
+            Self::Bgzf(w) => w.write_all(buf),
+        }
+    }
+
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Self::Plain(mut w) => w.flush(),
+            Self::Bgzf(w) => w.finish().map(|_| ()),
+        }
+    }
+}
+
+/// Exclusive OS advisory lock guarding an output VCF path for the duration of a run.
+///
+/// Backed by `File::try_lock` (`flock`/`LockFileEx`), so the OS kernel releases it
+/// automatically on normal exit, SIGTERM/`timeout`, Ctrl-C, or SIGKILL — preventing
+/// stale lock blocking while avoiding lock-inode unlink races (the 0-byte `.lock`
+/// file stays on disk).
+pub struct OutputLock {
+    _file: File,
+}
+
+pub fn acquire_output_lock(out_vcf: &Path) -> io::Result<OutputLock> {
+    if let Some(parent) = out_vcf.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock_path = PathBuf::from(format!("{}.lock", out_vcf.display()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(OutputLock { _file: file }),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "concurrent writer detected for {} (advisory lock held on {})",
+                out_vcf.display(),
+                lock_path.display()
+            ),
+        )),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+fn reject_directory_dest(path: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            format!("refusing to overwrite directory destination {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Publish staged VCF (and optional TBI) while preserving any prior `(out_vcf, out_tbi)`
+/// pair if the second rename fails, and never moving or overwriting a directory destination.
+fn publish_vcf_pair(
+    stage_vcf: &Path,
+    out_vcf: &Path,
+    stage_tbi: Option<(&Path, &Path)>,
+) -> io::Result<()> {
+    reject_directory_dest(out_vcf)?;
+    let Some((st_tbi, out_tbi)) = stage_tbi else {
+        return std::fs::rename(stage_vcf, out_vcf);
+    };
+    reject_directory_dest(out_tbi)?;
+    let backup_vcf = PathBuf::from(format!("{}.bak.{}", out_vcf.display(), std::process::id()));
+    let had_backup = match std::fs::rename(out_vcf, &backup_vcf) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = std::fs::rename(stage_vcf, out_vcf) {
+        if had_backup {
+            let _ = std::fs::rename(&backup_vcf, out_vcf);
+        }
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(st_tbi, out_tbi) {
+        if had_backup {
+            let _ = std::fs::rename(&backup_vcf, out_vcf);
+        } else {
+            let _ = std::fs::remove_file(out_vcf);
+        }
+        return Err(e);
+    }
+    if had_backup {
+        let _ = std::fs::remove_file(&backup_vcf);
+    }
+    Ok(())
+}
+
+/// Run Pass 2: overlapped per-contig CPU prep || GPU DeepVariant 1.10.0 calling -> VCF/VCF.GZ.
+#[allow(clippy::too_many_arguments)]
+pub fn run_pass2_call(
+    engine: &mut DvEngine,
+    manifest: &[ContigManifest],
+    primary_refs: &[Vec<u8>],
+    spill_dir: &Path,
+    keep_spill: bool,
+    out_vcf: &Path,
+    _out_lock: &OutputLock,
+    sample_name: &str,
+    threads: usize,
+) -> io::Result<Pass2Stats> {
+    let t_call0 = Instant::now();
+    let batch = engine.batch_size();
+    let render_threads = if threads >= 24 {
+        8
+    } else {
+        threads.clamp(1, 4)
+    };
+    let prep_threads = threads.saturating_sub(render_threads).max(1);
+
+    let prep_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(prep_threads)
+        .build()
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let render_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(render_threads)
+        .build()
+        .map_err(|e| io::Error::other(e.to_string()))?;
+
+    let is_bgzf = out_vcf
+        .to_str()
+        .is_some_and(|s| s.ends_with(".gz") || s.ends_with(".bgz"));
+    if let Some(parent) = out_vcf.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let pid = std::process::id();
+    let stage_vcf = PathBuf::from(format!("{}.tmp.{pid}", out_vcf.display()));
+    let stage_tbi = PathBuf::from(format!("{}.tbi.tmp.{pid}", out_vcf.display()));
+    struct StageGuard {
+        vcf: PathBuf,
+        tbi: PathBuf,
+    }
+    impl Drop for StageGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.vcf);
+            let _ = std::fs::remove_file(&self.tbi);
+        }
+    }
+    let _guard = StageGuard {
+        vcf: stage_vcf.clone(),
+        tbi: stage_tbi.clone(),
+    };
+
+    let mut vcf = VcfOut::create_staged(&stage_vcf, is_bgzf)?;
+    {
+        let mut hdr = String::with_capacity(4096);
+        hdr.push_str("##fileformat=VCFv4.2\n");
+        hdr.push_str(&format!(
+            "##source=bmb-dv (native GPU minimizer + DeepVariant 1.10.0 weights; {} inference)\n",
+            dv_backend_label()
+        ));
+        hdr.push_str("##FILTER=<ID=PASS,Description=\"All filters passed\">\n");
+        hdr.push_str("##FILTER=<ID=RefCall,Description=\"Genotyping model thinks this site is reference.\">\n");
+        hdr.push_str("##FILTER=<ID=LowQual,Description=\"Confidence in this variant being real is below calling threshold.\">\n");
+        hdr.push_str("##FILTER=<ID=NoCall,Description=\"Site has depth=0 resulting in no call.\">\n");
+        for m in manifest {
+            hdr.push_str(&format!("##contig=<ID={},length={}>\n", m.name, m.len));
+        }
+        hdr.push_str("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
+        hdr.push_str("##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Conditional genotype quality\">\n");
+        hdr.push_str("##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read depth\">\n");
+        hdr.push_str("##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Read depth for each allele\">\n");
+        hdr.push_str("##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"Variant allele fractions.\">\n");
+        hdr.push_str("##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred-scaled genotype likelihoods rounded to the closest integer\">\n");
+        hdr.push_str(&format!(
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_name}\n"
+        ));
+        vcf.write_all(hdr.as_bytes())?;
+    }
+
+    let mut tot_examples = 0usize;
+    let mut tot_hard = 0usize;
+    let mut tot_emitted = 0usize;
+    let mut tot_gpu_s = 0.0f64;
+
+    let mut img_slots = [vec![0u8; batch * DV_IMG_BYTES], vec![0u8; batch * DV_IMG_BYTES]];
+    let mut prob_slots = [vec![0.0f32; batch * 3], vec![0.0f32; batch * 3]];
+
+    std::thread::scope(|scope| -> io::Result<()> {
+        // Bounded 1-contig queue so prep runs 1 contig ahead without blowing peak RAM.
+        let (tx, rx) = sync_channel::<io::Result<PreparedContig>>(1);
+        let prep_handle = scope.spawn(move || {
+            for (mi, m) in manifest.iter().enumerate() {
+                if let Some(next_m) = manifest.get(mi + 1)
+                    && next_m.n_reads > 0
+                {
+                    bmb_mem::advise_willneed(&spill_dir.join(format!("t{}.bin", next_m.cid)));
+                }
+                let res = prep_pool
+                    .install(|| prepare_contig(m, &primary_refs[m.cid], spill_dir, keep_spill));
+                let is_err = res.is_err();
+                if tx.send(res).is_err() || is_err {
+                    break;
+                }
+            }
+        });
+
+        for item in rx {
+            let mut pc = item?;
+            if pc.examples.is_empty() {
+                continue;
+            }
+            let tg0 = Instant::now();
+            let n_ex = pc.examples.len();
+            let refseq = &primary_refs[pc.cid];
+
+            // 1. Small Model MLP on GPU
+            let mut sm_probs = vec![0.0f32; n_ex * 3];
+            engine
+                .small_model_batch(&pc.feats, n_ex, &mut sm_probs)
+                .map_err(|e| io::Error::other(format!("GPU small model: {e}")))?;
+            pc.feats.clear();
+            pc.feats.shrink_to_fit();
+
+            let mut hard_idx: Vec<usize> = Vec::with_capacity(n_ex / 3);
+            for i in 0..n_ex {
+                let p0 = f64::from(sm_probs[3 * i]);
+                let p1 = f64::from(sm_probs[3 * i + 1]);
+                let p2 = f64::from(sm_probs[3 * i + 2]);
+                pc.examples[i].p = [p0, p1, p2];
+                let pmax = p0.max(p1).max(p2).min(1.0 - 1e-7);
+                let gq = -10.0 * (1.0 - pmax).log10();
+                let is_multi = pc.sites[pc.examples[i].site_idx].alts.len() > 1;
+                let thresh = if pc.examples[i].is_snp_only { 20.0 } else { 28.0 };
+                let resolved = !is_multi && gq >= thresh;
+                pc.examples[i].resolved_sm = resolved;
+                if !resolved {
+                    hard_idx.push(i);
+                }
+            }
+            drop(sm_probs);
+
+            // 2. Precompute binary-search read ranges for all hard examples
+            let rd_ranges: Vec<(usize, usize)> = render_pool.install(|| {
+                hard_idx
+                    .par_iter()
+                    .map(|&ei| {
+                        let st = &pc.sites[pc.examples[ei].site_idx];
+                        let lo_pos = st.pos.saturating_sub(300);
+                        let hi_pos = st.end_pos + 6;
+                        let r_lo = pc.reads.partition_point(|r| r.pos < lo_pos);
+                        let r_hi = r_lo + pc.reads[r_lo..].partition_point(|r| r.pos < hi_pos);
+                        (r_lo, r_hi)
+                    })
+                    .collect()
+            });
+
+            // 3. Double-buffered async pileup render || Blackwell FP8-E4M3 Inception-v3 CUDA Graph
+            let n_batches = hard_idx.len().div_ceil(batch);
+            let render_into = |base: usize, cur_b: usize, dst: &mut [u8]| {
+                dst.fill(0);
+                render_pool.install(|| {
+                    dst[..cur_b * DV_IMG_BYTES]
+                        .par_chunks_mut(DV_IMG_BYTES)
+                        .enumerate()
+                        .for_each(|(bi, img_slice)| {
+                            let hi = base + bi;
+                            let ex = &pc.examples[hard_idx[hi]];
+                            let st = &pc.sites[ex.site_idx];
+                            let (r_lo, r_hi) = rd_ranges[hi];
+                            render_pileup_image(
+                                st,
+                                ex,
+                                refseq,
+                                &pc.reads,
+                                &pc.packed_pool,
+                                &pc.cig_pool,
+                                r_lo,
+                                r_hi,
+                                img_slice,
+                            );
+                        });
+                });
+            };
+
+            let mut hard_probs = vec![[0.0f64; 3]; hard_idx.len()];
+            if n_batches > 0 {
+                let cur_b0 = batch.min(hard_idx.len());
+                render_into(0, cur_b0, &mut img_slots[0]);
+                for bi in 0..n_batches {
+                    let cur = bi & 1;
+                    let nxt = cur ^ 1;
+                    let base = bi * batch;
+                    let cur_b = batch.min(hard_idx.len() - base);
+                    engine
+                        .inception_submit(cur, &img_slots[cur])
+                        .map_err(|e| io::Error::other(format!("GPU inception submit: {e}")))?;
+                    if bi + 1 < n_batches {
+                        let nbase = (bi + 1) * batch;
+                        let ncur = batch.min(hard_idx.len() - nbase);
+                        render_into(nbase, ncur, &mut img_slots[nxt]);
+                    }
+                    engine
+                        .inception_sync(cur, &mut prob_slots[cur])
+                        .map_err(|e| io::Error::other(format!("GPU inception sync: {e}")))?;
+                    for i in 0..cur_b {
+                        hard_probs[base + i] = [
+                            f64::from(prob_slots[cur][3 * i]),
+                            f64::from(prob_slots[cur][3 * i + 1]),
+                            f64::from(prob_slots[cur][3 * i + 2]),
+                        ];
+                    }
+                }
+            }
+            for (&ei, &probs) in hard_idx.iter().zip(hard_probs.iter()) {
+                pc.examples[ei].p = probs;
+            }
+
+            // 4. DeepVariant 1.10.0 postprocessing (`product` multiallelic fusion,
+            //    full GT:GQ:DP:AD:VAF:PL + PASS/LowQual/RefCall/NoCall parity)
+            let mut out_buf = String::with_capacity(4 << 20);
+            let mut emitted_c = 0usize;
+            for st in &pc.sites {
+                let k_alts = st.alts.len();
+                if k_alts == 1 {
+                    let ex = &pc.examples[st.ex_start];
+                    let mut best = usize::from(ex.p[1] > ex.p[0]);
+                    if ex.p[2] > ex.p[best] {
+                        best = 2;
+                    }
+                    let qual = -10.0 * ex.p[0].max(1e-7).log10();
+                    let pmax = ex.p[best].min(1.0 - 1e-7);
+                    let mut gq = (-10.0 * (1.0 - pmax).log10()).round() as i32;
+                    let alt_cnt = st.alts[0].stat.cnt;
+                    let (gt, filter) = if st.dp == 0 || (st.ref_cnt == 0 && alt_cnt == 0) {
+                        gq = 0;
+                        ("./.", "NoCall")
+                    } else if best == 0 {
+                        if gq < 20 && !ex.resolved_sm {
+                            ("./.", "NoCall")
+                        } else {
+                            ("0/0", "RefCall")
+                        }
+                    } else if qual < 1.0 {
+                        (if best == 1 { "0/1" } else { "1/1" }, "LowQual")
+                    } else {
+                        (if best == 1 { "0/1" } else { "1/1" }, "PASS")
+                    };
+                    let mut ref_s = st.ref_seq.clone();
+                    let mut alts = vec![st.alts[0].vcf_alt.clone()];
+                    simplify_alleles(&mut ref_s, &mut alts);
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        out_buf,
+                        "{}\t{}\t.\t{}\t{}\t{qual:.1}\t{filter}\t.\tGT:GQ:DP:AD:VAF:PL\t{gt}:{gq}:{}:{},",
+                        pc.name,
+                        st.pos + 1,
+                        std::str::from_utf8(&ref_s).unwrap(),
+                        std::str::from_utf8(&alts[0]).unwrap(),
+                        st.dp,
+                        st.ref_cnt
+                    );
+                    let _ = write!(out_buf, "{alt_cnt}:");
+                    write_vaf(&mut out_buf, alt_cnt, st.dp);
+                    out_buf.push(':');
+                    write_pl(&mut out_buf, &ex.p);
+                    out_buf.push('\n');
+                    if filter == "PASS" {
+                        emitted_c += 1;
+                    }
+                } else {
+                    // Match upstream DeepVariant 1.10.0 `postprocess_variants.py`:
+                    // keep ALTs passing QUAL >= 1.0; if all fail, retain ONLY the
+                    // single highest-QUAL ALT and derive GT/GQ/PL from that pruned distribution.
+                    let mut kept = Vec::new();
+                    let mut best_alt_i = 0usize;
+                    let mut best_alt_q = -1.0f64;
+                    for i in 0..k_alts {
+                        let q = -10.0 * pc.examples[st.ex_start + i].p[0].max(1e-7).log10();
+                        if q > best_alt_q {
+                            best_alt_q = q;
+                            best_alt_i = i;
+                        }
+                        if q >= 1.0 {
+                            kept.push(i);
+                        }
+                    }
+                    let all_filtered = kept.is_empty();
+                    if all_filtered {
+                        kept.push(best_alt_i);
+                    }
+                    let surv: Vec<&Example> = (st.ex_start..st.ex_start + st.ex_count)
+                        .map(|e| &pc.examples[e])
+                        .filter(|ex| {
+                            kept.contains(&ex.a1) && (ex.a2 < 0 || kept.contains(&(ex.a2 as usize)))
+                        })
+                        .collect();
+                    let m = kept.len();
+                    let mut gts = Vec::with_capacity((m + 1) * (m + 2) / 2);
+                    let mut gprobs = Vec::with_capacity((m + 1) * (m + 2) / 2);
+                    let mut psum = 0.0f64;
+                    for g2 in 0..=m {
+                        for g1 in 0..=g2 {
+                            let orig1 = if g1 == 0 { -1 } else { kept[g1 - 1] as i32 };
+                            let orig2 = if g2 == 0 { -1 } else { kept[g2 - 1] as i32 };
+                            let mut prod = 1.0f64;
+                            for ex in &surv {
+                                let mut ov = 0usize;
+                                if orig1 >= 0 && (orig1 == ex.a1 as i32 || orig1 == ex.a2) {
+                                    ov += 1;
+                                }
+                                if orig2 >= 0 && (orig2 == ex.a1 as i32 || orig2 == ex.a2) {
+                                    ov += 1;
+                                }
+                                prod *= ex.p[ov];
+                            }
+                            gts.push((g1, g2));
+                            gprobs.push(prod);
+                            psum += prod;
+                        }
+                    }
+                    if psum <= 0.0 {
+                        // Upstream DeepVariant normalizes an all-zero product vector uniformly.
+                        let unif = 1.0 / (gprobs.len().max(1) as f64);
+                        gprobs.fill(unif);
+                        psum = 1.0;
+                    }
+                    let mut best = 0usize;
+                    let mut best_p = -1.0f64;
+                    for (i, gp) in gprobs.iter_mut().enumerate() {
+                        *gp /= psum;
+                        if *gp > best_p {
+                            best_p = *gp;
+                            best = i;
+                        }
+                    }
+                    let qual = -10.0 * gprobs[0].max(1e-7).log10();
+                    let pmax = gprobs[best].min(1.0 - 1e-7);
+                    let mut gq = (-10.0 * (1.0 - pmax).log10()).round() as i32;
+                    let ad_sum: u32 = u32::from(st.ref_cnt)
+                        + kept.iter().map(|&idx| u32::from(st.alts[idx].stat.cnt)).sum::<u32>();
+                    let (is_nocall, filter) = if st.dp == 0 || ad_sum == 0 {
+                        gq = 0;
+                        (true, "NoCall")
+                    } else if gts[best] == (0, 0) {
+                        if gq < 20 {
+                            (true, "NoCall")
+                        } else {
+                            (false, "RefCall")
+                        }
+                    } else if qual < 1.0 {
+                        (false, "LowQual")
+                    } else {
+                        (false, "PASS")
+                    };
+                    let mut ref_s = st.ref_seq.clone();
+                    let mut alts: Vec<Vec<u8>> =
+                        kept.iter().map(|&idx| st.alts[idx].vcf_alt.clone()).collect();
+                    simplify_alleles(&mut ref_s, &mut alts);
+                    let alt_str: Vec<&str> = alts
+                        .iter()
+                        .map(|a| std::str::from_utf8(a).unwrap())
+                        .collect();
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        out_buf,
+                        "{}\t{}\t.\t{}\t{}\t{qual:.1}\t{filter}\t.\tGT:GQ:DP:AD:VAF:PL\t",
+                        pc.name,
+                        st.pos + 1,
+                        std::str::from_utf8(&ref_s).unwrap(),
+                        alt_str.join(","),
+                    );
+                    if is_nocall {
+                        out_buf.push_str("./.");
+                    } else if filter == "RefCall" {
+                        out_buf.push_str("0/0");
+                    } else {
+                        let _ = write!(out_buf, "{}/{}", gts[best].0, gts[best].1);
+                    }
+                    let _ = write!(out_buf, ":{gq}:{}:{}", st.dp, st.ref_cnt);
+                    for &idx in &kept {
+                        let _ = write!(out_buf, ",{}", st.alts[idx].stat.cnt);
+                    }
+                    out_buf.push(':');
+                    for (ki, &idx) in kept.iter().enumerate() {
+                        if ki > 0 {
+                            out_buf.push(',');
+                        }
+                        write_vaf(&mut out_buf, st.alts[idx].stat.cnt, st.dp);
+                    }
+                    out_buf.push(':');
+                    write_pl(&mut out_buf, &gprobs);
+                    out_buf.push('\n');
+                    if filter == "PASS" {
+                        emitted_c += 1;
+                    }
+                }
+                if out_buf.len() >= 4 << 20 {
+                    vcf.write_all(out_buf.as_bytes())?;
+                    out_buf.clear();
+                }
+            }
+            if !out_buf.is_empty() {
+                vcf.write_all(out_buf.as_bytes())?;
+            }
+
+            let gs = tg0.elapsed().as_secs_f64();
+            tot_examples += n_ex;
+            tot_hard += hard_idx.len();
+            tot_emitted += emitted_c;
+            tot_gpu_s += gs;
+            eprintln!(
+                "[bmb-dv] [{:>5}] reads={:8} | ex={:7} hard={:6} ({:.1}% SM) | emitted={:6} | cpu_prep={:.1}s gpu_call={:.1}s ({:.0} img/s)",
+                pc.name,
+                pc.reads.len(),
+                n_ex,
+                hard_idx.len(),
+                100.0 * (n_ex - hard_idx.len()) as f64 / n_ex.max(1) as f64,
+                emitted_c,
+                pc.prep_s,
+                gs,
+                hard_idx.len() as f64 / gs.max(0.001)
+            );
+        }
+        prep_handle.join().expect("prep thread panicked");
+        Ok(())
+    })?;
+
+    vcf.finish()?;
+    if is_bgzf {
+        write_tbi_htsjdk_vcf(&stage_vcf, &stage_tbi)?;
+        let tbi_path = PathBuf::from(format!("{}.tbi", out_vcf.display()));
+        publish_vcf_pair(&stage_vcf, out_vcf, Some((&stage_tbi, &tbi_path)))?;
+    } else {
+        publish_vcf_pair(&stage_vcf, out_vcf, None)?;
+    }
+    let wall_s = t_call0.elapsed().as_secs_f64();
+    eprintln!(
+        "[bmb-dv] PASS 2 COMPLETE: {tot_emitted} variants emitted ({tot_examples} examples, {tot_hard} {} Inception-v3) in {wall_s:.2} s (GPU busy={tot_gpu_s:.2} s, {:.0} img/s) -> {}",
+        dv_backend_label(),
+        tot_hard as f64 / tot_gpu_s.max(0.01),
+        out_vcf.display()
+    );
+
+    Ok(Pass2Stats {
+        total_examples: tot_examples,
+        total_hard: tot_hard,
+        total_emitted: tot_emitted,
+        wall_s,
+        gpu_busy_s: tot_gpu_s,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simplify_alleles_trims_shared_suffix() {
+        let mut r = b"ACGT".to_vec();
+        let mut a = vec![b"ATGT".to_vec(), b"AGT".to_vec()];
+        simplify_alleles(&mut r, &mut a);
+        assert_eq!(r, b"AC");
+        assert_eq!(a[0], b"AT");
+        assert_eq!(a[1], b"A");
+    }
+
+    #[test]
+    fn pl_and_vaf_format_matches_vcf42() {
+        let mut pl = String::new();
+        write_pl(&mut pl, &[0.001, 0.998, 0.001]);
+        assert_eq!(pl, "30,0,30");
+
+        let mut vaf = String::new();
+        write_vaf(&mut vaf, 15, 30);
+        assert_eq!(vaf, "0.5");
+        vaf.clear();
+        write_vaf(&mut vaf, 0, 30);
+        assert_eq!(vaf, "0");
+    }
+
+    #[test]
+    fn read_supports_allele_excludes_superseded_indel_anchor_for_snp() {
+        // Read has 5M 2D 5M starting at pos 10; pos 14 (last M base) is superseded by 2D!
+        let rd = CompactRead {
+            pos: 10,
+            end_pos: 22,
+            seq_len: 10,
+            n_cig: 3,
+            ..CompactRead::default()
+        };
+        let pslice = vec![30u8; 10]; // all 'A' (2-bit 0) with BQ=30
+        let cig = vec![5u32 << 4, (2u32 << 4) | 2, 5u32 << 4];
+        let snp = AltAllele {
+            kind: 0,
+            snp_base: b'A',
+            indel_len: 0,
+            ins_seq: Vec::new(),
+            vcf_alt: b"A".to_vec(),
+            stat: crate::prep::BaseStat::default(),
+        };
+        let del = AltAllele {
+            kind: 2,
+            snp_base: 0,
+            indel_len: -2,
+            ins_seq: Vec::new(),
+            vcf_alt: b"A".to_vec(),
+            stat: crate::prep::BaseStat::default(),
+        };
+        assert!(!read_supports_allele(&rd, &pslice, &cig, 14, &snp));
+        assert!(read_supports_allele(&rd, &pslice, &cig, 14, &del));
+        assert!(read_supports_allele(&rd, &pslice, &cig, 13, &snp));
+    }
+
+    #[test]
+    fn bgzf_vcf_writes_valid_tbi_index() {
+        let dir = std::env::temp_dir().join(format!("bmb_dv_tbi_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vcf_gz = dir.join("test.vcf.gz");
+        let tbi = dir.join("test.vcf.gz.tbi");
+        {
+            let mut out = VcfOut::create_staged(&vcf_gz, true).unwrap();
+            out.write_all(
+                b"##fileformat=VCFv4.2\n\
+                  ##FILTER=<ID=PASS,Description=\"All filters passed\">\n\
+                  ##FILTER=<ID=RefCall,Description=\"Genotyping model thinks this site is reference.\">\n\
+                  ##contig=<ID=chr20,length=64444167>\n\
+                  ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                  ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Conditional genotype quality\">\n\
+                  ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read depth\">\n\
+                  ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Read depth for each allele\">\n\
+                  ##FORMAT=<ID=VAF,Number=A,Type=Float,Description=\"Variant allele fractions.\">\n\
+                  ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred-scaled genotype likelihoods\">\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tHG002\n\
+                  chr20\t1000\t.\tA\tG\t42.3\tPASS\t.\tGT:GQ:DP:AD:VAF:PL\t0/1:42:30:15,15:0.5:42,0,45\n\
+                  chr20\t2000\t.\tC\tT\t0.1\tRefCall\t.\tGT:GQ:DP:AD:VAF:PL\t0/0:35:28:25,3:0.1071:0,35,90\n",
+            )
+            .unwrap();
+            out.finish().unwrap();
+        }
+        write_tbi_htsjdk_vcf(&vcf_gz, &tbi).unwrap();
+        let tbi_bytes = std::fs::read(&tbi).unwrap();
+        assert!(tbi_bytes.len() > 28);
+        assert_eq!(&tbi_bytes[..2], &[0x1f, 0x8b], "TBI must be BGZF compressed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_lock_blocks_concurrent_writer_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!("bmb_dv_lock_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_vcf = dir.join("sample.vcf.gz");
+        let lock1 = acquire_output_lock(&out_vcf).expect("first lock succeeds");
+        let err = acquire_output_lock(&out_vcf)
+            .err()
+            .expect("second concurrent lock must fail");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        drop(lock1);
+        let _lock2 = acquire_output_lock(&out_vcf).expect("lock must succeed after drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_vcf_pair_rolls_back_vcf_when_tbi_rename_fails() {
+        let dir = std::env::temp_dir().join(format!("bmb_dv_pub_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: existing VCF present, TBI destination is a non-empty directory so second rename fails.
+        let out_vcf = dir.join("existing.vcf.gz");
+        let out_tbi = dir.join("existing.vcf.gz.tbi");
+        let stage_vcf = dir.join("existing.vcf.gz.tmp");
+        let stage_tbi = dir.join("existing.vcf.gz.tbi.tmp");
+        std::fs::write(&out_vcf, b"OLD_VCF_BYTES").unwrap();
+        std::fs::create_dir_all(&out_tbi).unwrap();
+        std::fs::write(out_tbi.join("blocker"), b"dir_not_empty").unwrap();
+        std::fs::write(&stage_vcf, b"NEW_VCF_BYTES").unwrap();
+        std::fs::write(&stage_tbi, b"NEW_TBI_BYTES").unwrap();
+
+        let err = publish_vcf_pair(&stage_vcf, &out_vcf, Some((&stage_tbi, &out_tbi)));
+        assert!(err.is_err(), "rename onto non-empty directory must fail");
+        assert_eq!(
+            std::fs::read(&out_vcf).unwrap(),
+            b"OLD_VCF_BYTES",
+            "prior VCF must be restored when TBI rename fails"
+        );
+
+        // Case 2: no prior VCF present, TBI rename fails -> newly published VCF must be removed.
+        let fresh_vcf = dir.join("fresh.vcf.gz");
+        let fresh_tbi = dir.join("fresh.vcf.gz.tbi");
+        let fresh_stage_vcf = dir.join("fresh.vcf.gz.tmp");
+        let fresh_stage_tbi = dir.join("fresh.vcf.gz.tbi.tmp");
+        std::fs::create_dir_all(&fresh_tbi).unwrap();
+        std::fs::write(fresh_tbi.join("blocker"), b"dir_not_empty").unwrap();
+        std::fs::write(&fresh_stage_vcf, b"NEW_VCF_BYTES").unwrap();
+        std::fs::write(&fresh_stage_tbi, b"NEW_TBI_BYTES").unwrap();
+
+        let err2 = publish_vcf_pair(
+            &fresh_stage_vcf,
+            &fresh_vcf,
+            Some((&fresh_stage_tbi, &fresh_tbi)),
+        );
+        assert!(err2.is_err());
+        assert!(
+            !fresh_vcf.exists(),
+            "new VCF must be rolled back when TBI rename fails with no prior VCF"
+        );
+
+        // Case 3: out_vcf is an existing directory -> must fail with IsADirectory without moving it.
+        let dir_vcf = dir.join("dir_dest.vcf.gz");
+        let dir_tbi = dir.join("dir_dest.vcf.gz.tbi");
+        let dir_stage_vcf = dir.join("dir_dest.vcf.gz.tmp");
+        let dir_stage_tbi = dir.join("dir_dest.vcf.gz.tbi.tmp");
+        std::fs::create_dir_all(&dir_vcf).unwrap();
+        std::fs::write(dir_vcf.join("keep.txt"), b"DO_NOT_MOVE").unwrap();
+        std::fs::write(&dir_stage_vcf, b"NEW_VCF").unwrap();
+        std::fs::write(&dir_stage_tbi, b"NEW_TBI").unwrap();
+
+        let err3 = publish_vcf_pair(&dir_stage_vcf, &dir_vcf, Some((&dir_stage_tbi, &dir_tbi)))
+            .expect_err("directory destination must be rejected");
+        assert_eq!(err3.kind(), io::ErrorKind::IsADirectory);
+        assert!(dir_vcf.is_dir(), "existing directory must stay in place");
+        assert_eq!(
+            std::fs::read(dir_vcf.join("keep.txt")).unwrap(),
+            b"DO_NOT_MOVE"
+        );
+        assert!(!dir_tbi.exists(), "TBI must not be published when VCF dest is a directory");
+
+        // Case 4: out_tbi is an existing directory with an existing file at out_vcf -> rejected before rename.
+        let dir_tbi_vcf = dir.join("tbi_is_dir.vcf.gz");
+        let dir_tbi_dst = dir.join("tbi_is_dir.vcf.gz.tbi");
+        std::fs::write(&dir_tbi_vcf, b"KEEP_VCF").unwrap();
+        std::fs::create_dir_all(&dir_tbi_dst).unwrap();
+        let err4 = publish_vcf_pair(
+            &dir_stage_vcf,
+            &dir_tbi_vcf,
+            Some((&dir_stage_tbi, &dir_tbi_dst)),
+        )
+        .expect_err("directory TBI destination must be rejected");
+        assert_eq!(err4.kind(), io::ErrorKind::IsADirectory);
+        assert_eq!(std::fs::read(&dir_tbi_vcf).unwrap(), b"KEEP_VCF");
+
+        // Case 5: non-directory TBI rename failure (missing parent dir on out_tbi) exercises rollback path.
+        let rb_vcf = dir.join("rollback.vcf.gz");
+        let rb_tbi = dir.join("missing_parent").join("rollback.vcf.gz.tbi");
+        let rb_stage_vcf = dir.join("rollback.vcf.gz.tmp");
+        let rb_stage_tbi = dir.join("rollback.vcf.gz.tbi.tmp");
+        std::fs::write(&rb_vcf, b"PRIOR_VCF").unwrap();
+        std::fs::write(&rb_stage_vcf, b"NEW_VCF").unwrap();
+        std::fs::write(&rb_stage_tbi, b"NEW_TBI").unwrap();
+        let err5 = publish_vcf_pair(&rb_stage_vcf, &rb_vcf, Some((&rb_stage_tbi, &rb_tbi)));
+        assert!(err5.is_err());
+        assert_eq!(std::fs::read(&rb_vcf).unwrap(), b"PRIOR_VCF");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

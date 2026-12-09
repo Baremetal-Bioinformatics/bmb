@@ -20,7 +20,10 @@ few of their files as oracles. This file lists both.
 | [Salmon](https://github.com/COMBINE-lab/salmon) (experimental) | 2.7.0 | GPL-3.0 | `bmb-quant` |
 | [Subread featureCounts](https://subread.sourceforge.net) (experimental) | 2.1.1 | GPL-3.0 | `bmb-count` |
 | [STAR / STARsolo](https://github.com/alexdobin/STAR) (experimental) | 2.7.10b | MIT | `bmb-solo` |
+| [DeepVariant](https://github.com/google/deepvariant) (science-gated native mode) | 1.10.0 (pileup/postprocessing spec; external WGS weights) | BSD-3-Clause | `bmb-dv` |
 | [nf-core/sarek](https://github.com/nf-core/sarek), [nf-core/rnaseq](https://github.com/nf-core/rnaseq) | 3.10.0, 3.27.0 | MIT | pipeline structure, `scripts/nfcore/` |
+
+No DeepVariant model weights are redistributed in this repository; users supply exported DeepVariant 1.10.0 WGS weights via `--model-dir` / `$BMB_DV_MODEL_DIR`.
 
 bmb-align follows BWA's algorithms as written, so it is distributed under BWA's license,
 GPL-3.0; the whole project is GPL-3.0-only.

@@ -74,6 +74,7 @@ dependencies = [
  "bmb-align",
  "bmb-bqsr",
  "bmb-count",
+ "bmb-dv",
  "bmb-gate",
  "bmb-gpu",
  "bmb-hc",
@@ -118,6 +119,17 @@ name = "bmb-count"
 version = "0.1.0"
 dependencies = [
  "bmb-io",
+]
+
+[[package]]
+name = "bmb-dv"
+version = "0.1.0"
+dependencies = [
+ "bmb-gate",
+ "bmb-gpu",
+ "bmb-io",
+ "bmb-mem",
+ "rayon",
 ]
 
 [[package]]

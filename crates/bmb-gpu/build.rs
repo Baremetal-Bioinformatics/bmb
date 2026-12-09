@@ -24,6 +24,9 @@ const SOURCES: &[&str] = &[
     "shim/fused.cu",
 ];
 
+// CUDA-only shims (use cuBLASLt FP8 / Blackwell features not ported to HIP yet).
+const CUDA_ONLY_SOURCES: &[&str] = &["shim/dv_minalign.cu", "shim/dv_infer.cu"];
+
 fn main() {
     println!("cargo:rerun-if-changed=shim");
     println!("cargo:rerun-if-env-changed=BMB_NVCC");
@@ -66,6 +69,7 @@ fn main() {
         .arg("-o")
         .arg(&lib)
         .args(SOURCES)
+        .args(CUDA_ONLY_SOURCES)
         .status()
         .unwrap_or_else(|e| panic!("failed to run {nvcc}: {e}; set BMB_NVCC"));
     assert!(status.success(), "nvcc failed");
@@ -81,6 +85,7 @@ fn main() {
     );
     println!("cargo:rustc-link-lib=static=bmb_gpu_shim");
     println!("cargo:rustc-link-lib=dylib=cudart");
+    println!("cargo:rustc-link-lib=dylib=cublasLt");
     println!("cargo:rustc-link-lib=dylib=stdc++");
 }
 
@@ -151,6 +156,7 @@ const METAL_KERNELS: &[&str] = &[
     "shim/metal/ksw.metal",
     "shim/metal/seed.metal",
     "shim/metal/fused.metal",
+    "shim/metal/dv_minalign.metal",
 ];
 
 /// `xcrun <args>`, panicking with the command line on failure.
@@ -241,6 +247,7 @@ fn build_metal() {
     std::fs::write(&data_c, c).unwrap();
 
     let shim_o = out.join("bmb_metal.o");
+    let dv_o = out.join("dv_metal.o");
     let data_o = out.join("metallib_data.o");
     xcrun(&[
         "clang",
@@ -253,6 +260,18 @@ fn build_metal() {
         "-o",
         &path(&shim_o),
     ]);
+    xcrun(&[
+        "clang++",
+        "-c",
+        "-std=c++17",
+        "-O3",
+        "-fobjc-arc",
+        "-Wall",
+        "-Werror",
+        "shim/metal/dv_metal.mm",
+        "-o",
+        &path(&dv_o),
+    ]);
     xcrun(&["clang", "-c", "-O2", &path(&data_c), "-o", &path(&data_o)]);
     let lib = out.join("libbmb_gpu_shim.a");
     let _ = std::fs::remove_file(&lib);
@@ -262,12 +281,21 @@ fn build_metal() {
         "-o",
         &path(&lib),
         &path(&shim_o),
+        &path(&dv_o),
         &path(&data_o),
     ]);
 
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=bmb_gpu_shim");
-    for framework in ["Metal", "Foundation", "IOKit", "CoreFoundation"] {
+    for framework in [
+        "Metal",
+        "MetalPerformanceShaders",
+        "MetalPerformanceShadersGraph",
+        "Foundation",
+        "IOKit",
+        "CoreFoundation",
+    ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
+    println!("cargo:rustc-link-lib=dylib=c++");
 }

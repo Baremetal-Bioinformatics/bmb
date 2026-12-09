@@ -16,6 +16,7 @@ compile_error!("features `cuda` and `metal` are exclusive");
 
 mod extend;
 mod fused;
+pub mod dv;
 pub mod pool;
 pub mod star;
 
@@ -1215,7 +1216,7 @@ mod backend {
     unsafe impl Sync for Stream {}
 
     impl Stream {
-        #[cfg(feature = "cuda")]
+        #[cfg(any(feature = "cuda", feature = "metal"))]
         pub(super) fn as_raw(&self) -> *mut c_void {
             self.0
         }

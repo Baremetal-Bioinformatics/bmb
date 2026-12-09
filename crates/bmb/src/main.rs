@@ -25,6 +25,14 @@ mod tier0;
 mod verify;
 use bmb_mem::HostBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum GermlineCaller {
+    /// Exact GATK 4.6.2.0 HaplotypeCaller (record-identical to nf-core/sarek).
+    Gatk,
+    /// Clean-room GPU minimizer aligner + DeepVariant 1.10.0 (Small Model MLP + FP8 CUDA / FP16 Metal Inception-v3).
+    Deepvariant,
+}
+
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -111,9 +119,20 @@ enum Command {
     /// FASTQ pairs to VCF (nf-core/sarek germline, or somatic pair with --samplesheet) in one process.
     #[command(visible_alias = "run")]
     Germline {
-        /// BWA mismatch penalty (3 or 4); sarek uses 3 for tumour samples.
-        #[arg(long, default_value = "4", conflicts_with = "samplesheet")]
-        bwa_mismatch_penalty: bmb_align::options::Options,
+        /// Germline variant caller backend: `gatk` (default, exact sarek reproduction) or `deepvariant` (science-gated native GPU minimizer + DeepVariant 1.10.0, non-exact; see ADR-0001).
+        #[arg(long, value_enum, default_value_t = GermlineCaller::Gatk, conflicts_with = "samplesheet")]
+        caller: GermlineCaller,
+        /// Directory containing DeepVariant 1.10.0 model files (`small_model_wgs_1.10.0.bin`,
+        /// `dv110_inception_v3_folded.bin`, `dv110_schedule.txt`); defaults to
+        /// `$BMB_DV_MODEL_DIR` or `~/.cache/bmb/models/dv110/`.
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+        /// Optional cached minimizer index path for `--caller deepvariant` (defaults to `$XDG_CACHE_HOME/bmb/index/dv_min21_11_m512_<ref-sha256>.bin`).
+        #[arg(long)]
+        dv_index_cache: Option<PathBuf>,
+        /// BWA mismatch penalty (3 or 4; default 4, sarek uses 3 for tumour samples; unsupported with `--caller deepvariant`).
+        #[arg(long, conflicts_with = "samplesheet")]
+        bwa_mismatch_penalty: Option<bmb_align::options::Options>,
         /// Sarek CSV: one matched normal/tumour pair. Runs Mutect2, never HaplotypeCaller.
         #[arg(long, requires_all = ["germline_resource", "panel_of_normals", "pileup_resource"], conflicts_with_all = ["fastq1", "fastq2", "lanes", "sample", "prefix", "resume_from", "hc_only", "emit_gvcf", "reports", "keep_bams"])]
         samplesheet: Option<PathBuf>,
@@ -145,9 +164,9 @@ enum Command {
         /// Reference directory laid out like iGenomes GATK.GRCh38.
         #[arg(long)]
         reference: PathBuf,
-        /// Target intervals (BED), as passed to sarek with `--wes --intervals`.
-        #[arg(long)]
-        targets: PathBuf,
+        /// Target intervals (BED), as passed to sarek with `--wes --intervals` (required for `--caller gatk`; unsupported with `--caller deepvariant`).
+        #[arg(long, required_if_eq("caller", "gatk"))]
+        targets: Option<PathBuf>,
         #[arg(long)]
         outdir: PathBuf,
         /// dbSNP VCF; derived from the reference directory when omitted.
@@ -1816,6 +1835,9 @@ fn main() -> ExitCode {
             }
         }
         Command::Germline {
+            caller,
+            model_dir,
+            dv_index_cache,
             bwa_mismatch_penalty,
             samplesheet,
             germline_resource,
@@ -1854,6 +1876,144 @@ fn main() -> ExitCode {
             wes,
             reference_arch,
         } => {
+            if caller == GermlineCaller::Deepvariant {
+                let mut unsupported: Vec<&str> = Vec::new();
+                if targets.is_some() {
+                    unsupported.push("--targets");
+                }
+                if wes {
+                    unsupported.push("--wes");
+                }
+                if emit_gvcf {
+                    unsupported.push("--emit-gvcf");
+                }
+                if matches!(
+                    alignments,
+                    Some(pipeline::Alignments::Bam | pipeline::Alignments::Cram)
+                ) {
+                    unsupported.push("--alignments bam|cram");
+                }
+                if save_mapped.is_some() {
+                    unsupported.push("--save-mapped");
+                }
+                if save_output_as_bam.is_some() {
+                    unsupported.push("--save-output-as-bam");
+                }
+                if keep_bams {
+                    unsupported.push("--keep-bams");
+                }
+                if resume_from.is_some() {
+                    unsupported.push("--resume-from");
+                }
+                if hc_only {
+                    unsupported.push("--hc-only");
+                }
+                if reports {
+                    unsupported.push("--reports");
+                }
+                if dbsnp.is_some() {
+                    unsupported.push("--dbsnp");
+                }
+                if !known_sites.is_empty() {
+                    unsupported.push("--known-sites");
+                }
+                if known_sites_cache.is_some() {
+                    unsupported.push("--known-sites-cache");
+                }
+                if profile.is_some() {
+                    unsupported.push("--profile");
+                }
+                if dense_sa_cache.is_some() {
+                    unsupported.push("--dense-sa-cache");
+                }
+                if dense_sa_interval.is_some() {
+                    unsupported.push("--dense-sa-interval");
+                }
+                if scatter_order.is_some() {
+                    unsupported.push("--scatter-order");
+                }
+                if read_group_ds.is_some() {
+                    unsupported.push("--read-group-ds");
+                }
+                if spill_prep {
+                    unsupported.push("--spill-prep");
+                }
+                if !lanes.is_empty() {
+                    unsupported.push("--lane");
+                }
+                if reference_arch.is_some() {
+                    unsupported.push("--reference-arch");
+                }
+                if bwa_mismatch_penalty.is_some() {
+                    unsupported.push("--bwa-mismatch-penalty");
+                }
+                if !unsupported.is_empty() {
+                    eprintln!(
+                        "run --caller deepvariant: unsupported option(s): {}",
+                        unsupported.join(", ")
+                    );
+                    return ExitCode::FAILURE;
+                }
+
+                let ref_fasta = if reference.is_file() {
+                    reference.clone()
+                } else {
+                    reference.join("Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta")
+                };
+                let sample_name = sample.clone().unwrap_or_else(|| "SAMPLE".to_string());
+                let file_prefix = prefix.clone().unwrap_or_else(|| sample_name.clone());
+                let valid_ident = |s: &str| {
+                    !s.is_empty()
+                        && !s.starts_with(['-', '.'])
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
+                };
+                if !valid_ident(&sample_name) {
+                    eprintln!(
+                        "run --caller deepvariant: invalid --sample {:?} (allowed: ASCII letters, digits, _, -, ., +; cannot start with - or .)",
+                        sample_name
+                    );
+                    return ExitCode::FAILURE;
+                }
+                if !valid_ident(&file_prefix) {
+                    eprintln!(
+                        "run --caller deepvariant: invalid --prefix {:?} (allowed: ASCII letters, digits, _, -, ., +; cannot start with - or .)",
+                        file_prefix
+                    );
+                    return ExitCode::FAILURE;
+                }
+                let out_vcf = outdir.join(format!("{file_prefix}.deepvariant.vcf.gz"));
+                let spill_dir = outdir.join(format!(
+                    ".bmb_dv_spill.{file_prefix}.{}",
+                    std::process::id()
+                ));
+                let cfg = bmb_dv::DvConfig {
+                    fastq1,
+                    fastq2,
+                    ref_fasta,
+                    index_cache: dv_index_cache,
+                    model_dir,
+                    out_vcf,
+                    spill_dir,
+                    keep_spill: write_intermediates,
+                    sample: sample_name,
+                    threads,
+                    batch_size: if cfg!(feature = "metal") { 256 } else { 64 },
+                };
+                return match bmb_dv::run_germline_dv(&cfg) {
+                    Ok(_) => ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("run --caller deepvariant: {e}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+
+            let Some(targets) = targets else {
+                eprintln!("run: --targets is required for --caller gatk");
+                return ExitCode::FAILURE;
+            };
+
             let resolved_profile = match profile.as_deref() {
                 Some(spec) => {
                     let host = verify::host::probe();
@@ -1947,7 +2107,7 @@ fn main() -> ExitCode {
                 .transpose()
                 .and_then(|reference_arch| {
                     let args = pipeline::Args {
-                        bwa_mismatch_penalty,
+                        bwa_mismatch_penalty: bwa_mismatch_penalty.unwrap_or_default(),
                         stop_after_bqsr: false,
                         emit_gvcf,
                         reports,
@@ -2443,7 +2603,10 @@ mod tests {
         for b in ["3", "4"] {
             let cli = parse(&["--sample", "P_S", "--prefix", "S", "--bwa-mismatch-penalty", b]).unwrap();
             let Command::Germline { bwa_mismatch_penalty, .. } = cli.command else { panic!() };
-            assert_eq!(bwa_mismatch_penalty.mismatch_penalty().to_string(), b);
+            assert_eq!(
+                bwa_mismatch_penalty.unwrap_or_default().mismatch_penalty().to_string(),
+                b
+            );
         }
         for b in ["0", "2", "5", "256", "x"] {
             assert!(parse(&["--sample", "P_S", "--prefix", "S", "--bwa-mismatch-penalty", b]).is_err());

@@ -24,31 +24,12 @@
 #include <unistd.h>
 
 #include "../bmb_gpu.h"
+#include "bmb_metal_internal.h"
 
 extern const unsigned char bmb_metallib[];
 extern const size_t bmb_metallib_len;
 
-// Status codes returned in place of a cudaError_t (0 = success).
-enum {
-    NM_OK = 0,
-    NM_UNSUPPORTED = 1000,  // kernel not ported to Metal: callers use the CPU
-    NM_NO_DEVICE = 1001,
-    NM_LIBRARY = 1002,
-    NM_PIPELINE = 1003,
-    NM_WRAP = 1004,
-    NM_ALLOC = 1005,
-    NM_COMMAND = 1006,
-    NM_INVALID = 1007,
-};
-
-typedef struct {
-    id<MTLDevice> device;
-    id<MTLLibrary> library;
-    id<MTLCommandQueue> queue;  // synchronous smoke calls
-    int status;
-} nm_context;
-
-static nm_context* nm_get(void) {
+nm_context* nm_get(void) {
     static nm_context ctx;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -72,7 +53,7 @@ static nm_context* nm_get(void) {
     return &ctx;
 }
 
-static id<MTLComputePipelineState> nm_pipeline(nm_context* ctx, NSString* name, int* status) {
+id<MTLComputePipelineState> nm_pipeline(nm_context* ctx, NSString* name, int* status) {
     id<MTLFunction> fn = [ctx->library newFunctionWithName:name];
     if (!fn) {
         *status = NM_PIPELINE;
@@ -146,7 +127,7 @@ int bmb_host_unregister(const void* ptr) {
 // per-launch wrap of its pages. *offset is p's offset into the buffer. The
 // command buffer retains whatever is bound, so a per-launch wrap lives until
 // the launch completes.
-static id<MTLBuffer> nm_bind(nm_context* ctx, const void* p, size_t n, NSUInteger* offset) {
+id<MTLBuffer> nm_bind(nm_context* ctx, const void* p, size_t n, NSUInteger* offset) {
     const uintptr_t at = (uintptr_t)p;
     id<MTLBuffer> found = nil;
     os_unfair_lock_lock(&nm_regions_lock);

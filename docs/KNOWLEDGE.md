@@ -61,7 +61,7 @@ The reference tools' source code is the specification, bugs included. Each item 
 ## 3. Platform & Unified-Memory Rules
 
 ### NVIDIA DGX Spark (GB10, 128 GB unified memory, CUDA)
-- **`HostBuf` rule:** every large buffer and every GPU-read buffer comes from `bmb_mem::HostBuf` (2 MiB aligned, `MADV_HUGEPAGE` before first touch; `mlock` the BWA index). GPU reads host memory in place at ~154 GiB/s. Never `cudaHostRegister` (15× slower) and never large `cudaMalloc` (fragments system RAM into 4 KiB pages).
+- **`HostBuf` rule:** every large streaming buffer and index comes from `bmb_mem::HostBuf` (2 MiB aligned, `MADV_HUGEPAGE` before first touch; `mlock` the BWA/minimizer index). GPU reads host memory in place at ~154 GiB/s. Never `cudaHostRegister` (15× slower) and never large `cudaMalloc` for streaming/index buffers (fragments system RAM into 4 KiB pages). Fixed-size neural-network weights, `cublasLt` workspaces, and CUDA Graph captured activations (`< 512 MiB` total, e.g. `dv_infer.cu`) may use device `cudaMalloc` and small double-buffered `cudaMallocHost` staging slots (see [ADR-0001](adr/0001-two-gate-native-pipelines.md)).
 - **Huge-page fragmentation dominates:** GPU seeding drops ~7× on 4 KiB pages (+300–400 s at 30×). Runs log 2 MiB residency and flag `timing_suspect.txt` below 90%.
 - **Random-lookup ceiling:** FM-index seeding saturates GB10's memory fabric at ~2.6 G random requests/s; staying bit-exact to BWA fixes the lookup count.
 - **Stream priority & arbitration:** unified-memory GPU traffic raises CPU latency even below bandwidth ceiling; put fused extension on a high-priority stream so it doesn't queue behind seeding.

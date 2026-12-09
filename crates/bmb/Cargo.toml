@@ -40,6 +40,7 @@ bmb-somatic.workspace = true
 bmb-star.workspace = true
 bmb-rnaseq-qc.workspace = true
 bmb-splitncigar.workspace = true
+bmb-dv.workspace = true
 rayon.workspace = true
 mimalloc = { version = "0.1", default-features = false, optional = true }
 

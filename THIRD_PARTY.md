@@ -1,8 +1,9 @@
 # Third-party notices
 
-bmb links no bioinformatics or compression library and contains no code copied from the
-tools below. It does reproduce their behavior, read from their source, and its tests use a
-few of their files as oracles. This file lists both.
+bmb links no bioinformatics or compression library and reproduces the tools below from
+their source specifications (with the single small MIT-licensed `hash64` integer-mixing
+helper adapted from `minimap2` listed below); its tests also use a few reference files as
+oracles. This file lists both.
 
 ## Tools whose behavior bmb reproduces
 
@@ -20,7 +21,11 @@ few of their files as oracles. This file lists both.
 | [Salmon](https://github.com/COMBINE-lab/salmon) (experimental) | 2.7.0 | GPL-3.0 | `bmb-quant` |
 | [Subread featureCounts](https://subread.sourceforge.net) (experimental) | 2.1.1 | GPL-3.0 | `bmb-count` |
 | [STAR / STARsolo](https://github.com/alexdobin/STAR) (experimental) | 2.7.10b | MIT | `bmb-solo` |
+| [DeepVariant](https://github.com/google/deepvariant) (science-gated native mode) | 1.10.0 (pileup/postprocessing spec; external WGS weights) | BSD-3-Clause | `bmb-dv` |
+| [minimap2](https://github.com/lh3/minimap2) (short-read minimizer parameters & hash) | `k = 21, w = 11` preset and masked Wang 64-bit hash mixing | MIT | `bmb-dv` |
 | [nf-core/sarek](https://github.com/nf-core/sarek), [nf-core/rnaseq](https://github.com/nf-core/rnaseq) | 3.10.0, 3.27.0 | MIT | pipeline structure, `scripts/nfcore/` |
+
+No DeepVariant model weights are redistributed in this repository; run `scripts/export_dv110_models.py --download` to export and SHA-256-verify the official Google DeepVariant 1.10.0 WGS weights for `--model-dir` / `$BMB_DV_MODEL_DIR`.
 
 bmb-align follows BWA's algorithms as written, so it is distributed under BWA's license,
 GPL-3.0; the whole project is GPL-3.0-only.
@@ -35,6 +40,32 @@ GPL-3.0; the whole project is GPL-3.0-only.
   (MIT); see `crates/bmb-count/THIRD_PARTY.md`.
 - `reference/oracle/hc/*.java`: our own test programs that call GATK 4.6.2.0 classes to dump
   internal state. They are run against a GATK jar you supply and are not part of `bmb`.
+- `hash64` minimizer integer-mixing helper in `crates/bmb-dv/src/index.rs`,
+  `crates/bmb-gpu/shim/dv_minalign.cu`, and `crates/bmb-gpu/shim/metal/dv_minalign.metal`:
+  adapted from [minimap2](https://github.com/lh3/minimap2/blob/master/sketch.c) (`hash64`,
+  originally based on Thomas Wang's invertible 64-bit integer hash), under the MIT license:
+
+  > The MIT License
+  >
+  > Copyright (c) 2017-2018 Broad Institute
+  > Copyright (c) 2018- Dana-Farber Cancer Institute
+  >
+  > Permission is hereby granted, free of charge, to any person obtaining a copy of this
+  > software and associated documentation files (the "Software"), to deal in the Software
+  > without restriction, including without limitation the rights to use, copy, modify,
+  > merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+  > permit persons to whom the Software is furnished to do so, subject to the following
+  > conditions:
+  >
+  > The above copyright notice and this permission notice shall be included in all copies
+  > or substantial portions of the Software.
+  >
+  > THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+  > INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  > PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+  > HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  > CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR
+  > THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ## Data
 

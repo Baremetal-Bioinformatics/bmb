@@ -315,3 +315,63 @@ the RNA variant tier0 and NA12716_20M chr20 chains and the standalone split gold
 The CUDA release binary was built with Rust 1.99.1 from a development commit that
 predates the last round of review changes. Those later changes have separate parity
 results.
+
+---
+
+## Native DeepVariant germline calling (`--caller deepvariant`)
+
+Track 2 ([ADR-0001](docs/adr/0001-two-gate-native-pipelines.md)) pairs a clean-room GPU minimizer
+aligner (`bmb-dv`) with DeepVariant 1.10.0 Small Model MLP + Inception-v3 inference on NVIDIA CUDA
+(FP8-E4M3 CUDA Graph) and Apple Silicon Metal 3.1 (FP16 `MPSGraph`). Unlike Track 1 (`--caller gatk`),
+this mode does **not** claim record parity with `sarek 3.10.0` or stock DeepVariant; it is gated on
+GIAB v4.2.1 biological truth (`rtg-tools 3.12.1 vcfeval`) and bit-identical repeatability across
+runs.
+
+### Verified GIAB v4.2.1 `chr1–22` measurements
+
+All runs stream `FASTQ → .vcf.gz + .vcf.gz.tbi` (no BAM written) over the 25 primary contigs
+(`chr1–22`, `chrX`, `chrY`, `chrM`) against the 2,580 non-ALT GRCh38 contigs
+(`Homo_sapiens_assembly38.fasta`, excluding `*_alt` and `HLA-*` alternative-locus contigs while
+retaining primary, unlocalized, unplaced, EBV, and `*_decoy` contigs) using DeepVariant 1.10.0 WGS
+weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
+
+| Sample & depth | Platform & backend | Wall time (E2E, warm index cache) | GIAB v4.2.1 Overall (P / R / **F1**) | SNPs **F1** | Indels **F1** | Total errors (FP + FN) | Repeatability / notes |
+|---|---|---:|---|---:|---:|---:|---|
+| **HG002 30×** (`SRR14724532`, `711.6M` reads) | 1× Apple Mac Studio M5 Ultra (Metal 3.1 + FP16 `MPSGraph`, `batch=256`) | **4 min 20 s** (`260.1 s`: P1 `142.1 s` + P2 `112.9 s`) | `0.9970 / 0.9919 /` **`0.9945`** (`3,859,067` TP) | **`0.9947`** | **`0.9926`** | `43,053` (`11,596` + `31,457`) | `37.1 GiB` peak RSS; full 30× 2× bit-identical (`0` diffs across `7.27M` records) |
+| **HG002 30×** (`SRR14724532`, `711.6M` reads) | 1× NVIDIA DGX Spark (CUDA FP8-E4M3 Graph, `batch=64`) | **9 min 32 s** (`572.0 s`: P1 `284.2 s` + P2 `282.0 s`) | `0.9970 / 0.9919 /` **`0.9945`** (`3,859,200` TP) | **`0.9947`** | **`0.9927`** | `43,003` (`11,679` + `31,324`) | `chr20` 2× bit-identical; earlier `578 s` DGX Spark run drew **25.2 Wh** AC wall energy (`157 W` mean, ±1–2 Wh) |
+| **HG001 20×** (held-out NovaSeq PCR-free, `481.5M` reads) | 1× NVIDIA DGX Spark (CUDA FP8-E4M3 Graph, `batch=64`) | **8 min 07 s** (`486.5 s`: P1 `195.4 s` + P2 `285.6 s`) | `0.9944 / 0.9904 /` **`0.9924`** (`0.9926` @ Q5; `3,686,419` TP) | **`0.9932`** | **`0.9872`** | `56,419` (`20,827` + `35,592`) | Unseen female (XX) GIAB sample; zero HG001 tuning |
+
+- **Matching alignment and candidate counts (CUDA vs. Metal):** On 30× HG002, CUDA FP8 and Metal
+  FP16 keep the same count of `MQ >= 5` reads (`652,135,446`), generate the same count of
+  candidate examples (`7,267,871`), and reach the same rounded `0.9945` Overall GIAB F1, with
+  minor FP8 vs. FP16 quantization differences on individual calls (`3,859,200` vs. `3,859,067` TP;
+  `43,003` vs. `43,053` total errors; Indel F1 `0.9927` vs. `0.9926`).
+- **Same-hardware wall-time comparison (30× HG002, Track 2 DeepVariant vs. Track 1 exact):**
+  - **Apple Mac Studio M5 Ultra:** `4 min 20 s` (`260 s`) vs. `25 min 34 s` (`1,534 s`) fused exact
+    `bmb germline` (**`5.9×` faster** on the same machine, different caller/index policy).
+  - **NVIDIA DGX Spark:** `9 min 32 s` (`572 s`) vs. `51 min 43 s` (`3,103 s`) fused exact
+    `bmb germline` (**`5.4×` faster**) and vs. `11 h 24 min` (`41,044 s`) `nf-core/sarek 3.10.0`
+    (**`72×` faster**, different caller/index policy).
+- **Disclosures:**
+  - **Warm index cache:** Reported wall times use a prebuilt `~12 GiB` versioned minimizer index
+    cache (`BMBDVIX3`, keyed by FASTA SHA-256 under `$XDG_CACHE_HOME/bmb/index/` or
+    `~/.cache/bmb/index/`); the first run on a new reference builds and caches it from FASTA.
+  - **Contig scope:** The minimizer index covers the 2,580 non-ALT GRCh38 contigs (excluding
+    `*_alt` and `HLA-*` alternative-locus contigs); variant calling and output VCF emission cover
+    the 25 primary contigs (`chr1–22`, `chrX`, `chrY`, `chrM`).
+  - **Output format:** `bmb-dv` writes `.vcf.gz` + `.vcf.gz.tbi` (`##source=bmb-dv`,
+    `GT:GQ:DP:AD:VAF:PL`, `PASS`/`RefCall`/`LowQual`/`NoCall`) and does not emit an aligned BAM/CRAM.
+  - **HG001 depth:** HG001 was evaluated at 20× depth (`32.3%` fewer reads than 30× HG002), where
+    sensitivity is naturally lower (`0.9904` vs. `0.9919`).
+  - **Wall-meter energy:** The `25.2 Wh` AC wall reading (trapezoid integration including `27.1 W`
+    idle baseline at ~67 s inline PDU polling, `±1–2 Wh` edge uncertainty) was recorded on an
+    earlier `578 s` DGX Spark run (`0.9945` F1) rather than the `572 s` run.
+
+```bash
+# GIAB v4.2.1 evaluation command (rtg-tools 3.12.1)
+java -Xmx16g -jar RTG.jar vcfeval \
+  -t grch38.sdf \
+  -b HG002_GRCh38_1_22_v4.2.1_benchmark.vcf.gz \
+  -e HG002_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed \
+  -c <calls.vcf.gz> --output-mode=split -T 16 -o <eval_dir>
+```

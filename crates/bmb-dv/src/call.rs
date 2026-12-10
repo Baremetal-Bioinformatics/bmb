@@ -9,15 +9,15 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 use std::time::Instant;
 
-use bmb_gpu::dv::{DV_IMG_BYTES, DV_IMG_C, DV_IMG_H, DV_IMG_W, DvEngine, dv_backend_label};
+use bmb_gpu::dv::{DV_IMG_BYTES, DV_IMG_C, DV_IMG_H, DV_IMG_W, DvEngine};
 use bmb_io::bgzf::ParallelBgzfWriter;
 use bmb_io::htsjdk_index::write_tbi_htsjdk_vcf;
 use rayon::prelude::*;
 
 use crate::align::ContigManifest;
 use crate::prep::{
-    AltAllele, CompactRead, Example, PreparedContig, Site, prepare_contig, unpack_base_ascii,
-    unpack_bq,
+    AltAllele, CompactRead, Example, PreparedContig, READ_LOOKBACK, Site, indel_allele_anchor,
+    prepare_contig, unpack_base_ascii, unpack_bq,
 };
 
 #[derive(Debug, Clone)]
@@ -40,11 +40,15 @@ fn base_color(c: u8) -> u8 {
     }
 }
 
+/// Whether the read carries allele `al` at `site_pos`, as DeepVariant's `AlleleCounter` keys
+/// it: SNPs by base, INS/DEL by the read's own anchor base plus the inserted bases or deleted
+/// length (low-quality insertions support nothing).
 #[inline]
 fn read_supports_allele(
     rd: &CompactRead,
     pslice: &[u8],
     cig: &[u32],
+    refseq: &[u8],
     site_pos: u32,
     al: &AltAllele,
 ) -> bool {
@@ -55,13 +59,14 @@ fn read_supports_allele(
         let op = cw & 0xF;
         match op {
             0 => {
-                // Match DeepVariant AlleleCounter: an immediately following INS/DEL/S
-                // anchored at `rp + clen - 1` supersedes the match base at that position.
-                let last_superseded = cig.get(ci + 1).is_some_and(|&ncw| {
-                    let nop = ncw & 0xF;
-                    let nlen = (ncw >> 4) as usize;
-                    clen > 0 && nlen > 0 && matches!(nop, 1..=3)
-                });
+                // Match DeepVariant AlleleCounter: a valid INS/DEL/S allele from the next op,
+                // anchored at `rp + clen - 1`, supersedes the match base at that position.
+                let last_superseded = clen > 0
+                    && cig.get(ci + 1).is_some_and(|&ncw| {
+                        matches!(ncw & 0xF, 1..=3)
+                            && indel_allele_anchor(pslice, qp + clen, rp + clen as u32, ncw, refseq)
+                                .is_some()
+                    });
                 let m_end = if last_superseded { clen - 1 } else { clen };
                 if al.kind == 0 && site_pos >= rp && site_pos < rp + m_end as u32 {
                     let b = unpack_base_ascii(pslice[qp + (site_pos - rp) as usize]);
@@ -73,22 +78,30 @@ fn read_supports_allele(
                 qp += clen;
             }
             1 => {
-                if al.kind == 1 && rp == site_pos + 1 && clen == al.indel_len as usize {
-                    let mut eq = true;
-                    for i in 0..clen {
-                        if unpack_base_ascii(pslice[qp + i]) != al.ins_seq[i] {
-                            eq = false;
-                            break;
-                        }
-                    }
-                    if eq {
+                if al.kind == 1
+                    && rp == site_pos + 1
+                    && clen == al.indel_len as usize
+                    && indel_allele_anchor(pslice, qp, rp, cw, refseq) == Some(al.anchor)
+                {
+                    let ins = &pslice[qp..qp + clen];
+                    let bsum: usize = ins.iter().map(|&v| usize::from(unpack_bq(v))).sum();
+                    if bsum >= 10 * clen
+                        && ins
+                            .iter()
+                            .zip(&al.ins_seq)
+                            .all(|(&v, &b)| unpack_base_ascii(v) == b)
+                    {
                         return true;
                     }
                 }
                 qp += clen;
             }
             2 => {
-                if al.kind == 2 && rp == site_pos + 1 && clen == (-al.indel_len) as usize {
+                if al.kind == 2
+                    && rp == site_pos + 1
+                    && clen == (-al.indel_len) as usize
+                    && indel_allele_anchor(pslice, qp, rp, cw, refseq) == Some(al.anchor)
+                {
                     return true;
                 }
                 rp += clen as u32;
@@ -109,6 +122,73 @@ fn next_u64(state: &mut u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// DeepVariant `EncodeRead` drops a read whose base at the candidate (the anchor base for an
+/// indel) has `BQ < 10`.
+fn low_bq_at_site(rd: &CompactRead, pslice: &[u8], cig: &[u32], site_pos: u32) -> bool {
+    let mut rp = rd.pos;
+    let mut qp = 0usize;
+    for &cw in cig {
+        let clen_op = (cw >> 4) as usize;
+        match cw & 0xF {
+            0 => {
+                if site_pos >= rp
+                    && site_pos < rp + clen_op as u32
+                    && unpack_bq(pslice[qp + (site_pos - rp) as usize]) < 10
+                {
+                    return true;
+                }
+                rp += clen_op as u32;
+                qp += clen_op;
+            }
+            1 => {
+                if rp > 0 && rp - 1 == site_pos && unpack_bq(pslice[qp]) < 10 {
+                    return true;
+                }
+                qp += clen_op;
+            }
+            2 => {
+                if rp > 0 && rp - 1 == site_pos && qp > 0 && unpack_bq(pslice[qp - 1]) < 10 {
+                    return true;
+                }
+                rp += clen_op as u32;
+            }
+            3 => qp += clen_op,
+            4 => rp += clen_op as u32,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Upstream `PileupImageCreator::BuildPileupForOneSample`: when more than `max` reads overlap,
+/// shuffle them all (deterministic seed), then take reads in that order, skipping those
+/// `keep` rejects, until `max` rows are filled; rows are sorted by position (stable on index).
+fn downsample_pileup_reads(
+    mut cands: Vec<usize>,
+    max: usize,
+    mut keep: impl FnMut(usize) -> bool,
+    pos_of: impl Fn(usize) -> u32,
+) -> Vec<usize> {
+    if cands.len() > max {
+        let mut rng = 2_101_079_370u64;
+        for i in (1..cands.len()).rev() {
+            let j = (next_u64(&mut rng) as usize) % (i + 1);
+            cands.swap(i, j);
+        }
+    }
+    let mut out = Vec::with_capacity(max.min(cands.len()));
+    for idx in cands {
+        if out.len() >= max {
+            break;
+        }
+        if keep(idx) {
+            out.push(idx);
+        }
+    }
+    out.sort_unstable_by_key(|&idx| (pos_of(idx), idx));
+    out
 }
 
 /// Render one 100 x 221 x 7 DeepVariant 1.10.0 pileup tensor (`read_overlap_buffer_bp = 5`).
@@ -161,67 +241,37 @@ pub fn render_pileup_image(
         cand_reads.push(read_lo + rel);
     }
 
-    if cand_reads.len() > MAX_READS {
-        let mut rng = 2_101_079_370u64;
-        for i in (1..cand_reads.len()).rev() {
-            let j = (next_u64(&mut rng) as usize) % (i + 1);
-            cand_reads.swap(i, j);
-        }
-        cand_reads.truncate(MAX_READS);
-        cand_reads.sort_unstable_by_key(|&idx| reads[idx].pos);
-    }
-
-    let mut row = REF_H;
-    for ri in cand_reads {
-        if row >= H {
-            break;
-        }
+    let read_slices = |ri: usize| {
         let rd = &reads[ri];
-        let slen = rd.seq_len as usize;
-        let pslice = &packed_pool[rd.seq_off as usize..rd.seq_off as usize + slen];
+        let pslice = &packed_pool[rd.seq_off as usize..rd.seq_off as usize + rd.seq_len as usize];
         let cig = &cig_pool[rd.cig_off as usize..rd.cig_off as usize + rd.n_cig as usize];
+        (rd, pslice, cig)
+    };
+    let rows = downsample_pileup_reads(
+        cand_reads,
+        MAX_READS,
+        |ri| {
+            let (rd, pslice, cig) = read_slices(ri);
+            !low_bq_at_site(rd, pslice, cig, site.pos)
+        },
+        |ri| reads[ri].pos,
+    );
 
-        let mut low_bq_at_site = false;
-        let mut rp = rd.pos;
-        let mut qp = 0usize;
-        for &cw in cig {
-            let clen_op = (cw >> 4) as usize;
-            let op = cw & 0xF;
-            match op {
-                0 => {
-                    if site.pos >= rp
-                        && site.pos < rp + clen_op as u32
-                        && unpack_bq(pslice[qp + (site.pos - rp) as usize]) < 10
-                    {
-                        low_bq_at_site = true;
-                    }
-                    rp += clen_op as u32;
-                    qp += clen_op;
-                }
-                1 => {
-                    if rp > 0 && rp - 1 == site.pos && unpack_bq(pslice[qp]) < 10 {
-                        low_bq_at_site = true;
-                    }
-                    qp += clen_op;
-                }
-                2 => {
-                    if rp > 0 && rp - 1 == site.pos && qp > 0 && unpack_bq(pslice[qp - 1]) < 10 {
-                        low_bq_at_site = true;
-                    }
-                    rp += clen_op as u32;
-                }
-                3 => qp += clen_op,
-                4 => rp += clen_op as u32,
-                _ => {}
-            }
-        }
-        if low_bq_at_site {
-            continue;
-        }
+    // `downsample_pileup_reads` returns at most `MAX_READS = H - REF_H` rows.
+    for (row, ri) in (REF_H..H).zip(rows) {
+        let (rd, pslice, cig) = read_slices(ri);
 
-        let mut supports = read_supports_allele(rd, pslice, cig, site.pos, &site.alts[ex.a1]);
+        let mut supports =
+            read_supports_allele(rd, pslice, cig, refseq, site.pos, &site.alts[ex.a1]);
         if !supports && ex.a2 >= 0 {
-            supports = read_supports_allele(rd, pslice, cig, site.pos, &site.alts[ex.a2 as usize]);
+            supports = read_supports_allele(
+                rd,
+                pslice,
+                cig,
+                refseq,
+                site.pos,
+                &site.alts[ex.a2 as usize],
+            );
         }
 
         let mq_px = (254.0f32 * (f32::from(rd.mq.min(60)) / 60.0f32)) as u8;
@@ -230,8 +280,8 @@ pub fn render_pileup_image(
         let isz_px = (254.0f32 * (f32::from(rd.abs_tlen.min(1000)) / 1000.0f32)) as u8;
         let row_off = row * W * C;
 
-        rp = rd.pos;
-        qp = 0;
+        let mut rp = rd.pos;
+        let mut qp = 0usize;
         for &cw in cig {
             let clen_op = (cw >> 4) as usize;
             let op = cw & 0xF;
@@ -297,7 +347,6 @@ pub fn render_pileup_image(
                 _ => {}
             }
         }
-        row += 1;
     }
 }
 
@@ -528,13 +577,14 @@ pub fn run_pass2_call(
         tbi: stage_tbi.clone(),
     };
 
+    let backend_label = engine.backend_label();
     let mut vcf = VcfOut::create_staged(&stage_vcf, is_bgzf)?;
     {
         let mut hdr = String::with_capacity(4096);
         hdr.push_str("##fileformat=VCFv4.2\n");
         hdr.push_str(&format!(
             "##source=bmb-dv (native GPU minimizer + DeepVariant 1.10.0 weights; {} inference)\n",
-            dv_backend_label()
+            backend_label
         ));
         hdr.push_str("##FILTER=<ID=PASS,Description=\"All filters passed\">\n");
         hdr.push_str("##FILTER=<ID=RefCall,Description=\"Genotyping model thinks this site is reference.\">\n");
@@ -605,11 +655,20 @@ pub fn run_pass2_call(
                 let p1 = f64::from(sm_probs[3 * i + 1]);
                 let p2 = f64::from(sm_probs[3 * i + 2]);
                 pc.examples[i].p = [p0, p1, p2];
-                let pmax = p0.max(p1).max(p2).min(1.0 - 1e-7);
+                let pmax = p0.max(p1).max(p2).min(1.0 - 1.25e-10);
                 let gq = -10.0 * (1.0 - pmax).log10();
-                let is_multi = pc.sites[pc.examples[i].site_idx].alts.len() > 1;
+                let st_i = &pc.sites[pc.examples[i].site_idx];
+                let is_multi = st_i.alts.len() > 1;
+                let vaf0 = if st_i.dp > 0 {
+                    f64::from(st_i.alts[0].stat.cnt) / f64::from(st_i.dp)
+                } else {
+                    0.0
+                };
+                let is_shadow_vaf = !is_multi
+                    && ((st_i.alts[0].kind == 0 && vaf0 < 0.12)
+                        || (st_i.alts[0].kind != 0 && vaf0 < 0.06));
                 let thresh = if pc.examples[i].is_snp_only { 20.0 } else { 28.0 };
-                let resolved = !is_multi && gq >= thresh;
+                let resolved = !is_multi && !is_shadow_vaf && gq >= thresh;
                 pc.examples[i].resolved_sm = resolved;
                 if !resolved {
                     hard_idx.push(i);
@@ -623,7 +682,7 @@ pub fn run_pass2_call(
                     .par_iter()
                     .map(|&ei| {
                         let st = &pc.sites[pc.examples[ei].site_idx];
-                        let lo_pos = st.pos.saturating_sub(300);
+                        let lo_pos = st.pos.saturating_sub(READ_LOOKBACK);
                         let hi_pos = st.end_pos + 6;
                         let r_lo = pc.reads.partition_point(|r| r.pos < lo_pos);
                         let r_hi = r_lo + pc.reads[r_lo..].partition_point(|r| r.pos < hi_pos);
@@ -635,12 +694,15 @@ pub fn run_pass2_call(
             // 3. Double-buffered async pileup render || Inception-v3 GPU inference
             let n_batches = hard_idx.len().div_ceil(batch);
             let render_into = |base: usize, cur_b: usize, dst: &mut [u8]| {
-                dst.fill(0);
+                // Each render thread zeroes its own images; slots past `cur_b` (last batch only)
+                // are zeroed here so the submitted slot matches a fully cleared one.
+                let (live, tail) = dst.split_at_mut(cur_b * DV_IMG_BYTES);
+                tail.fill(0);
                 render_pool.install(|| {
-                    dst[..cur_b * DV_IMG_BYTES]
-                        .par_chunks_mut(DV_IMG_BYTES)
+                    live.par_chunks_mut(DV_IMG_BYTES)
                         .enumerate()
                         .for_each(|(bi, img_slice)| {
+                            img_slice.fill(0);
                             let hi = base + bi;
                             let ex = &pc.examples[hard_idx[hi]];
                             let st = &pc.sites[ex.site_idx];
@@ -705,10 +767,16 @@ pub fn run_pass2_call(
                     if ex.p[2] > ex.p[best] {
                         best = 2;
                     }
-                    let qual = -10.0 * ex.p[0].max(1e-7).log10();
-                    let pmax = ex.p[best].min(1.0 - 1e-7);
+                    let qual = -10.0 * ex.p[0].max(1.25e-10).log10();
+                    let pmax = ex.p[best].min(1.0 - 1.25e-10);
                     let mut gq = (-10.0 * (1.0 - pmax).log10()).round() as i32;
                     let alt_cnt = st.alts[0].stat.cnt;
+                    let is_shadow = st.dp > 0
+                        && ((st.alts[0].kind == 0
+                            && (f64::from(alt_cnt) / f64::from(st.dp)) < 0.12)
+                            || (st.alts[0].kind != 0
+                                && (f64::from(alt_cnt) / f64::from(st.dp)) < 0.06));
+                    let min_pass_qual = if is_shadow { 5.0 } else { 1.0 };
                     let (gt, filter) = if st.dp == 0 || (st.ref_cnt == 0 && alt_cnt == 0) {
                         gq = 0;
                         ("./.", "NoCall")
@@ -718,7 +786,7 @@ pub fn run_pass2_call(
                         } else {
                             ("0/0", "RefCall")
                         }
-                    } else if qual < 1.0 {
+                    } else if qual < min_pass_qual {
                         (if best == 1 { "0/1" } else { "1/1" }, "LowQual")
                     } else {
                         (if best == 1 { "0/1" } else { "1/1" }, "PASS")
@@ -753,7 +821,7 @@ pub fn run_pass2_call(
                     let mut best_alt_i = 0usize;
                     let mut best_alt_q = -1.0f64;
                     for i in 0..k_alts {
-                        let q = -10.0 * pc.examples[st.ex_start + i].p[0].max(1e-7).log10();
+                        let q = -10.0 * pc.examples[st.ex_start + i].p[0].max(1.25e-10).log10();
                         if q > best_alt_q {
                             best_alt_q = q;
                             best_alt_i = i;
@@ -811,8 +879,8 @@ pub fn run_pass2_call(
                             best = i;
                         }
                     }
-                    let qual = -10.0 * gprobs[0].max(1e-7).log10();
-                    let pmax = gprobs[best].min(1.0 - 1e-7);
+                    let qual = -10.0 * gprobs[0].max(1.25e-10).log10();
+                    let pmax = gprobs[best].min(1.0 - 1.25e-10);
                     let mut gq = (-10.0 * (1.0 - pmax).log10()).round() as i32;
                     let ad_sum: u32 = u32::from(st.ref_cnt)
                         + kept.iter().map(|&idx| u32::from(st.alts[idx].stat.cnt)).sum::<u32>();
@@ -914,7 +982,7 @@ pub fn run_pass2_call(
     let wall_s = t_call0.elapsed().as_secs_f64();
     eprintln!(
         "[bmb-dv] PASS 2 COMPLETE: {tot_emitted} variants emitted ({tot_examples} examples, {tot_hard} {} Inception-v3) in {wall_s:.2} s (GPU busy={tot_gpu_s:.2} s, {:.0} img/s) -> {}",
-        dv_backend_label(),
+        backend_label,
         tot_hard as f64 / tot_gpu_s.max(0.01),
         out_vcf.display()
     );
@@ -956,6 +1024,25 @@ mod tests {
         assert_eq!(vaf, "0");
     }
 
+    fn test_allele(
+        kind: u8,
+        snp_base: u8,
+        indel_len: i16,
+        anchor: u8,
+        ins_seq: &[u8],
+    ) -> AltAllele {
+        AltAllele {
+            kind,
+            snp_base,
+            indel_len,
+            anchor,
+            ins_seq: ins_seq.to_vec(),
+            vcf_alt: Vec::new(),
+            stat: crate::prep::BaseStat::default(),
+            stat_all: crate::prep::BaseStat::default(),
+        }
+    }
+
     #[test]
     fn read_supports_allele_excludes_superseded_indel_anchor_for_snp() {
         // Read has 5M 2D 5M starting at pos 10; pos 14 (last M base) is superseded by 2D!
@@ -966,27 +1053,73 @@ mod tests {
             n_cig: 3,
             ..CompactRead::default()
         };
+        let refseq = vec![b'A'; 40];
         let pslice = vec![30u8; 10]; // all 'A' (2-bit 0) with BQ=30
         let cig = vec![5u32 << 4, (2u32 << 4) | 2, 5u32 << 4];
-        let snp = AltAllele {
-            kind: 0,
-            snp_base: b'A',
-            indel_len: 0,
-            ins_seq: Vec::new(),
-            vcf_alt: b"A".to_vec(),
-            stat: crate::prep::BaseStat::default(),
+        let snp = test_allele(0, b'A', 0, 0, &[]);
+        let del = test_allele(2, 0, -2, b'A', &[]);
+        assert!(!read_supports_allele(&rd, &pslice, &cig, &refseq, 14, &snp));
+        assert!(read_supports_allele(&rd, &pslice, &cig, &refseq, 14, &del));
+        assert!(read_supports_allele(&rd, &pslice, &cig, &refseq, 13, &snp));
+    }
+
+    /// M3: INS/DEL support requires the read's own anchor base to match the allele's.
+    #[test]
+    fn read_supports_allele_requires_matching_anchor_base() {
+        // 5M 2I 5M at pos 10: anchor at ref 14, read anchor base 'G', inserted "TT".
+        let rd = CompactRead {
+            pos: 10,
+            end_pos: 20,
+            seq_len: 12,
+            n_cig: 3,
+            ..CompactRead::default()
         };
-        let del = AltAllele {
-            kind: 2,
-            snp_base: 0,
-            indel_len: -2,
-            ins_seq: Vec::new(),
-            vcf_alt: b"A".to_vec(),
-            stat: crate::prep::BaseStat::default(),
+        let refseq = vec![b'A'; 40];
+        let pk = |s: &[u8]| -> Vec<u8> {
+            s.iter()
+                .map(|&b| (crate::index::base_to_2bit(b) << 6) | 30)
+                .collect()
         };
-        assert!(!read_supports_allele(&rd, &pslice, &cig, 14, &snp));
-        assert!(read_supports_allele(&rd, &pslice, &cig, 14, &del));
-        assert!(read_supports_allele(&rd, &pslice, &cig, 13, &snp));
+        let pslice = pk(b"AAAAGTTAAAAA");
+        let cig = vec![5u32 << 4, (2u32 << 4) | 1, 5u32 << 4];
+        let ins_g = test_allele(1, 0, 2, b'G', b"TT");
+        let ins_a = test_allele(1, 0, 2, b'A', b"TT");
+        assert!(read_supports_allele(
+            &rd, &pslice, &cig, &refseq, 14, &ins_g
+        ));
+        assert!(!read_supports_allele(
+            &rd, &pslice, &cig, &refseq, 14, &ins_a
+        ));
+        // The superseded anchor base never supports a SNP.
+        let snp_g = test_allele(0, b'G', 0, 0, &[]);
+        assert!(!read_supports_allele(
+            &rd, &pslice, &cig, &refseq, 14, &snp_g
+        ));
+        // A low-quality insertion (mean BQ < 10) supports nothing.
+        let mut lowq = pslice.clone();
+        lowq[5] = (lowq[5] & 0xC0) | 2;
+        lowq[6] = (lowq[6] & 0xC0) | 2;
+        assert!(!read_supports_allele(&rd, &lowq, &cig, &refseq, 14, &ins_g));
+    }
+
+    /// M1: low-BQ reads are skipped before the 95-row cap, so the rows still fill up.
+    #[test]
+    fn downsample_pileup_reads_fills_rows_after_filtering() {
+        let cands: Vec<usize> = (0..300).collect();
+        // Every third read is rejected (low BQ at the site).
+        let rows = downsample_pileup_reads(cands.clone(), 95, |i| i % 3 != 0, |i| (i / 2) as u32);
+        assert_eq!(rows.len(), 95);
+        assert!(rows.iter().all(|&i| i % 3 != 0));
+        assert!(rows.windows(2).all(|w| (w[0] / 2, w[0]) < (w[1] / 2, w[1])));
+        // Deterministic.
+        assert_eq!(
+            rows,
+            downsample_pileup_reads(cands, 95, |i| i % 3 != 0, |i| (i / 2) as u32)
+        );
+        // At or below the cap nothing is shuffled away: all valid reads are kept.
+        let few: Vec<usize> = (0..90).collect();
+        let rows = downsample_pileup_reads(few, 95, |i| i % 3 != 0, |i| i as u32);
+        assert_eq!(rows.len(), 60);
     }
 
     #[test]

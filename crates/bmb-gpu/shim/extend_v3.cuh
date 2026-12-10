@@ -35,6 +35,7 @@
 #pragma once
 
 #include "bmb_gpu.h"
+#include "warp_compat.cuh"
 
 #include <cuda_runtime.h>
 

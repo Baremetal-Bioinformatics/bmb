@@ -1069,7 +1069,11 @@ pub fn run_cancellable(
         && if cfg!(feature = "hip") {
             std::env::var("BMB_GPU").as_deref() == Ok("1")
         } else {
-            std::env::var("BMB_GPU").as_deref() != Ok("0")
+            match std::env::var("BMB_GPU").as_deref() {
+                Ok("0") => false,
+                Ok(_) => true,
+                Err(_) => bmb_gpu::device_info(0).map_or(true, |d| d.pageable_memory_access),
+            }
         };
     let gpu_budget = env_num("BMB_GPU_BUDGET", 2_000_000_000);
     let gpu_batch = env_num("BMB_GPU_BATCH", 65_536) as usize;

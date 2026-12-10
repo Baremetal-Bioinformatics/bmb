@@ -1,0 +1,23 @@
+# bmb hardware profile: NVIDIA discrete PCIe GPU (CUDA, pageable_memory_access=false).
+# Track 2 (--caller deepvariant) uploads the ~16 GiB dual-scale minimizer index and ~0.9 GiB
+# chunk scratch into VRAM automatically (24+ GiB VRAM; FP8 on sm_89+, FP16 on sm_75..sm_86).
+# Track 1 exact sarek runs on portable CPU when zero-copy pageable host access is unavailable.
+format	bmb-profile/1
+id	nvidia-discrete-cuda
+title	NVIDIA Discrete GPU (CUDA, VRAM staging for Track 2 DeepVariant)
+backend	cuda
+match_arch	any
+min_memory_gib	16
+max_memory_gib	0
+status	experimental
+# Keep Track 1 exact sarek on portable CPU (leave BMB_GPU_SEED unset).
+env	BMB_GPU	0
+env	BMB_GPU_EXTEND	0
+env	BMB_GPU_RESCUE	0
+# Workload fit guidance.
+fit	quick	recommended	Synthetic mini-gate on CPU (<20 s)
+fit	tier0	recommended	Chr20 exome slice on CPU (exact 41/41)
+fit	exome	fits	Track 1 exact on CPU; Track 2 DeepVariant on discrete VRAM (24+ GiB VRAM)
+fit	wgs20	recommended	Track 2 --caller deepvariant in VRAM (24+ GiB VRAM; FP8 sm_89+ / FP16 sm_75+)
+fit	wgs30	recommended	Track 2 --caller deepvariant in VRAM (24+ GiB VRAM; FP8 sm_89+ / FP16 sm_75+)
+evidence	docs/adr/0001-two-gate-native-pipelines.md

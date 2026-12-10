@@ -29,7 +29,7 @@ namespace {
 
 constexpr int DV_K = 21;
 constexpr int DV_MAX_RLEN = 160;
-constexpr int DV_TOPK = 8;
+constexpr int DV_TOPK = 16;
 constexpr int DV_IMG_BYTES = 100 * 221 * 7;
 constexpr int SM_CAP = 8192;
 
@@ -44,12 +44,16 @@ struct DvSeedParams {
 struct DvPairParams {
     uint32_t n_pairs;
     int32_t  rlen;
+    int32_t pestat_low, pestat_high, mate_ceiling;
 };
 
 struct DvPipelines {
     id<MTLComputePipelineState> zero_u32;
     id<MTLComputePipelineState> seed_unique;
     id<MTLComputePipelineState> seed_repeat;
+    id<MTLComputePipelineState> seed_k51;
+    id<MTLComputePipelineState> score_mid;
+    id<MTLComputePipelineState> pair_unique;
     id<MTLComputePipelineState> pair_fast;
     id<MTLComputePipelineState> pair_rescue;
     int status;
@@ -63,9 +67,12 @@ static DvPipelines* dv_pipelines(nm_context* ctx) {
         p.zero_u32    = nm_pipeline(ctx, @"dv_zero_u32_kernel", &st);
         if (!st) p.seed_unique = nm_pipeline(ctx, @"dv_seed_unique_kernel", &st);
         if (!st) p.seed_repeat = nm_pipeline(ctx, @"dv_seed_repeat_kernel", &st);
+        if (!st) p.seed_k51 = nm_pipeline(ctx, @"dv_seed_k51_kernel", &st);
+        if (!st) p.score_mid = nm_pipeline(ctx, @"dv_score_mid_kernel", &st);
+        if (!st) p.pair_unique = nm_pipeline(ctx, @"dv_pair_unique_kernel", &st);
         if (!st) p.pair_fast   = nm_pipeline(ctx, @"dv_score_and_pair_fast_kernel", &st);
         if (!st) p.pair_rescue = nm_pipeline(ctx, @"dv_score_and_pair_rescue_kernel", &st);
-        if (!st && (p.seed_repeat.threadExecutionWidth != 32
+        if (!st && (p.seed_repeat.threadExecutionWidth != 32 || p.seed_k51.threadExecutionWidth != 32
                     || p.pair_rescue.threadExecutionWidth != 32)) {
             st = NM_PIPELINE;
         }
@@ -139,24 +146,27 @@ extern "C" int bmb_dv_minalign_batch(
     bmb_stream stream, const bmb_dv_index* idx,
     const uint8_t* r1_2b, const uint8_t* r2_2b, uint32_t n_pairs,
     const bmb_dv_align_scratch* scratch, bmb_dv_pair_out* out,
+    int pestat_low, int pestat_high, const int16_t* isz_pen, int seed_reads,
     float* out_ms
 ) {
     if (n_pairs == 0) {
         if (out_ms) *out_ms = 0.0f;
         return NM_OK;
     }
-    if (!idx || !r1_2b || !r2_2b || !scratch || !out) return NM_INVALID;
-    if (!idx->ref_flat || !idx->contig_offs || !idx->contig_lens || !idx->ht
+    if (!idx || !r1_2b || !r2_2b || !scratch || !out || !isz_pen || pestat_low < 0 || pestat_high < pestat_low) return NM_INVALID;
+    if (!idx->ref_flat || !idx->contig_offs || !idx->contig_lens || !idx->ht || (idx->ht2_mask && !idx->ht2)
+        || (idx->postings2_len > 0 && !idx->postings2)
         || (idx->postings_len > 0 && !idx->postings)) {
         return NM_INVALID;
     }
     if (!scratch->top1 || !scratch->top2 || !scratch->rep1 || !scratch->rep2
-        || !scratch->mocc1 || !scratch->mocc2 || !scratch->slow_idx || !scratch->slow_cnt) {
+        || !scratch->mocc1 || !scratch->mocc2 || !scratch->slow_idx || !scratch->slow_cnt
+        || !scratch->rescue_scores || !scratch->k51_idx || !scratch->k51_cnt) {
         return NM_INVALID;
     }
     if (n_pairs > scratch->cap_pairs) return NM_INVALID;
     if (idx->read_len < (uint32_t)DV_K || idx->read_len > (uint32_t)DV_MAX_RLEN) return NM_INVALID;
-    if (idx->ht_bits == 0 || idx->ht_bits > 30) return NM_INVALID;
+    if (idx->ht_bits == 0 || idx->ht_bits > 30 || idx->ht2_mask >= (1ULL << 28)) return NM_INVALID;
     if (idx->n_contigs == 0 || idx->ref_len == 0) return NM_INVALID;
 
     @autoreleasepool {
@@ -168,6 +178,7 @@ extern "C" int bmb_dv_minalign_batch(
         id<MTLCommandQueue> queue = stream ? (__bridge id<MTLCommandQueue>)stream : ctx->queue;
         if (!queue) return NM_INVALID;
 
+        const size_t ht2_bytes = (idx->ht2_mask + 1) * sizeof(bmb_dv_slot);
         const size_t ht_bytes = ((size_t)1 << idx->ht_bits) * sizeof(bmb_dv_slot);
         const size_t post_bytes = idx->postings_len ? (idx->postings_len * sizeof(uint64_t)) : sizeof(uint64_t);
         const size_t reads_bytes = (size_t)n_pairs * (size_t)idx->read_len;
@@ -179,7 +190,8 @@ extern "C" int bmb_dv_minalign_batch(
         NSUInteger off_ref = 0, off_coffs = 0, off_clens = 0, off_ht = 0, off_post = 0;
         NSUInteger off_r1 = 0, off_r2 = 0, off_top1 = 0, off_top2 = 0;
         NSUInteger off_rep1 = 0, off_rep2 = 0, off_mocc1 = 0, off_mocc2 = 0;
-        NSUInteger off_sidx = 0, off_scnt = 0, off_out = 0;
+        NSUInteger off_pen = 0, off_ht2 = 0, off_post2 = 0, off_kidx = 0, off_kcnt = 0;
+        NSUInteger off_scores = 0, off_sidx = 0, off_scnt = 0, off_out = 0;
 
         id<MTLBuffer> b_ref   = nm_bind(ctx, idx->ref_flat, idx->ref_len, &off_ref);
         id<MTLBuffer> b_coffs = nm_bind(ctx, idx->contig_offs, (size_t)idx->n_contigs * sizeof(uint64_t), &off_coffs);
@@ -199,11 +211,20 @@ extern "C" int bmb_dv_minalign_batch(
         id<MTLBuffer> b_mocc1 = nm_bind(ctx, scratch->mocc1, u8_bytes, &off_mocc1);
         id<MTLBuffer> b_mocc2 = nm_bind(ctx, scratch->mocc2, u8_bytes, &off_mocc2);
         id<MTLBuffer> b_sidx  = nm_bind(ctx, scratch->slow_idx, slow_idx_bytes, &off_sidx);
+        id<MTLBuffer> b_kidx = nm_bind(ctx, scratch->k51_idx, slow_idx_bytes, &off_kidx);
+        id<MTLBuffer> b_kcnt = nm_bind(ctx, scratch->k51_cnt, sizeof(uint32_t), &off_kcnt);
+        id<MTLBuffer> b_ht2 = idx->ht2_mask ? nm_bind(ctx, idx->ht2, ht2_bytes, &off_ht2) : nil;
+        id<MTLBuffer> b_post2 = idx->postings2_len
+            ? nm_bind(ctx, idx->postings2, idx->postings2_len * sizeof(uint64_t), &off_post2) : b_scnt;
+        if (!idx->postings2_len) off_post2 = off_scnt;
+        id<MTLBuffer> b_pen   = nm_bind(ctx, isz_pen, 4096 * sizeof(int16_t), &off_pen);
         id<MTLBuffer> b_out   = nm_bind(ctx, out, out_bytes, &off_out);
 
-        if (!b_ref || !b_coffs || !b_clens || !b_ht || !b_post || !b_r1 || !b_r2
+        id<MTLBuffer> b_scores = nm_bind(ctx, scratch->rescue_scores,
+            u8_bytes * 2 * DV_TOPK * sizeof(uint16_t), &off_scores);
+        if (!b_scores || !b_ref || !b_coffs || !b_clens || !b_ht || !b_post || !b_r1 || !b_r2
             || !b_top1 || !b_top2 || !b_rep1 || !b_rep2 || !b_mocc1 || !b_mocc2
-            || !b_sidx || !b_scnt || !b_out) {
+            || !b_sidx || !b_scnt || !b_out || !b_pen || !b_kidx || !b_kcnt || (idx->ht2_mask && !b_ht2) || !b_post2) {
             return NM_WRAP;
         }
 
@@ -221,18 +242,43 @@ extern "C" int bmb_dv_minalign_batch(
         DvPairParams pp = {};
         pp.n_pairs = n_pairs;
         pp.rlen = (int32_t)idx->read_len;
+        pp.pestat_low = pestat_low;
+        pp.pestat_high = pestat_high;
+        pp.mate_ceiling = pp.rlen;
+        for (int j = 0; j < 4096; ++j) pp.mate_ceiling = std::max(pp.mate_ceiling, pp.rlen - int(isz_pen[j]));
 
-        const NSUInteger blocks = (NSUInteger)((n_pairs + 255u) / 256u);
-        const NSUInteger repeat_tgs = std::min<NSUInteger>(std::max<NSUInteger>(128, blocks), 4096);
-        const NSUInteger rescue_tgs = std::min<NSUInteger>(std::max<NSUInteger>(64, blocks / 2), 4096);
+        const NSUInteger blocks = (NSUInteger(n_pairs) + 255) / 256;
+        const NSUInteger repeat_tgs = std::min<NSUInteger>(std::max<NSUInteger>(256, blocks * 2), 8192);
+        const NSUInteger rescue_tgs = std::min<NSUInteger>(std::max<NSUInteger>(64, blocks * 4), 16384);
 
+        DvSeedParams sp2 = sp;
+        sp2.ht_mask = idx->ht2_mask;
+        sp2.max_occ = idx->max_occ2;
+
+        static const bool profile = getenv("BMB_DV_PROFILE") != nullptr;
+        double elapsed_ms = 0, t[8] = {};
+        uint32_t slow_count[2] = {}, k51_count[2] = {};
+        auto finish_profile_segment = [&](double& ms) -> bool {
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (cmd.status != MTLCommandBufferStatusCompleted) return false;
+            ms = (cmd.GPUEndTime - cmd.GPUStartTime) * 1e3;
+            elapsed_ms += ms;
+            cmd = [queue commandBuffer];
+            enc = [cmd computeCommandEncoder];
+            return enc != nil;
+        };
         auto encode_seed = [&](id<MTLBuffer> b_reads, NSUInteger off_reads,
                                id<MTLBuffer> b_top, NSUInteger off_top,
                                id<MTLBuffer> b_rep, NSUInteger off_rep,
-                               id<MTLBuffer> b_mocc, NSUInteger off_mocc) {
+                               id<MTLBuffer> b_mocc, NSUInteger off_mocc, int mate) -> bool {
             // 1. Zero slow_cnt
             [enc setComputePipelineState:p->zero_u32];
             [enc setBuffer:b_scnt offset:off_scnt atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+
+            [enc setBuffer:b_kcnt offset:off_kcnt atIndex:0];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
 
             // 2. Stage 1a: unique fast path
@@ -247,29 +293,48 @@ extern "C" int bmb_dv_minalign_batch(
             [enc setBytes:&sp length:sizeof(sp) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(blocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            // 3. Stage 1b: simdgroup-cooperative repeat seeder (4 warps = 128 threads/tg)
-            [enc setComputePipelineState:p->seed_repeat];
-            [enc setBuffer:b_reads offset:off_reads atIndex:0];
-            [enc setBuffer:b_ht    offset:off_ht    atIndex:1];
-            [enc setBuffer:b_post  offset:off_post  atIndex:2];
-            [enc setBuffer:b_sidx  offset:off_sidx  atIndex:3];
-            [enc setBuffer:b_scnt  offset:off_scnt  atIndex:4];
-            [enc setBuffer:b_top   offset:off_top   atIndex:5];
-            [enc setBuffer:b_rep   offset:off_rep   atIndex:6];
-            [enc setBuffer:b_mocc  offset:off_mocc  atIndex:7];
-            [enc setBytes:&sp length:sizeof(sp) atIndex:8];
-            [enc dispatchThreadgroups:MTLSizeMake(repeat_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            const int seg = (mate - 1) * 3;
+            if (profile && !finish_profile_segment(t[seg])) return false;
+            // 3. Stage 1b: simdgroup-cooperative repeat seeder (2 warps = 64 threads/tg, LTAB=256)
+            for (int tier = 1; tier <= (idx->ht2_mask ? 2 : 1); ++tier) {
+                bool long_seed = tier == 2;
+                [enc setComputePipelineState:(long_seed ? p->seed_k51 : p->seed_repeat)];
+                [enc setBuffer:b_reads offset:off_reads atIndex:0];
+                [enc setBuffer:(long_seed ? b_ht2 : b_ht) offset:(long_seed ? off_ht2 : off_ht) atIndex:1];
+                [enc setBuffer:(long_seed ? b_post2 : b_post) offset:(long_seed ? off_post2 : off_post) atIndex:2];
+                [enc setBuffer:(long_seed ? b_kidx : b_sidx) offset:(long_seed ? off_kidx : off_sidx) atIndex:3];
+                [enc setBuffer:(long_seed ? b_kcnt : b_scnt) offset:(long_seed ? off_kcnt : off_scnt) atIndex:4];
+                [enc setBuffer:b_top   offset:off_top   atIndex:5];
+                [enc setBuffer:b_rep   offset:off_rep   atIndex:6];
+                [enc setBuffer:b_mocc  offset:off_mocc  atIndex:7];
+                [enc setBytes:(long_seed ? &sp2 : &sp) length:sizeof(sp) atIndex:8];
+                [enc setBuffer:b_kidx offset:off_kidx atIndex:9];
+                [enc setBuffer:b_kcnt offset:off_kcnt atIndex:10];
+                [enc dispatchThreadgroups:MTLSizeMake(repeat_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                if (profile) {
+                    if (!finish_profile_segment(t[seg + tier])) return false;
+                    slow_count[mate - 1] = *scratch->slow_cnt;
+                    k51_count[mate - 1] = *scratch->k51_cnt;
+                }
+            }
+            return true;
         };
 
-        encode_seed(b_r1, off_r1, b_top1, off_top1, b_rep1, off_rep1, b_mocc1, off_mocc1);
-        encode_seed(b_r2, off_r2, b_top2, off_top2, b_rep2, off_rep2, b_mocc2, off_mocc2);
+        if (seed_reads) {
+            if (!encode_seed(b_r1, off_r1, b_top1, off_top1, b_rep1, off_rep1, b_mocc1, off_mocc1, 1)) return NM_COMMAND;
+            if (!encode_seed(b_r2, off_r2, b_top2, off_top2, b_rep2, off_rep2, b_mocc2, off_mocc2, 2)) return NM_COMMAND;
+        }
 
         // Stage 2: zero slow_cnt -> pair fast -> pair rescue
         [enc setComputePipelineState:p->zero_u32];
         [enc setBuffer:b_scnt offset:off_scnt atIndex:0];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
 
-        [enc setComputePipelineState:p->pair_fast];
+        // Reuse the completed k51 queue for pairs needing multi-candidate scoring.
+        [enc setBuffer:b_kcnt offset:off_kcnt atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+
+        [enc setComputePipelineState:p->pair_unique];
         [enc setBuffer:b_r1    offset:off_r1    atIndex:0];
         [enc setBuffer:b_r2    offset:off_r2    atIndex:1];
         [enc setBuffer:b_top1  offset:off_top1  atIndex:2];
@@ -281,12 +346,25 @@ extern "C" int bmb_dv_minalign_batch(
         [enc setBuffer:b_ref   offset:off_ref   atIndex:8];
         [enc setBuffer:b_coffs offset:off_coffs atIndex:9];
         [enc setBuffer:b_clens offset:off_clens atIndex:10];
-        [enc setBuffer:b_sidx  offset:off_sidx  atIndex:11];
-        [enc setBuffer:b_scnt  offset:off_scnt  atIndex:12];
+        [enc setBuffer:b_kidx  offset:off_kidx  atIndex:11];
+        [enc setBuffer:b_kcnt  offset:off_kcnt  atIndex:12];
         [enc setBuffer:b_out   offset:off_out   atIndex:13];
         [enc setBytes:&pp length:sizeof(pp) atIndex:14];
+        [enc setBuffer:b_pen offset:off_pen atIndex:15];
         [enc dispatchThreadgroups:MTLSizeMake(blocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+        [enc setComputePipelineState:p->score_mid];
+        [enc setBuffer:b_sidx offset:off_sidx atIndex:11];
+        [enc setBuffer:b_scnt offset:off_scnt atIndex:12];
+        [enc setBuffer:b_scores offset:off_scores atIndex:16];
+        [enc setBuffer:b_kidx offset:off_kidx atIndex:17];
+        [enc setBuffer:b_kcnt offset:off_kcnt atIndex:18];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger(n_pairs) + 31) / 32, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        [enc setComputePipelineState:p->pair_fast];
+        [enc dispatchThreadgroups:MTLSizeMake(blocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        if (profile && !finish_profile_segment(t[6])) return NM_COMMAND;
         [enc setComputePipelineState:p->pair_rescue];
         [enc setBuffer:b_r1    offset:off_r1    atIndex:0];
         [enc setBuffer:b_r2    offset:off_r2    atIndex:1];
@@ -303,6 +381,9 @@ extern "C" int bmb_dv_minalign_batch(
         [enc setBuffer:b_clens offset:off_clens atIndex:12];
         [enc setBuffer:b_out   offset:off_out   atIndex:13];
         [enc setBytes:&pp length:sizeof(pp) atIndex:14];
+        [enc setBuffer:b_pen offset:off_pen atIndex:15];
+        [enc setBuffer:b_scores offset:off_scores atIndex:16];
+        [enc setBuffer:b_kidx offset:off_kidx atIndex:17];
         [enc dispatchThreadgroups:MTLSizeMake(rescue_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         [enc endEncoding];
@@ -312,7 +393,15 @@ extern "C" int bmb_dv_minalign_batch(
             NSLog(@"bmb-gpu: dv_minalign failed: %@", cmd.error);
             return NM_COMMAND;
         }
-        if (out_ms) *out_ms = (float)((cmd.GPUEndTime - cmd.GPUStartTime) * 1e3);
+        if (profile || out_ms) {
+            t[7] = (cmd.GPUEndTime - cmd.GPUStartTime) * 1e3;
+            elapsed_ms += t[7];
+            if (out_ms) *out_ms = (float)elapsed_ms;
+            if (profile) fprintf(stderr,
+                "[dv-gpu-prof] n=%u | r1_u=%.1fms r1_rep=%.1fms(%u) r1_k51=%.1fms(%u) | r2_u=%.1fms r2_rep=%.1fms(%u) r2_k51=%.1fms(%u) | pair_fast=%.1fms pair_resc=%.1fms(%u) | sum=%.1fms\n",
+                n_pairs, t[0], t[1], slow_count[0], t[2], k51_count[0], t[3], t[4],
+                slow_count[1], t[5], k51_count[1], t[6], t[7], *scratch->slow_cnt, elapsed_ms);
+        }
         return NM_OK;
     }
 }
@@ -744,6 +833,11 @@ extern "C" int bmb_dv_engine_create(
 
 extern "C" int bmb_dv_engine_batch_size(bmb_dv_engine eng) {
     return eng ? eng->batch_size : 0;
+}
+
+extern "C" int bmb_dv_engine_is_fp8(bmb_dv_engine eng) {
+    (void)eng;
+    return 0;
 }
 
 extern "C" int bmb_dv_small_model_batch(bmb_dv_engine eng, const float* feats, uint32_t n, float* out_probs) {

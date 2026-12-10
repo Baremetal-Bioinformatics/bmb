@@ -320,9 +320,11 @@ results.
 
 ## Native DeepVariant germline calling (`--caller deepvariant`)
 
-Track 2 ([ADR-0001](docs/adr/0001-two-gate-native-pipelines.md)) pairs a clean-room GPU minimizer
-aligner (`bmb-dv`) with DeepVariant 1.10.0 Small Model MLP + Inception-v3 inference on NVIDIA CUDA
-(FP8-E4M3 CUDA Graph) and Apple Silicon Metal 3.1 (FP16 `MPSGraph`). Unlike Track 1 (`--caller gatk`),
+Track 2 ([ADR-0001](docs/adr/0001-two-gate-native-pipelines.md)) pairs a clean-room dual-scale GPU
+minimizer aligner (`bmb-dv`, `k=21/w=11` primary + `k=51/w=7` repeat rescue, learned chunk-0 BWA
+insert-size model) and local De Bruijn realigner with DeepVariant 1.10.0 Small Model MLP +
+Inception-v3 inference on NVIDIA CUDA (FP8-E4M3 CUDA Graph on `sm_89+`, FP16 fallback on
+`sm_75..sm_86`) and Apple Silicon Metal 3.1 (FP16 `MPSGraph`). Unlike Track 1 (`--caller gatk`),
 this mode does **not** claim record parity with `sarek 3.10.0` or stock DeepVariant; it is gated on
 GIAB v4.2.1 biological truth (`rtg-tools 3.12.1 vcfeval`) and bit-identical repeatability across
 runs.
@@ -337,24 +339,34 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
 
 | Sample & depth | Platform & backend | Wall time (E2E, warm index cache) | GIAB v4.2.1 Overall (P / R / **F1**) | SNPs **F1** | Indels **F1** | Total errors (FP + FN) | Repeatability / notes |
 |---|---|---:|---|---:|---:|---:|---|
-| **HG002 30×** (`SRR14724532`, `711.6M` reads) | 1× Apple Mac Studio M5 Ultra (Metal 3.1 + FP16 `MPSGraph`, `batch=256`) | **4 min 20 s** (`260.1 s`: P1 `142.1 s` + P2 `112.9 s`) | `0.9970 / 0.9919 /` **`0.9945`** (`3,859,067` TP) | **`0.9947`** | **`0.9926`** | `43,053` (`11,596` + `31,457`) | `37.1 GiB` peak RSS; full 30× 2× bit-identical (`0` diffs across `7.27M` records) |
-| **HG002 30×** (`SRR14724532`, `711.6M` reads) | 1× NVIDIA DGX Spark (CUDA FP8-E4M3 Graph, `batch=64`) | **9 min 32 s** (`572.0 s`: P1 `284.2 s` + P2 `282.0 s`) | `0.9970 / 0.9919 /` **`0.9945`** (`3,859,200` TP) | **`0.9947`** | **`0.9927`** | `43,003` (`11,679` + `31,324`) | `chr20` 2× bit-identical; earlier `578 s` DGX Spark run drew **25.2 Wh** AC wall energy (`157 W` mean, ±1–2 Wh) |
-| **HG001 20×** (held-out NovaSeq PCR-free, `481.5M` reads) | 1× NVIDIA DGX Spark (CUDA FP8-E4M3 Graph, `batch=64`) | **8 min 07 s** (`486.5 s`: P1 `195.4 s` + P2 `285.6 s`) | `0.9944 / 0.9904 /` **`0.9924`** (`0.9926` @ Q5; `3,686,419` TP) | **`0.9932`** | **`0.9872`** | `56,419` (`20,827` + `35,592`) | Unseen female (XX) GIAB sample; zero HG001 tuning |
+| **HG002 30×** (`SRR14724532`, `711.6M` reads) | 1× Apple Mac Studio M5 Ultra (Metal 3.1 + FP16 `MPSGraph`, `batch=256`) | **4 min 48 s** (`288.4 s`: P1 `150.9 s` + P2 `130.6 s`) | `0.9980 / 0.9940 /` **`0.9960`** (`3,867,052` TP; `@ Q4: 30,922` err) | **`0.9962`** | **`0.9950`** | `31,076` (`7,604` + `23,472`) | `-27.8%` errors vs initial `0.9945` (`43,053`); `chr20` 2× bit-identical; `26,269 img/s` Pass 2 |
+| **HG002 30×** (`SRR14724532`, `711.6M` reads) | 1× NVIDIA DGX Spark (CUDA FP8-E4M3 Graph, `batch=256`) | **12 min 54 s** (`774.2 s`: P1 `441.3 s` + P2 `325.7 s`) | `0.9981 / 0.9940 /` **`0.9960`** (`3,867,096` TP; `@ Q4: 30,748` err) | **`0.9962`** | **`0.9950`** | `30,953` (`7,525` + `23,428`) | `-28.0%` errors vs initial `0.9945` (`43,003`); `chr20` 2× bit-identical; `10,360 img/s` Pass 2 |
+| **HG001 20×** (held-out NovaSeq PCR-free, `481.5M` reads) | 1× NVIDIA DGX Spark (CUDA FP8-E4M3 Graph, `batch=256`) | **9 min 15 s** (`555.1 s`: P1 `229.9 s` + P2 `318.0 s`) | `0.9955 / 0.9925 /` **`0.9940`** (`0.9941` @ Q4; `3,693,944` TP) | **`0.9947`** | **`0.9891`** | `44,649` (`16,582` + `28,067`) | `-20.9%` errors vs initial `0.9924` (`56,419`); unseen female (XX) sample, zero HG001 tuning |
 
 - **Matching alignment and candidate counts (CUDA vs. Metal):** On 30× HG002, CUDA FP8 and Metal
-  FP16 keep the same count of `MQ >= 5` reads (`652,135,446`), generate the same count of
-  candidate examples (`7,267,871`), and reach the same rounded `0.9945` Overall GIAB F1, with
-  minor FP8 vs. FP16 quantization differences on individual calls (`3,859,200` vs. `3,859,067` TP;
-  `43,003` vs. `43,053` total errors; Indel F1 `0.9927` vs. `0.9926`).
+  FP16 keep the exact same count of `MQ >= 5` reads (`660,334,858`; `99.07%` mapped, `97.05%` proper
+  pairs), generate the exact same count of candidate examples (`8,937,659`, with `3,191,090` hard
+  Inception-v3 examples after Small Model triage), and reach **`0.9960`** Overall GIAB F1
+  (`0.9962` SNP, `0.9950` Indel), with minor FP8 vs. FP16 quantization differences on individual
+  calls (`3,867,096` vs. `3,867,052` TP; `30,953` vs. `31,076` total errors).
 - **Same-hardware wall-time comparison (30× HG002, Track 2 DeepVariant vs. Track 1 exact):**
-  - **Apple Mac Studio M5 Ultra:** `4 min 20 s` (`260 s`) vs. `25 min 34 s` (`1,534 s`) fused exact
-    `bmb germline` (**`5.9×` faster** on the same machine, different caller/index policy).
-  - **NVIDIA DGX Spark:** `9 min 32 s` (`572 s`) vs. `51 min 43 s` (`3,103 s`) fused exact
-    `bmb germline` (**`5.4×` faster**) and vs. `11 h 24 min` (`41,044 s`) `nf-core/sarek 3.10.0`
-    (**`72×` faster**, different caller/index policy).
+  - **Apple Mac Studio M5 Ultra:** `4 min 48 s` (`288 s`) vs. `25 min 34 s` (`1,534 s`) fused exact
+    `bmb germline` (**`5.3×` faster** on the same machine, different caller/index policy).
+  - **NVIDIA DGX Spark:** `12 min 54 s` (`774 s`) vs. `51 min 43 s` (`3,103 s`) fused exact
+    `bmb germline` (**`4.0×` faster**) and vs. `11 h 24 min` (`41,044 s`) `nf-core/sarek 3.10.0`
+    (**`53×` faster**, different caller/index policy).
+- **Discrete NVIDIA PCIe GPUs (experimental):** On discrete PCIe GPUs without hardware-unified
+  pageable host access (`sm_75..sm_121`, including open-kernel-module HMM hosts), `DvAlignSession`
+  uploads the `15.83 GiB` `BMBDVIX4` index and `~0.9 GiB` chunk scratch into VRAM once during Pass 1
+  and releases them before Pass 2 (`24+ GiB` VRAM required for full GRCh38). Inference selects
+  FP8-E4M3 on `sm_89+` (`357.1 MiB / 512 MiB` budget at `batch=256`) and FP16 on `sm_75..sm_86`
+  (`506.8 MiB / 512 MiB` at `batch=256`, with automatic batch halving if needed). Verified on GB10
+  via forced `BMB_DV_DISCRETE_VRAM=1` (`chr20` VCF byte-identical to unified FP8) and
+  `BMB_DV_DISCRETE_VRAM=1 BMB_DV_FP16=1` (`109,282` `chr20` calls, matching Metal FP16); physical
+  discrete PCIe card wall times are not yet measured.
 - **Disclosures:**
-  - **Warm index cache:** Reported wall times use a prebuilt `~12 GiB` versioned minimizer index
-    cache (`BMBDVIX3`, keyed by FASTA SHA-256 under `$XDG_CACHE_HOME/bmb/index/` or
+  - **Warm index cache:** Reported wall times use a prebuilt `15.83 GiB` versioned dual-scale
+    minimizer index cache (`BMBDVIX4`, keyed by FASTA SHA-256 under `$XDG_CACHE_HOME/bmb/index/` or
     `~/.cache/bmb/index/`); the first run on a new reference builds and caches it from FASTA.
   - **Contig scope:** The minimizer index covers the 2,580 non-ALT GRCh38 contigs (excluding
     `*_alt` and `HLA-*` alternative-locus contigs); variant calling and output VCF emission cover
@@ -362,10 +374,10 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
   - **Output format:** `bmb-dv` writes `.vcf.gz` + `.vcf.gz.tbi` (`##source=bmb-dv`,
     `GT:GQ:DP:AD:VAF:PL`, `PASS`/`RefCall`/`LowQual`/`NoCall`) and does not emit an aligned BAM/CRAM.
   - **HG001 depth:** HG001 was evaluated at 20× depth (`32.3%` fewer reads than 30× HG002), where
-    sensitivity is naturally lower (`0.9904` vs. `0.9919`).
-  - **Wall-meter energy:** The `25.2 Wh` AC wall reading (trapezoid integration including `27.1 W`
-    idle baseline at ~67 s inline PDU polling, `±1–2 Wh` edge uncertainty) was recorded on an
-    earlier `578 s` DGX Spark run (`0.9945` F1) rather than the `572 s` run.
+    sensitivity is naturally lower (`0.9925` vs. `0.9940`).
+  - **Wall-meter energy:** An earlier `578 s` DGX Spark `BMBDVIX3` run (`0.9945` F1) drew `25.2 Wh`
+    AC wall energy (`157 W` mean, inline PDU, `±1–2 Wh`); wall-meter energy has not yet been
+    re-recorded for the `774 s` `BMBDVIX4` `0.9960` F1 run.
 
 ```bash
 # GIAB v4.2.1 evaluation command (rtg-tools 3.12.1)

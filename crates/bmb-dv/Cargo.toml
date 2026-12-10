@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+bmb-align.workspace = true
 bmb-gate.workspace = true
 bmb-gpu.workspace = true
 bmb-io.workspace = true

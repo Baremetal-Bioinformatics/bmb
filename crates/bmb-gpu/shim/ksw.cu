@@ -5,6 +5,7 @@
 #include "bmb_gpu.h"
 #include "ticket.cuh"
 #include "host_map.cuh"
+#include "warp_compat.cuh"
 
 #include <cuda_runtime.h>
 

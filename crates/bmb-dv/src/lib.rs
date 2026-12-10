@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bmb_gpu::dv::{DvEngine, dv_backend_label, dv_is_available};
+use bmb_gpu::dv::{DvEngine, dv_is_available};
 
 use crate::align::{Pass1Stats, run_pass1_align};
 use crate::call::{Pass2Stats, acquire_output_lock, run_pass2_call};
@@ -290,6 +290,8 @@ pub fn run_germline_dv(cfg: &DvConfig) -> io::Result<DvRunReport> {
     };
 
     // 2. Pass 1: streaming GPU minimizer alignment -> per-contig packed spill.
+    //    Discrete-GPU VRAM staging is scoped to `DvAlignSession` inside Pass 1 and
+    //    released automatically before Pass 2 begins.
     let pass1 = run_pass1_align(&index, &cfg.fastq1, &cfg.fastq2, &cfg.spill_dir)?;
 
     // Extract ASCII primary contig references (~0.5 s), then drop the ~12 GiB minimizer
@@ -311,8 +313,8 @@ pub fn run_germline_dv(cfg: &DvConfig) -> io::Result<DvRunReport> {
     drop(verified_models);
     eprintln!(
         "[bmb-dv] initialized DeepVariant 1.10.0 {} engine (batch={}) in {:.2} s",
-        dv_backend_label(),
-        cfg.batch_size,
+        engine.backend_label(),
+        engine.batch_size(),
         t_eng.elapsed().as_secs_f64()
     );
 

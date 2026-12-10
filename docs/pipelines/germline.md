@@ -1,0 +1,163 @@
+# Germline variant calling (`bmb germline`)
+
+`bmb germline` (alias `bmb run`) takes paired FASTQs to a VCF in one process. It has two
+modes:
+
+- **Track 1, the default, is exact.** It reproduces nf-core/sarek 3.10.0's germline path
+  (fastp 1.1.0, BWA-MEM 0.7.19, MarkDuplicates, BQSR and HaplotypeCaller from GATK
+  4.6.2.0) and writes VCF records identical to sarek's. It is exact on every test tier
+  up to a 30× genome and on eleven datasets from seven individuals.
+- **Track 2, `--caller deepvariant`, is fast but not exact.** It pairs a GPU aligner with
+  a native implementation of DeepVariant 1.10.0. It is held to GIAB truth benchmarks and
+  to bit-identical repeat runs instead of to sarek
+  ([ADR-0001](../adr/0001-two-gate-native-pipelines.md)).
+
+New to `bmb`? Start with [GETTING-STARTED.md](../GETTING-STARTED.md).
+
+## What you need
+
+- **A build for your machine.** Track 1 runs on every platform: CUDA (DGX Spark, the
+  primary platform), Metal and HIP (both experimental), and CPU only. Track 2 needs a
+  CUDA or Metal build.
+- **Paired FASTQs**, gzip or BGZF, one pair per lane.
+- **The iGenomes `GATK.GRCh38` reference directory.** See
+  [Getting started, step 4](../GETTING-STARTED.md#4-get-the-reference). dbSNP and the
+  BQSR known sites are read from inside it unless you pass `--dbsnp` or `--known-sites`.
+- **A targets BED**, the file sarek gets as `--intervals`. For a genome that is
+  `Annotation/intervals/wgs_calling_regions_noseconds.hg38.bed` from the bundle. For an
+  exome it is your capture kit's targets.
+- **Memory:** a 30× genome peaked at 77 GB on the DGX Spark in the default mode, and at
+  169 GB on a Mac Studio M5 Ultra, whose profile trades memory for speed. A 24 GiB Mac has
+  run the chr20 exome slice and the 30× chr20 slice end to end with the
+  `apple-metal-compact` profile; a full exome from FASTQ has not been measured there.
+  Run `bmb doctor` for what fits your machine.
+
+## Run it
+
+```bash
+bmb germline --profile auto \
+  --fastq1 sample_R1.fastq.gz --fastq2 sample_R2.fastq.gz \
+  --reference /path/to/GATK.GRCh38 \
+  --targets /path/to/targets.bed \
+  --sample PATIENT1_S1 --prefix S1 \
+  --outdir out/
+```
+
+`--sample` is the VCF sample name and read-group `SM` (sarek's `<patient>_<sample>`).
+`--prefix` is the file prefix and library name (sarek's samplesheet `sample`). Both are
+required, and there is no default identity.
+
+Common variants:
+
+```bash
+# Several lanes: one --fastq1/--fastq2 pair per lane, in samplesheet order.
+bmb germline --profile auto \
+  --fastq1 L1_R1.fastq.gz --fastq2 L1_R2.fastq.gz --lane L1 \
+  --fastq1 L2_R1.fastq.gz --fastq2 L2_R2.fastq.gz --lane L2 \
+  --reference /path/to/GATK.GRCh38 --targets targets.bed \
+  --sample PATIENT1_S1 --prefix S1 --outdir out/
+
+# Keep alignments as CRAM (sarek's default output), and emit a GVCF.
+bmb germline ... --alignments cram --emit-gvcf
+
+# sarek's default QC reports; add --wes for an exome.
+bmb germline ... --reports --wes
+```
+
+| Flag | sarek equivalent | Effect |
+|---|---|---|
+| *(default)* `--alignments none` | none | Fused FASTQ → VCF. No intermediate alignment files |
+| `--alignments cram` | default | Publish `md.cram` and `recal.cram` |
+| `--alignments bam` | `--save_output_as_bam` | Publish `md.bam` and `recal.bam` |
+| `--save-mapped true` | `--save_mapped` | Publish the per-chunk sorted BAMs in `mapped/` |
+| `--emit-gvcf` | `--joint_germline` | GVCF with reference-confidence blocks, plus a single-sample `joint_germline.vcf.gz` |
+| `--reports` (with `--wes` for exomes) | default QC | fastp, FastQC text, samtools stats, mosdepth, bcftools and vcftools reports in sarek's layout |
+| `--write-intermediates` | none | Every stage-boundary artifact, for debugging and gating |
+
+[RUNNING.md](../RUNNING.md) covers hardware profiles, hand tuning, smaller machines and
+resuming a run with `--resume-from`. `bmb germline --help` lists every flag.
+
+## Outputs
+
+Files land directly in `--outdir`:
+
+| File | When |
+|---|---|
+| `<prefix>.haplotypecaller.vcf.gz` | Always (Track 1) |
+| `<prefix>.haplotypecaller.g.vcf.gz` and `joint_variant_calling/joint_germline.vcf.gz` | `--emit-gvcf` |
+| `<prefix>.md.cram`, `<prefix>.recal.cram` and their `.crai` | `--alignments cram` |
+| `<prefix>.md.bam`, `<prefix>.recal.bam` | `--alignments bam` |
+| `reports/` | `--reports`, in sarek's directory layout |
+| `mapped/`, `prep/`, `<prefix>.md.metrics`, `<prefix>.recal.table` | `--save-mapped` or `--write-intermediates` |
+| `stages.tsv` | Always: wall time per stage |
+| `<prefix>.deepvariant.vcf.gz` and `.tbi` | `--caller deepvariant` |
+
+The VCF header is identical to sarek's apart from `##GATKCommandLine`, which records the
+command that ran.
+
+## Check it
+
+- `bmb bench --tier quick` runs the whole pipeline on a synthetic mini-genome and checks
+  41 artifacts against sarek's digests. It takes seconds and needs no downloads.
+- `bmb verify` runs pinned sarek 3.10.0 next to `bmb` on a slice of your own reads and
+  compares every artifact (Linux and Docker). See [VERIFY.md](../VERIFY.md).
+- To reproduce the published runs on the public HG002 data, see
+  [REPRODUCE.md](../../REPRODUCE.md). The 30× digest manifest ships in `reference/`, so
+  you can check the headline genome without running sarek.
+
+## Native DeepVariant (Track 2)
+
+Export Google's DeepVariant 1.10.0 WGS weights once. The script downloads them, converts
+them, and checks each file's SHA-256. `bmb` checks them again at startup.
+
+```bash
+# Needs Python 3.9+, numpy, h5py and tensorflow
+# (or run it in the google/deepvariant:1.10.0 container).
+python3 scripts/export_dv110_models.py --download --outdir ~/.cache/bmb/models/dv110
+```
+
+Then run with a FASTA instead of the reference directory, and no targets:
+
+```bash
+bmb germline --caller deepvariant \
+  --fastq1 sample_R1.fastq.gz --fastq2 sample_R2.fastq.gz \
+  --reference /path/to/GATK.GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta \
+  --sample PATIENT1_S1 --prefix S1 --outdir out-dv/
+```
+
+- `--model-dir` defaults to `$BMB_DV_MODEL_DIR` or `~/.cache/bmb/models/dv110/`.
+- The first run builds a 15.8 GiB minimizer index over the non-ALT GRCh38 contigs and
+  caches it under `~/.cache/bmb/index/` (or `--dv-index-cache`). Later runs reuse it.
+- The output is a primary-contig `.vcf.gz` with a `.tbi`. No BAMs are written.
+- `--targets`, `--bwa-mismatch-penalty` and the alignment output modes are rejected with
+  `--caller deepvariant`. Unsupported flags fail loudly; they are never silently ignored.
+- Discrete NVIDIA GPUs with 24 GiB or more VRAM are experimental, for Track 2 only. The
+  code path is checked by forcing discrete mode on the DGX Spark; no physical discrete card
+  has been measured yet. FP8 runs on `sm_89` and newer; older cards from `sm_75` fall back
+  to FP16. Track 1 runs on the CPU on those machines.
+
+## Limits
+
+- GRCh38 from the iGenomes GATK bundle only. No ALT-aware alignment.
+- The match is to sarek 3.10.0 as run on arm64, or on x86 with GATK's Java PairHMM.
+  sarek's default x86 configuration (Intel GKL) calls about 2% of 30× records
+  differently from both. See [STATUS.md](../STATUS.md#which-sarek) and
+  [REFERENCE-VARIABILITY.md](../REFERENCE-VARIABILITY.md).
+- Equivalence is not accuracy. Track 1 matching sarek says nothing about which caller is
+  closer to the truth. Track 2's accuracy is measured against GIAB, separately.
+- Metal and HIP are experimental. CRAM-mode `--reports` parity is not yet gated on a
+  full tier ([GATES.md](../GATES.md)).
+- Tumour-normal pairs are a separate guide: [somatic.md](somatic.md).
+
+## Measured
+
+One clean run each unless RESULTS.md says otherwise.
+
+| Run | Platform | Wall time |
+|---|---|---|
+| 30× genome, Track 1 default fused | DGX Spark (CUDA) | 51 min 43 s, 13.2× faster than sarek on the same machine |
+| 30× genome, Track 1 default fused | Mac Studio M5 Ultra (Metal, experimental) | 25 min 34 s |
+| 30× HG002, Track 2 DeepVariant (warm index cache) | Mac Studio M5 Ultra / DGX Spark | 4 min 48 s / 12 min 54 s, GIAB v4.2.1 F1 0.9960 |
+
+Every figure, with dates, hardware and method: [RESULTS.md](../../RESULTS.md).
+What is gated where: [STATUS.md](../STATUS.md).

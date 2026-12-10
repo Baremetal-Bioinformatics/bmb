@@ -21,6 +21,8 @@ Great science. Less machinery. Full measurements, dates, and platforms: [RESULTS
 
 ## Quick start
 
+The full walkthrough, from build to first VCF, is [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md). Each pipeline has a guide in [docs/pipelines/](docs/README.md#use-bmb), and every page is indexed in [docs/README.md](docs/README.md).
+
 You need Rust ([rustup](https://rustup.rs) picks up the pinned toolchain) and, for a GPU build, your platform's GPU toolkit.
 
 ```bash
@@ -88,6 +90,7 @@ The reference tools' source code is the spec, bugs included. Every stage boundar
 
 | Read more | |
 |---|---|
+| [docs/README.md](docs/README.md) | Documentation index: getting started, pipeline guides, methodology |
 | [docs/STATUS.md](docs/STATUS.md) | What is exact, what is experimental, and what is not supported |
 | [docs/KNOWLEDGE.md](docs/KNOWLEDGE.md) | Compact knowledge base: exactness invariants, source gotchas, platform rules |
 | [docs/OVERVIEW.md](docs/OVERVIEW.md) | Why exact reproduction matters and repository crate map |

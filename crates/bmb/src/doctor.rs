@@ -39,6 +39,10 @@ const BUILTIN_PROFILE_TEXTS: &[(&str, &str)] = &[
         include_str!("../profiles/nvidia-spark-gb10.tsv"),
     ),
     (
+        "nvidia-discrete-cuda",
+        include_str!("../profiles/nvidia-discrete-cuda.tsv"),
+    ),
+    (
         "amd-hip-igpu",
         include_str!("../profiles/amd-hip-igpu.tsv"),
     ),
@@ -269,11 +273,24 @@ pub fn select_profile<'a>(
     host: &Host,
     profiles: &'a [HardwareProfile],
 ) -> Option<&'a HardwareProfile> {
-    // Prefer an exact backend + arch + memory match; otherwise fall back to CPU profile.
+    // Discrete CUDA GPUs without hardware-unified pageable host access use the discrete
+    // VRAM profile (Track 2 DeepVariant stages index+scratch in VRAM; Track 1 stays on CPU).
+    if host.gpu_backend == "cuda" && host.gpu_pageable_memory == Some(false) {
+        return profiles
+            .iter()
+            .find(|p| p.id == "nvidia-discrete-cuda" && p.matches(host))
+            .or_else(|| profiles.iter().find(|p| p.id == "cpu-workstation"));
+    }
+    // Prefer an exact backend + arch + memory match (excluding discrete-only CUDA on unified hosts);
+    // otherwise fall back to backend match or CPU profile.
     profiles
         .iter()
-        .find(|p| p.matches(host))
-        .or_else(|| profiles.iter().find(|p| p.backend == host.gpu_backend))
+        .find(|p| p.id != "nvidia-discrete-cuda" && p.matches(host))
+        .or_else(|| {
+            profiles
+                .iter()
+                .find(|p| p.id != "nvidia-discrete-cuda" && p.backend == host.gpu_backend)
+        })
         .or_else(|| profiles.iter().find(|p| p.id == "cpu-workstation"))
 }
 
@@ -303,6 +320,7 @@ struct BenchResult {
     gpu_sum_gib_s: Option<f64>,
     gpu_kernel_ms: Option<f64>,
     gpu_error: Option<String>,
+    gpu_discrete_skipped: bool,
 }
 
 fn run_micro_bench(mib: usize) -> Result<BenchResult, String> {
@@ -323,26 +341,32 @@ fn run_micro_bench(mib: usize) -> Result<BenchResult, String> {
     let mut gpu_sum_gib_s = None;
     let mut gpu_kernel_ms = None;
     let mut gpu_error = None;
+    let mut gpu_discrete_skipped = false;
 
-    if bmb_gpu::device_info(0).is_ok() {
-        let mut best_ms = f32::MAX;
-        for _ in 0..3 {
-            match bmb_gpu::sum_u64_in_place(buf.as_u64s()) {
-                Ok((sum, ms)) => {
-                    if sum != cpu || sum != n.wrapping_mul(n.wrapping_sub(1)) / 2 {
-                        return Err(format!("GPU sum mismatch: gpu={sum}, cpu={cpu}"));
+    if let Ok(info) = bmb_gpu::device_info(0) {
+        if !info.pageable_memory_access {
+            // Discrete PCIe GPU: do not dereference pageable HostBuf directly (avoids CUDA error 700).
+            gpu_discrete_skipped = true;
+        } else {
+            let mut best_ms = f32::MAX;
+            for _ in 0..3 {
+                match bmb_gpu::sum_u64_in_place(buf.as_u64s()) {
+                    Ok((sum, ms)) => {
+                        if sum != cpu || sum != n.wrapping_mul(n.wrapping_sub(1)) / 2 {
+                            return Err(format!("GPU sum mismatch: gpu={sum}, cpu={cpu}"));
+                        }
+                        best_ms = best_ms.min(ms);
                     }
-                    best_ms = best_ms.min(ms);
-                }
-                Err(e) => {
-                    gpu_error = Some(e.to_string());
-                    break;
+                    Err(e) => {
+                        gpu_error = Some(e.to_string());
+                        break;
+                    }
                 }
             }
-        }
-        if best_ms < f32::MAX && best_ms > 0.0 {
-            gpu_kernel_ms = Some(best_ms as f64);
-            gpu_sum_gib_s = Some(gib / (best_ms as f64 / 1e3));
+            if best_ms < f32::MAX && best_ms > 0.0 {
+                gpu_kernel_ms = Some(best_ms as f64);
+                gpu_sum_gib_s = Some(gib / (best_ms as f64 / 1e3));
+            }
         }
     }
 
@@ -353,7 +377,36 @@ fn run_micro_bench(mib: usize) -> Result<BenchResult, String> {
         gpu_sum_gib_s,
         gpu_kernel_ms,
         gpu_error,
+        gpu_discrete_skipped,
     })
+}
+
+fn micro_bench_json(b: &BenchResult) -> Json {
+    Json::obj(vec![
+        ("mib", Json::Int(b.mib as i64)),
+        ("cpu_sum_gib_s", Json::Num(b.cpu_sum_gib_s)),
+        (
+            "huge_page_mib",
+            b.huge_page_mib
+                .map_or(Json::Null, |m| Json::Int(m as i64)),
+        ),
+        (
+            "gpu_sum_gib_s",
+            b.gpu_sum_gib_s.map_or(Json::Null, Json::Num),
+        ),
+        (
+            "gpu_kernel_ms",
+            b.gpu_kernel_ms.map_or(Json::Null, Json::Num),
+        ),
+        (
+            "gpu_skip_reason",
+            Json::opt_str(
+                b.gpu_discrete_skipped
+                    .then_some("discrete_cuda_vram_staging"),
+            ),
+        ),
+        ("gpu_error", Json::opt_str(b.gpu_error.as_deref())),
+    ])
 }
 
 fn build_hint(host: &Host) -> Option<String> {
@@ -362,6 +415,17 @@ fn build_hint(host: &Host) -> Option<String> {
             "This binary was built without Metal. Rebuild with `cargo build --release -p bmb --features metal` to enable Apple Silicon GPU acceleration."
                 .to_owned(),
         );
+    }
+    if host.gpu_backend == "cuda" && host.gpu_pageable_memory == Some(false) {
+        let vram_note = match host.gpu_working_set_gib {
+            Some(v) if v < 18 => format!(
+                " Detected VRAM ({v} GiB) is below the ~17 GiB required for GRCh38 dual-scale Track 2 DeepVariant staging (24+ GiB VRAM recommended)."
+            ),
+            _ => String::new(),
+        };
+        return Some(format!(
+            "Discrete CUDA GPU detected (`pageable_memory_access=false`): Track 2 (`bmb germline --caller deepvariant`) automatically stages its ~16 GiB dual-scale index and ~0.9 GiB chunk scratch in VRAM (24+ GiB VRAM; FP8 on sm_89+, FP16 on sm_75..sm_86). Track 1 exact (`--caller gatk`) uses portable CPU on discrete PCIe GPUs.{vram_note}"
+        ));
     }
     None
 }
@@ -550,24 +614,7 @@ pub fn run(args: &DoctorArgs) -> ExitCode {
                     (
                         "micro_bench",
                         match &bench {
-                            Some(b) => Json::obj(vec![
-                                ("mib", Json::Int(b.mib as i64)),
-                                ("cpu_sum_gib_s", Json::Num(b.cpu_sum_gib_s)),
-                                (
-                                    "huge_page_mib",
-                                    b.huge_page_mib
-                                        .map_or(Json::Null, |m| Json::Int(m as i64)),
-                                ),
-                                (
-                                    "gpu_sum_gib_s",
-                                    b.gpu_sum_gib_s.map_or(Json::Null, Json::Num),
-                                ),
-                                (
-                                    "gpu_kernel_ms",
-                                    b.gpu_kernel_ms.map_or(Json::Null, Json::Num),
-                                ),
-                                ("gpu_error", Json::opt_str(b.gpu_error.as_deref())),
-                            ]),
+                            Some(b) => micro_bench_json(b),
                             None => Json::Null,
                         },
                     ),
@@ -684,6 +731,10 @@ pub fn run(args: &DoctorArgs) -> ExitCode {
                 "  [PASS] GPU zero-copy in-place sum: {:.1} GiB/s ({:.2} ms kernel, matches CPU)",
                 gb_s, ms
             );
+        } else if b.gpu_discrete_skipped {
+            println!(
+                "  [INFO] Discrete CUDA GPU (pageable_memory_access=false): zero-copy HostBuf sum skipped; Track 2 uses VRAM staging"
+            );
         } else if let Some(err) = &b.gpu_error {
             println!("  [WARN] GPU zero-copy sum unavailable: {err}");
         }
@@ -749,7 +800,7 @@ mod tests {
     #[test]
     fn all_builtin_profiles_parse_and_have_fit_entries() {
         let profiles = builtin_profiles();
-        assert_eq!(profiles.len(), 6);
+        assert_eq!(profiles.len(), 7);
         for p in &profiles {
             assert!(!p.id.is_empty());
             assert!(!p.fit.is_empty(), "profile {} missing fit rows", p.id);
@@ -784,6 +835,20 @@ mod tests {
                 .id,
             "nvidia-spark-gb10"
         );
+        let mut discrete = fake_host("x86_64", 52, "cuda");
+        discrete.gpu_pageable_memory = Some(false);
+        let discrete_prof = select_profile(&discrete, &profiles).unwrap();
+        assert_eq!(discrete_prof.id, "nvidia-discrete-cuda");
+        assert!(discrete_prof.env.contains(&("BMB_GPU".to_owned(), "0".to_owned())));
+        assert!(discrete_prof.env.contains(&("BMB_GPU_EXTEND".to_owned(), "0".to_owned())));
+        assert!(discrete_prof.env.contains(&("BMB_GPU_RESCUE".to_owned(), "0".to_owned())));
+        assert!(!discrete_prof.env.iter().any(|(k, _)| k == "BMB_GPU_SEED"));
+        let mut discrete_low_ram = fake_host("x86_64", 8, "cuda");
+        discrete_low_ram.gpu_pageable_memory = Some(false);
+        assert_eq!(
+            select_profile(&discrete_low_ram, &profiles).unwrap().id,
+            "cpu-workstation"
+        );
         assert_eq!(
             select_profile(&fake_host("x86_64", 64, "hip"), &profiles)
                 .unwrap()
@@ -802,5 +867,30 @@ mod tests {
     fn rejects_invalid_profile_format() {
         let bad = "format\twrong/1\nid\tx\n";
         assert!(HardwareProfile::parse(bad).is_err());
+    }
+
+    #[test]
+    fn micro_bench_json_reports_discrete_gpu_skip_reason() {
+        let skipped = BenchResult {
+            mib: 64,
+            cpu_sum_gib_s: 12.5,
+            huge_page_mib: Some(64),
+            gpu_sum_gib_s: None,
+            gpu_kernel_ms: None,
+            gpu_error: None,
+            gpu_discrete_skipped: true,
+        };
+        let rendered = micro_bench_json(&skipped).render();
+        assert!(rendered.contains("\"gpu_skip_reason\": \"discrete_cuda_vram_staging\""));
+        assert!(rendered.contains("\"gpu_error\": null"));
+
+        let active = BenchResult {
+            gpu_discrete_skipped: false,
+            gpu_sum_gib_s: Some(180.0),
+            gpu_kernel_ms: Some(0.35),
+            ..skipped
+        };
+        let rendered_active = micro_bench_json(&active).render();
+        assert!(rendered_active.contains("\"gpu_skip_reason\": null"));
     }
 }

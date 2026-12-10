@@ -11,7 +11,7 @@
 | Product | Command | Reference target | Headline result | Status |
 |---|---|---|---|---|
 | **Germline Variant Calling (exact)** | `bmb germline` *(alias: `run`)* | `nf-core/sarek 3.10.0` (arm64 / Java PairHMM) | **51 min 43 s** fused 30× WGS on DGX Spark (**13.2×** vs 11 h 24 min sarek); **25 min 34 s** fused on Mac Studio M5 Ultra | **Proven** (41/41, 11 datasets, 14 synthetic edge cases) |
-| **Germline DeepVariant (native)** | `bmb germline --caller deepvariant` | GIAB v4.2.1 truth (Track 2, [ADR-0001](docs/adr/0001-two-gate-native-pipelines.md)) | **4 min 20 s** 30× WGS on Mac Studio M5 Ultra (Metal FP16, 5.9× vs exact `bmb`); **9 min 32 s** on DGX Spark (CUDA FP8, 5.4× vs exact `bmb`); **F1 0.9945** HG002 30×, **0.9924** held-out HG001 20× | **Science- & systems-gated** (30× 2× bit-identical Metal; chr20 2× bit-identical CUDA) |
+| **Germline DeepVariant (native)** | `bmb germline --caller deepvariant` | GIAB v4.2.1 truth (Track 2, [ADR-0001](docs/adr/0001-two-gate-native-pipelines.md)) | **4 min 48 s** 30× WGS on Mac Studio M5 Ultra (Metal FP16, 5.3× vs exact `bmb`); **12 min 54 s** on DGX Spark (CUDA FP8, 4.0× vs exact `bmb`); **F1 0.9960** HG002 30× (SNP `0.9962` / Indel `0.9950`), **0.9940** held-out HG001 20×; discrete NVIDIA VRAM staging (`24+ GiB`, FP8/FP16) | **Science- & systems-gated** (chr20 2× bit-identical CUDA & Metal; discrete == unified FP8) |
 | **Bulk RNA-seq** | `bmb rnaseq` | `nf-core/rnaseq 3.27.0` (`star_salmon`) | **3 min 30 s** GPU / **4 min 15 s** CPU warm on NA12716 20M vs 43–45 min reference | **Gated** (42/43 stable files, 63/63 `--spill` parity) |
 | **Somatic Tumour-Normal** | `bmb somatic` | `nf-core/sarek 3.10.0` Mutect2 chain | **3 min 55 s** BAM chain (HCC1395), **1 min 15 s** (HCC1143); **17 min 23 s** FASTQ pair (exp.) | **Exact BAM chain** (16/16 on 2 pairs); exp. FASTQ |
 | **Single-Cell RNA-seq** | `bmb scrnaseq` | `nf-core/scrnaseq 4.2.0` (`STAR_ALIGN` / STARsolo) | **3 min 37 s** GPU (cold index) / **5 min 11 s** CPU (warm index) on PBMC 1k v3 | **Exact** (10/10 `Solo.out` files, 126,092 junctions) |
@@ -34,6 +34,7 @@ target/release/bmb bench --tier quick
 | Hardware | Build flag | Also needs |
 |---|---|---|
 | NVIDIA DGX Spark, CUDA (primary) | `--features cuda` | CUDA toolkit (`nvcc`); builds for `sm_121`, override with `BMB_CUDA_ARCH` |
+| NVIDIA discrete PCIe GPU, CUDA (exp., Track 2) | `--features cuda` | `24+ GiB` VRAM for GRCh38 `--caller deepvariant` (FP8 `sm_89+`, FP16 `sm_75..sm_86`); set `BMB_CUDA_ARCH` |
 | Apple Silicon, Metal (experimental) | `--features metal` | macOS 15+ with Xcode's Metal toolchain |
 | AMD RDNA, HIP/ROCm (experimental) | `--features hip` | ROCm with `hipcc`; see [docs/HIP.md](docs/HIP.md) |
 | Any x86-64 or arm64 CPU | none | nothing else |

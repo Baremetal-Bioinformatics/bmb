@@ -1,18 +1,19 @@
-//! GRCh38 non-ALT canonical minimizer index `(k=21, w=11, MAX_OCC=512)` in
+//! GRCh38 non-ALT canonical minimizer index (21/11 and repeat-gated 51/7) in
 //! 2 MiB-aligned THP [`bmb_mem::HostBuf`] memory, read in place by the GPU.
 //!
-//! Versioned binary cache layout (`BMBDVIX3`, atomic write via temp + rename):
-//! - Header (116 bytes):
-//!   - `magic: [u8; 8]` = `b"BMBDVIX3"`
-//!   - `version: u32` = `3`
+//! Versioned binary cache layout (`BMBDVIX4`, atomic write via temp + rename):
+//! - Header (132 bytes):
+//!   - `magic: [u8; 8]` = `b"BMBDVIX4"`
+//!   - `version: u32` = `4`
 //!   - `k: u32`, `w: u32`, `max_occ: u32`, `ht_bits: u32`, `max_probe_len: u32`
 //!   - `ref_digest: [u8; 32]` (SHA-256 of the source FASTA)
 //!   - `payload_digest: [u8; 32]` (Merkle SHA-256 over contig dictionary + all index arrays)
 //!   - `n_contigs: u32`, `total_ref_bp: u64`, `total_postings: u64`
+//!   - `ht2_bits: u32`, `max_probe_len2: u32`, `total_postings2: u64`
 //! - Contig dictionary: for each contig `0..n_contigs`, `[name_len: u32, name_utf8: [u8; name_len]]`
 //! - Arrays: `contig_offs: [u64; n_contigs]`, `contig_lens: [u32; n_contigs]`,
 //!   `ref_flat: [u8; total_ref_bp]`, `ht: [DvSlot; 1 << ht_bits]`,
-//!   `postings: [u64; total_postings]`.
+//!   `postings: [u64; total_postings]`, then the Tier-2 slots and postings.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -29,15 +30,19 @@ pub const K: usize = 21;
 pub const W: usize = 11;
 pub const KMASK: u64 = (1u64 << (2 * K)) - 1;
 pub const MAX_OCC: u32 = 512;
+pub const K2: usize = 51;
+pub const W2: usize = 7;
+pub const MAX_OCC2: u32 = 512;
+pub const HT2_BITS: u32 = 28;
 pub const HT_BITS: u32 = 29;
 pub const HT_SIZE: usize = 1usize << HT_BITS;
 pub const HT_MASK: u64 = (HT_SIZE as u64) - 1;
 /// Must stay `<=` the linear-probe cap in `dv_minalign.cu` (`1024`).
 pub const MAX_GPU_PROBE_LEN: u32 = 1024;
 
-pub const CACHE_MAGIC: [u8; 8] = *b"BMBDVIX3";
-pub const CACHE_VERSION: u32 = 3;
-const CACHE_HDR_BYTES: usize = 8 + 6 * 4 + 32 + 32 + 4 + 8 + 8; // 116 bytes
+pub const CACHE_MAGIC: [u8; 8] = *b"BMBDVIX4";
+pub const CACHE_VERSION: u32 = 4;
+const CACHE_HDR_BYTES: usize = 8 + 6 * 4 + 32 + 32 + 4 + 8 + 8 + 16;
 
 pub const N_PRIMARY_CONTIGS: usize = 25; // chr1..chr22, chrX, chrY, chrM
 
@@ -170,7 +175,7 @@ pub fn default_cache_path(ref_digest: &[u8; 32]) -> io::Result<PathBuf> {
         ));
     };
     Ok(base.join("bmb/index").join(format!(
-        "dv_min{K}_{W}_m{MAX_OCC}_{}.bin",
+        "dv_min{K}_{K2}_m{MAX_OCC}_{}.bin",
         digest_prefix_hex(ref_digest)
     )))
 }
@@ -233,9 +238,9 @@ fn compute_payload_digest(
     contig_names: &[String],
     contig_offs_bytes: &[u8],
     contig_lens_bytes: &[u8],
-    ref_flat_bytes: &[u8],
-    ht_bytes: &[u8],
-    postings_bytes: &[u8],
+    arrays: [&[u8]; 5],
+    ht2_bits: u32,
+    max_probe_len2: u32,
 ) -> [u8; 32] {
     const N_SHARDS: usize = 16;
     let hash_sharded = |data: &[u8]| -> [[u8; 32]; N_SHARDS] {
@@ -256,10 +261,6 @@ fn compute_payload_digest(
         }
         out
     };
-    let d_ref = hash_sharded(ref_flat_bytes);
-    let d_ht = hash_sharded(ht_bytes);
-    let d_post = hash_sharded(postings_bytes);
-
     let mut root = Sha256::new();
     root.update(&(contig_names.len() as u64).to_le_bytes());
     for nm in contig_names {
@@ -270,17 +271,15 @@ fn compute_payload_digest(
     root.update(contig_offs_bytes);
     root.update(&(contig_lens_bytes.len() as u64).to_le_bytes());
     root.update(contig_lens_bytes);
-    root.update(&(ref_flat_bytes.len() as u64).to_le_bytes());
-    for d in &d_ref {
-        root.update(d);
-    }
-    root.update(&(ht_bytes.len() as u64).to_le_bytes());
-    for d in &d_ht {
-        root.update(d);
-    }
-    root.update(&(postings_bytes.len() as u64).to_le_bytes());
-    for d in &d_post {
-        root.update(d);
+    // The full home hash cannot be reconstructed from the compact Tier-2 tag.
+    // Authenticate its build-time probe bound along with the table dimensions.
+    root.update(&ht2_bits.to_le_bytes());
+    root.update(&max_probe_len2.to_le_bytes());
+    for bytes in arrays {
+        root.update(&(bytes.len() as u64).to_le_bytes());
+        for digest in hash_sharded(bytes) {
+            root.update(&digest);
+        }
     }
     root.finalize()
 }
@@ -304,6 +303,11 @@ pub struct MinimizerIndex {
     pub ref_flat: GpuHostBuf,
     pub ht: DvSlotBuf,
     pub postings: GpuHostBuf,
+    pub ht2: DvSlotBuf,
+    pub postings2: GpuHostBuf,
+    pub total_postings2: usize,
+    pub ht2_bits: u32,
+    pub max_probe_len2: u32,
 }
 
 impl MinimizerIndex {
@@ -319,7 +323,20 @@ impl MinimizerIndex {
             MAX_OCC,
             read_len,
         )
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid minimizer index: {e}")))
+        .and_then(|view| {
+            view.with_repeat_table(
+                self.ht2.as_slice(),
+                &self.postings2.as_u64s()[..self.total_postings2],
+                self.ht2_bits,
+                MAX_OCC2,
+            )
+        })
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid minimizer index: {e}"),
+            )
+        })
     }
 
     pub fn n_primary(&self) -> usize {
@@ -367,7 +384,7 @@ impl MinimizerIndex {
             .collect()
     }
 
-    /// Load and validate a versioned `BMBDVIX3` binary cache directly into 2 MiB THP HostBufs.
+    /// Load and validate a versioned `BMBDVIX4` binary cache directly into 2 MiB THP HostBufs.
     /// Validates exact file size BEFORE allocating large buffers, checks header parameters,
     /// verifies the FASTA SHA-256 and full-payload Merkle SHA-256, and validates GPU bounds.
     pub fn load_cache(path: &Path, expected_digest: Option<&[u8; 32]>) -> io::Result<Self> {
@@ -387,7 +404,7 @@ impl MinimizerIndex {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "index cache {} has legacy/unknown header (expected BMBDVIX3); delete or omit --dv-index-cache to rebuild",
+                    "index cache {} has legacy/unknown header (expected BMBDVIX4); delete or omit --dv-index-cache to rebuild",
                     path.display()
                 ),
             ));
@@ -403,12 +420,22 @@ impl MinimizerIndex {
         let mut payload_digest = [0u8; 32];
         payload_digest.copy_from_slice(&hdr[64..96]);
         let n_contigs = u32::from_le_bytes(hdr[96..100].try_into().unwrap()) as usize;
-        let total_ref_bp = usize::try_from(u64::from_le_bytes(hdr[100..108].try_into().unwrap()))
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "total_ref_bp overflow"))?;
+        let total_ref_bp =
+            usize::try_from(u64::from_le_bytes(hdr[100..108].try_into().unwrap()))
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "total_ref_bp overflow"))?;
         let total_postings = usize::try_from(u64::from_le_bytes(hdr[108..116].try_into().unwrap()))
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "total_postings overflow"))?;
 
+        let ht2_bits = u32::from_le_bytes(hdr[116..120].try_into().unwrap());
+        let max_probe_len2 = u32::from_le_bytes(hdr[120..124].try_into().unwrap());
+        let total_postings2 = usize::try_from(u64::from_le_bytes(
+            hdr[124..132].try_into().unwrap(),
+        ))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "total_postings2 overflow"))?;
+
         if version != CACHE_VERSION
+            || !(1..=HT2_BITS).contains(&ht2_bits)
+            || max_probe_len2 > MAX_GPU_PROBE_LEN
             || k != K as u32
             || w != W as u32
             || max_occ != MAX_OCC
@@ -439,7 +466,10 @@ impl MinimizerIndex {
         if n_contigs == 0 || n_contigs > 1_000_000 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("index cache {} has invalid contig count {n_contigs}", path.display()),
+                format!(
+                    "index cache {} has invalid contig count {n_contigs}",
+                    path.display()
+                ),
             ));
         }
 
@@ -484,8 +514,15 @@ impl MinimizerIndex {
         let post_bytes = total_postings
             .checked_mul(8)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "postings overflow"))?;
+        let ht2_len = 1usize << ht2_bits;
+        let ht2_bytes = ht2_len * size_of::<DvSlot>();
+        let post2_bytes = total_postings2
+            .checked_mul(8)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "postings2 overflow"))?;
         let expected_total = consumed
-            .checked_add(offs_bytes as u64)
+            .checked_add(ht2_bytes as u64)
+            .and_then(|v| v.checked_add(post2_bytes as u64))
+            .and_then(|v| v.checked_add(offs_bytes as u64))
             .and_then(|v| v.checked_add(lens_bytes as u64))
             .and_then(|v| v.checked_add(total_ref_bp as u64))
             .and_then(|v| v.checked_add(ht_bytes as u64))
@@ -516,11 +553,18 @@ impl MinimizerIndex {
         if post_bytes > 0 {
             f.read_exact(&mut postings.as_mut_slice()[..post_bytes])?;
         }
+        let mut ht2 = DvSlotBuf::new(ht2_len).map_err(|e| io::Error::other(e.to_string()))?;
+        f.read_exact(ht2.as_bytes_mut())?;
+        let mut postings2 = HostBuf::new(post2_bytes.max(8))?;
+        f.read_exact(&mut postings2.as_mut_slice()[..post2_bytes])?;
         let mut extra = [0u8; 1];
         if f.read(&mut extra)? != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("index cache {} has unexpected trailing bytes", path.display()),
+                format!(
+                    "index cache {} has unexpected trailing bytes",
+                    path.display()
+                ),
             ));
         }
 
@@ -529,9 +573,15 @@ impl MinimizerIndex {
             &contig_names,
             &contig_offs.as_slice()[..offs_bytes],
             &contig_lens.as_slice()[..lens_bytes],
-            &ref_flat.as_slice()[..total_ref_bp],
-            ht.as_bytes(),
-            &postings.as_slice()[..post_bytes],
+            [
+                &ref_flat.as_slice()[..total_ref_bp],
+                ht.as_bytes(),
+                &postings.as_slice()[..post_bytes],
+                ht2.as_bytes(),
+                &postings2.as_slice()[..post2_bytes],
+            ],
+            ht2_bits,
+            max_probe_len2,
         );
         if actual_payload_digest != payload_digest {
             return Err(io::Error::new(
@@ -555,12 +605,16 @@ impl MinimizerIndex {
 
         let _ = ref_flat.collapse_huge();
         ht.collapse_huge();
+        ht2.collapse_huge();
+        let _ = postings2.collapse_huge();
         let _ = postings.collapse_huge();
         let locked = contig_offs.lock().is_ok()
             && contig_lens.lock().is_ok()
             && ref_flat.lock().is_ok()
             && ht.lock().is_ok()
-            && postings.lock().is_ok();
+            && postings.lock().is_ok()
+            && ht2.lock().is_ok()
+            && postings2.lock().is_ok();
 
         let idx = Self {
             n_contigs,
@@ -578,6 +632,11 @@ impl MinimizerIndex {
             ref_flat: GpuHostBuf::register(ref_flat),
             ht,
             postings: GpuHostBuf::register(postings),
+            ht2,
+            ht2_bits,
+            max_probe_len2,
+            total_postings2,
+            postings2: GpuHostBuf::register(postings2),
         };
         // Validate every contig span, hash-table posting span, and decoded (tid, rpos) on load.
         let _ = idx.gpu_view(151)?;
@@ -613,8 +672,12 @@ impl MinimizerIndex {
             Some(d) => d,
             None => compute_fasta_sha256(fasta_path)?,
         };
-        let ht_size = 1usize << ht_bits;
-        let ht_mask = (ht_size as u64) - 1;
+        if !(1..=30).contains(&ht_bits) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Tier-1 ht_bits",
+            ));
+        }
 
         let f = File::open(fasta_path)?;
         let reader = BufReader::with_capacity(4 << 20, f);
@@ -665,9 +728,9 @@ impl MinimizerIndex {
             })?;
             contig_offs.as_u64s_mut()[i] = total_ref_bp as u64;
             contig_lens.as_u32s_mut()[i] = slen_u32;
-            total_ref_bp = total_ref_bp
-                .checked_add(s.len())
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "total_ref_bp overflow"))?;
+            total_ref_bp = total_ref_bp.checked_add(s.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "total_ref_bp overflow")
+            })?;
         }
         let mut ref_flat = HostBuf::new(total_ref_bp.max(1))?;
         for (i, s) in seqs.iter().enumerate() {
@@ -690,108 +753,38 @@ impl MinimizerIndex {
             })
             .collect();
 
-        // 256-bucket parallel radix sort by k-mer.
-        let mut bcnt = [0usize; 256];
-        for v in &per_contig {
-            for &(k, _) in v {
-                bcnt[((k >> 34) & 0xFF) as usize] += 1;
-            }
-        }
-        let total_mins: usize = bcnt.iter().sum();
-        let mut buckets: Vec<Vec<(u64, u64)>> = bcnt.iter().map(|&c| Vec::with_capacity(c)).collect();
-        for v in per_contig {
-            for item in v {
-                buckets[((item.0 >> 34) & 0xFF) as usize].push(item);
-            }
-        }
-        buckets.par_iter_mut().for_each(|b| {
-            b.sort_unstable_by_key(|&(k, _)| k);
-        });
-
-        let mut ht = DvSlotBuf::new(ht_size).map_err(|e| io::Error::other(e.to_string()))?;
-        let ht_slice = ht.as_mut_slice();
-        let mut post_vec: Vec<u64> = Vec::with_capacity(total_mins / 4);
-        let (mut n_unique, mut n_multi, mut n_rep) = (0usize, 0usize, 0usize);
-        let mut max_probe_len = 0u32;
-
-        for bucket in buckets {
-            let mut i = 0usize;
-            while i < bucket.len() {
-                let kmer = bucket[i].0;
-                let mut j = i + 1;
-                while j < bucket.len() && bucket[j].0 == kmer {
-                    j += 1;
-                }
-                let occ = (j - i) as u32;
-                let mut slot_idx = (mix64(kmer) & ht_mask) as usize;
-                let mut probe = 0u32;
-                while (ht_slice[slot_idx].key_occ >> 22) != 0 {
-                    slot_idx = (slot_idx + 1) & (ht_size - 1);
-                    probe += 1;
-                    if probe >= MAX_GPU_PROBE_LEN {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "minimizer hash table probe length exceeded GPU cap ({MAX_GPU_PROBE_LEN}); increase ht_bits"
-                            ),
-                        ));
-                    }
-                }
-                if probe + 1 > max_probe_len {
-                    max_probe_len = probe + 1;
-                }
-                if occ == 1 {
-                    ht_slice[slot_idx] = DvSlot {
-                        key_occ: ((kmer + 1) << 22) | 1,
-                        val: bucket[i].1,
-                    };
-                    n_unique += 1;
-                } else if occ <= MAX_OCC {
-                    let poff = post_vec.len() as u64;
-                    for &(_, hit) in &bucket[i..j] {
-                        post_vec.push(hit);
-                    }
-                    ht_slice[slot_idx] = DvSlot {
-                        key_occ: ((kmer + 1) << 22) | u64::from(occ),
-                        val: poff,
-                    };
-                    n_multi += 1;
-                } else {
-                    let capped = occ.min(0x3F_FFFF);
-                    ht_slice[slot_idx] = DvSlot {
-                        key_occ: ((kmer + 1) << 22) | u64::from(capped),
-                        val: 0,
-                    };
-                    n_rep += 1;
-                }
-                i = j;
-            }
-        }
-
-        let total_postings = post_vec.len();
-        let mut postings = HostBuf::new((total_postings * 8).max(8))?;
-        if total_postings > 0 {
-            postings.as_u64s_mut()[..total_postings].copy_from_slice(&post_vec);
-        }
-        drop(post_vec);
+        let (ht, postings, total_postings, max_probe_len) =
+            build_table(per_contig, Some(ht_bits), false)?;
+        let per_contig2: Vec<_> = (0..n_contigs)
+            .into_par_iter()
+            .map(|tid| {
+                let off = offs_ref[tid] as usize;
+                let seq = &flat_ref[off..off + lens_ref[tid] as usize];
+                extract_repeat_minimizers(seq, tid as u32, ht.as_slice())
+            })
+            .collect();
+        let width = (total_ref_bp >= 10_000_000).then_some(HT2_BITS);
+        let (ht2, postings2, total_postings2, max_probe_len2) =
+            build_table(per_contig2, width, true)?;
+        let ht2_bits = ht2.as_slice().len().ilog2();
 
         let _ = ref_flat.collapse_huge();
         ht.collapse_huge();
+        ht2.collapse_huge();
+        let _ = postings2.collapse_huge();
         let _ = postings.collapse_huge();
         let _ = contig_offs.lock();
         let _ = contig_lens.lock();
         let _ = ref_flat.lock();
         let _ = ht.lock();
         let _ = postings.lock();
+        let _ = ht2.lock();
+        let _ = postings2.lock();
 
         eprintln!(
-            "[bmb-dv] built minimizer index ({n_contigs} contigs, {} primary, {:.3} Gbp, unique={}M, multi={}M, rep(>512)={}K, postings={:.1}M, max_probe={max_probe_len}) in {:.2} s",
+            "[bmb-dv] built minimizer index ({n_contigs} contigs, {} primary, {:.3} Gbp, postings={total_postings}/{total_postings2}, max_probe={max_probe_len}/{max_probe_len2}) in {:.2} s",
             primary_tids.len(),
             total_ref_bp as f64 / 1e9,
-            n_unique / 1_000_000,
-            n_multi / 1_000_000,
-            n_rep / 1_000,
-            total_postings as f64 / 1e6,
             t0.elapsed().as_secs_f64()
         );
 
@@ -799,9 +792,15 @@ impl MinimizerIndex {
             &names,
             &contig_offs.as_slice()[..n_contigs * 8],
             &contig_lens.as_slice()[..n_contigs * 4],
-            &ref_flat.as_slice()[..total_ref_bp],
-            ht.as_bytes(),
-            &postings.as_slice()[..total_postings * 8],
+            [
+                &ref_flat.as_slice()[..total_ref_bp],
+                ht.as_bytes(),
+                &postings.as_slice()[..total_postings * 8],
+                ht2.as_bytes(),
+                &postings2.as_slice()[..total_postings2 * 8],
+            ],
+            ht2_bits,
+            max_probe_len2,
         );
 
         let idx = Self {
@@ -820,6 +819,11 @@ impl MinimizerIndex {
             ref_flat: GpuHostBuf::register(ref_flat),
             ht,
             postings: GpuHostBuf::register(postings),
+            ht2,
+            ht2_bits,
+            max_probe_len2,
+            total_postings2,
+            postings2: GpuHostBuf::register(postings2),
         };
         if let Some(out_path) = cache_out {
             idx.save_cache(out_path)?;
@@ -827,7 +831,7 @@ impl MinimizerIndex {
         Ok(idx)
     }
 
-    /// Atomically write the versioned `BMBDVIX3` cache via a sibling temp file + rename.
+    /// Atomically write the versioned `BMBDVIX4` cache via a sibling temp file + rename.
     pub fn save_cache(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -856,6 +860,9 @@ impl MinimizerIndex {
             w.write_all(&(self.n_contigs as u32).to_le_bytes())?;
             w.write_all(&(self.total_ref_bp as u64).to_le_bytes())?;
             w.write_all(&(self.total_postings as u64).to_le_bytes())?;
+            w.write_all(&self.ht2_bits.to_le_bytes())?;
+            w.write_all(&self.max_probe_len2.to_le_bytes())?;
+            w.write_all(&(self.total_postings2 as u64).to_le_bytes())?;
             for name in &self.contig_names {
                 let nb = name.as_bytes();
                 w.write_all(&(nb.len() as u32).to_le_bytes())?;
@@ -868,6 +875,8 @@ impl MinimizerIndex {
             if self.total_postings > 0 {
                 w.write_all(&self.postings.as_slice()[..self.total_postings * 8])?;
             }
+            w.write_all(self.ht2.as_bytes())?;
+            w.write_all(&self.postings2.as_slice()[..self.total_postings2 * 8])?;
             w.flush()?;
             Ok(())
         })();
@@ -880,8 +889,123 @@ impl MinimizerIndex {
     }
 }
 
+fn build_table(
+    per_contig: Vec<Vec<(u64, u64)>>,
+    width: Option<u32>,
+    tier2: bool,
+) -> io::Result<(DvSlotBuf, HostBuf, usize, u32)> {
+    let bucket_shift = if tier2 { 56 } else { 34 };
+    let max_occ = if tier2 { MAX_OCC2 } else { MAX_OCC };
+    // 256-bucket parallel radix sort by k-mer.
+    let mut bcnt = [0usize; 256];
+    for v in &per_contig {
+        for &(k, _) in v {
+            bcnt[((k >> bucket_shift) & 0xFF) as usize] += 1;
+        }
+    }
+    let mut buckets: Vec<Vec<(u64, u64)>> = bcnt.iter().map(|&c| Vec::with_capacity(c)).collect();
+    for v in per_contig {
+        for item in v {
+            buckets[((item.0 >> bucket_shift) & 0xFF) as usize].push(item);
+        }
+    }
+    buckets.par_iter_mut().for_each(|b| {
+        if tier2 {
+            // Give the rotated GPU scan a fixed posting order across platforms.
+            b.sort_unstable();
+        } else {
+            b.sort_unstable_by_key(|&(k, _)| k);
+        }
+    });
+
+    let (distinct, total_postings) = buckets
+        .par_iter()
+        .map(|bucket| {
+            let mut keys = 0;
+            let mut postings = 0;
+            for group in bucket.chunk_by(|a, b| a.0 == b.0) {
+                keys += 1;
+                if (2..=max_occ as usize).contains(&group.len()) {
+                    postings += group.len();
+                }
+            }
+            (keys, postings)
+        })
+        .reduce(|| (0usize, 0usize), |(k, p), (l, q)| (k + l, p + q));
+    let bits = width.unwrap_or_else(|| (2 * distinct).max(2).next_power_of_two().ilog2());
+    let ht_size = 1usize << bits;
+    let mask = ht_size - 1;
+    let mut ht = DvSlotBuf::new(ht_size).map_err(|e| io::Error::other(e.to_string()))?;
+    let slots = ht.as_mut_slice();
+    let mut postings = HostBuf::new((total_postings * 8).max(8))?;
+    let hits = postings.as_u64s_mut();
+    let mut offset = 0;
+    let mut max_probe_len = 0;
+
+    for bucket in buckets {
+        for group in bucket.chunk_by(|a, b| a.0 == b.0) {
+            let key = group[0].0;
+            let tag = if tier2 { (key >> 22).max(1) } else { key + 1 };
+            let mut slot = mix64(key) as usize & mask;
+            let mut probe = 1;
+            while slots[slot].key_occ != 0 {
+                if slots[slot].key_occ >> 22 == tag {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ambiguous minimizer tag on probe path",
+                    ));
+                }
+                if probe == MAX_GPU_PROBE_LEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "minimizer table exceeds GPU probe cap",
+                    ));
+                }
+                slot = (slot + 1) & mask;
+                probe += 1;
+            }
+            max_probe_len = max_probe_len.max(probe);
+            let occ = group.len();
+            let val = if occ == 1 {
+                group[0].1
+            } else if occ <= max_occ as usize {
+                let start = offset;
+                offset += occ;
+                for (dst, &(_, hit)) in hits[start..offset].iter_mut().zip(group) {
+                    *dst = hit;
+                }
+                start as u64
+            } else {
+                0
+            };
+            slots[slot] = DvSlot {
+                key_occ: (tag << 22) | occ.min(0x3f_ffff) as u64,
+                val,
+            };
+        }
+    }
+    debug_assert_eq!(offset, total_postings);
+    Ok((ht, postings, total_postings, max_probe_len))
+}
+
 pub fn extract_contig_minimizers(seq: &[u8], tid: u32) -> Vec<(u64, u64)> {
     let mut out = Vec::with_capacity(seq.len() / 5 + 16);
+    let mut last = None;
+    visit_k21_windows(seq, |_, key, pos, strand| {
+        if last != Some(pos) {
+            out.push((key, pack_hit(tid, pos, strand)));
+            last = Some(pos);
+        }
+    });
+    out
+}
+
+fn pack_hit(tid: u32, pos: u32, strand: u8) -> u64 {
+    (u64::from(tid) << 33) | (u64::from(pos) << 1) | u64::from(strand)
+}
+
+// One call per complete 31-base window, including repeated selections.
+fn visit_k21_windows(seq: &[u8], mut visit: impl FnMut(usize, u64, u32, u8)) {
     let (mut fwd, mut rev) = (0u64, 0u64);
     let mut valid = 0usize;
     let mut buf_h = [0u64; W];
@@ -891,7 +1015,6 @@ pub fn extract_contig_minimizers(seq: &[u8], tid: u32) -> Vec<(u64, u64)> {
     let (mut bpos, mut bcnt) = (0usize, 0usize);
     let mut midx: isize = -1;
     let mut mh = u64::MAX;
-    let mut last_p = u32::MAX;
 
     for (i, &b) in seq.iter().enumerate() {
         if b >= 4 {
@@ -932,16 +1055,87 @@ pub fn extract_contig_minimizers(seq: &[u8], tid: u32) -> Vec<(u64, u64)> {
                 midx = bpos as isize;
             }
             let mi = midx as usize;
-            if buf_p[mi] != last_p {
-                last_p = buf_p[mi];
-                let hit =
-                    (u64::from(tid) << 33) | (u64::from(buf_p[mi]) << 1) | u64::from(buf_s[mi]);
-                out.push((buf_k[mi], hit));
-            }
+            visit(i, buf_k[mi], buf_p[mi], buf_s[mi]);
         }
         bpos = if bpos + 1 == W { 0 } else { bpos + 1 };
     }
-    out
+}
+
+fn hash128_k51(canonical: u128) -> u64 {
+    mix64(canonical as u64 ^ mix64((canonical >> 64) as u64))
+}
+
+fn visit_k51_minimizers(seq: &[u8], mut visit: impl FnMut(u64, usize, u8)) {
+    let (mut fwd, mut rev) = (0u128, 0u128);
+    let mut window = [(0u64, 0usize, 0u8); W2];
+    let mut valid = 0;
+    let mut last = None;
+    for (i, &base) in seq.iter().enumerate() {
+        if base > 3 {
+            valid = 0;
+            continue;
+        }
+        fwd = ((fwd << 2) | u128::from(base)) & ((1u128 << 102) - 1);
+        rev = (rev >> 2) | (u128::from(3 - base) << 100);
+        valid += 1;
+        if valid < K2 {
+            continue;
+        }
+        let pos = i + 1 - K2;
+        window[pos % W2] = (hash128_k51(fwd.min(rev)), pos, u8::from(fwd > rev));
+        if valid >= K2 + W2 - 1 {
+            let &(h, p, st) = window.iter().min_by_key(|&&(h, p, _)| (h, p)).unwrap();
+            if Some(p) != last {
+                visit(h, p, st);
+                last = Some(p);
+            }
+        }
+    }
+}
+
+pub(crate) fn k21_occ(ht: &[DvSlot], key: u64) -> u32 {
+    let mask = ht.len() - 1;
+    let mut i = mix64(key) as usize & mask;
+    for _ in 0..MAX_GPU_PROBE_LEN {
+        let ko = ht[i].key_occ;
+        if ko >> 22 == key + 1 {
+            return (ko & 0x3f_ffff) as u32;
+        }
+        if ko == 0 {
+            break;
+        }
+        i = (i + 1) & mask;
+    }
+    0
+}
+
+fn extract_repeat_minimizers(seq: &[u8], tid: u32, ht: &[DvSlot]) -> Vec<(u64, u64)> {
+    // Mark each 31-base window whose selected k21 has occ > 16. A 51-mer
+    // qualifies iff at least one of its 21 *contained* windows has a set bit.
+    // Shared overlapping windows need just one Tier-1 probe per change of key.
+    let mut repeat = vec![0u64; seq.len().div_ceil(64) + 1];
+    let mut prev = u64::MAX;
+    let mut high = false;
+    visit_k21_windows(seq, |end, key, _, _| {
+        if key != prev {
+            high = k21_occ(ht, key) > 16;
+            prev = key;
+        }
+        if high {
+            let p = end + 2 - K - W;
+            repeat[p / 64] |= 1 << (p % 64);
+        }
+    });
+    let mut hits = Vec::new();
+    visit_k51_minimizers(seq, |h, pos, strand| {
+        let word = pos / 64;
+        let bits = u128::from(repeat[word]) | (u128::from(repeat[word + 1]) << 64);
+        const WINDOW_COUNT: usize = K2 - (K + W - 1) + 1;
+        if (bits >> (pos % 64)) & ((1 << WINDOW_COUNT) - 1) != 0 {
+            hits.push((h, pack_hit(tid, pos as u32, strand)));
+        }
+    });
+    hits
 }
 
 #[cfg(test)]
@@ -964,6 +1158,73 @@ mod tests {
         let hits = extract_contig_minimizers(&seq, 3);
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|&(_, hit)| (hit >> 33) == 3));
+    }
+
+    #[test]
+    fn k51_rolling_matches_independent_window_oracle() {
+        // Fixed cross-language vector exercises all 38 high bits.
+        assert_eq!(
+            hash128_k51(0x3f_12345678_fedcba98_76543210),
+            0x5a1da416c1aff78f
+        );
+        let mut seq: Vec<_> = (0..349).map(|i| (mix64(i) & 3) as u8).collect();
+        seq[143] = 4;
+        seq.extend_from_slice(&[0; 80]); // tied minima
+        for bases in [
+            seq.clone(),
+            seq.iter()
+                .rev()
+                .map(|&b| if b < 4 { 3 - b } else { 4 })
+                .collect(),
+        ] {
+            let mut want = Vec::new();
+            for (start, window) in bases.windows(K2 + W2 - 1).enumerate() {
+                if window.contains(&4) {
+                    continue;
+                }
+                let seed = window
+                    .windows(K2)
+                    .enumerate()
+                    .map(|(j, kmer)| {
+                        let f = kmer.iter().fold(0u128, |v, &b| v * 4 + u128::from(b));
+                        let r = kmer
+                            .iter()
+                            .rev()
+                            .fold(0u128, |v, &b| v * 4 + u128::from(3 - b));
+                        (hash128_k51(f.min(r)), start + j, u8::from(f > r))
+                    })
+                    .min()
+                    .unwrap();
+                if want.last() != Some(&seed) {
+                    want.push(seed);
+                }
+            }
+            let mut got = Vec::new();
+            visit_k51_minimizers(&bases, |h, p, s| got.push((h, p, s)));
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn tier2_gate_matches_isolated_k51_predicate() {
+        let seq: Vec<_> = (0..700).map(|i| (mix64(i) & 3) as u8).collect();
+        let keys = extract_contig_minimizers(&seq, 2);
+        let mut copies = keys.clone();
+        for &(key, pos) in keys.iter().step_by(13) {
+            copies.extend([(key, pos); 16]);
+        }
+        let (ht, _, _, _) = build_table(vec![copies], Some(10), false).unwrap();
+        let mut want = Vec::new();
+        visit_k51_minimizers(&seq, |h, pos, strand| {
+            if extract_contig_minimizers(&seq[pos..pos + K2], 0)
+                .iter()
+                .any(|&(key, _)| k21_occ(ht.as_slice(), key) > 16)
+            {
+                want.push((h, pack_hit(2, pos as u32, strand)));
+            }
+        });
+        assert!(!want.is_empty());
+        assert_eq!(extract_repeat_minimizers(&seq, 2, ht.as_slice()), want);
     }
 
     #[test]
@@ -992,10 +1253,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let fa = dir.join("mini.fa");
         let cache = dir.join("mini.bin");
-        let bases = b"ACGTACGTACGTTAGCGATCGATCGTAGCTAGCTAGCATCGATCGTAGCTAGCTGATCGATCGATCGATCGTACGTA";
+        let bases =
+            b"ACGTACGTACGTTAGCGATCGATCGTAGCTAGCTAGCATCGATCGTAGCTAGCTGATCGATCGATCGATCGTACGTA";
         let fa_text = format!(
             ">chr20\n{}\n>chr1\n{}\n>chr1_KI270762v1_alt\n{}\n",
-            std::str::from_utf8(bases).unwrap(),
+            std::str::from_utf8(bases).unwrap().repeat(20),
             std::str::from_utf8(bases).unwrap(),
             std::str::from_utf8(bases).unwrap(),
         );
@@ -1013,6 +1275,13 @@ mod tests {
         assert_eq!(loaded.primary_name(0), "chr1");
         assert_eq!(loaded.primary_name(1), "chr20");
 
+        assert!(loaded.total_postings2 > 0);
+        assert_eq!(loaded.ht2.as_slice(), idx.ht2.as_slice());
+        assert_eq!(loaded.postings2.as_u64s(), idx.postings2.as_u64s());
+        assert_eq!(loaded.ht2_bits, idx.ht2_bits);
+        assert_eq!(loaded.max_probe_len2, idx.max_probe_len2);
+        assert!(fs::metadata(&cache).unwrap().len() < 4 << 20);
+
         // Digest mismatch must be rejected
         let mut wrong = digest;
         wrong[0] ^= 0xFF;
@@ -1026,6 +1295,12 @@ mod tests {
         assert!(MinimizerIndex::load_cache(&cache, Some(&digest)).is_err());
 
         // Same-size payload bit flip must be rejected by payload Merkle SHA-256
+        for offset in [120, orig.len() - idx.total_postings2 * 8 - 1] {
+            let mut damaged = orig.clone();
+            damaged[offset] ^= 1;
+            fs::write(&cache, damaged).unwrap();
+            assert!(MinimizerIndex::load_cache(&cache, Some(&digest)).is_err());
+        }
         let mut flipped = orig;
         let last = flipped.len() - 1;
         flipped[last] ^= 0x01;

@@ -125,6 +125,7 @@ dependencies = [
 name = "bmb-dv"
 version = "0.1.0"
 dependencies = [
+ "bmb-align",
  "bmb-gate",
  "bmb-gpu",
  "bmb-io",

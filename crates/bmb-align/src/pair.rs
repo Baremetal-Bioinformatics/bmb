@@ -71,6 +71,82 @@ fn cal_sub(r: &[Region]) -> i32 {
     MIN_SEED_LEN * A
 }
 
+/// Estimate BWA insert-size statistics for one orientation from its observed distances.
+pub fn pestat_for_orientation(q: &mut [u64], orientation: &str, log: &mut Vec<String>) -> PeStat {
+    let mut r = PeStat::default();
+    if q.len() < MIN_DIR_CNT {
+        log.push(format!(
+            "[M::mem_pestat] skip orientation {} as there are not enough pairs",
+            orientation
+        ));
+        r.failed = true;
+        return r;
+    }
+    log.push(format!(
+        "[M::mem_pestat] analyzing insert size distribution for orientation {}...",
+        orientation
+    ));
+    q.sort_unstable(); // ks_introsort_64 on plain integers
+    let n = q.len() as f64;
+    // bwamem_pair.c:103-105: (int)(f * n + .499), fused.
+    let at = |f: f64| q[n.mul_add(f, 0.499) as i32 as usize] as i32;
+    let (p25, p50, p75) = (at(0.25), at(0.50), at(0.75));
+    let iqr = (p75 - p25) as f64;
+    // :106/:108 fuse p25 - 2*iqr and p75 + 2*iqr, then add .499.
+    r.low = ((-iqr).mul_add(OUTLIER_BOUND, p25 as f64) + 0.499) as i32;
+    if r.low < 1 {
+        r.low = 1;
+    }
+    r.high = (iqr.mul_add(OUTLIER_BOUND, p75 as f64) + 0.499) as i32;
+    log.push(format!(
+        "[M::mem_pestat] (25, 50, 75) percentile: ({p25}, {p50}, {p75})"
+    ));
+    log.push(format!(
+        "[M::mem_pestat] low and high boundaries for computing mean and std.dev: ({}, {})",
+        r.low, r.high
+    ));
+    let (lo, hi) = (r.low as i64 as u64, r.high as i64 as u64);
+    let mut x = 0i32;
+    r.avg = 0.0;
+    for &v in q.iter() {
+        if v >= lo && v <= hi {
+            r.avg += v as f64;
+            x += 1;
+        }
+    }
+    r.avg /= x as f64;
+    r.std = 0.0;
+    for &v in q.iter() {
+        if v >= lo && v <= hi {
+            let t = v as f64 - r.avg;
+            r.std = t.mul_add(t, r.std); // :117 fused
+        }
+    }
+    r.std = (r.std / x as f64).sqrt();
+    log.push(format!(
+        "[M::mem_pestat] mean and std.dev: ({:.2}, {:.2})",
+        r.avg, r.std
+    ));
+    r.low = ((-iqr).mul_add(MAPPING_BOUND, p25 as f64) + 0.499) as i32;
+    r.high = (iqr.mul_add(MAPPING_BOUND, p75 as f64) + 0.499) as i32;
+    // :122-123 are not fused: std * 4 is computed once and reused.
+    let s4 = r.std * MAX_STDDEV;
+    if r.low as f64 > r.avg - s4 {
+        r.low = (r.avg - s4 + 0.499) as i32;
+    }
+    if (r.high as f64) < r.avg + s4 {
+        r.high = (r.avg + s4 + 0.499) as i32;
+    }
+    if r.low < 1 {
+        r.low = 1;
+    }
+    log.push(format!(
+        "[M::mem_pestat] low and high boundaries for proper pairs: ({}, {})",
+        r.low, r.high
+    ));
+    r
+}
+
 /// `mem_pestat`: insert-size statistics of one batch from each pair's
 /// regions (as returned by `align1_core`). Returns the stats and the log
 /// lines bwa prints, for comparison with the golden's `.command.err`.
@@ -106,78 +182,7 @@ pub fn pestat(l_pac: i64, regs: &[Vec<Region>]) -> ([PeStat; 4], Vec<String>) {
     ));
     let lab = |d: usize| format!("{}{}", ['F', 'R'][d >> 1 & 1], ['F', 'R'][d & 1]);
     for d in 0..4 {
-        let r = &mut pes[d];
-        let q = &mut isize[d];
-        if q.len() < MIN_DIR_CNT {
-            log.push(format!(
-                "[M::mem_pestat] skip orientation {} as there are not enough pairs",
-                lab(d)
-            ));
-            r.failed = true;
-            continue;
-        }
-        log.push(format!(
-            "[M::mem_pestat] analyzing insert size distribution for orientation {}...",
-            lab(d)
-        ));
-        q.sort_unstable(); // ks_introsort_64 on plain integers
-        let n = q.len() as f64;
-        // bwamem_pair.c:103-105: (int)(f * n + .499), fused.
-        let at = |f: f64| q[n.mul_add(f, 0.499) as i32 as usize] as i32;
-        let (p25, p50, p75) = (at(0.25), at(0.50), at(0.75));
-        let iqr = (p75 - p25) as f64;
-        // :106/:108 fuse p25 - 2*iqr and p75 + 2*iqr, then add .499.
-        r.low = ((-iqr).mul_add(OUTLIER_BOUND, p25 as f64) + 0.499) as i32;
-        if r.low < 1 {
-            r.low = 1;
-        }
-        r.high = (iqr.mul_add(OUTLIER_BOUND, p75 as f64) + 0.499) as i32;
-        log.push(format!(
-            "[M::mem_pestat] (25, 50, 75) percentile: ({p25}, {p50}, {p75})"
-        ));
-        log.push(format!(
-            "[M::mem_pestat] low and high boundaries for computing mean and std.dev: ({}, {})",
-            r.low, r.high
-        ));
-        let (lo, hi) = (r.low as i64 as u64, r.high as i64 as u64);
-        let mut x = 0i32;
-        r.avg = 0.0;
-        for &v in q.iter() {
-            if v >= lo && v <= hi {
-                r.avg += v as f64;
-                x += 1;
-            }
-        }
-        r.avg /= x as f64;
-        r.std = 0.0;
-        for &v in q.iter() {
-            if v >= lo && v <= hi {
-                let t = v as f64 - r.avg;
-                r.std = t.mul_add(t, r.std); // :117 fused
-            }
-        }
-        r.std = (r.std / x as f64).sqrt();
-        log.push(format!(
-            "[M::mem_pestat] mean and std.dev: ({:.2}, {:.2})",
-            r.avg, r.std
-        ));
-        r.low = ((-iqr).mul_add(MAPPING_BOUND, p25 as f64) + 0.499) as i32;
-        r.high = (iqr.mul_add(MAPPING_BOUND, p75 as f64) + 0.499) as i32;
-        // :122-123 are not fused: std * 4 is computed once and reused.
-        let s4 = r.std * MAX_STDDEV;
-        if r.low as f64 > r.avg - s4 {
-            r.low = (r.avg - s4 + 0.499) as i32;
-        }
-        if (r.high as f64) < r.avg + s4 {
-            r.high = (r.avg + s4 + 0.499) as i32;
-        }
-        if r.low < 1 {
-            r.low = 1;
-        }
-        log.push(format!(
-            "[M::mem_pestat] low and high boundaries for proper pairs: ({}, {})",
-            r.low, r.high
-        ));
+        pes[d] = pestat_for_orientation(&mut isize[d], &lab(d), &mut log);
     }
     let max = isize.iter().map(|q| q.len()).max().unwrap_or(0);
     for d in 0..4 {

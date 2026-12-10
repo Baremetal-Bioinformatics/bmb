@@ -127,7 +127,7 @@ enum Command {
         /// `$BMB_DV_MODEL_DIR` or `~/.cache/bmb/models/dv110/`.
         #[arg(long)]
         model_dir: Option<PathBuf>,
-        /// Optional cached minimizer index path for `--caller deepvariant` (defaults to `$XDG_CACHE_HOME/bmb/index/` or `~/.cache/bmb/index/dv_min21_11_m512_<16-hex-sha256-prefix>.bin`).
+        /// Optional cached minimizer index path for `--caller deepvariant` (defaults to `$XDG_CACHE_HOME/bmb/index/` or `~/.cache/bmb/index/dv_min21_51_m512_<16-hex-sha256-prefix>.bin`).
         #[arg(long)]
         dv_index_cache: Option<PathBuf>,
         /// BWA mismatch penalty (3 or 4; default 4, sarek uses 3 for tumour samples; unsupported with `--caller deepvariant`).
@@ -2000,7 +2000,7 @@ fn main() -> ExitCode {
                     keep_spill: write_intermediates,
                     sample: sample_name,
                     threads,
-                    batch_size: if cfg!(feature = "metal") { 256 } else { 64 },
+                    batch_size: 256,
                 };
                 return match bmb_dv::run_germline_dv(&cfg) {
                     Ok(_) => ExitCode::SUCCESS,

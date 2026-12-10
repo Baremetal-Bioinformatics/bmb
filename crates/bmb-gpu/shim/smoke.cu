@@ -16,7 +16,6 @@ extern "C" int bmb_device_info_get(int device, bmb_device_info* out) {
     out->major = p.major;
     out->minor = p.minor;
     out->multiprocessors = p.multiProcessorCount;
-    out->pageable_memory_access = p.pageableMemoryAccess;
     out->total_global_mem = p.totalGlobalMem;
     out->max_buffer_bytes = SIZE_MAX;
 #ifdef BMB_HIP
@@ -26,6 +25,17 @@ extern "C" int bmb_device_info_get(int device, bmb_device_info* out) {
     // everything mapped at once must fit in the GPU's aperture (GTT).
     out->pageable_memory_access = 1;
     out->max_buffer_bytes = p.totalGlobalMem;
+#else
+    // True hardware-unified pageable host access (integrated APU such as GB10, or
+    // hardware ATS host page tables such as GH200). Discrete PCIe GPUs running open
+    // kernel modules + HMM report pageableMemoryAccess == 1 via software PCIe page
+    // migration rather than coherent zero-copy access; classify them as discrete (0)
+    // so zero-copy kernels stay off PCIe page-fault thrashing and Track 2 uses VRAM.
+    out->pageable_memory_access =
+        (p.pageableMemoryAccess != 0
+         && (p.integrated != 0 || p.pageableMemoryAccessUsesHostPageTables != 0))
+            ? 1
+            : 0;
 #endif
     return cudaSuccess;
 }

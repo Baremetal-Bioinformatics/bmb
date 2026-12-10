@@ -9,8 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+use bmb_align::pair::{PeStat, pestat_for_orientation};
 use bmb_gpu::GpuHostBuf;
-use bmb_gpu::dv::{DvAlignScratch, DvPairOutBuf, dv_is_available, minalign_batch};
+use bmb_gpu::dv::{
+    DvAlignScratch, DvAlignSession, DvInsertModel, DvPairOut, DvPairOutBuf, dv_is_available,
+};
 use bmb_io::gzip::GzReader;
 use bmb_mem::HostBuf;
 use rayon::prelude::*;
@@ -20,6 +23,77 @@ use crate::index::{MinimizerIndex, base_to_2bit};
 pub const CHUNK_PAIRS: usize = 1_048_576;
 pub const MAX_READ_LEN: usize = 160;
 pub const PACKED_HDR_BYTES: usize = 40;
+
+fn fr_observation(p: &DvPairOut, rlen: usize) -> Option<u64> {
+    if p.tid1 == u32::MAX
+        || p.tid1 != p.tid2
+        || p.strand1 == p.strand2
+        || p.mq1.min(p.mq2) < 40
+        || p.sc1.min(p.sc2) < 100
+    {
+        return None;
+    }
+    // Unpaired records carry no TLEN. Use the kernels' signed FR span for both cases.
+    let (fwd, rev) = if p.strand1 == 0 {
+        (p.pos1, p.pos2)
+    } else {
+        (p.pos2, p.pos1)
+    };
+    let span = i64::from(rev) - i64::from(fwd) + rlen as i64;
+    (1..=10_000).contains(&span).then_some(span as u64)
+}
+
+fn insert_model(distances: &mut [u64]) -> (PeStat, DvInsertModel) {
+    let mut stats = pestat_for_orientation(distances, "FR", &mut Vec::new());
+    if stats.failed {
+        let flat = DvInsertModel::default();
+        stats.low = flat.low;
+        stats.high = flat.high;
+        return (stats, flat);
+    }
+    let penalties = std::array::from_fn(|d| {
+        // Zero variance has a point-mass limit: only the observed insert is possible.
+        // Bins beyond the table all use d=4095, including the zero-variance mean.
+        if stats.std == 0.0 {
+            return if d == (stats.avg as usize).min(4095) {
+                0
+            } else {
+                i16::MAX
+            };
+        }
+        let z = ((d as f64 - stats.avg) / stats.std).abs();
+        let tail = bmb_align::libm::erfc(z * std::f64::consts::FRAC_1_SQRT_2);
+        let l = 0.721 * bmb_align::glibc_math::log(tail + tail);
+        // For integer S, floor(S + L + .499) = S - ceil(-L - .499).
+        (-l - 0.499).ceil().max(0.0) as i16
+    });
+    (
+        stats,
+        DvInsertModel {
+            low: stats.low,
+            high: stats.high,
+            penalties,
+        },
+    )
+}
+
+fn learn_insert_model(pairs: &[DvPairOut], rlen: usize) -> DvInsertModel {
+    let mut distances: Vec<_> = pairs
+        .iter()
+        .filter_map(|p| fr_observation(p, rlen))
+        .collect();
+    let (stats, model) = insert_model(&mut distances);
+    eprintln!(
+        "[bmb-dv] learned pestat (FR): n={}, avg={:.2}, std={:.2}, low={}, high={}, failed={}",
+        distances.len(),
+        stats.avg,
+        stats.std,
+        stats.low,
+        stats.high,
+        stats.failed
+    );
+    model
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CigOp {
@@ -489,107 +563,241 @@ fn left_align_cigar_fixed(
     }
 }
 
-/// Stack-allocated 3-state banded affine-gap local SW (`band = ±18`, ZERO heap allocs!).
+/// Reusable per-worker scratch for `align_read_cigar_cpu` (packed 1-byte/cell backtrack).
+struct CigarScratch {
+    bt_narrow: Vec<u8>,
+    bt_wide: Vec<u8>,
+}
+
+impl CigarScratch {
+    fn new() -> Self {
+        Self {
+            bt_narrow: vec![0u8; MAX_READ_LEN * 37],
+            bt_wide: vec![0u8; MAX_READ_LEN * 129],
+        }
+    }
+}
+
+/// One Hillis-Steele vectorized prefix-max step: `dst[d] = max(src[d], src[d - step])`.
+#[inline]
+fn cigar_prefix_max_step(dst: &mut [i16], src: &[i16], step: usize) {
+    let n = src.len();
+    dst[..step].copy_from_slice(&src[..step]);
+    for ((d, &x), &y) in dst[step..]
+        .iter_mut()
+        .zip(&src[step..])
+        .zip(&src[..n - step])
+    {
+        *d = x.max(y);
+    }
+}
+
+/// Banded 3-state affine-gap local SW with auto-vectorized M/I + prefix-max D.
 /// Matches BWA-MEM default scoring (`+1 / -4 / -6 open / -1 ext / -5 clip`).
+/// Runs a fast `±18` band first and automatically widens to `±64` when the narrow
+/// alignment is clipped or low-scoring (recovering 17–64 bp indels accurately).
 pub fn align_read_cigar_cpu(
     q: &[u8],
     ref_contig: &[u8],
     est_pos: i32,
     out_cig: &mut [CigOp; 64],
 ) -> (u32, u32, usize) {
-    const B: i32 = 18;
-    const BW: usize = (2 * B + 1) as usize;
+    let mut sc = CigarScratch::new();
+    align_read_cigar_cpu_with(q, ref_contig, est_pos, out_cig, &mut sc)
+}
+
+fn align_read_cigar_cpu_with(
+    q: &[u8],
+    ref_contig: &[u8],
+    est_pos: i32,
+    out_cig: &mut [CigOp; 64],
+    sc: &mut CigarScratch,
+) -> (u32, u32, usize) {
+    let (p1, e1, nc1, sc1, big_clip) = align_read_cigar_cpu_banded::<18, 37, 38>(
+        q,
+        ref_contig,
+        est_pos,
+        out_cig,
+        &mut sc.bt_narrow,
+    );
+    let rlen = q.len() as i32;
+    if nc1 > 0 && sc1 >= rlen - 18 && !big_clip {
+        return (p1, e1, nc1);
+    }
+    let mut wide_cig = [CigOp::default(); 64];
+    let (p2, e2, nc2, sc2, _) = align_read_cigar_cpu_banded::<64, 129, 130>(
+        q,
+        ref_contig,
+        est_pos,
+        &mut wide_cig,
+        &mut sc.bt_wide,
+    );
+    if nc2 > 0 && (nc1 == 0 || sc2 > sc1) {
+        out_cig[..nc2].copy_from_slice(&wide_cig[..nc2]);
+        (p2, e2, nc2)
+    } else {
+        (p1, e1, nc1)
+    }
+}
+
+fn align_read_cigar_cpu_banded<const B: i32, const BW: usize, const BWP1: usize>(
+    q: &[u8],
+    ref_contig: &[u8],
+    est_pos: i32,
+    out_cig: &mut [CigOp; 64],
+    bt: &mut [u8],
+) -> (u32, u32, usize, i32, bool) {
     const NEG: i16 = -15_000;
+    debug_assert_eq!(BWP1, BW + 1);
 
     let l = q.len();
+    if l == 0 || l > MAX_READ_LEN {
+        return (0, 0, 0, i32::from(NEG), false);
+    }
     let clen = ref_contig.len() as i32;
-    let mut m_prev = [0i16; BW];
-    let mut m_cur = [0i16; BW];
-    let mut i_prev = [NEG; BW];
-    let mut i_cur = [NEG; BW];
+    // Extra sentinel at index `BW` makes `d = BW - 1` evaluate `oi = NEG, ei = NEG - 1`
+    // without an inner-loop `d + 1 < BW` branch.
+    let mut m_prev = [0i16; BWP1];
+    let mut m_cur = [0i16; BWP1];
+    let mut i_prev = [NEG; BWP1];
+    let mut i_cur = [NEG; BWP1];
     let mut d_prev = [NEG; BW];
     let mut d_cur = [NEG; BW];
-    let mut bt_m = [0u8; MAX_READ_LEN * BW];
-    let mut bt_i = [0u8; MAX_READ_LEN * BW];
-    let mut bt_d = [0u8; MAX_READ_LEN * BW];
+    let mut d_tmp = [NEG; BW];
+    let mut sc_buf = [0i16; BW];
+    m_prev[BW] = NEG + 7;
+    m_cur[BW] = NEG + 7;
 
     let mut best_sc: i32 = i32::from(NEG);
     let mut best_i: usize = l - 1;
     let mut best_d: usize = B as usize;
 
+    let in_bounds = est_pos >= B && (est_pos + l as i32 - 1 + B) < clen;
+    let base_ref = (est_pos - B).max(0) as usize;
+
     for (i, &qb) in q.iter().enumerate() {
-        let rbase = est_pos + (i as i32) - B;
         let start_floor: i16 = if i == 0 { 0 } else { -5 };
         let row_off = i * BW;
+        let bt_row = &mut bt[row_off..row_off + BW];
 
-        for d in 0..BW {
-            let rj = rbase + (d as i32);
-            let sc: i16 = if rj >= 0 && rj < clen {
-                let rb = ref_contig[rj as usize];
-                if qb < 4 && rb < 4 {
-                    if qb == rb { 1 } else { -4 }
-                } else {
-                    -1
+        // 1. Vectorized substitution scores into `sc_buf[0..BW]`.
+        if in_bounds {
+            let rrow = &ref_contig[base_ref + i..base_ref + i + BW];
+            if qb < 4 {
+                for d in 0..BW {
+                    let rb = rrow[d];
+                    sc_buf[d] = if rb == qb {
+                        1
+                    } else if rb < 4 {
+                        -4
+                    } else {
+                        -1
+                    };
                 }
             } else {
-                -4
-            };
-
-            let mut bm = m_prev[d];
-            let mut bms = 0u8;
-            if i_prev[d] > bm {
-                bm = i_prev[d];
-                bms = 1;
+                sc_buf.fill(-1);
             }
-            if d_prev[d] > bm {
-                bm = d_prev[d];
-                bms = 2;
-            }
-            if start_floor > bm {
-                bm = start_floor;
-                bms = 3;
-            }
-            m_cur[d] = bm + sc;
-            bt_m[row_off + d] = bms;
-
-            let (ins_v, bi) = if d + 1 < BW {
-                let oi = m_prev[d + 1] - 7;
-                let ei = i_prev[d + 1] - 1;
-                if ei >= oi { (ei, 1u8) } else { (oi, 0u8) }
-            } else {
-                (NEG, 0u8)
-            };
-            i_cur[d] = ins_v;
-            bt_i[row_off + d] = bi;
-
-            let (del_v, bd) = if d > 0 {
-                let od = m_cur[d - 1] - 7;
-                let ed = d_cur[d - 1] - 1;
-                if ed >= od { (ed, 2u8) } else { (od, 0u8) }
-            } else {
-                (NEG, 0u8)
-            };
-            d_cur[d] = del_v;
-            bt_d[row_off + d] = bd;
-
-            let end_pen: i32 = if i == l - 1 { 0 } else { -5 };
-            let cand = i32::from(m_cur[d]) + end_pen;
-            if cand > best_sc {
-                best_sc = cand;
-                best_i = i;
-                best_d = d;
+        } else {
+            let rbase = est_pos + (i as i32) - B;
+            for (d, slot) in sc_buf.iter_mut().enumerate() {
+                let rj = rbase + (d as i32);
+                *slot = if rj >= 0 && rj < clen {
+                    let rb = ref_contig[rj as usize];
+                    if qb < 4 && rb < 4 {
+                        if qb == rb { 1 } else { -4 }
+                    } else {
+                        -1
+                    }
+                } else {
+                    -4
+                };
             }
         }
+
+        // 2. Auto-vectorized M and I transitions + packed backtrack bits (bits 0..2).
+        for d in 0..BW {
+            let mp = m_prev[d];
+            let ip = i_prev[d];
+            let dp = d_prev[d];
+            let bm1 = mp.max(ip);
+            let bm2 = bm1.max(dp);
+            let bm = bm2.max(start_floor);
+            let bms = if start_floor > bm2 {
+                3u8
+            } else if dp > bm1 {
+                2u8
+            } else if ip > mp {
+                1u8
+            } else {
+                0u8
+            };
+            m_cur[d] = bm + sc_buf[d];
+
+            let oi = m_prev[d + 1] - 7;
+            let ei = i_prev[d + 1] - 1;
+            i_cur[d] = oi.max(ei);
+            bt_row[d] = bms | (u8::from(ei >= oi) << 2);
+        }
+
+        // 3. D recurrence via transformed prefix-max (`z[d] = d_cur[d] + d`).
+        d_cur[0] = NEG;
+        if BW <= 64 {
+            let mut dv = NEG;
+            for d in 1..BW {
+                let od = m_cur[d - 1] - 7;
+                let ed = dv - 1;
+                let take_e = ed >= od;
+                dv = if take_e { ed } else { od };
+                d_cur[d] = dv;
+                bt_row[d] |= u8::from(take_e) << 3;
+            }
+        } else {
+            for d in 1..BW {
+                d_cur[d] = m_cur[d - 1] - 7 + d as i16;
+            }
+            let mut step = 1usize;
+            let mut in_dc = true;
+            while step < BW {
+                if in_dc {
+                    cigar_prefix_max_step(&mut d_tmp, &d_cur, step);
+                } else {
+                    cigar_prefix_max_step(&mut d_cur, &d_tmp, step);
+                }
+                in_dc = !in_dc;
+                step *= 2;
+            }
+            if !in_dc {
+                d_cur = d_tmp;
+            }
+            for (d, v) in d_cur.iter_mut().enumerate().skip(1) {
+                *v -= d as i16;
+            }
+            for d in 1..BW {
+                let take_e = (d_cur[d - 1] - 1) >= (m_cur[d - 1] - 7);
+                bt_row[d] |= u8::from(take_e) << 3;
+            }
+        }
+
+        // 4. Vectorized row maximum + exact strict-`>` tie-break.
+        let row_max = m_cur[..BW].iter().copied().max().unwrap();
+        let end_pen: i32 = if i == l - 1 { 0 } else { -5 };
+        let cand = i32::from(row_max) + end_pen;
+        if cand > best_sc {
+            best_sc = cand;
+            best_i = i;
+            best_d = m_cur[..BW].iter().position(|&v| v == row_max).unwrap();
+        }
+
         m_prev = m_cur;
         i_prev = i_cur;
         d_prev = d_cur;
     }
 
     if best_sc < 10 {
-        return (0, 0, 0);
+        return (0, 0, 0, best_sc, false);
     }
 
-    let mut rev = [CigOp::default(); MAX_READ_LEN + 64];
+    let mut rev = [CigOp::default(); MAX_READ_LEN + 160];
     let mut nrev = 0usize;
     if best_i < l - 1 {
         rev[nrev] = CigOp {
@@ -604,10 +812,11 @@ pub fn align_read_cigar_cpu(
     let end_ref = est_pos + (best_i as i32) + (best_d as i32 - B) + 1;
     let mut start_ref = end_ref;
 
-    while i >= 0 && d >= 0 && (d as usize) < BW && nrev < MAX_READ_LEN + 60 {
+    while i >= 0 && d >= 0 && (d as usize) < BW && nrev < MAX_READ_LEN + 156 {
         let idx = (i as usize) * BW + (d as usize);
+        let cell = bt[idx];
         if st == 0 {
-            let b = bt_m[idx];
+            let b = cell & 3;
             start_ref = est_pos + i + (d - B);
             rev[nrev] = CigOp { len: 1, op: 0 };
             nrev += 1;
@@ -617,14 +826,14 @@ pub fn align_read_cigar_cpu(
             }
             st = b;
         } else if st == 1 {
-            let b = bt_i[idx];
+            let b = (cell >> 2) & 1;
             rev[nrev] = CigOp { len: 1, op: 1 };
             nrev += 1;
             i -= 1;
             d += 1;
             st = b;
         } else {
-            let b = bt_d[idx];
+            let b = if (cell & 8) != 0 { 2 } else { 0 };
             rev[nrev] = CigOp { len: 1, op: 2 };
             nrev += 1;
             d -= 1;
@@ -652,7 +861,7 @@ pub fn align_read_cigar_cpu(
             ncig += 1;
         } else {
             // CIGAR exceeded fixed 64-op stack capacity; reject rather than emitting a truncated CIGAR.
-            return (0, 0, 0);
+            return (0, 0, 0, best_sc, false);
         }
     }
     // If alignment starts before reference position 0, convert reference-consuming
@@ -665,13 +874,29 @@ pub fn align_read_cigar_cpu(
         let mut ntmp = 0usize;
         for op in out_cig[..ncig].iter().copied() {
             if to_trim == 0 {
+                if lead_s > 0 {
+                    if op.op == 3 {
+                        lead_s += op.len;
+                        continue;
+                    }
+                    if ntmp < 64 {
+                        tmp[ntmp] = CigOp {
+                            len: lead_s,
+                            op: 3,
+                        };
+                        ntmp += 1;
+                        lead_s = 0;
+                    } else {
+                        return (0, 0, 0, best_sc, false);
+                    }
+                }
                 if ntmp > 0 && tmp[ntmp - 1].op == op.op {
                     tmp[ntmp - 1].len += op.len;
                 } else if ntmp < 64 {
                     tmp[ntmp] = op;
                     ntmp += 1;
                 } else {
-                    return (0, 0, 0);
+                    return (0, 0, 0, best_sc, false);
                 }
                 continue;
             }
@@ -696,7 +921,7 @@ pub fn align_read_cigar_cpu(
                             tmp[ntmp] = CigOp { len: rem, op: 0 };
                             ntmp += 1;
                         } else {
-                            return (0, 0, 0);
+                            return (0, 0, 0, best_sc, false);
                         }
                     }
                 }
@@ -717,7 +942,7 @@ pub fn align_read_cigar_cpu(
                             tmp[ntmp] = CigOp { len: rem, op: 2 };
                             ntmp += 1;
                         } else {
-                            return (0, 0, 0);
+                            return (0, 0, 0, best_sc, false);
                         }
                     }
                 }
@@ -725,7 +950,7 @@ pub fn align_read_cigar_cpu(
             }
         }
         if lead_s > 0 || ntmp == 0 {
-            return (0, 0, 0);
+            return (0, 0, 0, best_sc, false);
         }
         out_cig[..ntmp].copy_from_slice(&tmp[..ntmp]);
         ncig = ntmp;
@@ -734,7 +959,9 @@ pub fn align_read_cigar_cpu(
     let out_pos = adj_start as u32;
     let out_end = end_ref.min(clen).max(out_pos as i32 + 1) as u32;
     left_align_cigar_fixed(out_pos as usize, q, ref_contig, out_cig, &mut ncig);
-    (out_pos, out_end, ncig)
+    let big_clip = (ncig > 0 && out_cig[0].op == 3 && out_cig[0].len >= 6)
+        || (ncig > 0 && out_cig[ncig - 1].op == 3 && out_cig[ncig - 1].len >= 6);
+    (out_pos, out_end, ncig, best_sc, big_clip)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1032,7 +1259,10 @@ pub fn run_pass1_align(
         let mut scratch = DvAlignScratch::new(CHUNK_PAIRS)
             .map_err(|e| io::Error::other(format!("GPU scratch alloc: {e}")))?;
         let idx_view = idx_g.gpu_view(rlen as u32)?;
+        let mut session = DvAlignSession::new(&idx_view, CHUNK_PAIRS)
+            .map_err(|e| io::Error::other(format!("GPU align session init: {e}")))?;
         let mut s = 0usize;
+        let mut bootstrap = true;
         let mut gpu_busy_s = 0.0f64;
 
         loop {
@@ -1060,14 +1290,16 @@ pub fn run_pass1_align(
                         pair_out,
                         ..
                     } = &mut *slot;
-                    minalign_batch(
-                        &idx_view,
-                        r1_2b.as_slice(),
-                        r2_2b.as_slice(),
-                        cur,
-                        &mut scratch,
-                        pair_out.as_mut_slice(),
-                    )
+                    let (r1, r2, out) =
+                        (r1_2b.as_slice(), r2_2b.as_slice(), pair_out.as_mut_slice());
+                    if bootstrap {
+                        bootstrap = false;
+                        session.align_bootstrap(r1, r2, cur, &mut scratch, out, |pairs| {
+                            learn_insert_model(pairs, rlen)
+                        })
+                    } else {
+                        session.align_batch(r1, r2, cur, &mut scratch, out)
+                    }
                     .map_err(|e| io::Error::other(format!("GPU minalign failed: {e}")))?;
                     gpu_busy_s += tg0.elapsed().as_secs_f64();
                 }
@@ -1133,7 +1365,7 @@ pub fn run_pass1_align(
             let sub_results: Vec<SubChunkOut> =
                 (0..n_sub)
                     .into_par_iter()
-                    .map(|si| {
+                    .map_init(CigarScratch::new, |cigar_sc, si| {
                         let p_lo = si * SUB_CHUNK;
                         let p_hi = (p_lo + SUB_CHUNK).min(cur);
                         let mut bufs: Vec<Vec<u8>> = (0..n_primary).map(|_| Vec::new()).collect();
@@ -1219,11 +1451,12 @@ pub fn run_pass1_align(
                                     ncig[m] = 1;
                                 } else {
                                     let ref_c = index.contig_2bit(ctid as usize);
-                                    let (a0, a1, nc) = align_read_cigar_cpu(
+                                    let (a0, a1, nc) = align_read_cigar_cpu_with(
                                         &os[m][..rlen],
                                         ref_c,
                                         est,
                                         &mut cigs[m],
+                                        cigar_sc,
                                     );
                                     p0[m] = a0;
                                     p1[m] = a1;
@@ -1419,6 +1652,454 @@ pub fn run_pass1_align(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bmb_gpu::dv::{minalign_batch, minalign_bootstrap};
+
+    #[test]
+    fn pestat_trims_outliers_and_matches_bwa() {
+        use bmb_align::{extend::Region, pair::pestat};
+        let mut spans: Vec<_> = (200..400).step_by(10).collect();
+        spans.insert(0, 9999);
+        let l_pac = 20_000;
+        let regs: Vec<_> = spans
+            .iter()
+            .flat_map(|&d| {
+                [100, 2 * l_pac - 1 - (100 + d as i64)].map(|rb| {
+                    vec![Region {
+                        rb,
+                        score: 150,
+                        ..Region::default()
+                    }]
+                })
+            })
+            .collect();
+        let (expected, _) = pestat(l_pac, &regs);
+        let (stats, _) = insert_model(&mut spans);
+        assert_eq!(stats, expected[1]);
+        assert_eq!((stats.low, stats.high, stats.avg), (1, 690, 295.0));
+        assert_eq!(stats.std, 3325.0_f64.sqrt());
+        for n in 0..10 {
+            let (stats, model) = insert_model(&mut spans[..n]);
+            assert!(stats.failed);
+            assert_eq!((model.low, model.high), (0, 1500));
+            assert!(model.penalties.iter().all(|&p| p == 0));
+        }
+        for d in [300, 5000] {
+            let (stats, model) = insert_model(&mut [d; 10]);
+            assert!(!stats.failed);
+            assert_eq!((model.low, model.high), (d as i32, d as i32));
+            assert_eq!(model.penalties[(d as usize).min(4095)], 0);
+        }
+    }
+
+    #[test]
+    fn insert_penalties_reproduce_bwa_integer_pair_scores() {
+        let (stats, model) =
+            insert_model(&mut [220, 270, 300, 350, 360, 375, 380, 405, 420, 470, 505]);
+        for d in model.low..=model.high {
+            let z = (f64::from(d) - stats.avg).abs() / stats.std;
+            let tail = bmb_align::libm::erfc(z * std::f64::consts::FRAC_1_SQRT_2);
+            let l = bmb_align::glibc_math::log(2.0 * tail) * 0.721;
+            for s in 60..=302 {
+                let expected = ((l.mul_add(1.0, f64::from(s)) + 0.499) as i32).max(0);
+                assert_eq!(
+                    (s - i32::from(model.penalties[d as usize])).max(0),
+                    expected,
+                    "d={d}, S={s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bootstrap_observations_include_long_unpaired_fr_in_either_read_order() {
+        let p = DvPairOut {
+            pos1: 100,
+            pos2: 1950,
+            strand2: 1,
+            mq1: 40,
+            mq2: 40,
+            sc1: 100,
+            sc2: 100,
+            ..Default::default()
+        };
+        assert_eq!(fr_observation(&p, 150), Some(2000));
+        assert_eq!(
+            fr_observation(
+                &DvPairOut {
+                    pos1: p.pos2,
+                    pos2: p.pos1,
+                    strand1: 1,
+                    strand2: 0,
+                    ..p
+                },
+                150
+            ),
+            Some(2000)
+        );
+        for invalid in [
+            DvPairOut { strand2: 0, ..p },
+            DvPairOut { tid1: 1, ..p },
+            DvPairOut { pos1: 2200, ..p },
+            DvPairOut { pos2: 10_000, ..p },
+            DvPairOut { sc1: 99, ..p },
+            DvPairOut { mq2: 39, ..p },
+        ] {
+            assert_eq!(fr_observation(&invalid, 150), None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA or Metal GPU"]
+    fn gpu_bootstrap_repairs_long_fragments_and_reuses_model() {
+        const RLEN: usize = 150;
+        let starts: Vec<_> = (0..28).map(|i| 100 + i * 2500).collect();
+        let spans: Vec<_> = (0..28).map(|i| 1800 + 5 * (i % 16)).collect();
+        let mut reference: Vec<_> = (0..70_000)
+            .map(|i| (crate::index::mix64(i) & 3) as u8)
+            .collect();
+        // Twelve identical forward loci, each with a different unique reverse mate.
+        let first_copy = starts[16];
+        for &pos in &starts[17..] {
+            reference.copy_within(first_copy..first_copy + RLEN, pos);
+        }
+        let mut fasta = b">chr1\n".to_vec();
+        fasta.extend(reference.iter().map(|&b| crate::index::bit2_to_ascii(b)));
+        let path = std::env::temp_dir().join(format!("bmb-wave2-{}.fa", std::process::id()));
+        fs::write(&path, fasta).unwrap();
+        let index = MinimizerIndex::build_from_fasta_with_bits(&path, None, 15, None).unwrap();
+        fs::remove_file(path).unwrap();
+        let view = index.gpu_view(RLEN as u32).unwrap();
+        let n = starts.len();
+        let mut r1 = HostBuf::new(n * RLEN).unwrap();
+        let mut r2 = HostBuf::new(n * RLEN).unwrap();
+        for (i, (&f, &d)) in starts.iter().zip(&spans).enumerate() {
+            let dest = i * RLEN..(i + 1) * RLEN;
+            r1.as_mut_slice()[dest.clone()].copy_from_slice(&reference[f..f + RLEN]);
+            for (out, &b) in r2.as_mut_slice()[dest]
+                .iter_mut()
+                .zip(reference[f + d - RLEN..f + d].iter().rev())
+            {
+                *out = 3 - b;
+            }
+        }
+        // Remove all exact 21-mers from one mate in each direction. These pairs
+        // can only be recovered by rescue after learning the long insert distribution.
+        for off in (10..RLEN).step_by(19) {
+            r1.as_mut_slice()[off] ^= 1;
+            r2.as_mut_slice()[RLEN + off] ^= 1;
+        }
+        let mut scratch = DvAlignScratch::new(n).unwrap();
+        let mut output = DvPairOutBuf::new(n).unwrap();
+        minalign_bootstrap(
+            &view,
+            r1.as_slice(),
+            r2.as_slice(),
+            n,
+            &mut scratch,
+            output.as_mut_slice(),
+            |pairs| {
+                assert!(pairs.iter().all(|p| p.proper == 0));
+                let m = learn_insert_model(pairs, RLEN);
+                assert!(m.low > 1500 && m.low <= spans[0] as i32 && m.high >= spans[n - 1] as i32);
+                m
+            },
+        )
+        .unwrap();
+        let repaired = output.as_slice().to_vec();
+        eprintln!(
+            "paired record digest: {}",
+            crate::index::digest_hex(&crate::index::sha256_bytes(
+                format!("{repaired:?}").as_bytes()
+            ))
+        );
+        for ((p, &pos), &span) in repaired.iter().zip(&starts).zip(&spans) {
+            assert_eq!(
+                (p.proper, p.pos1, p.pos2, p.tlen),
+                (1, pos as i32, (pos + span - RLEN) as i32, span as i32)
+            );
+        }
+        minalign_batch(
+            &view,
+            r1.as_slice(),
+            r2.as_slice(),
+            n,
+            &mut scratch,
+            output.as_mut_slice(),
+        )
+        .unwrap();
+        assert_eq!(output.as_slice(), repaired);
+
+        // A point-mass model gives the upstream rescue a 64-base seed window.
+        let d = spans[0] as i32;
+        minalign_bootstrap(
+            &view,
+            r1.as_slice(),
+            r2.as_slice(),
+            n,
+            &mut scratch,
+            output.as_mut_slice(),
+            |_| DvInsertModel {
+                low: d,
+                high: d,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(output.as_slice()[0].tlen, d);
+        for (pair, &span) in output.as_slice().iter().zip(&spans) {
+            assert_eq!(pair.proper == 1, span == d as usize);
+        }
+    }
+
+    fn paired_record_digest(records: &[DvPairOut]) -> String {
+        let mut bytes = Vec::new();
+        for p in records {
+            bytes.extend(p.tid1.to_le_bytes());
+            bytes.extend(p.tid2.to_le_bytes());
+            bytes.extend(p.pos1.to_le_bytes());
+            bytes.extend(p.pos2.to_le_bytes());
+            bytes.extend(p.sc1.to_le_bytes());
+            bytes.extend(p.sc2.to_le_bytes());
+            bytes.extend(p.tlen.to_le_bytes());
+            bytes.extend([
+                p.mq1,
+                p.mq2,
+                p.strand1,
+                p.strand2,
+                p.ungapped1,
+                p.ungapped2,
+                p.proper,
+                p.pad,
+            ]);
+        }
+        crate::index::digest_hex(&crate::index::sha256_bytes(&bytes))
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA or Metal GPU"]
+    fn gpu_wave31_pair_mapq() {
+        use crate::index::{bit2_to_ascii, extract_contig_minimizers, k21_occ, mix64};
+        const LEN: usize = 151;
+        let template = |seed: u64| {
+            (0..800)
+                .map(|i| (mix64(seed + i) & 3) as u8)
+                .collect::<Vec<_>>()
+        };
+        let mates = |seq: &[u8]| {
+            (
+                seq[100..100 + LEN].to_vec(),
+                seq[450..450 + LEN]
+                    .iter()
+                    .rev()
+                    .map(|b| 3 - b)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut contigs = Vec::new();
+        let mut pairs = Vec::new();
+        for copies in [2, 1] {
+            let seq = template(copies * 1000);
+            let (r1, mut r2) = mates(&seq);
+            // No exact 21-mer survives on mate 2.
+            for off in (10..LEN).step_by(19) {
+                r2[off] ^= 1;
+            }
+            pairs.push((r1, r2));
+            contigs.extend(std::iter::repeat_n(seq, copies as usize));
+        }
+        let primary = template(3000);
+        let (forward, _) = mates(&primary);
+        let mut paralog = template(4000);
+        paralog[100..100 + LEN].copy_from_slice(&forward);
+        for off in [21, 52, 101] {
+            paralog[100 + off] ^= 1;
+        }
+        pairs.push((forward.clone(), mates(&paralog).1));
+        // Without a usable mate, MAPQ reflects the discovered SE runner-up.
+        pairs.push((forward.clone(), vec![4; LEN]));
+        contigs.extend([primary, paralog]);
+
+        let repeated = template(5000);
+        pairs.push(mates(&repeated));
+        let mut anchored = template(6000);
+        anchored[100..100 + LEN].copy_from_slice(&repeated[100..100 + LEN]);
+        pairs.push(mates(&anchored));
+        contigs.push(anchored);
+        contigs.extend(std::iter::repeat_n(repeated, 39));
+        // Give the reverse read its fortieth copy outside pairing range.
+        let mut decoy = template(7000);
+        decoy[450..450 + LEN].copy_from_slice(&contigs.last().unwrap()[450..450 + LEN]);
+        contigs.push(decoy);
+
+        let mut fasta = Vec::new();
+        for (i, seq) in contigs.iter().enumerate() {
+            writeln!(fasta, ">chr{}", i + 1).unwrap();
+            fasta.extend(seq.iter().copied().map(bit2_to_ascii));
+            fasta.push(b'\n');
+        }
+        let path = std::env::temp_dir().join(format!("bmb-wave31-{}.fa", std::process::id()));
+        fs::write(&path, fasta).unwrap();
+        let index = MinimizerIndex::build_from_fasta_with_bits(&path, None, 14, None).unwrap();
+        fs::remove_file(path).unwrap();
+        let seeds = extract_contig_minimizers(&forward, 0);
+        let unique = seeds
+            .iter()
+            .filter(|&&(key, _)| k21_occ(index.ht.as_slice(), key) == 1)
+            .count();
+        assert_eq!((unique, seeds.len()), (13, 22));
+
+        let view = index.gpu_view(LEN as u32).unwrap();
+        let mut scratch = DvAlignScratch::new(pairs.len()).unwrap();
+        let mut output = DvPairOutBuf::new(pairs.len()).unwrap();
+        let mut r1 = HostBuf::new(pairs.len() * LEN).unwrap();
+        let mut r2 = HostBuf::new(pairs.len() * LEN).unwrap();
+        for (i, (a, b)) in pairs.iter().enumerate() {
+            r1.as_mut_slice()[i * LEN..(i + 1) * LEN].copy_from_slice(a);
+            r2.as_mut_slice()[i * LEN..(i + 1) * LEN].copy_from_slice(b);
+        }
+        minalign_batch(
+            &view,
+            r1.as_slice(),
+            r2.as_slice(),
+            pairs.len(),
+            &mut scratch,
+            output.as_mut_slice(),
+        )
+        .unwrap();
+        let records = output.as_slice();
+        let digest = paired_record_digest(records);
+        eprintln!("Wave 3.1 paired record SHA-256 {digest}");
+        let [tied, unique, secondary, single, _double, anchored] = records else {
+            unreachable!()
+        };
+        assert_eq!((tied.proper, tied.mq1, tied.mq2), (1, 0, 0));
+        assert_eq!((unique.proper, unique.mq1, unique.mq2), (1, 60, 40));
+        assert_eq!(
+            (secondary.proper, secondary.tid1, secondary.pos1),
+            (1, 4, 100)
+        );
+        // Pair score exceeds the unpaired alternative by two points (17 - 15).
+        assert_eq!((secondary.sc1, secondary.mq1), (136, 12));
+        assert_eq!((single.proper, single.tid1, single.sc1), (0, 3, LEN as i16));
+        assert!(single.mq1 < 60);
+        assert!(anchored.proper == 1 && anchored.mq1 >= 35);
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA or Metal GPU"]
+    fn gpu_k51_recovers_copy_42() {
+        use crate::index::{MAX_OCC, bit2_to_ascii, extract_contig_minimizers, k21_occ, mix64};
+        const RLEN: usize = 151;
+        const UNIT: usize = 180;
+        const COPIES: usize = 600;
+        const TARGET: usize = 41; // copy 42, one-based
+        let plain: Vec<u8> = (0..UNIT as u64).map(|i| (mix64(i) & 3) as u8).collect();
+        let mut left = plain.clone();
+        left[65] ^= 1;
+        let mut right = plain.clone();
+        right[95] ^= 1;
+        let mut target = left.clone();
+        target[95] ^= 1;
+
+        // Each SNP has 599 single-SNP decoys plus the target copy. A seed must span
+        // both SNPs to be unique, so a short seed cannot resolve this pair.
+        let mut fasta = b">chr1\n".to_vec();
+        for i in 0..COPIES {
+            let seq = if i == TARGET { &target } else { &plain };
+            fasta.extend(seq.iter().copied().map(bit2_to_ascii));
+            fasta.push(b'N');
+        }
+        fasta.extend_from_slice(b"\n>decoys\n");
+        for seq in [&left, &right] {
+            for _ in 1..COPIES {
+                fasta.extend(seq.iter().copied().map(bit2_to_ascii));
+                fasta.push(b'N');
+            }
+        }
+        let path = std::env::temp_dir().join(format!("bmb-wave3-{}.fa", std::process::id()));
+        fs::write(&path, fasta).unwrap();
+        let index = MinimizerIndex::build_from_fasta_with_bits(&path, None, 12, None).unwrap();
+        fs::remove_file(path).unwrap();
+        let fwd = &target[3..3 + RLEN];
+        let rev: Vec<_> = target[19..19 + RLEN].iter().rev().map(|b| 3 - b).collect();
+        for mate in [fwd, &rev] {
+            let counts: Vec<_> = extract_contig_minimizers(mate, 0)
+                .iter()
+                .map(|&(key, _)| k21_occ(index.ht.as_slice(), key))
+                .collect();
+            assert!(counts.contains(&(COPIES as u32)));
+            assert!(counts.iter().all(|&occ| occ > MAX_OCC));
+        }
+        let mut r1 = HostBuf::new(2 * RLEN).unwrap();
+        let mut r2 = HostBuf::new(2 * RLEN).unwrap();
+        r1.as_mut_slice().copy_from_slice(&[fwd, &rev].concat());
+        r2.as_mut_slice().copy_from_slice(&[&rev[..], fwd].concat());
+        let view = index.gpu_view(RLEN as u32).unwrap();
+        let mut scratch = DvAlignScratch::new(2).unwrap();
+        let mut output = DvPairOutBuf::new(2).unwrap();
+        let mut first = None;
+        for _ in 0..2 {
+            minalign_batch(
+                &view,
+                r1.as_slice(),
+                r2.as_slice(),
+                2,
+                &mut scratch,
+                output.as_mut_slice(),
+            )
+            .unwrap();
+            if let Some(records) = first.as_ref() {
+                assert_eq!(output.as_slice(), records);
+            } else {
+                first = Some(output.as_slice().to_vec());
+            }
+            let origin = (TARGET * (UNIT + 1)) as i32;
+            for (p, (start1, start2, strand1, strand2)) in
+                output.as_slice().iter().zip([(3, 19, 0, 1), (19, 3, 1, 0)])
+            {
+                assert_eq!(
+                    (
+                        p.tid1, p.tid2, p.pos1, p.pos2, p.strand1, p.strand2, p.proper
+                    ),
+                    (0, 0, origin + start1, origin + start2, strand1, strand2, 1)
+                );
+                assert!(p.mq1 >= 40 && p.mq2 >= 40, "{p:?}");
+            }
+        }
+        let digest = paired_record_digest(output.as_slice());
+        eprintln!("Wave 3 paired record SHA-256 {digest}");
+        assert_eq!(
+            digest,
+            "ad1022d2ab5f076d745bfc77ae5d12efc6bfb0ee57b9ed8ca0ed5cc2139e178e"
+        );
+
+        let short_only = bmb_gpu::dv::DvIndexView::new(
+            index.ref_flat.as_slice(),
+            &index.contig_offs.as_u64s()[..index.n_contigs],
+            &index.contig_lens.as_u32s()[..index.n_contigs],
+            index.ht.as_slice(),
+            &index.postings.as_u64s()[..index.total_postings],
+            index.ht_bits,
+            MAX_OCC,
+            RLEN as u32,
+        )
+        .unwrap();
+        minalign_batch(
+            &short_only,
+            r1.as_slice(),
+            r2.as_slice(),
+            2,
+            &mut scratch,
+            output.as_mut_slice(),
+        )
+        .unwrap();
+        assert!(
+            output
+                .as_slice()
+                .iter()
+                .all(|p| (p.tid1, p.tid2) == (u32::MAX, u32::MAX))
+        );
+    }
 
     #[test]
     fn banded_sw_exact_match_and_deletion() {

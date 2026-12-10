@@ -358,6 +358,11 @@ typedef struct {
     const uint8_t*  ref_flat;
     const uint64_t* contig_offs;
     const uint32_t* contig_lens;
+    const bmb_dv_slot* ht2;
+    const uint64_t* postings2;
+    size_t postings2_len;
+    uint64_t ht2_mask;
+    uint32_t max_occ2;
     const bmb_dv_slot* ht;
     const uint64_t* postings;
     size_t   ref_len;
@@ -370,32 +375,66 @@ typedef struct {
 
 // Caller-owned HostBuf scratch for one minalign chunk of up to `cap_pairs` pairs.
 typedef struct {
-    bmb_dv_locus* top1;      // cap_pairs * 8
-    bmb_dv_locus* top2;      // cap_pairs * 8
+    bmb_dv_locus* top1;      // cap_pairs * 16
+    bmb_dv_locus* top2;      // cap_pairs * 16
     uint8_t*      rep1;      // cap_pairs
     uint8_t*      rep2;      // cap_pairs
     uint8_t*      mocc1;     // cap_pairs
     uint8_t*      mocc2;     // cap_pairs
     uint32_t*     slow_idx;  // cap_pairs (reused for R1 then R2)
     uint32_t*     slow_cnt;  // 1 u32 counter in host memory
+    uint32_t*     k51_idx;
+    uint32_t*     k51_cnt;
+    uint16_t*     rescue_scores; // [mid queue slot][mate][candidate], score * 2 + ungapped
     uint32_t      cap_pairs;
 } bmb_dv_align_scratch;
 
-// Run split two-stage minimizer seeding + banded SW scoring + paired-end pairing + mate rescue.
-// All pointers refer to huge-page-backed host memory. Blocks until `stream` completes;
-// writes GPU elapsed milliseconds to `*out_ms` (if non-null).
+// Opaque Pass-1 minimizer alignment session bound to a caller-owned `bmb_dv_index`,
+// the active CUDA device, and a dedicated per-session non-blocking CUDA stream.
+// On hardware-unified GPUs (`integrated == 1 || pageableMemoryAccessUsesHostPageTables == 1`),
+// holds zero-copy host pointers (zero VRAM allocation). On discrete PCIe GPUs (including
+// open-module HMM hosts) or when `BMB_DV_DISCRETE_VRAM=1`, uploads the index once, verifies
+// free VRAM via `cudaMemGetInfo`, pre-allocates bounded per-chunk VRAM staging/scratch for
+// up to `cap_pairs` pairs, and synchronizes all index H2D copies before returning.
+typedef struct bmb_dv_align_session_s* bmb_dv_align_session;
+
+int bmb_dv_align_session_create(const bmb_dv_index* idx,
+                                uint32_t cap_pairs, bmb_dv_align_session* out);
+// Same as `bmb_dv_align_session_create` with explicit mode override (`mode_override < 0`:
+// auto/env; `0`: force zero-copy; `1`: force discrete VRAM). Primarily for deterministic testing
+// without mutating process-wide environment variables.
+int bmb_dv_align_session_create_with_mode(const bmb_dv_index* idx,
+                                          uint32_t cap_pairs, int mode_override,
+                                          bmb_dv_align_session* out);
+// Set `seed_reads` to zero only when replaying the same batch on its exclusive scratch/session
+// (e.g. after learning chunk-0 insert-size penalties).
+int bmb_dv_align_session_batch(bmb_dv_align_session session,
+                               const uint8_t* r1_2b, const uint8_t* r2_2b, uint32_t n_pairs,
+                               const bmb_dv_align_scratch* scratch, bmb_dv_pair_out* out,
+                               int pestat_low, int pestat_high, const int16_t* isz_pen,
+                               int seed_reads, float* out_ms);
+void bmb_dv_align_session_destroy(bmb_dv_align_session session);
+
+// Run one standalone split two-stage minimizer alignment batch (zero-copy on unified
+// memory / Metal). On discrete CUDA this one-shot helper creates and destroys a scoped
+// session per call (re-uploading the index each call); prefer `bmb_dv_align_session` for
+// multi-batch loops. Writes GPU elapsed milliseconds to `*out_ms` (if non-null).
+// Set `seed_reads` to zero only when replaying the same batch on its exclusive scratch.
 int bmb_dv_minalign_batch(bmb_stream stream, const bmb_dv_index* idx,
                           const uint8_t* r1_2b, const uint8_t* r2_2b, uint32_t n_pairs,
                           const bmb_dv_align_scratch* scratch, bmb_dv_pair_out* out,
-                          float* out_ms);
+                          int pestat_low, int pestat_high, const int16_t* isz_pen,
+                          int seed_reads, float* out_ms);
 
-// Opaque handle for DeepVariant 1.10.0 GPU inference (Small Model MLP + FP8-E4M3 Inception-v3 CUDA Graph).
+// Opaque handle for DeepVariant 1.10.0 GPU inference (Small Model MLP + FP8/FP16 Inception-v3).
 typedef struct bmb_dv_engine_s* bmb_dv_engine;
 
 int bmb_dv_engine_create(const char* sm_weights_path, const char* inc_weights_path,
                          const char* schedule_path, int batch_size, bmb_dv_engine* out);
 void bmb_dv_engine_destroy(bmb_dv_engine engine);
 int bmb_dv_engine_batch_size(bmb_dv_engine engine);
+// Returns 1 if the engine runs FP8-E4M3 Inception-v3, 0 for FP16.
+int bmb_dv_engine_is_fp8(bmb_dv_engine engine);
 
 // Evaluate Small Model MLP on `n` examples (`feats`: n * 70 f32s) -> `out_probs` (n * 3 f32 softmax probs).
 int bmb_dv_small_model_batch(bmb_dv_engine engine, const float* feats, uint32_t n, float* out_probs);

@@ -386,7 +386,12 @@ type PairFn<O> =
 /// `BMB_GPU_RESCUE=0` keeps them on the CPU (identical output).
 fn gpu_rescue_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BMB_GPU_RESCUE").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| match std::env::var("BMB_GPU_RESCUE").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => !(cfg!(all(feature = "cuda", not(feature = "hip")))
+            && bmb_gpu::device_info(0).is_ok_and(|d| !d.pageable_memory_access)),
+    })
 }
 
 /// Mate rescue on the GPU even when seeding runs on the CPU: the HIP default
@@ -1005,7 +1010,15 @@ const DEFAULT_EXTEND_MODE: ExtendMode = if cfg!(feature = "cuda") {
 fn gpu_extend_mode() -> ExtendMode {
     static MODE: std::sync::OnceLock<ExtendMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("BMB_GPU_EXTEND").as_deref() {
-        Err(_) => DEFAULT_EXTEND_MODE,
+        Err(_) => {
+            if cfg!(all(feature = "cuda", not(feature = "hip")))
+                && bmb_gpu::device_info(0).is_ok_and(|d| !d.pageable_memory_access)
+            {
+                ExtendMode::Off
+            } else {
+                DEFAULT_EXTEND_MODE
+            }
+        }
         Ok("0") => ExtendMode::Off,
         Ok("fused") => ExtendMode::Fused,
         Ok(_) => ExtendMode::TwoPass,

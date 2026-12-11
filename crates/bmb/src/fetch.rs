@@ -276,8 +276,25 @@ fn lock(dest: &Path, plan: bool) -> io::Result<Option<File>> {
     at(dest, fs::create_dir_all(dest))?;
     let path = dest.join(".bmb-fetch.lock");
     let file = at(&path, File::options().write(true).create(true).truncate(false).open(&path))?;
-    at(&path, file.try_lock().map_err(io::Error::from))?;
-    Ok(Some(file))
+    // A child that another thread is spawning (curl, between fork and exec) briefly holds a
+    // copy of every descriptor, this lock included, so retry for a few seconds before
+    // deciding another fetch owns the directory.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("{}: another `bmb fetch` is using this directory", dest.display()),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return at(&path, Err(e)),
+        }
+    }
 }
 
 fn fetch_reference(dest: &Path, options: &Options, manifest: &str, mut log: impl Write) -> io::Result<()> {

@@ -1,4 +1,5 @@
-use std::io;
+use crate::exit_status::Error as CliError;
+use crate::run_summary::{self, Device, Run};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 
@@ -48,12 +49,29 @@ pub struct Args {
     /// Reads per STAR batch (default 65536 GPU, 16384 CPU).
     #[arg(long)]
     batch_size: Option<NonZeroUsize>,
+    /// Disable the run.json summary.
+    #[arg(long = run_summary::NO_SUMMARY_FLAG)]
+    no_run_json: bool,
 }
 
 impl Args {
-    pub fn run(self) -> io::Result<()> {
-        let mut timing = Timing::new();
-        let mut source = SoloFastqSource::new(self.cdna, self.cb_umi)?;
+    pub fn cli(self) -> std::process::ExitCode {
+        let mut run = Run::new(&self.outdir, !self.no_run_json, "scrnaseq", None, Some("reference-parity"), Some(&self.genome_dir));
+        let result = self.run(&mut run);
+        run.finish("scrnaseq", result)
+    }
+
+    fn run(self, run: &mut Run) -> Result<(), CliError> {
+        let paths: Vec<_> = self.cdna.iter().chain(&self.cb_umi)
+            .chain([&self.gtf, &self.whitelist]).cloned()
+            .chain(run_summary::star_index_files(&self.genome_dir)).collect();
+        run.inputs(&paths);
+        if self.cdna.len() != self.cb_umi.len() {
+            return Err(CliError::input("cDNA and barcode FASTQ lane counts differ"));
+        }
+        run_summary::check_inputs(run, &paths)?;
+        let mut timing = Timing::new(&mut run.stages);
+        let mut source = SoloFastqSource::new(self.cdna, self.cb_umi).map_err(CliError::input)?;
         let threads = self
             .threads
             .unwrap_or_else(|| std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN));
@@ -61,12 +79,11 @@ impl Args {
         let use_gpu =
             self.gpu || (cfg!(all(feature = "cuda", not(feature = "hip"))) && !self.no_gpu);
         if self.gpu && cfg!(feature = "hip") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "scRNA-seq GPU seeding requires the CUDA build",
-            ));
+            return Err(CliError::environment("scRNA-seq GPU seeding requires the CUDA build"));
         }
-        let backend = use_gpu.then(GpuSeedBatcher::new).transpose()?;
+        timing.begin("backend-setup");
+        let backend = use_gpu.then(GpuSeedBatcher::new).transpose().map_err(CliError::environment)?;
+        run.device = Some(Device::cpu());
         let options = MappingOptions {
             batch_size: self
                 .batch_size
@@ -75,6 +92,7 @@ impl Args {
         };
         timing.lap("input and backend setup");
 
+        timing.begin("STAR index load");
         let mut params = StarParams {
             genome_dir: self.genome_dir.clone(),
             sjdb_gtf_file: Some(self.gtf),
@@ -84,6 +102,7 @@ impl Args {
         let mut index = StarIndex::load(&self.genome_dir, &mut params)?;
         timing.lap("STAR index load");
 
+        timing.begin("STARsolo alignment + counting");
         let (alignment, report) = run_solo(
             &mut index,
             &mut params,
@@ -95,6 +114,7 @@ impl Args {
         )?;
         timing.lap("STARsolo alignment + counting");
 
+        timing.begin("STAR log output");
         write_sj_out_tab(
             &self.outdir.join("SJ.out.tab"),
             &alignment.junctions,
@@ -184,8 +204,9 @@ mod tests {
         assert_eq!(missing.kind(), ErrorKind::MissingRequiredArgument);
 
         let args = parse_cli(&["--cdna", "a.fq", "b.fq", "--cb-umi", "c.fq"]).unwrap();
-        let error = args.run().unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let mut run = Run::new(&args.outdir, false, "scrnaseq", None, None, None);
+        let error = args.run(&mut run).unwrap_err();
+        assert_eq!(error.status, crate::exit_status::Status::Input);
     }
 
     #[test]

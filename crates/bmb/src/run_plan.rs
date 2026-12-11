@@ -1,0 +1,336 @@
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use crate::doctor::{FitEntry, FitTiming, HardwareProfile};
+use crate::exit_status::{Error, Status};
+use crate::run_summary::{Device, bytes_json, path_json};
+use crate::verify::report::Json;
+
+pub(crate) const FLAG: &str = "plan";
+const JSON_FLAG: &str = "json";
+const SCHEMA: &str = "bmb.plan/1";
+
+#[derive(clap::Args)]
+pub(crate) struct Options {
+    /// Validate inputs and print the execution plan without writing files.
+    #[arg(long = FLAG, conflicts_with = "samplesheet")]
+    pub plan: bool,
+    /// Emit the execution plan as JSON.
+    #[arg(long = JSON_FLAG, requires = FLAG)]
+    json: bool,
+}
+
+pub(crate) struct Plan<'a> {
+    pub caller: &'static str,
+    pub device: Device,
+    pub profile: Option<&'a str>,
+    pub stages: Vec<&'static str>,
+    pub outputs: Vec<PathBuf>,
+    pub fit: Option<&'a FitEntry>,
+    pub timing: Option<&'a FitTiming>,
+}
+
+impl Options {
+    pub fn print(&self, plan: &Plan<'_>) {
+        if self.json {
+            let json = Json::obj(vec![
+                ("schema", Json::str(SCHEMA)),
+                ("status", Json::str("ready")),
+                ("exit_code", Json::Int(Status::Ok as i64)),
+                ("pipeline", Json::str("germline")),
+                ("caller", Json::str(plan.caller)),
+                ("backend", Json::str(plan.device.backend)),
+                ("device", Json::str(&plan.device.name)),
+                ("profile", Json::opt_str(plan.profile)),
+                (
+                    "stages",
+                    Json::Arr(plan.stages.iter().map(|s| Json::str(*s)).collect()),
+                ),
+                (
+                    "outputs",
+                    Json::Arr(plan.outputs.iter().map(|path| path_json(path)).collect()),
+                ),
+                (
+                    "estimated_peak_rss_bytes",
+                    bytes_json(plan.fit.and_then(|fit| fit.peak_rss_bytes)),
+                ),
+                (
+                    "fit",
+                    plan.fit.map_or(Json::Null, |fit| {
+                        Json::obj(vec![
+                            ("input_class", Json::str(&fit.tier)),
+                            ("rating", Json::str(&fit.rating)),
+                            ("note", Json::str(&fit.note)),
+                        ])
+                    }),
+                ),
+                (
+                    "time_estimate",
+                    plan.timing.map_or_else(
+                        || Json::str("no estimate"),
+                        |timing| {
+                            Json::obj(vec![
+                                ("seconds", Json::Int(timing.seconds as i64)),
+                                ("machine", Json::str(&timing.machine)),
+                                ("input_class", Json::str(&timing.input)),
+                            ])
+                        },
+                    ),
+                ),
+            ]);
+            print!("{}", json.render());
+        } else {
+            println!(
+                "germline ready ({}, {} on {})",
+                plan.caller, plan.device.backend, plan.device.name
+            );
+            if let Some(profile) = plan.profile {
+                println!("Profile: {profile}");
+            }
+            println!("Stages: {}", plan.stages.join(", "));
+            println!("Outputs:");
+            for path in &plan.outputs {
+                println!("  {}", path.display());
+            }
+            if let Some(fit) = plan.fit
+                && let Some(bytes) = fit.peak_rss_bytes
+            {
+                println!("Estimated peak RSS: {bytes} bytes ({})", fit.tier);
+            } else {
+                println!("Estimated peak RSS: no estimate");
+            }
+            match plan.timing {
+                Some(timing) => println!(
+                    "Time estimate: {} s on {} for {}",
+                    timing.seconds, timing.machine, timing.input
+                ),
+                None => println!("Time: no estimate"),
+            }
+        }
+    }
+
+    pub fn fail(&self, error: Error) -> ExitCode {
+        let status = if error.status == Status::Runtime {
+            Status::Environment
+        } else {
+            error.status
+        };
+        if self.json {
+            print!(
+                "{}",
+                Json::obj(vec![
+                    ("schema", Json::str(SCHEMA)),
+                    ("status", Json::str("failed")),
+                    ("exit_code", Json::Int(status as i64)),
+                    ("error", Json::str(error.message)),
+                ])
+                .render()
+            );
+        } else {
+            eprintln!("germline plan: {}", error.message);
+        }
+        status.into()
+    }
+}
+
+/// A plan may target a new directory. Catch non-directories blocking its path
+/// without creating directories or testing writes.
+pub(crate) fn check_output_path(path: &Path) -> Result<(), Error> {
+    for ancestor in path.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
+        match ancestor.metadata() {
+            Ok(meta) if meta.is_dir() => return Ok(()),
+            Ok(_) => {
+                return Err(Error::input(format!(
+                    "{} is not a directory",
+                    ancestor.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::input(format!("{}: {e}", ancestor.display()))),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn fit<'a>(
+    selected: Option<&'a HardwareProfile>,
+    fallback: &'a HardwareProfile,
+    preflight: &crate::pipeline::Preflight,
+    args: &crate::pipeline::Args,
+) -> Option<&'a FitEntry> {
+    let profile = selected.unwrap_or(fallback);
+    let genomic_bases = preflight.reference_bases?;
+    if args.resume_from.is_some() {
+        return None;
+    }
+    let tier = if genomic_bases <= 65_536 && preflight.fastq_bytes <= 1 << 20 {
+        "quick"
+    } else if args.wes && genomic_bases >= 2_800_000_000 {
+        "exome"
+    } else {
+        return None;
+    };
+    profile.fit_for(tier)
+}
+
+pub(crate) fn apply_profile(profile: &HardwareProfile) -> Result<Option<ExitCode>, Error> {
+    // Apply only absent variables, in a child process, before any worker
+    // threads can read them. The child writes the summary and its exit code
+    // passes through to the caller.
+    if std::env::var_os("BMB_PROFILE_APPLIED").is_some() {
+        return Ok(None);
+    }
+    let missing: Vec<_> = profile
+        .env
+        .iter()
+        .filter(|(key, _)| std::env::var_os(key).is_none())
+        .collect();
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let exe = std::env::current_exe().map_err(Error::environment)?;
+    let status = std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env("BMB_PROFILE_APPLIED", &profile.id)
+        .envs(missing.into_iter().map(|(k, v)| (k, v)))
+        .status()
+        .map_err(Error::environment)?;
+    Ok(Some(ExitCode::from(
+        status.code().unwrap_or(1).clamp(0, 255) as u8,
+    )))
+}
+
+pub(crate) fn gatk(
+    options: &Options,
+    run: &mut crate::run_summary::Run,
+    args: crate::pipeline::Args,
+    profile: Option<&HardwareProfile>,
+    no_summary: bool,
+) -> Result<Option<ExitCode>, Error> {
+    check_output_path(&args.outdir)?;
+    let preflight = crate::pipeline::preflight(&args, run, options.plan).map_err(Error::input)?;
+    if let Some(memory) = bmb_mem::effective_memory_bytes()
+        && preflight.minimum_index_bytes > memory
+    {
+        return Err(Error::environment(format!(
+            "the BWA BWT alone needs {} bytes, more than the effective memory limit of {memory} bytes",
+            preflight.minimum_index_bytes
+        )));
+    }
+    if options.plan {
+        let builtins = crate::doctor::builtin_profiles();
+        let fallback = if preflight.device.backend == "cpu" {
+            builtins.iter().find(|p| p.id == "cpu-workstation")
+        } else {
+            crate::doctor::select_profile(&crate::verify::host::probe(), &builtins)
+        }
+        .expect("built-in CPU profile");
+        let fit = fit(
+            profile.filter(|p| {
+                p.backend == preflight.device.backend
+                    || (p.backend == "none" && preflight.device.backend == "cpu")
+            }),
+            fallback,
+            &preflight,
+            &args,
+        );
+        // Time rows describe measured input classes on a named machine.
+        // Values from other host models and modes would imply false precision.
+        let timing = fit.and_then(|fit| fit.timing.as_ref()).filter(|timing| {
+            args.alignments == crate::pipeline::Alignments::None
+                && !args.reports
+                && !args.write_intermediates
+                && !args.emit_gvcf
+                && !args.save_mapped
+                && (preflight.device.backend != "cpu" || args.threads == 16)
+                && timing.machine == crate::verify::host::cpu_model()
+        });
+        let mut outputs = preflight.outputs;
+        if !no_summary {
+            outputs.push(args.outdir.join(crate::run_summary::FILE_NAME));
+        }
+        options.print(&Plan {
+            caller: "gatk",
+            device: preflight.device,
+            profile: run.profile.as_deref(),
+            stages: preflight.stages,
+            outputs,
+            fit,
+            timing,
+        });
+        return Ok(Some(Status::Ok.into()));
+    }
+    run.device = Some(Device::cpu());
+    let result = crate::pipeline::run_with_stages(args, &mut run.stages);
+    result?;
+    Ok(None)
+}
+
+pub(crate) fn deepvariant(
+    options: &Options,
+    run: &mut crate::run_summary::Run,
+    cfg: &bmb_dv::DvConfig,
+    prefix: &str,
+    outdir: &Path,
+    no_summary: bool,
+) -> Result<Option<ExitCode>, Error> {
+    use crate::run_summary::readable_file;
+    run.inputs(cfg.fastq1.iter().chain(&cfg.fastq2).chain([&cfg.ref_fasta]));
+    run.inputs(cfg.index_cache.iter().filter(|path| path.exists()));
+    crate::pipeline::check_identifier("--sample", &cfg.sample).map_err(Error::input)?;
+    crate::pipeline::check_identifier("--prefix", prefix).map_err(Error::input)?;
+    if cfg.fastq1.len() != cfg.fastq2.len() || cfg.fastq1.is_empty() {
+        return Err(Error::input("give one --fastq1 and one --fastq2 per lane"));
+    }
+    for path in cfg.fastq1.iter().chain(&cfg.fastq2).chain([&cfg.ref_fasta]) {
+        readable_file(path).map_err(Error::input)?;
+    }
+    check_output_path(outdir)?;
+    let device = bmb_gpu::dv::dv_is_available()
+        .then(Device::gpu)
+        .flatten()
+        .ok_or_else(|| {
+            Error::environment(
+                "DeepVariant requires an available CUDA or Metal device and a matching build",
+            )
+        })?;
+    let models =
+        bmb_dv::ModelPaths::resolve(cfg.model_dir.as_deref()).map_err(Error::environment)?;
+    let model_files = [&models.sm_weights, &models.inc_weights, &models.schedule];
+    run.inputs(model_files);
+    for path in model_files {
+        readable_file(path).map_err(Error::environment)?;
+    }
+    if options.plan {
+        let mut tbi = cfg.out_vcf.as_os_str().to_owned();
+        tbi.push(".tbi");
+        let mut outputs = vec![cfg.out_vcf.clone(), tbi.into()];
+        if cfg.keep_spill {
+            outputs.push(cfg.spill_dir.clone());
+        }
+        if !no_summary {
+            outputs.push(outdir.join(crate::run_summary::FILE_NAME));
+        }
+        options.print(&Plan {
+            caller: "deepvariant",
+            device,
+            profile: None,
+            stages: vec![
+                "minimizer-index",
+                "alignment",
+                "model-initialization",
+                "calling",
+            ],
+            outputs,
+            fit: None,
+            timing: None,
+        });
+        return Ok(Some(Status::Ok.into()));
+    }
+    run.device = Some(device);
+    bmb_dv::run_germline_dv_with_models(cfg, models, |stage, elapsed| match elapsed {
+        Some(wall) => run.stages.record(stage, wall),
+        None => run.stages.begin(stage),
+    })?;
+    Ok(None)
+}

@@ -17,6 +17,7 @@ machine, a zero-download smoke test, and your first germline VCF.
 | [VERIFY.md](VERIFY.md) | `bmb verify`: run sarek and `bmb` side by side on your own reads |
 | [HIP.md](HIP.md) | The experimental AMD ROCm backend |
 | [STATUS.md](STATUS.md) | What is exact, gated, experimental or unsupported, by pipeline and platform |
+| [EXIT-CODES.md](EXIT-CODES.md) | Process status codes for CLI orchestration |
 
 ## Check the claims
 

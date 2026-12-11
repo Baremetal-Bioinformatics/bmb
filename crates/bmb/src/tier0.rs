@@ -13,6 +13,7 @@
 //! FASTQ. tier0 goldens must come from running the reference on these FASTQs:
 //! BQSR and duplicate marking depend on the whole input.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -143,6 +144,91 @@ impl<R: io::Read> Fastq<R> {
     }
 }
 
+/// Stream pairs in input order through the tier0 fixture's exact BGZF writer.
+fn write_pairs(
+    fastq1: &Path,
+    fastq2: &Path,
+    outputs: &[PathBuf; 2],
+    mut keep: impl FnMut(u64) -> io::Result<bool>,
+) -> io::Result<u64> {
+    let open_out = |path: &Path| -> io::Result<_> {
+        Ok(BgzfWriter::new(
+            BufWriter::new(File::create(path)?),
+            HtsjdkDeflater::new(),
+            Profile::HTSJDK,
+        ))
+    };
+    let open_in = |path: &Path| -> io::Result<_> {
+        Ok(Fastq {
+            r: BufReader::with_capacity(1 << 20, GzReader::open(path)?),
+            lines: Default::default(),
+        })
+    };
+    let (mut f1, mut f2) = (open_in(fastq1)?, open_in(fastq2)?);
+    let (mut w1, mut w2) = (open_out(&outputs[0])?, open_out(&outputs[1])?);
+    let mut pairs = 0;
+    loop {
+        match (f1.next()?, f2.next()?) {
+            (false, false) => break,
+            (true, true) => {}
+            _ => {
+                return Err(invalid(format!(
+                    "FASTQ files differ in length after {pairs} pairs"
+                )));
+            }
+        }
+        pairs += 1;
+        let n = spot(&f1.lines[0])?;
+        if spot(&f2.lines[0])? != n {
+            return Err(invalid(format!("mate names disagree at pair {pairs}")));
+        }
+        if keep(n)? {
+            f1.write_to(&mut w1)?;
+            f2.write_to(&mut w2)?;
+        }
+    }
+    w1.finish()?.flush()?;
+    w2.finish()?.flush()?;
+    Ok(pairs)
+}
+
+/// Extract the pairs in a sorted list of decimal spot numbers, one per line.
+pub fn extract(
+    fastq1: &Path,
+    fastq2: &Path,
+    outputs: &[PathBuf; 2],
+    keep_list: impl BufRead,
+) -> io::Result<usize> {
+    let mut spots = HashMap::new();
+    let mut prev = 0;
+    for line in keep_list.lines() {
+        let line = line?;
+        let n = line.parse::<u64>().ok().filter(|&n| n > prev)
+            .ok_or_else(|| invalid(format!("keep-list must contain increasing positive spot numbers, got {line:?}")))?;
+        spots.insert(n, false);
+        prev = n;
+    }
+    if spots.is_empty() {
+        return Err(invalid("keep-list is empty".into()));
+    }
+
+    let mut kept = 0;
+    write_pairs(fastq1, fastq2, outputs, |n| {
+        let Some(seen) = spots.get_mut(&n) else {
+            return Ok(false);
+        };
+        if std::mem::replace(seen, true) {
+            return Err(invalid(format!("selected spot {n} occurs more than once")));
+        }
+        kept += 1;
+        Ok(true)
+    })?;
+    if kept != spots.len() {
+        return Err(invalid(format!("found {kept} of {} selected spots", spots.len())));
+    }
+    Ok(kept)
+}
+
 pub fn run(a: &Args) -> io::Result<()> {
     let targets = read_targets(&a.targets, &a.chrom)?;
     eprintln!("{} merged {} target intervals", targets.len(), a.chrom);
@@ -180,46 +266,15 @@ pub fn run(a: &Args) -> io::Result<()> {
     eprintln!("scanned {records} golden records");
 
     std::fs::create_dir_all(&a.outdir)?;
-    let open_out = |r: u8| -> io::Result<_> {
-        let f = File::create(a.outdir.join(format!("tier0_{r}.fastq.gz")))?;
-        Ok(BgzfWriter::new(
-            BufWriter::new(f),
-            HtsjdkDeflater::new(),
-            Profile::HTSJDK,
-        ))
-    };
-    let (mut w1, mut w2) = (open_out(1)?, open_out(2)?);
-    let mut f1 = Fastq {
-        r: BufReader::with_capacity(1 << 20, GzReader::open(&a.fastq1)?),
-        lines: Default::default(),
-    };
-    let mut f2 = Fastq {
-        r: BufReader::with_capacity(1 << 20, GzReader::open(&a.fastq2)?),
-        lines: Default::default(),
-    };
+    let outputs = [1, 2].map(|r| a.outdir.join(format!("tier0_{r}.fastq.gz")));
     let (
-        mut pairs,
         mut kept_target,
         mut kept_dropped,
         mut kept_unmapped,
         mut dropped_total,
         mut unmapped_total,
-    ) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-    loop {
-        match (f1.next()?, f2.next()?) {
-            (false, false) => break,
-            (true, true) => {}
-            _ => {
-                return Err(invalid(format!(
-                    "FASTQ files differ in length after {pairs} pairs"
-                )));
-            }
-        }
-        pairs += 1;
-        let n = spot(&f1.lines[0])?;
-        if spot(&f2.lines[0])? != n {
-            return Err(invalid(format!("mate names disagree at pair {pairs}")));
-        }
+    ) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let pairs = write_pairs(&a.fastq1, &a.fastq2, &outputs, |n| {
         let dropped = !in_bam.get(n);
         let both_unmapped = unmapped.get(n);
         dropped_total += dropped as u64;
@@ -236,13 +291,8 @@ pub fn run(a: &Args) -> io::Result<()> {
         } else {
             false
         };
-        if keep {
-            f1.write_to(&mut w1)?;
-            f2.write_to(&mut w2)?;
-        }
-    }
-    w1.finish()?.flush()?;
-    w2.finish()?.flush()?;
+        Ok(keep)
+    })?;
 
     let kept = kept_target + kept_dropped + kept_unmapped;
     let manifest = format!(

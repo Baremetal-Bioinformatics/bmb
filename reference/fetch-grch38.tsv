@@ -1,0 +1,21 @@
+# iGenomes GATK GRCh38 assets used by the sarek germline path in bmb.
+# Paths are relative to the reference directory. The BWA .alt sidecar is omitted
+# because the germline aligner uses an index without ALT annotations.
+# Sizes were checked by HTTPS HEAD. MD5s are from the bytes of a local iGenomes
+# copy. Multipart S3 ETags are not used as MD5s.
+# path	bytes	md5	https_url
+Annotation/GATKBundle/Mills_and_1000G_gold_standard.indels.hg38.vcf.gz	20685880	2e02696032dcfe95ff0324f4a13508e3	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Annotation/GATKBundle/Mills_and_1000G_gold_standard.indels.hg38.vcf.gz
+Annotation/GATKBundle/Mills_and_1000G_gold_standard.indels.hg38.vcf.gz.tbi	1500013	4c807e2cbe0752c0c44ac82ff3b52025	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Annotation/GATKBundle/Mills_and_1000G_gold_standard.indels.hg38.vcf.gz.tbi
+Annotation/GATKBundle/beta/Homo_sapiens_assembly38.known_indels.vcf.gz	61692306	14cc588a271951ac1806f9be895fb51f	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Annotation/GATKBundle/beta/Homo_sapiens_assembly38.known_indels.vcf.gz
+Annotation/GATKBundle/beta/Homo_sapiens_assembly38.known_indels.vcf.gz.tbi	1567886	1a55fdfa6533ae5cbc70e8188e779229	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Annotation/GATKBundle/beta/Homo_sapiens_assembly38.known_indels.vcf.gz.tbi
+Annotation/GATKBundle/dbsnp_146.hg38.vcf.gz	3411143311	4964d74ed4280aa8c07f8418f93bd4ab	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Annotation/GATKBundle/dbsnp_146.hg38.vcf.gz
+Annotation/GATKBundle/dbsnp_146.hg38.vcf.gz.tbi	2466606	c7a8cd708e5e2d1107b4ccdeac07b13e	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Annotation/GATKBundle/dbsnp_146.hg38.vcf.gz.tbi
+Annotation/intervals/wgs_calling_regions_noseconds.hg38.bed	8263	715b643da42bd93726ad1673ee0a1cfe	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Annotation/intervals/wgs_calling_regions_noseconds.hg38.bed
+Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64.amb	20199	e4dc4fdb7358198e0847106599520aa9	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64.amb
+Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64.ann	455474	af611ed0bb9487fb1ba4aa1a7e7ad21c	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64.ann
+Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64.bwt	3217347004	7f0c8dcfc86b7c2ce3e3a54118d68fbd	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64.bwt
+Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64.pac	804336731	178862a79b043a2f974ef10e3877ef86	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64.pac
+Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64.sa	1608673512	91a5d5ed3986db8a74782e5f4519eb5f	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64.sa
+Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.dict	581712	3884c62eb0e53fa92459ed9bff133ae6	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.dict
+Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta	3249912778	7ff134953dcca8c8997453bbb80b6b5e	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta
+Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta.fai	160928	f76371b113734a56cde236bc0372de0a	https://ngi-igenomes.s3.amazonaws.com/igenomes/Homo_sapiens/GATK/GRCh38/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta.fai

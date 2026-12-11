@@ -101,21 +101,31 @@ other than `PASS`, stop here and [open an issue](#getting-help) with the output.
 ## 4. Get the reference
 
 The germline pipeline uses the iGenomes `GATK.GRCh38` bundle, which is the reference
-sarek uses. `bmb` reads 16 files from it: the FASTA and its index and dictionary, the BWA
-index, dbSNP, the two known-sites VCFs and the whole-genome calling regions. Together
-they are 12.4 GB. The whole bucket prefix is 63 GB, so download just these. With the AWS
-CLI (no account needed):
+sarek uses. Fetch the 15 files listed in [the GRCh38 manifest](../reference/fetch-grch38.tsv)
+(12.4 GB) with `curl` available on your PATH.
 
 ```bash
+bmb fetch reference --dest /path/to/GATK.GRCh38
+```
+
+The command checks byte counts and MD5s as it goes. Rerun it to resume an interrupted
+download. Add `--plan` to see the files and remaining bytes before downloading, or
+`--reuse /path/to/existing/GATK.GRCh38` to use files from a copy you already have.
+The destination defaults to `./GATK.GRCh38`.
+
+If you use the AWS CLI, run this from a checkout with the same manifest. No AWS
+account is needed. The BWA index for `bmb` omits the `.alt` sidecar from the bucket.
+If an earlier sync included that sidecar, pass the old directory to `--reuse` and
+choose a fresh destination.
+
+```bash
+includes=()
+while IFS=$'\t' read -r path _; do
+  [[ -z "$path" || "$path" == \#* ]] || includes+=(--include "$path")
+done < reference/fetch-grch38.tsv
 aws s3 sync --no-sign-request \
   s3://ngi-igenomes/igenomes/Homo_sapiens/GATK/GRCh38/ /path/to/GATK.GRCh38/ \
-  --exclude '*' \
-  --include 'Sequence/WholeGenomeFasta/*' \
-  --include 'Sequence/BWAIndex/*' \
-  --include 'Annotation/intervals/wgs_calling_regions_noseconds.hg38.bed' \
-  --include 'Annotation/GATKBundle/dbsnp_146.hg38.vcf.gz*' \
-  --include 'Annotation/GATKBundle/Mills_and_1000G_gold_standard.indels.hg38.vcf.gz*' \
-  --include 'Annotation/GATKBundle/beta/Homo_sapiens_assembly38.known_indels.vcf.gz*'
+  --exclude '*' "${includes[@]}"
 ```
 
 The somatic pipeline also needs the gnomAD and panel-of-normals resources; see

@@ -76,6 +76,15 @@ pub struct FitEntry {
     pub tier: String,
     pub rating: String,
     pub note: String,
+    pub peak_rss_bytes: Option<u64>,
+    pub timing: Option<FitTiming>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FitTiming {
+    pub seconds: u64,
+    pub machine: String,
+    pub input: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +104,10 @@ pub struct HardwareProfile {
 }
 
 impl HardwareProfile {
+    pub fn fit_for(&self, tier: &str) -> Option<&FitEntry> {
+        self.fit.iter().find(|fit| fit.tier == tier)
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut format = None;
         let mut id = None;
@@ -182,13 +195,25 @@ impl HardwareProfile {
                     flags.push((cols[1].to_owned(), cols[2].to_owned()));
                 }
                 "fit" => {
-                    if cols.len() != 4 {
-                        return Err(err("expected `fit\\t<tier>\\t<rating>\\t<note>`"));
+                    if !matches!(cols.len(), 4 | 5 | 8) {
+                        return Err(err("expected fit, tier, rating, note, optional peak RSS bytes, and optional seconds, machine and input"));
                     }
+                    let peak_rss_bytes = cols.get(4).filter(|v| !v.is_empty())
+                        .map(|v| v.parse::<u64>()).transpose()
+                        .map_err(|_| err("fit peak RSS must be an integer in bytes"))?;
+                    let timing = if cols.len() == 8 {
+                        let seconds = cols[5].parse::<u64>()
+                            .map_err(|_| err("fit time must be an integer in seconds"))?;
+                        Some(FitTiming { seconds, machine: cols[6].into(), input: cols[7].into() })
+                    } else {
+                        None
+                    };
                     fit.push(FitEntry {
                         tier: cols[1].to_owned(),
                         rating: cols[2].to_owned(),
                         note: cols[3].to_owned(),
+                        peak_rss_bytes,
+                        timing,
                     });
                 }
                 "evidence" => {
@@ -660,6 +685,7 @@ pub fn run(args: &DoctorArgs) -> ExitCode {
                                         ("tier", Json::str(&f.tier)),
                                         ("rating", Json::str(&f.rating)),
                                         ("note", Json::str(&f.note)),
+                                        ("peak_rss_bytes", crate::run_summary::bytes_json(f.peak_rss_bytes)),
                                     ])
                                 })
                                 .collect(),

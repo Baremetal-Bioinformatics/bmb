@@ -77,23 +77,32 @@ bmb germline ... --reports --wes
 [RUNNING.md](../RUNNING.md) covers hardware profiles, hand tuning, smaller machines and
 resuming a run with `--resume-from`. `bmb germline --help` lists every flag.
 
+## Check the run plan
+
+Add `--plan` to the germline command to open its required input files, check sample and prefix names, parse the targets and check the reference layout. The plan uses the same profile and routing as the run. Add `--json` for a `bmb.plan/1` object on stdout. The command creates no output directories, files or caches.
+
+A ready plan lists the stages and expected output locations. Peak RSS is a workload estimate when the selected doctor fit profile has a matching measurement. Timing is reported as “no estimate” when there is no matching measurement. The exit code is 0 for ready, 3 for invalid input, or 4 when a required resource is unavailable. [Exit codes](../EXIT-CODES.md)
+
 ## Outputs
 
 Files land directly in `--outdir`:
 
 | File | When |
 |---|---|
-| `<prefix>.haplotypecaller.vcf.gz` | Always (Track 1) |
-| `<prefix>.haplotypecaller.g.vcf.gz` and `joint_variant_calling/joint_germline.vcf.gz` | `--emit-gvcf` |
+| `<prefix>.haplotypecaller.vcf.gz` | Track 1, unless `--emit-gvcf` |
+| `<prefix>.haplotypecaller.g.vcf.gz` and `joint_variant_calling/joint_germline.vcf.gz` | `--emit-gvcf`, in place of the VCF above |
 | `<prefix>.md.cram`, `<prefix>.recal.cram` and their `.crai` | `--alignments cram` |
 | `<prefix>.md.bam`, `<prefix>.recal.bam` | `--alignments bam` |
 | `reports/` | `--reports`, in sarek's directory layout |
 | `mapped/`, `prep/`, `<prefix>.md.metrics`, `<prefix>.recal.table` | `--save-mapped` or `--write-intermediates` |
-| `stages.tsv` | Always: wall time per stage |
+| `stages.tsv` | Wall time per stage for a completed GATK run |
+| `run.json` | Run metadata on success or failure, including inputs and outputs with sizes, stage timings, peak RSS in bytes, selected hardware profile and the exit code. Disable it with `--no-run-json`. |
 | `<prefix>.deepvariant.vcf.gz` and `.tbi` | `--caller deepvariant` |
 
 The VCF header is identical to sarek's apart from `##GATKCommandLine`, which records the
 command that ran.
+
+The summary schema is `bmb.run/1`. On failure, the summary records the failing stage and error when the output destination can be written. Output sizes cover files created or updated in the run directory. The summary records `verification: "not-run"`. Use `bmb verify` to establish reference parity.
 
 ## Check it
 

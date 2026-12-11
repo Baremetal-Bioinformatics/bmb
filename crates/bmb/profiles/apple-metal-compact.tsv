@@ -18,9 +18,9 @@ env	BMB_HC_PER_CONTIG	1
 flag	--dense-sa-interval	0
 flag	--spill-prep	true
 # Workload fit guidance: tier, rating (recommended|fits|tight|insufficient), note.
-fit	quick	recommended	Synthetic mini-gate (<15 s, <1 GiB RAM)
-fit	tier0	recommended	Chr20 exome slice (~10.2 s, ~10.3 GB RSS on 24 GiB M4 Pro, 41/41 PASS)
+fit	quick	recommended	Synthetic mini-gate (<15 s, <1 GiB RAM)	1073741824
+fit	tier0	recommended	Chr20 exome slice (~10.2 s, ~10.3 GB RSS on 24 GiB M4 Pro, 41/41 PASS)	10300000000
 fit	exome	fits	Use --spill-prep and per-contig HC to stay under 16 GiB RAM
-fit	wgs20	fits	Full 30x chr20 slice (~9m13s, 13.9 GB RSS on 24 GiB M4 Pro, 41/41 PASS)
+fit	wgs20	fits	Full 30x chr20 slice (~9m13s, 13.9 GB RSS on 24 GiB M4 Pro, 41/41 PASS)	13900000000
 fit	wgs30	tight	64+ GiB unified memory recommended for full 30x WGS speed
 evidence	bench/metal.md

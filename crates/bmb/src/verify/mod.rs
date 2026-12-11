@@ -20,6 +20,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use clap::{Args, Subcommand, ValueEnum};
+use bmb_io::cram::md5::file_md5;
 
 use descriptor::Descriptor;
 use gate::{ArtifactResult, Roots, Status};
@@ -427,7 +428,7 @@ fn check_bed(bed: &Path, contigs: &[(String, u64)]) -> Result<u64, String> {
 }
 
 fn file_json(path: &Path) -> Result<Json, String> {
-    let (md5, bytes) = slice::file_md5(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (md5, bytes) = file_md5(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(Json::obj(vec![
         ("basename", Json::str(path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))),
         ("bytes", Json::Int(bytes as i64)),

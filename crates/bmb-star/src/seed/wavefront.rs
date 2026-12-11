@@ -142,7 +142,11 @@ impl WaveSeedBatcher for GpuSeedBatcher {
             g_strand_mask: index.g_strand_mask,
             seed_multimap_nmax: params.seed_multimap_nmax as u64,
         };
-        star_seed_search_batch(&view, batch.as_bytes(), queries, hits)
+        let elapsed = star_seed_search_batch(&view, batch.as_bytes(), queries, hits)?;
+        if !queries.is_empty() {
+            bmb_gpu::record_pipeline_gpu_use();
+        }
+        Ok(elapsed)
     }
 }
 

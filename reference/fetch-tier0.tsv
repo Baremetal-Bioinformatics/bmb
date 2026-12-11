@@ -1,0 +1,15 @@
+# Additional inputs and expected outputs for bmb fetch tier0.
+# The shared reference bundle is pinned in fetch-grch38.tsv.
+# ENA URLs, sizes and MD5s are from the SRR14724482 filereport in PRJNA734598.
+# The Agilent v7 BED MD5 agrees with matrix/beds.tsv.
+# tier0-spots.txt.gz contains 495559 sorted unique spot numbers from the ranked
+# tier0 FASTQ pair, checked for agreement between mates, one per line.
+# The keep-list is 1633788 bytes (BGZF).
+# SHA-256: 195b81d59337b4d23fd0b814a457318db17c6784a52e0d931e0f33d9691d28c5
+# The output sizes and MD5s come from the original tier0 fixture.
+# path	bytes	md5	https_url (or "-" for derived outputs)
+fastq/SRR14724482_1.fastq.gz	2742321893	191fc6bfd2492b4ccc436b34f0fdbbba	https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR147/082/SRR14724482/SRR14724482_1.fastq.gz
+fastq/SRR14724482_2.fastq.gz	2774689506	c104c7cc0411652c1a5c7d775554f80d	https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR147/082/SRR14724482/SRR14724482_2.fastq.gz
+Agilent_v7.bed	5078798	4a75e65895b6d0fca5bafd3da40ebd6e	https://ngi-igenomes.s3.amazonaws.com/test-data/sarek/Agilent_v7.bed
+tier0_1.fastq.gz	39061851	ecefd51acf7932c7c1e7ec3e059e4d66	-
+tier0_2.fastq.gz	39546895	0d28435ce16d800d60b0b48ca8d61076	-

@@ -5,7 +5,7 @@
 //! estimation then see a prefix of a real run.
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 use bmb_gate::Sha256;
@@ -130,26 +130,12 @@ fn combine(r1: &[u8; 32], r2: &[u8; 32], pairs: u64) -> String {
     super::hex(&h.finalize())
 }
 
-/// MD5 and size of a file's bytes as stored (what `md5sum` prints).
-pub fn file_md5(path: &Path) -> io::Result<(String, u64)> {
-    let mut f = File::open(path)?;
-    let mut md5 = bmb_io::cram::md5::Md5::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut size = 0u64;
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        md5.update(&buf[..n]);
-        size += n as u64;
-    }
-    Ok((bmb_io::cram::md5::hex(&md5.finish()), size))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+
+    use bmb_io::cram::md5::file_md5;
 
     fn gz(path: &Path, text: &str) {
         let mut w = BgzfWriter::new(File::create(path).unwrap(), HtsjdkDeflater::new(), Profile::HTSJDK);

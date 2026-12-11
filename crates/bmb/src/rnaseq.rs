@@ -1,10 +1,12 @@
+use crate::exit_status::Error as CliError;
+use crate::run_summary::{self, Device, Run, Stages};
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, BufRead, BufReader};
 use std::num::NonZeroUsize;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clap::{Args as ClapArgs, ValueEnum};
 use bmb_io::gzip::GzReader;
@@ -65,7 +67,7 @@ pub struct Args {
     #[arg(long, conflicts_with_all = ["sample", "r1", "r2"])]
     samplesheet: Option<PathBuf>,
     /// Sample identifier used in filenames and the STAR read group.
-    #[arg(long, value_parser = sample_id, required_unless_present = "samplesheet")]
+    #[arg(long, required_unless_present = "samplesheet")]
     sample: Option<String>,
     #[arg(long, required_unless_present = "samplesheet")]
     r1: Option<PathBuf>,
@@ -112,11 +114,9 @@ pub struct Args {
     /// Keep trimmed pairs and genomic records in memory.
     #[arg(long)]
     no_spill: bool,
-}
-
-fn sample_id(value: &str) -> Result<String, String> {
-    crate::pipeline::check_identifier("--sample", value).map_err(|error| error.to_string())?;
-    Ok(value.to_owned())
+    /// Disable the run.json summary.
+    #[arg(long = run_summary::NO_SUMMARY_FLAG)]
+    no_run_json: bool,
 }
 
 impl Args {
@@ -128,6 +128,7 @@ impl Args {
                 .sample
                 .clone()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing --sample"))?;
+            crate::pipeline::check_identifier("--sample", &name)?;
             let r1 = self
                 .r1
                 .clone()
@@ -159,14 +160,22 @@ impl Args {
         Ok(bytes > 4 * (1 << 30))
     }
 
-    pub fn run(&self) -> io::Result<()> {
-        self.run_with_shard_limit(1 << 30)
+    pub fn cli(&self) -> std::process::ExitCode {
+        let mut run = Run::new(&self.outdir, !self.no_run_json, "rnaseq", None, Some("reference-parity"), Some(&self.genome_dir));
+        let result = self.run_with_shard_limit(1 << 30, &mut run);
+        run.finish("rnaseq", result)
     }
 
-    fn run_with_shard_limit(&self, shard_limit: usize) -> io::Result<()> {
-        let samples = self.resolve_samples()?;
+    fn run_with_shard_limit(&self, shard_limit: usize, run: &mut Run) -> Result<(), CliError> {
+        run.inputs(self.samplesheet.iter().chain(&self.r1).chain(&self.r2));
+        let samples = self.resolve_samples().map_err(CliError::input)?;
+        let inputs: Vec<_> = samples.iter().flat_map(|sample| sample.r1.iter().chain(&sample.r2))
+            .chain([&self.gtf, &self.fasta]).cloned()
+            .chain(run_summary::star_index_files(&self.genome_dir)).collect();
+        run_summary::check_inputs(run, &inputs)?;
         let multi_sample = samples.len() > 1;
-        let mut timing = Timing::new();
+        let mut timing = Timing::new(&mut run.stages);
+        timing.begin("backend-setup");
         let threads = self
             .threads
             .unwrap_or_else(|| std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
@@ -175,12 +184,11 @@ impl Args {
         let use_gpu =
             self.gpu || (cfg!(all(feature = "cuda", not(feature = "hip"))) && !self.no_gpu);
         if self.gpu && cfg!(feature = "hip") {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "RNA-seq GPU seeding requires the CUDA build",
-            ));
+            return Err(CliError::environment("RNA-seq GPU seeding requires the CUDA build"));
         }
-        let backend = use_gpu.then(GpuSeedBatcher::new).transpose()?;
+        let backend = use_gpu.then(GpuSeedBatcher::new).transpose().map_err(CliError::environment)?;
+        run.device = Some(Device::cpu());
+        timing.begin("reference preparation");
         let options = MappingOptions {
             batch_size: self
                 .batch_size
@@ -227,6 +235,7 @@ impl Args {
                 }
             };
 
+            timing.begin(lap_label("Trim Galore + FastQC"));
             let spill = self.use_spill(sample)?;
             let mut reads = trim::run(
                 sample,
@@ -238,6 +247,7 @@ impl Args {
             )?;
             timing.lap(lap_label("Trim Galore + FastQC"));
 
+            timing.begin(lap_label("STAR index load"));
             let prefix = log_dir.join(format!("{}.", sample.name));
             let mut params = StarParams {
                 genome_dir: self.genome_dir.clone(),
@@ -253,6 +263,7 @@ impl Args {
             let mut index = StarIndex::load(&self.genome_dir, &mut params)?;
             timing.lap(lap_label("STAR index load"));
 
+            timing.begin(lap_label("STAR two-pass alignment"));
             let mut sink = align::Sink::new(&pool, &root, &sample.name, self.emit_star_bams);
             if spill {
                 sink = sink.with_spill(postalign::Shards::new(&scratch.0, shard_limit));
@@ -277,19 +288,23 @@ impl Args {
                 );
             }
 
+            timing.begin(lap_label("Salmon"));
             let (transcripts, fragments, genomic) = sink.into_parts()?;
             let strand = pool.install(|| {
                 run_salmon(sample, threads, &gene_map, &root, &transcripts, fragments)
             })?;
             timing.lap(lap_label("Salmon"));
 
+            timing.begin(lap_label("coordinate sort + pre-markdup stats"));
             let postalign = postalign::Pipeline::new(&root, &sample.name, &self.fasta, threads)?;
             match genomic {
                 align::Genomic::Memory(genomic) => {
                     let sorted = postalign.sort(genomic, &pool)?;
                     timing.lap(lap_label("coordinate sort + pre-markdup stats"));
+                    timing.begin(lap_label("Picard MarkDuplicates"));
                     let marked = postalign.mark(sorted)?;
                     timing.lap(lap_label("Picard MarkDuplicates"));
+                    timing.begin(lap_label("BAM + QC outputs"));
                     postalign.write(marked, qc_ref.as_ref(), strand)?;
                     timing.lap(lap_label(if self.skip_qc {
                         "BAM + BAI + samtools stats"
@@ -300,6 +315,7 @@ impl Args {
                 align::Genomic::Spill(header, shards) => {
                     let sorted = postalign.sort_spill(header, shards)?;
                     timing.lap(lap_label("coordinate sort + pre-markdup stats"));
+                    timing.begin(lap_label("streamed Picard MarkDuplicates + BAM outputs"));
                     postalign.mark_and_write_spill(sorted, qc_ref.as_ref(), strand)?;
                     timing.lap(lap_label("streamed Picard MarkDuplicates + BAM outputs"));
                 }
@@ -310,6 +326,7 @@ impl Args {
         drop(qc_ref);
         drop(gene_map);
 
+        timing.begin("tximport");
         let mut sample_quants: Vec<tximport::SampleQuant> = samples
             .iter()
             .map(|sample| {
@@ -438,43 +455,38 @@ impl Drop for ScratchDir {
     }
 }
 
-pub(super) struct Timing {
+pub(super) struct Timing<'a> {
     start: Instant,
     last: Instant,
-    rows: Vec<(String, Duration, Option<u64>)>,
+    stages: &'a mut Stages,
 }
 
-impl Timing {
-    pub(super) fn new() -> Self {
+impl<'a> Timing<'a> {
+    pub(super) fn new(stages: &'a mut Stages) -> Self {
         let start = Instant::now();
-        Self {
-            start,
-            last: start,
-            rows: Vec::new(),
-        }
+        Self { start, last: start, stages }
+    }
+
+    pub(super) fn begin(&mut self, stage: impl Into<String>) {
+        self.stages.begin(stage);
     }
 
     pub(super) fn lap(&mut self, stage: impl Into<String>) {
         let now = Instant::now();
-        self.rows
-            .push((stage.into(), now - self.last, bmb_mem::peak_rss_bytes()));
+        self.stages.record(stage, now - self.last);
         self.last = now;
     }
 
-    pub(super) fn print(mut self) {
-        self.rows.push((
-            "total".to_owned(),
-            self.start.elapsed(),
-            bmb_mem::peak_rss_bytes(),
-        ));
+    pub(super) fn print(self) {
+        let format_rss = |rss: Option<u64>| rss.map_or_else(
+            || "n/a".to_owned(),
+            |bytes| format!("{:.3}", bytes as f64 / (1u64 << 30) as f64),
+        );
         eprintln!("stage\twall_s\tprocess_peak_rss_gib");
-        for (stage, elapsed, rss) in self.rows {
-            let rss = rss.map_or_else(
-                || "n/a".to_owned(),
-                |bytes| format!("{:.3}", bytes as f64 / (1u64 << 30) as f64),
-            );
-            eprintln!("{stage}\t{:.3}\t{rss}", elapsed.as_secs_f64());
+        for row in self.stages.rows() {
+            eprintln!("{}\t{:.3}\t{}", row.name, row.wall.as_secs_f64(), format_rss(row.peak_rss));
         }
+        eprintln!("total\t{:.3}\t{}", self.start.elapsed().as_secs_f64(), format_rss(bmb_mem::peak_rss_bytes()));
     }
 }
 
@@ -597,7 +609,8 @@ mod tests {
                 .args;
             // One-pair STAR batches and a 1 KiB limit create multiple shards,
             // including equal-coordinate records from different shards.
-            args.run_with_shard_limit(1 << 10).unwrap();
+            let mut run = Run::new(&args.outdir, false, "rnaseq", None, None, None);
+            args.run_with_shard_limit(1 << 10, &mut run).unwrap();
             let bam = out.join("star_salmon/TINY.markdup.sorted.bam");
             let records = bmb_io::bam::RecordSet::load(&bam, 1).unwrap();
             assert_eq!(records.len(), 84);

@@ -1,5 +1,9 @@
 //! MD5 (RFC 1321), for `@SQ M5:` and CRAM slice reference checksums.
 
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+
 const S: [u32; 64] = [
     7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
     14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
@@ -159,6 +163,23 @@ impl Md5 {
 
 pub fn hex(d: &[u8; 16]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// MD5 and size of a file's bytes as stored (what `md5sum` prints).
+pub fn file_md5(path: &Path) -> io::Result<(String, u64)> {
+    let mut f = File::open(path)?;
+    let mut md5 = Md5::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut size = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        md5.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((hex(&md5.finish()), size))
 }
 
 #[cfg(test)]

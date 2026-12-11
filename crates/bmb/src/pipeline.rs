@@ -109,11 +109,7 @@ pub enum Resume {
     Hc,
 }
 
-struct Stage {
-    name: &'static str,
-    wall: Duration,
-    peak_rss: Option<u64>,
-}
+use crate::run_summary::{Device, Run, Stage, Stages, pipeline_command_line, readable_file};
 
 enum MarkdupInput {
     /// md.bam already on disk (resuming at BQSR or later).
@@ -179,14 +175,6 @@ fn join_scoped<T>(
     handle
         .join()
         .map_err(|_| other(format!("{what} thread panicked")))?
-}
-
-fn stage(stages: &mut Vec<Stage>, name: &'static str, started: Instant) {
-    stages.push(Stage {
-        name,
-        wall: started.elapsed(),
-        peak_rss: bmb_mem::peak_rss_bytes(),
-    });
 }
 
 pub(crate) fn reference_paths(args: &Args) -> (PathBuf, PathBuf, PathBuf, Vec<PathBuf>) {
@@ -794,7 +782,7 @@ fn write_sarek_cram(
         ..Default::default()
     }
     .with_file_name(&name);
-    let command_line = std::env::args().collect::<Vec<_>>().join(" ");
+    let command_line = pipeline_command_line();
     let (header, opts) = profile.prepare(
         header,
         fasta_path,
@@ -1918,24 +1906,17 @@ fn report_gpu_fallbacks() {
 /// `--resume-from align`: re-align chunks of `<outdir>/prep` into
 /// `<outdir>/mapped`, then stop. `BMB_ALIGN_CHUNKS` (comma list,
 /// 1-based) selects chunks, default all.
-fn align_only(
-    args: &Args,
-    lanes: &[Lane],
-    threads: usize,
-    bwa_path: &Path,
-    fasta_path: &Path,
-) -> io::Result<()> {
-    let chunks: Vec<usize> = match std::env::var("BMB_ALIGN_CHUNKS") {
+fn align_selection() -> io::Result<Vec<usize>> {
+    match std::env::var("BMB_ALIGN_CHUNKS") {
         Ok(list) => list
             .split(',')
             .map(|c| match c.trim().parse::<usize>() {
                 Ok(k) if (1..=PREP_CHUNKS).contains(&k) => Ok(k - 1),
                 _ => Err(other(format!("BMB_ALIGN_CHUNKS: bad chunk {c:?}"))),
             })
-            .collect::<io::Result<_>>()?,
-        Err(_) => (0..PREP_CHUNKS).collect(),
-    };
-    align_chunks(args, lanes, &chunks, threads, bwa_path, fasta_path)
+            .collect(),
+        Err(_) => Ok((0..PREP_CHUNKS).collect()),
+    }
 }
 
 /// Whether `chunks` (0-based) names every chunk of a lane.
@@ -1973,9 +1954,10 @@ fn align_chunks(
     threads: usize,
     bwa_path: &Path,
     fasta_path: &Path,
+    stages: &mut Stages,
 ) -> io::Result<()> {
     let total_started = Instant::now();
-    let mut stages = Vec::new();
+    stages.begin("index");
     let mapped_dir = args.outdir.join("mapped");
     // Chunk BAMs are streamed to files as in whole-genome runs.
     warm_gpu(threads, true);
@@ -2007,7 +1989,8 @@ fn align_chunks(
             100.0 * h as f64 / index_bytes as f64
         )));
     }
-    stage(&mut stages, "index", started);
+    stages.record("index", started.elapsed());
+    stages.begin("align");
     let started = Instant::now();
     let prep_dir = args.outdir.join("prep");
     let gpu = std::env::var_os("BMB_GPU_SEED").is_some();
@@ -2051,13 +2034,14 @@ fn align_chunks(
             );
         }
     }
-    stage(&mut stages, "align", started);
+    stages.record("align", started.elapsed());
     report_gpu_fallbacks();
     if timing {
         eprintln!("{}", bmb_align::extend::ext_stats::report(records));
     }
     record_aligned_set(args, lanes, &mapped_dir, chunks)?;
-    write_timings(&args.outdir, &stages, total_started.elapsed())
+    stages.begin("timings");
+    write_timings(&args.outdir, stages.rows(), total_started.elapsed())
 }
 
 pub(crate) fn validate_preprocessing(args: &Args) -> io::Result<()> {
@@ -2072,10 +2056,227 @@ fn skip_md_bam(args: &Args) -> bool {
         && !args.keep_bams
 }
 
+pub(crate) struct Preflight {
+    pub stages: Vec<&'static str>,
+    pub outputs: Vec<PathBuf>,
+    pub device: Device,
+    pub fastq_bytes: u64,
+    pub reference_bases: Option<u64>,
+    pub minimum_index_bytes: u64,
+}
+
+/// Check only inputs consumed by the chosen entry point. The BWA files are
+/// opened for readability, without loading the index or reading large VCFs.
+pub(crate) fn preflight(args: &Args, run: &mut Run, planning: bool) -> io::Result<Preflight> {
+    let from = args.resume_from;
+    let aligns = from.is_none() || from == Some(Resume::Align);
+    let stop = args.stop_after_bqsr || std::env::var("BMB_STOP_AFTER").is_ok_and(|s| s == "bqsr");
+    let (fasta, bwa, dbsnp, known_sites) = reference_paths(args);
+    let check_targets = from != Some(Resume::Align) || planning;
+    let mut inputs = Vec::new();
+    if check_targets {
+        inputs.extend(args.scatter_order.iter().cloned());
+        inputs.push(args.targets.clone());
+    }
+    if aligns {
+        run.inputs(args.fastq1.iter().chain(&args.fastq2));
+    }
+    if from.is_none() {
+        inputs.extend(args.fastq1.iter().chain(&args.fastq2).cloned());
+    }
+    let fai = with_suffix(&fasta, ".fai");
+    let needs_fasta = from != Some(Resume::Align);
+    if needs_fasta {
+        inputs.extend([fasta.clone(), fai.clone()]);
+        if from != Some(Resume::Hc) {
+            inputs.extend(known_sites);
+            inputs.extend(args.known_sites_cache.iter().filter(|path| path.exists()).cloned());
+        }
+        if !stop {
+            inputs.extend([dbsnp.clone(), with_suffix(&dbsnp, ".tbi")]);
+        }
+    }
+    run.inputs(&inputs);
+
+    check_identity(args)?;
+    crate::reports::check(args)?;
+    if stop && args.alignments == Alignments::None {
+        return Err(other("BMB_STOP_AFTER=bqsr requires --alignments bam or cram"));
+    }
+    let mut minimum_index_bytes = 0;
+    if aligns {
+        let paths = Index::paths(&bwa)?;
+        run.inputs(&paths);
+        // The BWT loader holds the whole payload in a HostBuf.
+        minimum_index_bytes = readable_file(&paths[0])?.saturating_sub(40);
+        inputs.extend(paths);
+        if !matches!(args.dense_sa_interval, 0 | 1 | 2 | 4) {
+            return Err(other("dense SA interval must be 0, 1, 2, or 4"));
+        }
+        if args.dense_sa_interval != 0 && args.dense_sa_cache.exists() {
+            inputs.push(args.dense_sa_cache.clone());
+        }
+    }
+    let mut outputs = vec![args.outdir.join("stages.tsv")];
+    let mut stages = Vec::new();
+    match from {
+        None => stages.extend(["prep", "index", "align", "markdup", "bqsr"]),
+        Some(Resume::Align) => {
+            stages.extend(["index", "align"]);
+            let chunks = align_selection()?;
+            let names = lane_names(args)?;
+            for lane in names {
+                let prefix = prep_prefix(&args.prefix, &lane);
+                for &chunk in &chunks {
+                    for mate in [1, 2] {
+                        inputs.push(args.outdir.join("prep").join(format!(
+                            "{:04}.{prefix}_R{mate}.fastp.fastq.gz", chunk + 1
+                        )));
+                    }
+                }
+            }
+            outputs.push(args.outdir.join("mapped"));
+        }
+        Some(Resume::Markdup) => {
+            stages.extend(["markdup", "bqsr"]);
+            inputs.extend(markdup_resume_inputs(args, &args.outdir.join("mapped"))?);
+        }
+        Some(Resume::Bqsr) => {
+            stages.push("bqsr");
+            let (md, generation) = find_stream(&args.outdir, &args.prefix, "md");
+            run.inputs([&md]);
+            if generation.is_none() {
+                return Err(other(format!("no complete md stream to resume BQSR from ({})", md.display())));
+            }
+            inputs.push(md);
+        }
+        Some(Resume::Hc) => {
+            let (md, md_id) = find_stream(&args.outdir, &args.prefix, "md");
+            let (recal, recal_id) = find_stream(&args.outdir, &args.prefix, "recal");
+            run.inputs([&recal]);
+            let parent = check_hc_resume(&md, md_id.as_ref(), &recal, recal_id.as_ref())?;
+            if args.alignments == Alignments::Cram
+                && !cram_complete(&args.outdir, &args.prefix, "md", Some(&parent))
+            {
+                run.inputs([&md]);
+                if md_id.is_none() {
+                    return Err(other(format!("no complete md stream to regenerate md.cram ({})", md.display())));
+                }
+                inputs.push(md);
+            }
+            inputs.push(recal);
+        }
+    }
+    run.inputs(&inputs);
+    for path in &inputs {
+        readable_file(path)?;
+    }
+    let mut reference_bases = None;
+    if needs_fasta {
+        let index = bmb_io::fasta::read_fai(&fai)?;
+        if index.is_empty() {
+            return Err(other(format!("{}: empty FASTA index", fai.display())));
+        }
+        let fasta_size = std::fs::metadata(&fasta)?.len();
+        for entry in &index {
+            let end = (entry.len / entry.line_bases).checked_mul(entry.line_width)
+                .and_then(|span| span.checked_add(entry.len % entry.line_bases))
+                .and_then(|span| entry.offset.checked_add(span));
+            if end.is_none_or(|end| end > fasta_size) {
+                return Err(other(format!("{} extends past end of {}", entry.name, fasta.display())));
+            }
+        }
+        reference_bases = Some(index.iter().fold(0_u64, |sum, entry| sum.saturating_add(entry.len)));
+        let contigs: Vec<_> = index.into_iter()
+            .map(|entry| (entry.name.into_bytes(), entry.len as i64)).collect();
+        bmb_hc::reads::Intervals::from_bed(&args.targets, &contigs)?;
+    }
+    if check_targets {
+        let groups = crate::scatter::split_bed(&std::fs::read_to_string(&args.targets)?, 200000.0)?;
+        if groups.is_empty() {
+            return Err(other("empty target BED"));
+        }
+        crate::scatter::orders(&groups, args.scatter_order.as_deref())?;
+    }
+    let fastq_bytes = if aligns {
+        // The real run also establishes read-group identities before starting.
+        lanes(args)?;
+        args.fastq1.iter().chain(&args.fastq2).try_fold(0_u64, |total, path| {
+            Ok::<_, io::Error>(total.saturating_add(std::fs::metadata(path)?.len()))
+        })?
+    } else {
+        0
+    };
+
+    if from != Some(Resume::Align) {
+        let start = from.unwrap_or(Resume::Markdup);
+        let file = |suffix: &str| args.outdir.join(format!("{}.{suffix}", args.prefix));
+        if !stop {
+            stages.push("haplotypecaller");
+            let vcf = file(if args.emit_gvcf { "haplotypecaller.g.vcf.gz" } else { "haplotypecaller.vcf.gz" });
+            outputs.push(vcf);
+            if args.emit_gvcf {
+                stages.push("joint");
+                outputs.push(args.outdir.join("joint_variant_calling/joint_germline.vcf.gz"));
+            }
+        }
+        if start <= Resume::Bqsr && (args.alignments != Alignments::None || args.write_intermediates) {
+            outputs.extend([file("recal.table"), args.outdir.join("intervals")]);
+        }
+        if start <= Resume::Markdup && (args.alignments != Alignments::None || args.write_intermediates) {
+            outputs.push(file("md.metrics"));
+        }
+        for (kind, boundary) in [("md", Resume::Markdup), ("recal", Resume::Bqsr)] {
+            match args.alignments {
+                Alignments::Bam if start <= boundary => {
+                    let bam = file(&format!("{kind}.bam"));
+                    outputs.push(bam);
+                }
+                Alignments::Cram => {
+                    let cram = sarek_cram_path(&args.outdir, &args.prefix, kind);
+                    outputs.push(crai_path(&cram));
+                    outputs.push(cram);
+                }
+                _ => {}
+            }
+            let streamed = from.is_some() || args.spill_prep || fastq_bytes > SPILL_PREP_ABOVE;
+            if start <= boundary && streamed && args.keep_bams && args.alignments != Alignments::Bam
+                && (kind == "md" || args.alignments == Alignments::Cram)
+            {
+                outputs.push(file(&format!("{kind}.bam")));
+            }
+        }
+        if from.is_none() && args.write_intermediates {
+            outputs.push(args.outdir.join("prep"));
+        }
+        if from.is_none() && args.save_mapped {
+            outputs.push(args.outdir.join("mapped"));
+        }
+        if args.reports {
+            stages.push("reports");
+            outputs.push(args.outdir.join("reports"));
+        }
+    }
+    let gpu_align = aligns
+        && (std::env::var_os("BMB_GPU_SEED").is_some()
+            || std::env::var("BMB_GPU_RESCUE").as_deref() == Ok("1")
+            || (cfg!(feature = "hip") && std::env::var("BMB_GPU_RESCUE").as_deref() != Ok("0")));
+    let gpu_hc = !stop && from != Some(Resume::Align) && bmb_hc::caller::gpu_pairhmm_enabled();
+    let device = if gpu_align || gpu_hc {
+        Device::gpu().unwrap_or_else(Device::cpu)
+    } else {
+        Device::cpu()
+    };
+    Ok(Preflight { stages, outputs, device, fastq_bytes, reference_bases, minimum_index_bytes })
+}
+
 pub fn run(args: Args) -> io::Result<()> {
+    run_with_stages(args, &mut Stages::default())
+}
+
+pub(crate) fn run_with_stages(args: Args, stages: &mut Stages) -> io::Result<()> {
     let threads = args.threads.max(1);
     let total_started = Instant::now();
-    let mut stages = Vec::new();
     // Names first: they become paths and header fields. Runs that align
     // also check the read groups, which need each lane's flowcell (resumes
     // at markdup or later name no real FASTQs).
@@ -2092,6 +2293,7 @@ pub fn run(args: Args) -> io::Result<()> {
         None | Some(Resume::Align) => Some(lanes(&args)?),
         Some(_) => None,
     };
+    stages.begin("output-setup");
     create_dir_all_synced(&args.outdir)?;
     // Resolve (and validate) the BAM compression mode before any work.
     eprintln!(
@@ -2134,7 +2336,7 @@ pub fn run(args: Args) -> io::Result<()> {
     let (fasta_path, bwa_path, dbsnp_path, known_sites) = reference_paths(&args);
     if args.resume_from == Some(Resume::Align) {
         let lanes = aligning_lanes.expect("lanes checked for alignment");
-        return align_only(&args, &lanes, threads, &bwa_path, &fasta_path);
+        return align_chunks(&args, &lanes, &align_selection()?, threads, &bwa_path, &fasta_path, stages);
     }
     if let Some(from) = args.resume_from {
         let input = if from == Resume::Markdup {
@@ -2165,6 +2367,7 @@ pub fn run(args: Args) -> io::Result<()> {
         .flat_map(|l| [&l.fastq1, &l.fastq2])
         .map(|p| std::fs::metadata(p).map(|m| m.len()))
         .sum::<io::Result<u64>>()?;
+    stages.begin("prep");
     let spill_dir =
         (args.spill_prep || gz_bytes > SPILL_PREP_ABOVE).then(|| args.outdir.join("spill"));
     // FastQC reads the raw FASTQs and nothing else: it runs beside the whole pipeline.
@@ -2235,7 +2438,9 @@ pub fn run(args: Args) -> io::Result<()> {
                 // Load the index before prep's spill churns the page cache, so
                 // it lands on 2 MiB pages (GPU seeding is slow on 4 KiB pages).
                 let loader = index_loader.take().expect("index loader");
+                stages.begin("index");
                 early_index = Some(join(loader, "index loader")?);
+                stages.begin("prep");
             }
             let done = prep_done.clone();
             let shown = dir.display().to_string();
@@ -2283,14 +2488,16 @@ pub fn run(args: Args) -> io::Result<()> {
         }
     };
     if prep_thread.is_none() {
-        stage(&mut stages, "prep", started);
+        stages.record("prep", started.elapsed());
     }
 
     let started = Instant::now();
+    stages.begin("index");
     let (idx, load_s) = match early_index {
         Some(loaded) => loaded,
         None => join(index_loader.take().expect("index loader"), "index loader")?,
     };
+    stages.begin("align");
     // GPU seeding reads the index in place and is only fast on 2 MiB pages;
     // a fragmented page cache can leave it on 4 KiB pages.
     let (index_bytes, huge) = idx.memory();
@@ -2334,7 +2541,7 @@ pub fn run(args: Args) -> io::Result<()> {
         .collect();
     let md_output = args.outdir.join(format!("{}.md.bam", args.prefix));
     let metrics = args.outdir.join(format!("{}.md.metrics", args.prefix));
-    let command_line = std::env::args().collect::<Vec<_>>().join(" ");
+    let command_line = pipeline_command_line();
     let md_opts = bmb_markdup::Options {
         inputs: Vec::new(),
         output: md_output.clone(),
@@ -2628,21 +2835,10 @@ pub fn run(args: Args) -> io::Result<()> {
         }
     })?;
     if let Some(spill) = prep_thread {
+        stages.begin("prep");
         let wall = join(spill, "prep")?;
-        // Prep overlapped alignment: its row is its own wall time, inserted
-        // before the align row.
-        let at = stages
-            .iter()
-            .position(|s| s.name == "align")
-            .unwrap_or(stages.len());
-        stages.insert(
-            at,
-            Stage {
-                name: "prep",
-                wall,
-                peak_rss: bmb_mem::peak_rss_bytes(),
-            },
-        );
+        stages.record("prep", wall);
+        stages.begin("align");
         eprintln!(
             "prep overlapped with alignment ({:.1}s)",
             wall.as_secs_f64()
@@ -2679,7 +2875,7 @@ pub fn run(args: Args) -> io::Result<()> {
         drain.elapsed().as_secs_f64()
     );
     drop(idx);
-    stage(&mut stages, "align", started);
+    stages.record("align", started.elapsed());
     finish_run(
         &args,
         threads,
@@ -3036,13 +3232,18 @@ fn find_stream(outdir: &Path, prefix: &str, kind: &str) -> (PathBuf, Option<Stre
 fn finish_run(
     args: &Args,
     threads: usize,
-    mut stages: Vec<Stage>,
+    stages: &mut Stages,
     total_started: Instant,
     markdup_input: MarkdupInput,
     from: Resume,
     (fasta_path, dbsnp_path, known_sites): (&Path, &Path, Vec<PathBuf>),
     pending_reports: Option<crate::reports::Pending>,
 ) -> io::Result<()> {
+    stages.begin(match from {
+        Resume::Markdup => "markdup",
+        Resume::Bqsr => "bqsr",
+        _ => "haplotypecaller",
+    });
     // Whole genomes stream md (and recal, when publishing alignments) on disk.
     let streamed = matches!(markdup_input, MarkdupInput::Files(_) | MarkdupInput::Done);
     let vcf_only = args.alignments == Alignments::None;
@@ -3139,7 +3340,7 @@ fn finish_run(
         args.prefix,
         if args.emit_gvcf { "g." } else { "" }
     ));
-    let command_line = std::env::args().collect::<Vec<_>>().join(" ");
+    let command_line = pipeline_command_line();
     let md_qc = args
         .reports
         .then(|| crate::reports::BamQc::new(args, fasta_path, "md"))
@@ -3306,7 +3507,8 @@ fn finish_run(
     };
     if from <= Resume::Markdup {
         eprintln!("markdup: {metrics:?}");
-        stage(&mut stages, "markdup", started);
+        stages.record("markdup", started.elapsed());
+        stages.begin("bqsr");
     }
 
     let started = Instant::now();
@@ -3486,7 +3688,7 @@ fn finish_run(
     };
     drop(md_set);
     if from <= Resume::Bqsr {
-        stage(&mut stages, "bqsr", started);
+        stages.record("bqsr", started.elapsed());
     }
     // The md stream has been read for the last time in CRAM mode; an internal
     // one this run wrote goes now (md.cram is complete), halving the streams on
@@ -3527,10 +3729,12 @@ fn finish_run(
                 }
             }
         }
-        return write_timings(&args.outdir, &stages, total_started.elapsed());
+        stages.begin("timings");
+        return write_timings(&args.outdir, stages.rows(), total_started.elapsed());
     }
 
     let started = Instant::now();
+    stages.begin("haplotypecaller");
     let gvcf_text = match (&recal_set, fused_recal_stream) {
         (None, Some(recal_stream)) => {
             let called = call_variants(
@@ -3678,7 +3882,7 @@ fn finish_run(
         })?,
     };
     drop(recal_set);
-    stage(&mut stages, "haplotypecaller", started);
+    stages.record("haplotypecaller", started.elapsed());
 
     // In fused VCF-only mode, HaplotypeCaller has finished consuming the
     // internal `md.nspill` stream: remove it now.
@@ -3689,6 +3893,7 @@ fn finish_run(
 
     // sarek --joint_germline: GenotypeGVCFs on the one-sample gVCF.
     if let Some(text) = gvcf_text {
+        stages.begin("joint");
         let started = Instant::now();
         let dir = args.outdir.join("joint_variant_calling");
         std::fs::create_dir_all(&dir)?;
@@ -3697,7 +3902,7 @@ fn finish_run(
         let n = bmb_joint::genotype_gvcf_text(&text, Some(dbsnp_path), threads, &mut w)?;
         w.finish()?.flush()?;
         eprintln!("joint genotyping: {n} records");
-        stage(&mut stages, "joint", started);
+        stages.record("joint", started.elapsed());
     }
     // The recal stream has been read for the last time. Streams a resumed
     // run was handed are kept (as with spill files).
@@ -3707,13 +3912,15 @@ fn finish_run(
         remove_internal_stream(outdir, prefix, "recal", &recal_bam, generation)?;
     }
     if let Some(pending) = pending_reports {
+        stages.begin("reports");
         let started = Instant::now();
         // In GVCF mode sarek publishes no bcftools or vcftools reports for the sample.
         let vcf = (!args.emit_gvcf).then_some(vcf.as_path());
         crate::reports::finish(pending, args, vcf)?;
-        stage(&mut stages, "reports", started);
+        stages.record("reports", started.elapsed());
     }
-    write_timings(&args.outdir, &stages, total_started.elapsed())
+    stages.begin("timings");
+    write_timings(&args.outdir, stages.rows(), total_started.elapsed())
 }
 
 /// Remove an internal stream (a spill file nothing publishes, of
@@ -4652,7 +4859,7 @@ mod chunk_set_tests {
     fn align_only_aborted_before_aligning_keeps_the_manifest() {
         let (dir, a, lanes, mapped) = finished_run("align-abort", false);
         let missing = dir.join("no-such-index");
-        assert!(align_chunks(&a, &lanes, &[0], 1, &missing, &dir.join("ref.fa")).is_err());
+        assert!(align_chunks(&a, &lanes, &[0], 1, &missing, &dir.join("ref.fa"), &mut Stages::default()).is_err());
         assert!(mapped.join(BAM_MANIFEST).exists());
         markdup_resume_inputs(&a, &mapped).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

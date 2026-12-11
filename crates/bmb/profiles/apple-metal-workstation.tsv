@@ -21,5 +21,5 @@ fit	quick	recommended	Synthetic mini-gate (<10 s)
 fit	tier0	recommended	Chr20 exome slice (<10 s, 41/41 PASS)
 fit	exome	recommended	Full HG002 exome (5m20s on 128 GiB M4 Max, 18/18 PASS)
 fit	wgs20	recommended	Full 30x chr20 slice (41/41 PASS)
-fit	wgs30	recommended	Full 30x WGS (1h16m32s, 99 GB RSS on 128 GiB M4 Max, 41/41 PASS)
+fit	wgs30	recommended	Full 30x WGS (1h16m32s, 99 GB RSS on 128 GiB M4 Max, 41/41 PASS)	99000000000
 evidence	bench/metal.md

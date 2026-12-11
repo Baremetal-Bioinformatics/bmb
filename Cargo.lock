@@ -93,6 +93,7 @@ dependencies = [
  "clap",
  "mimalloc",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]

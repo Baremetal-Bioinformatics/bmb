@@ -44,5 +44,8 @@ bmb-dv.workspace = true
 rayon.workspace = true
 mimalloc = { version = "0.1", default-features = false, optional = true }
 
+[dev-dependencies]
+serde_json = "1"
+
 [lints]
 workspace = true

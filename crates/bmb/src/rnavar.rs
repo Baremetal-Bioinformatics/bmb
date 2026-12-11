@@ -9,12 +9,14 @@
 //! Also supports `--bam` (resume after MarkDuplicates) and `--split-bam`
 //! (resume after SplitNCigarReads) for stage-boundary golden gating.
 
+use crate::exit_status::Error as CliError;
+use crate::run_summary::{self, Device, Run, Stages};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clap::Args as ClapArgs;
 use bmb_hc::caller::{Context, header_meta};
@@ -146,36 +148,44 @@ pub struct Args {
     /// Worker threads (default: 20).
     #[arg(long, default_value_t = 20)]
     pub threads: usize,
+
+    /// Disable the run.json summary.
+    #[arg(long = run_summary::NO_SUMMARY_FLAG)]
+    no_run_json: bool,
 }
 
-struct StageTimer {
+struct StageTimer<'a> {
     total: Instant,
     step: Instant,
-    laps: Vec<(String, Duration)>,
+    stages: &'a mut Stages,
 }
 
-impl StageTimer {
-    fn new() -> Self {
+impl<'a> StageTimer<'a> {
+    fn new(stages: &'a mut Stages) -> Self {
         let now = Instant::now();
         Self {
             total: now,
             step: now,
-            laps: Vec::new(),
+            stages,
         }
+    }
+
+    fn begin(&mut self, name: &str) {
+        self.stages.begin(name);
     }
 
     fn lap(&mut self, name: impl Into<String>) {
         let d = self.step.elapsed();
         let name = name.into();
         eprintln!("rnavar stage {name}: {:.2}s", d.as_secs_f64());
-        self.laps.push((name, d));
+        self.stages.record(name, d);
         self.step = Instant::now();
     }
 
     fn print_summary(&self) {
         eprintln!("=== rnavar timing breakdown ===");
-        for (name, d) in &self.laps {
-            eprintln!("  {name:<36} {:7.2}s", d.as_secs_f64());
+        for row in self.stages.rows() {
+            eprintln!("  {:<36} {:7.2}s", row.name, row.wall.as_secs_f64());
         }
         eprintln!(
             "  {:<36} {:7.2}s",
@@ -257,9 +267,32 @@ impl AlignOutputSink for GenomicSink<'_> {
 }
 
 impl Args {
-    pub fn run(&self) -> io::Result<()> {
+    pub fn cli(&self) -> std::process::ExitCode {
+        let mut run = Run::new(&self.outdir, !self.no_run_json, "rnavar", Some("gatk"), Some("reference-parity"), self.fasta.parent());
+        let result = self.run(&mut run);
+        run.finish("rnavar", result)
+    }
+
+    fn run(&self, run: &mut Run) -> Result<(), CliError> {
+        let mut paths: Vec<_> = self.r1.iter().chain(&self.r2).chain(&self.bam).chain(&self.split_bam)
+            .chain(&self.gtf).chain(&self.intervals).chain(&self.dbsnp).chain([&self.fasta])
+            .cloned().collect();
+        paths.push(run_summary::with_suffix(&self.fasta, ".fai"));
+        if let Some(dbsnp) = &self.dbsnp {
+            paths.push(run_summary::with_suffix(dbsnp, ".tbi"));
+        }
+        if !self.skip_bqsr {
+            paths.extend(self.known_sites.iter().cloned());
+        }
+        if let Some(dir) = &self.genome_dir {
+            paths.extend(run_summary::star_index_files(dir));
+        }
+        crate::pipeline::check_identifier("--sample", &self.sample).map_err(CliError::input)?;
+        run_summary::check_inputs(run, &paths)?;
+        run.device = Some(Device::cpu());
         let threads = self.threads.max(1);
-        let mut timer = StageTimer::new();
+        let mut timer = StageTimer::new(&mut run.stages);
+        timer.begin("output-setup");
 
         let preproc_dir = self.outdir.join("preprocessing").join(&self.sample);
         let calling_dir = self.outdir.join("variant_calling").join(&self.sample);
@@ -274,19 +307,26 @@ impl Args {
         // Start from FASTQ, a markdup BAM, or an already-split BAM. Resolve
         // targets before any splitting so both passes see the same reads.
         let (fasta, split_set, intervals_bed, intervals) = if let Some(split_bam) = &self.split_bam {
+            timer.begin("FASTA load");
             let mut fasta = Fasta::load(&self.fasta, threads)?;
             fasta.normalize_gatk_reference()?;
             timer.lap("FASTA load");
+            timer.begin("load split BAM");
             let set = RecordSet::load(split_bam, threads)?;
             timer.lap("load split BAM");
+            timer.begin("target intervals");
             let (bed, intervals) = self.load_intervals(&set.header, &preproc_dir)?;
             (fasta, set, bed, intervals)
         } else if let Some(md_bam) = &self.bam {
+            timer.begin("FASTA load");
             let mut fasta = Fasta::load(&self.fasta, threads)?;
             timer.lap("FASTA load");
+            timer.begin("load markdup BAM");
             let md_set = RecordSet::load(md_bam, threads)?;
             timer.lap("load markdup BAM");
+            timer.begin("target intervals");
             let (bed, intervals) = self.load_intervals(&md_set.header, &preproc_dir)?;
+            timer.begin("SplitNCigarReads");
             let (split_set, summary) = self.split_markdup(&md_set, &mut fasta, &intervals, threads)?;
             eprintln!(
                 "split-n-cigar: {} in → {} out ({} mate-changed reads)",
@@ -319,9 +359,11 @@ impl Args {
             ]);
             params.finalize_sam_attributes();
 
+            timer.begin("STAR index load");
             let mut index = StarIndex::load(genome_dir, &mut params)?;
             timer.lap("STAR index load");
 
+            timer.begin("STAR two-pass alignment");
             let mut fastq_paths = vec![r1.clone()];
             if let Some(r2) = &self.r2 {
                 fastq_paths.push(r2.clone());
@@ -330,7 +372,7 @@ impl Args {
             let mut sink = GenomicSink::new(&pool);
             let use_star_gpu =
                 cfg!(all(feature = "cuda", not(feature = "hip"))) && !self.no_gpu;
-            let gpu_backend = use_star_gpu.then(GpuSeedBatcher::new).transpose()?;
+            let gpu_backend = use_star_gpu.then(GpuSeedBatcher::new).transpose().map_err(CliError::environment)?;
             let map_opts = MappingOptions {
                 batch_size: NonZeroUsize::new(if use_star_gpu { 65536 } else { 16384 }).unwrap(),
                 wavefront: gpu_backend.as_ref().map(|g| g as &dyn WaveSeedBatcher),
@@ -356,9 +398,11 @@ impl Args {
             let unsorted = sink.into_record_set()?;
             timer.lap("STAR two-pass alignment");
 
+            timer.begin("coordinate sort");
             let sorted = coordinate_sort(unsorted, &pool)?;
             timer.lap("coordinate sort");
 
+            timer.begin("MarkDuplicates");
             let md_bam_path = preproc_dir.join(format!("{}.md.bam", self.sample));
             let md_bai_path = preproc_dir.join(format!("{}.md.bam.bai", self.sample));
             let md_metrics_path = preproc_dir.join(format!("{}.md.metrics.txt", self.sample));
@@ -374,11 +418,14 @@ impl Args {
             let (md_set, _metrics) = mark_sets_with_compat(vec![sorted], &md_opts, compat)?;
             timer.lap("MarkDuplicates");
 
+            timer.begin("FASTA load");
             let mut fasta = Fasta::load(&self.fasta, threads)?;
             timer.lap("FASTA load");
+            timer.begin("target intervals");
             let (bed, intervals) = self.load_intervals(&md_set.header, &preproc_dir)?;
 
             // Write published md.bam + md.bam.bai concurrently while running SplitNCigarReads in memory.
+            timer.begin("SplitNCigarReads");
             let (split_set, summary) = std::thread::scope(|scope| -> io::Result<_> {
                 let md_ref = &md_set;
                 let bam_path = &md_bam_path;
@@ -403,6 +450,7 @@ impl Args {
         };
 
         if self.save_split_bam {
+            timer.begin("write splitncigarreads.bam/bai");
             let split_path = preproc_dir.join(format!("{}.splitncigarreads.bam", self.sample));
             let split_bai = preproc_dir.join(format!("{}.splitncigarreads.bam.bai", self.sample));
             split_set.write(&split_path, threads)?;
@@ -417,6 +465,7 @@ impl Args {
 
         let run_bqsr = !self.skip_bqsr && !self.known_sites.is_empty();
         let (hc_set, write_recal_bam) = if run_bqsr {
+            timer.begin("BaseRecalibrator + ApplyBQSR");
             let bqsr_opts = bmb_bqsr::Options {
                 input: PathBuf::new(),
                 reference: self.fasta.clone(),
@@ -438,13 +487,14 @@ impl Args {
         };
 
         // HaplotypeCaller overlaps recal.bam + recal.bam.bai writing when BQSR ran.
+        timer.begin("HaplotypeCaller");
         let HeaderContigs { names, lens, .. } = header_contigs(&hc_set.header)?;
         for (i, name) in names.iter().enumerate() {
             if fasta.index.get(i).map(|e| &e.name) != Some(name) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "FASTA and BAM contig order differ",
-                ));
+                ).into());
             }
         }
         let sample_name = header_rg_sm(&hc_set.header).unwrap_or_else(|| self.sample.clone());
@@ -505,6 +555,7 @@ impl Args {
             "HaplotypeCaller"
         });
 
+        timer.begin("VariantFiltration + VCF/TBI");
         let vcf_header = VcfHeader {
             meta: header_meta(&format!(
                 r#"GATKCommandLine=<ID=HaplotypeCaller,CommandLine="bmb rnavar --dont-use-soft-clipped-bases --call-conf {}",Version="4.6.2.0",Date="">"#,

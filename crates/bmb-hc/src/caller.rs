@@ -487,6 +487,9 @@ fn gpu_loop<'scope>(
         let ok = engine
             .compute(&read_bases, &hap_bases, &params, &pairs, &mut sums)
             .is_ok();
+        if ok {
+            bmb_gpu::record_pipeline_gpu_use();
+        }
         let gpu_time = t.elapsed();
         let mut k = 0usize;
         for mut j in jobs {
@@ -975,6 +978,20 @@ fn finish_loop(
     Ok((records, timing, rng, busy))
 }
 
+/// Whether this environment routes eligible HaplotypeCaller regions to the hybrid PairHMM.
+pub fn gpu_pairhmm_enabled() -> bool {
+    cfg!(feature = "cuda")
+        && if cfg!(feature = "hip") {
+            std::env::var("BMB_GPU").as_deref() == Ok("1")
+        } else {
+            match std::env::var("BMB_GPU").as_deref() {
+                Ok("0") => false,
+                Ok(_) => true,
+                Err(_) => bmb_gpu::device_info(0).map_or(true, |d| d.pageable_memory_access),
+            }
+        }
+}
+
 /// The whole HaplotypeCaller run: `activity::traverse` on this thread,
 /// region preparation on a `threads`-wide rayon pool, the ordered tail on a
 /// finisher thread; VCF records in output order.
@@ -1060,21 +1077,7 @@ pub fn run_cancellable(
             .and_then(|v| v.parse::<f64>().ok())
             .map_or(d, |v| v as u64)
     };
-    // BMB_GPU=0 disables the hybrid PairHMM; BMB_GPU_BUDGET is the GPU
-    // backlog in PairHMM cells beyond which regions stay on the CPU.
-    // HIP: opt-in (BMB_GPU=1). The kernel is exact there, but FP64 on the
-    // RDNA iGPUs tested is ~2x slower than the CPU lanes (docs/HIP.md).
-    let gpu_enabled = cfg!(feature = "cuda")
-        && !ctx.disable_gpu
-        && if cfg!(feature = "hip") {
-            std::env::var("BMB_GPU").as_deref() == Ok("1")
-        } else {
-            match std::env::var("BMB_GPU").as_deref() {
-                Ok("0") => false,
-                Ok(_) => true,
-                Err(_) => bmb_gpu::device_info(0).map_or(true, |d| d.pageable_memory_access),
-            }
-        };
+    let gpu_enabled = !ctx.disable_gpu && gpu_pairhmm_enabled();
     let gpu_budget = env_num("BMB_GPU_BUDGET", 2_000_000_000);
     let gpu_batch = env_num("BMB_GPU_BATCH", 65_536) as usize;
     let stopped = AtomicBool::new(false);

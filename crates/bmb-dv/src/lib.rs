@@ -231,20 +231,37 @@ impl Drop for VerifiedModelSnapshot {
     }
 }
 
-/// Run the full end-to-end DeepVariant germline pipeline: FASTQs -> VCF/VCF.GZ + TBI.
-pub fn run_germline_dv(cfg: &DvConfig) -> io::Result<DvRunReport> {
+fn check_backend() -> io::Result<()> {
     if !dv_is_available() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "`--caller deepvariant` requires a CUDA (`--features cuda`, non-HIP) or Metal (`--features metal`) build",
         ));
     }
+    Ok(())
+}
 
-    let t0 = Instant::now();
+/// Run the full end-to-end DeepVariant germline pipeline: FASTQs -> VCF/VCF.GZ + TBI.
+pub fn run_germline_dv(cfg: &DvConfig) -> io::Result<DvRunReport> {
+    check_backend()?;
     let models = ModelPaths::resolve(cfg.model_dir.as_deref())?;
+    run_germline_dv_with_models(cfg, models, |_, _| {})
+}
+
+/// Run with a preflight-resolved model set. The verified snapshot still
+/// checks the exact bytes the engine opens.
+pub fn run_germline_dv_with_models(
+    cfg: &DvConfig,
+    models: ModelPaths,
+    mut stage: impl FnMut(&'static str, Option<std::time::Duration>),
+) -> io::Result<DvRunReport> {
+    check_backend()?;
+    let t0 = Instant::now();
+    stage("output-setup", None);
     let out_lock = acquire_output_lock(&cfg.out_vcf)?;
 
     // 1. Fingerprint the reference FASTA and load or build the validated minimizer index.
+    stage("minimizer-index", None);
     let t_hash = Instant::now();
     let ref_digest = compute_fasta_sha256(&cfg.ref_fasta)?;
     eprintln!(
@@ -289,11 +306,14 @@ pub fn run_germline_dv(cfg: &DvConfig) -> io::Result<DvRunReport> {
         )?)
     };
 
+    stage("minimizer-index", Some(t_hash.elapsed()));
+    stage("alignment", None);
     // 2. Pass 1: streaming GPU minimizer alignment -> per-contig packed spill.
     //    Discrete-GPU VRAM staging is scoped to `DvAlignSession` inside Pass 1 and
     //    released automatically before Pass 2 begins.
     let pass1 = run_pass1_align(&index, &cfg.fastq1, &cfg.fastq2, &cfg.spill_dir)?;
 
+    stage("alignment", Some(std::time::Duration::from_secs_f64(pass1.wall_s)));
     // Extract ASCII primary contig references (~0.5 s), then drop the ~12 GiB minimizer
     // index BEFORE Pass 2 to keep Pass 2 peak RSS under ~38 GiB on 30x WGS.
     let primary_refs = index.primary_ref_ascii();
@@ -301,6 +321,7 @@ pub fn run_germline_dv(cfg: &DvConfig) -> io::Result<DvRunReport> {
 
     // 3. Verify and snapshot DeepVariant 1.10.0 model bytes into a run-private
     //    directory so DvEngine::load opens the exact SHA-256-verified bytes.
+    stage("model-initialization", None);
     let t_eng = Instant::now();
     let verified_models = VerifiedModelSnapshot::create(&models, &cfg.spill_dir)?;
     let mut engine = DvEngine::load(
@@ -318,6 +339,8 @@ pub fn run_germline_dv(cfg: &DvConfig) -> io::Result<DvRunReport> {
         t_eng.elapsed().as_secs_f64()
     );
 
+    stage("model-initialization", Some(t_eng.elapsed()));
+    stage("calling", None);
     // 4. Pass 2: overlapped per-contig prep || GPU calling -> VCF/VCF.GZ.
     let pass2 = run_pass2_call(
         &mut engine,
@@ -331,6 +354,7 @@ pub fn run_germline_dv(cfg: &DvConfig) -> io::Result<DvRunReport> {
         cfg.threads,
     )?;
 
+    stage("calling", Some(std::time::Duration::from_secs_f64(pass2.wall_s)));
     if !cfg.keep_spill {
         let _ = fs::remove_dir_all(&cfg.spill_dir);
     }

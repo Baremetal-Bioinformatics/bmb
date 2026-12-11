@@ -81,7 +81,9 @@ impl Intervals {
                     .parse::<i64>()
                     .map_err(|e| bad(format!("bad BED coordinate {s:?} ({e})")))
             };
-            let (start, end) = (parse(f[1])? + 1, parse(f[2])?);
+            let start = parse(f[1])?.checked_add(1)
+                .ok_or_else(|| bad("BED start coordinate is too large".into()))?;
+            let end = parse(f[2])?;
             // GATK turns each record into a GenomeLoc and validates it on the
             // reference (`GenomeLocParser.validateGenomeLoc`): a stop before the
             // start (an empty or reversed BED record), a negative coordinate, or

@@ -14,9 +14,9 @@ env	BMB_GPU_RESCUE	0
 # Recommended `bmb run` flags.
 flag	--dense-sa-interval	0
 # Workload fit guidance.
-fit	quick	recommended	Synthetic mini-gate (<15 s)
+fit	quick	recommended	Synthetic mini-gate (<15 s, ~0.07 GiB peak RSS on an Apple M4 Pro CPU debug run)	75161928
 fit	tier0	recommended	Chr20 exome slice (~12.5 s on M4 Pro CPU, 41/41 PASS)
-fit	exome	fits	Full HG002 exome (11m33s on M4 Max CPU, 18/18 PASS)
+fit	exome	fits	Full HG002 exome (11m33s on M4 Max CPU, 18/18 PASS)	110000000000	693	Apple M4 Max	HG002 whole exome (40.9 million pairs), 16 CPU threads
 fit	wgs20	fits	Full 30x chr20 slice (41/41 PASS)
 fit	wgs30	fits	Full 30x WGS (2h49m on M4 Max CPU; 4h46m on x86-64 CPU; 64+ GiB recommended)
 evidence	RESULTS.md

@@ -6,14 +6,20 @@ use std::time::Instant;
 use clap::{Args as ClapArgs, Parser, Subcommand};
 
 mod bench;
+mod cli_schema;
 mod doctor;
 mod energy;
 mod evidence;
+mod exit_status;
+mod fetch;
 mod hc_groups;
+mod germline;
 mod pipeline;
 mod quick_fixture;
 mod rnaseq;
 mod rnavar;
+mod run_plan;
+mod run_summary;
 mod scrnaseq;
 mod split_n_cigar;
 mod somatic_chain;
@@ -24,14 +30,7 @@ mod shim;
 mod tier0;
 mod verify;
 use bmb_mem::HostBuf;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum GermlineCaller {
-    /// Exact GATK 4.6.2.0 HaplotypeCaller (record-identical to nf-core/sarek).
-    Gatk,
-    /// Clean-room GPU minimizer aligner + DeepVariant 1.10.0 (Small Model MLP + FP8 CUDA / FP16 Metal Inception-v3).
-    Deepvariant,
-}
+use exit_status::Status;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -116,159 +115,12 @@ enum Command {
     Doctor(doctor::DoctorArgs),
     /// Run a standardized benchmark tier, gate exactness, and emit sealed evidence JSON.
     Bench(Box<bench::BenchArgs>),
+    /// Fetch checksum-pinned reference or benchmark inputs from public sources.
+    #[command(subcommand)]
+    Fetch(fetch::Fetch),
     /// FASTQ pairs to VCF (nf-core/sarek germline, or somatic pair with --samplesheet) in one process.
     #[command(visible_alias = "run")]
-    Germline {
-        /// Germline variant caller backend: `gatk` (default, exact sarek reproduction) or `deepvariant` (science-gated native GPU minimizer + DeepVariant 1.10.0, non-exact; see ADR-0001).
-        #[arg(long, value_enum, default_value_t = GermlineCaller::Gatk, conflicts_with = "samplesheet")]
-        caller: GermlineCaller,
-        /// Directory containing DeepVariant 1.10.0 model files (`small_model_wgs_1.10.0.bin`,
-        /// `dv110_inception_v3_folded.bin`, `dv110_schedule.txt`); defaults to
-        /// `$BMB_DV_MODEL_DIR` or `~/.cache/bmb/models/dv110/`.
-        #[arg(long)]
-        model_dir: Option<PathBuf>,
-        /// Optional cached minimizer index path for `--caller deepvariant` (defaults to `$XDG_CACHE_HOME/bmb/index/` or `~/.cache/bmb/index/dv_min21_51_m512_<16-hex-sha256-prefix>.bin`).
-        #[arg(long)]
-        dv_index_cache: Option<PathBuf>,
-        /// BWA mismatch penalty (3 or 4; default 4, sarek uses 3 for tumour samples; unsupported with `--caller deepvariant`).
-        #[arg(long, conflicts_with = "samplesheet")]
-        bwa_mismatch_penalty: Option<bmb_align::options::Options>,
-        /// Sarek CSV: one matched normal/tumour pair. Runs Mutect2, never HaplotypeCaller.
-        #[arg(long, requires_all = ["germline_resource", "panel_of_normals", "pileup_resource"], conflicts_with_all = ["fastq1", "fastq2", "lanes", "sample", "prefix", "resume_from", "hc_only", "emit_gvcf", "reports", "keep_bams"])]
-        samplesheet: Option<PathBuf>,
-        #[arg(long, requires = "samplesheet")]
-        germline_resource: Option<PathBuf>,
-        #[arg(long, requires = "samplesheet")]
-        panel_of_normals: Option<PathBuf>,
-        /// GetPileupSummaries resource (required with --samplesheet).
-        #[arg(long, requires = "samplesheet")]
-        pileup_resource: Option<PathBuf>,
-        /// BED stems in LearnReadOrientationModel input order; default: scatter order.
-        #[arg(long, requires = "samplesheet", value_delimiter = ',')]
-        orientation_order: Vec<String>,
-        /// Per-sample BQSR gather/merge order; overrides --scatter-order for the normal.
-        #[arg(long, requires = "samplesheet")]
-        normal_scatter_order: Option<PathBuf>,
-        /// Per-sample BQSR gather/merge order; overrides --scatter-order for the tumour.
-        #[arg(long, requires = "samplesheet")]
-        tumour_scatter_order: Option<PathBuf>,
-        /// R1 FASTQ; repeat once per lane, in samplesheet order.
-        #[arg(long, required_unless_present = "samplesheet")]
-        fastq1: Vec<PathBuf>,
-        /// R2 FASTQ; repeat once per lane, in the same order as --fastq1.
-        #[arg(long, required_unless_present = "samplesheet")]
-        fastq2: Vec<PathBuf>,
-        /// Lane names as in the samplesheet, one per FASTQ pair (default L1, L2, ...).
-        #[arg(long = "lane")]
-        lanes: Vec<String>,
-        /// Reference directory laid out like iGenomes GATK.GRCh38, or a GRCh38 FASTA file when using `--caller deepvariant`.
-        #[arg(long)]
-        reference: PathBuf,
-        /// Target intervals (BED), as passed to sarek with `--wes --intervals` (required for `--caller gatk`; unsupported with `--caller deepvariant`).
-        #[arg(long, required_if_eq("caller", "gatk"))]
-        targets: Option<PathBuf>,
-        #[arg(long)]
-        outdir: PathBuf,
-        /// dbSNP VCF; derived from the reference directory when omitted.
-        #[arg(long)]
-        dbsnp: Option<PathBuf>,
-        /// BQSR known-sites VCFs; the iGenomes bundle defaults are used when omitted.
-        #[arg(long = "known-sites")]
-        known_sites: Vec<PathBuf>,
-        #[arg(long)]
-        known_sites_cache: Option<PathBuf>,
-        /// Hardware profile (`auto`, a built-in id from `bmb doctor --list-profiles`,
-        /// or a `.tsv` file path). Applies recommended env knobs and defaults without
-        /// overriding explicit flags or environment variables.
-        #[arg(long)]
-        profile: Option<String>,
-        #[arg(long)]
-        dense_sa_cache: Option<PathBuf>,
-        /// Dense-SA sampling interval (1, 2 or 4). Use 0 for the original BWA SA without a dense cache.
-        #[arg(long)]
-        dense_sa_interval: Option<u64>,
-        /// The reference run's GatherBQSRReports and samtools-merge group
-        /// orders: `gather <group>` / `merge <group>` lines (default: BED order).
-        #[arg(long)]
-        scatter_order: Option<PathBuf>,
-        /// Read-group DS (the reference run's FASTA path); default: our FASTA path.
-        #[arg(long)]
-        read_group_ds: Option<String>,
-        /// Sample name stored in the read group (SM) and VCF: sarek's
-        /// `<patient>_<sample>`. Required: there is no default identity.
-        /// Letters, digits, `_`, `-`, `.` and `+`; not starting with `-` or `.`.
-        #[arg(long, required_unless_present = "samplesheet")]
-        sample: Option<String>,
-        /// Published file prefix and read-group library name (LB): sarek's
-        /// samplesheet `sample`. Required; same characters as --sample.
-        #[arg(long, required_unless_present = "samplesheet")]
-        prefix: Option<String>,
-        #[arg(long, default_value_t = 20)]
-        threads: usize,
-        /// Publish diagnostic stage-boundary artifacts (chunk FASTQs, chunk
-        /// BAMs, `md.bam`, `recal.bam`, metrics and recalibration table) for
-        /// verification and debugging. Without it, `bmb run` runs the fused
-        /// FASTQ → VCF hot path with no intermediate alignment files. With
-        /// `--caller deepvariant`, retains the Pass 1 per-contig packed spill
-        /// directory instead of deleting it after Pass 2.
-        #[arg(long)]
-        write_intermediates: bool,
-        /// Write prep's chunks to `<outdir>/spill` and align from disk instead of
-        /// memory (automatic when the gzipped FASTQs total over 16 GiB).
-        #[arg(long)]
-        spill_prep: bool,
-        /// Published alignment output mode: `none` (default for germline: fused
-        /// FASTQ → VCF, no `md`/`recal` alignment files), `bam` (`md.bam` +
-        /// `recal.bam` in germline mode; in `--samplesheet` pair mode, `recal.bam`
-        /// only, skipping `md.bam` unless `--write-intermediates` is set), or
-        /// `cram` (sarek-layout `md.cram` + `recal.cram` + `.crai`, germline only).
-        /// Defaults to `bam` when `--write-intermediates` or `--samplesheet` is
-        /// given.
-        #[arg(long, value_enum, conflicts_with = "save_output_as_bam")]
-        alignments: Option<pipeline::Alignments>,
-        /// Publish the per-chunk sorted BAMs in <outdir>/mapped, as sarek's
-        /// `--save_mapped` does. Defaults to `false` (`true` with
-        /// `--write-intermediates`).
-        #[arg(long, action = clap::ArgAction::Set)]
-        save_mapped: Option<bool>,
-        /// Legacy sarek alias for `--alignments`: `true` selects `--alignments bam`,
-        /// `false` selects `--alignments cram`.
-        #[arg(long, action = clap::ArgAction::Set)]
-        save_output_as_bam: Option<bool>,
-        /// With `--alignments cram` (or `none`) on whole genomes (streamed
-        /// stages), stream `md.bam` (and `recal.bam` for CRAM) instead of
-        /// internal `.nspill` files and keep them for `--resume-from`.
-        #[arg(long)]
-        keep_bams: bool,
-        /// Only run HaplotypeCaller on `<outdir>/<prefix>.recal.bam` from an
-        /// earlier run, streamed one interval group at a time.
-        /// Restart an earlier run in --outdir at this stage from its own outputs
-        /// (mapped chunk BAMs, md.bam or recal.bam, or their spill files;
-        /// the newer if both are there), streaming them.
-        #[arg(long, value_enum)]
-        resume_from: Option<pipeline::Resume>,
-        /// Same as `--resume-from hc`.
-        #[arg(long)]
-        hc_only: bool,
-        /// Emit GATK reference-confidence blocks for subsequent joint genotyping.
-        #[arg(long)]
-        emit_gvcf: bool,
-        /// Also write sarek's default QC reports under <outdir>/reports, in sarek's
-        /// layout: fastp, FastQC (the two text files of each report), MarkDuplicates
-        /// metrics, samtools stats, mosdepth, and bcftools and vcftools statistics.
-        /// Works in all alignment modes (including default `--alignments none`) and
-        /// needs a whole run (not --resume-from).
-        #[arg(long)]
-        reports: bool,
-        /// sarek's `--wes`: with --reports, mosdepth reports coverage over the target
-        /// BED and per base, as sarek does for exomes, instead of in 500 bp windows.
-        #[arg(long)]
-        wes: bool,
-        /// With --reports: the architecture sarek ran on, x86_64 or aarch64 (default: this
-        /// host). vcftools prints 0/0 as `-nan` on x86 and `nan` on arm64.
-        #[arg(long)]
-        reference_arch: Option<String>,
-    },
+    Germline(Box<germline::Args>),
     /// HaplotypeCaller on a recalibrated BAM, with one RNG reset per interval group.
     Hc {
         #[arg(long)]
@@ -408,6 +260,8 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Dev {
+    /// Print every command and its long flags as JSON (for checking hand-written docs).
+    CliFlags,
     /// Index a coordinate-sorted BAM with samtools 1.24 BAI semantics.
     SamtoolsBai {
         bam: PathBuf,
@@ -468,6 +322,8 @@ enum Dev {
         #[arg(long, default_value_t = 50)]
         sample_every: u64,
     },
+    /// Extract tier0 from local FASTQs using the committed keep-list.
+    ExtractTier0(fetch::ExtractArgs),
     /// Compare fastp-style chunk FASTQs by decompressed content.
     GateChunks {
         #[arg(long)]
@@ -1024,27 +880,9 @@ fn main() -> ExitCode {
         return shim::main(tool);
     }
     match Cli::parse().command {
-        Command::Rnaseq(args) => match args.run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("rnaseq: {error}");
-                ExitCode::FAILURE
-            }
-        },
-        Command::Rnavar(args) => match args.run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("rnavar: {error}");
-                ExitCode::FAILURE
-            }
-        },
-        Command::Scrnaseq(args) => match args.run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("scrnaseq: {error}");
-                ExitCode::FAILURE
-            }
-        },
+        Command::Rnaseq(args) => args.cli(),
+        Command::Rnavar(args) => args.cli(),
+        Command::Scrnaseq(args) => args.cli(),
         Command::SplitNCigar(args) => match args.run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -1052,6 +890,10 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Dev(Dev::CliFlags) => {
+            print!("{}", cli_schema::to_json(&cli_schema::flags()));
+            ExitCode::SUCCESS
+        }
         Command::Dev(Dev::SamtoolsBai { bam, output, threads }) => {
             match bmb_io::samtools_bai::write_from_bam_threads(&bam, &output, threads) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -1375,6 +1217,8 @@ fn main() -> ExitCode {
         Command::Selftest { mib } => selftest(mib),
         Command::Doctor(args) => doctor::run(&args),
         Command::Bench(args) => bench::run(&args),
+        Command::Fetch(command) => fetch::run(command),
+        Command::Dev(Dev::ExtractTier0(args)) => fetch::run_extract(&args),
         Command::Dev(Dev::Tier0 {
             golden_bam,
             targets,
@@ -1428,7 +1272,7 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("gate-report: {e}");
-                    ExitCode::from(2)
+                    Status::Runtime.into()
                 }
             }
         }
@@ -1447,7 +1291,7 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("gate-bam: {e}");
-                ExitCode::from(2)
+                Status::Runtime.into()
             }
         },
         Command::Dev(Dev::GateVcf {
@@ -1465,14 +1309,14 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("gate-vcf: {e}");
-                ExitCode::from(2)
+                Status::Runtime.into()
             }
         },
         Command::Dev(Dev::Digest(args)) => match write_digest_manifest(&args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("digest: {e}");
-                ExitCode::from(2)
+                Status::Runtime.into()
             }
         },
         Command::Dev(Dev::DigestCompare { ours, golden }) => {
@@ -1481,7 +1325,7 @@ fn main() -> ExitCode {
                 Ok(false) => ExitCode::FAILURE,
                 Err(e) => {
                     eprintln!("digest-compare: {e}");
-                    ExitCode::from(2)
+                    Status::Runtime.into()
                 }
             }
         }
@@ -1552,7 +1396,7 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("featurecounts: {e}");
-                    ExitCode::from(2)
+                    ExitCode::FAILURE
                 }
             }
         }
@@ -1813,7 +1657,7 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("gate-chunks: {e}");
-                    ExitCode::from(2)
+                    Status::Runtime.into()
                 }
             }
         }
@@ -1836,333 +1680,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Command::Germline {
-            caller,
-            model_dir,
-            dv_index_cache,
-            bwa_mismatch_penalty,
-            samplesheet,
-            germline_resource,
-            panel_of_normals,
-            pileup_resource,
-            orientation_order,
-            normal_scatter_order,
-            tumour_scatter_order,
-            fastq1,
-            fastq2,
-            lanes,
-            reference,
-            targets,
-            outdir,
-            dbsnp,
-            known_sites,
-            known_sites_cache,
-            profile,
-            dense_sa_cache,
-            dense_sa_interval,
-            scatter_order,
-            read_group_ds,
-            sample,
-            prefix,
-            threads,
-            write_intermediates,
-            spill_prep,
-            alignments,
-            save_mapped,
-            save_output_as_bam,
-            keep_bams,
-            resume_from,
-            hc_only,
-            emit_gvcf,
-            reports,
-            wes,
-            reference_arch,
-        } => {
-            if caller == GermlineCaller::Deepvariant {
-                let mut unsupported: Vec<&str> = Vec::new();
-                if targets.is_some() {
-                    unsupported.push("--targets");
-                }
-                if wes {
-                    unsupported.push("--wes");
-                }
-                if emit_gvcf {
-                    unsupported.push("--emit-gvcf");
-                }
-                if matches!(
-                    alignments,
-                    Some(pipeline::Alignments::Bam | pipeline::Alignments::Cram)
-                ) {
-                    unsupported.push("--alignments bam|cram");
-                }
-                if save_mapped.is_some() {
-                    unsupported.push("--save-mapped");
-                }
-                if save_output_as_bam.is_some() {
-                    unsupported.push("--save-output-as-bam");
-                }
-                if keep_bams {
-                    unsupported.push("--keep-bams");
-                }
-                if resume_from.is_some() {
-                    unsupported.push("--resume-from");
-                }
-                if hc_only {
-                    unsupported.push("--hc-only");
-                }
-                if reports {
-                    unsupported.push("--reports");
-                }
-                if dbsnp.is_some() {
-                    unsupported.push("--dbsnp");
-                }
-                if !known_sites.is_empty() {
-                    unsupported.push("--known-sites");
-                }
-                if known_sites_cache.is_some() {
-                    unsupported.push("--known-sites-cache");
-                }
-                if profile.is_some() {
-                    unsupported.push("--profile");
-                }
-                if dense_sa_cache.is_some() {
-                    unsupported.push("--dense-sa-cache");
-                }
-                if dense_sa_interval.is_some() {
-                    unsupported.push("--dense-sa-interval");
-                }
-                if scatter_order.is_some() {
-                    unsupported.push("--scatter-order");
-                }
-                if read_group_ds.is_some() {
-                    unsupported.push("--read-group-ds");
-                }
-                if spill_prep {
-                    unsupported.push("--spill-prep");
-                }
-                if !lanes.is_empty() {
-                    unsupported.push("--lane");
-                }
-                if reference_arch.is_some() {
-                    unsupported.push("--reference-arch");
-                }
-                if bwa_mismatch_penalty.is_some() {
-                    unsupported.push("--bwa-mismatch-penalty");
-                }
-                if !unsupported.is_empty() {
-                    eprintln!(
-                        "run --caller deepvariant: unsupported option(s): {}",
-                        unsupported.join(", ")
-                    );
-                    return ExitCode::FAILURE;
-                }
-
-                let ref_fasta = if reference.is_file() {
-                    reference.clone()
-                } else {
-                    reference.join("Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta")
-                };
-                let sample_name = sample.clone().unwrap_or_else(|| "SAMPLE".to_string());
-                let file_prefix = prefix.clone().unwrap_or_else(|| sample_name.clone());
-                let valid_ident = |s: &str| {
-                    !s.is_empty()
-                        && !s.starts_with(['-', '.'])
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
-                };
-                if !valid_ident(&sample_name) {
-                    eprintln!(
-                        "run --caller deepvariant: invalid --sample {:?} (allowed: ASCII letters, digits, _, -, ., +; cannot start with - or .)",
-                        sample_name
-                    );
-                    return ExitCode::FAILURE;
-                }
-                if !valid_ident(&file_prefix) {
-                    eprintln!(
-                        "run --caller deepvariant: invalid --prefix {:?} (allowed: ASCII letters, digits, _, -, ., +; cannot start with - or .)",
-                        file_prefix
-                    );
-                    return ExitCode::FAILURE;
-                }
-                let out_vcf = outdir.join(format!("{file_prefix}.deepvariant.vcf.gz"));
-                let spill_dir = outdir.join(format!(
-                    ".bmb_dv_spill.{file_prefix}.{}",
-                    std::process::id()
-                ));
-                let cfg = bmb_dv::DvConfig {
-                    fastq1,
-                    fastq2,
-                    ref_fasta,
-                    index_cache: dv_index_cache,
-                    model_dir,
-                    out_vcf,
-                    spill_dir,
-                    keep_spill: write_intermediates,
-                    sample: sample_name,
-                    threads,
-                    batch_size: 256,
-                };
-                return match bmb_dv::run_germline_dv(&cfg) {
-                    Ok(_) => ExitCode::SUCCESS,
-                    Err(e) => {
-                        eprintln!("run --caller deepvariant: {e}");
-                        ExitCode::FAILURE
-                    }
-                };
-            }
-
-            let Some(targets) = targets else {
-                eprintln!("run: --targets is required for --caller gatk");
-                return ExitCode::FAILURE;
-            };
-
-            let resolved_profile = match profile.as_deref() {
-                Some(spec) => {
-                    let host = verify::host::probe();
-                    match doctor::resolve_profile(spec, &host) {
-                        Ok(p) => {
-                            if std::env::var_os("BMB_PROFILE_APPLIED").is_none() {
-                                let missing_env: Vec<&(String, String)> = p
-                                    .env
-                                    .iter()
-                                    .filter(|(k, _)| std::env::var_os(k).is_none())
-                                    .collect();
-                                if !missing_env.is_empty() {
-                                    match std::env::current_exe() {
-                                        Ok(exe) => {
-                                            let mut cmd = std::process::Command::new(exe);
-                                            cmd.args(std::env::args_os().skip(1));
-                                            cmd.env("BMB_PROFILE_APPLIED", &p.id);
-                                            for (k, v) in missing_env {
-                                                cmd.env(k, v);
-                                            }
-                                            return match cmd.status() {
-                                                Ok(s) if s.success() => ExitCode::SUCCESS,
-                                                Ok(s) => ExitCode::from(
-                                                    s.code().unwrap_or(1).clamp(1, 255) as u8,
-                                                ),
-                                                Err(e) => {
-                                                    eprintln!("run: profile re-exec failed: {e}");
-                                                    ExitCode::FAILURE
-                                                }
-                                            };
-                                        }
-                                        Err(e) => {
-                                            eprintln!("run: cannot locate binary for profile: {e}");
-                                            return ExitCode::FAILURE;
-                                        }
-                                    }
-                                }
-                            }
-                            eprintln!("profile: {} ({})", p.id, p.title);
-                            Some(p)
-                        }
-                        Err(e) => {
-                            eprintln!("run: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                }
-                None => None,
-            };
-
-            let dense_sa_interval = dense_sa_interval
-                .or_else(|| {
-                    resolved_profile
-                        .as_ref()
-                        .and_then(|p| p.flag_value("--dense-sa-interval"))
-                        .and_then(|v| v.parse::<u64>().ok())
-                })
-                .unwrap_or(4);
-            let spill_prep = spill_prep
-                || resolved_profile
-                    .as_ref()
-                    .is_some_and(|p| p.flag_value("--spill-prep") == Some("true"));
-            let dense_sa_cache = match dense_sa_cache {
-                Some(p) => p,
-                None if dense_sa_interval == 0 => outdir.join("sa0.unused"),
-                None if resolved_profile.is_some() => {
-                    outdir.join(format!("sa{dense_sa_interval}.nsa"))
-                }
-                None => {
-                    eprintln!(
-                        "run: --dense-sa-cache is required when --dense-sa-interval is {dense_sa_interval} (or pass --dense-sa-interval 0 or --profile auto)"
-                    );
-                    return ExitCode::FAILURE;
-                }
-            };
-
-            let stop_after_bqsr =
-                std::env::var("BMB_STOP_AFTER").is_ok_and(|s| s == "bqsr");
-            let resolved_alignments = resolve_run_alignments(
-                alignments,
-                save_output_as_bam,
-                write_intermediates,
-                samplesheet.is_some(),
-                stop_after_bqsr,
-            );
-            let resolved_save_mapped = save_mapped.unwrap_or(write_intermediates);
-
-            match reference_arch
-                .as_deref()
-                .map(|n| qc_reference_arch(Some(n)))
-                .transpose()
-                .and_then(|reference_arch| {
-                    let args = pipeline::Args {
-                        bwa_mismatch_penalty: bwa_mismatch_penalty.unwrap_or_default(),
-                        stop_after_bqsr: false,
-                        emit_gvcf,
-                        reports,
-                        wes,
-                        reference_arch,
-                        fastq1,
-                        fastq2,
-                        lanes,
-                        reference,
-                        targets,
-                        outdir,
-                        dbsnp,
-                        known_sites,
-                        known_sites_cache,
-                        dense_sa_cache,
-                        dense_sa_interval,
-                        scatter_order,
-                        read_group_ds,
-                        sample: sample.unwrap_or_default(),
-                        prefix: prefix.unwrap_or_default(),
-                        threads,
-                        write_intermediates,
-                        spill_prep,
-                        save_mapped: resolved_save_mapped,
-                        alignments: resolved_alignments,
-                        keep_bams,
-                        resume_from: if hc_only {
-                            Some(pipeline::Resume::Hc)
-                        } else {
-                            resume_from
-                        },
-                    };
-                    if let Some(sheet) = samplesheet {
-                        somatic_run::run(
-                            args,
-                            &sheet,
-                            germline_resource.unwrap(),
-                            panel_of_normals.unwrap(),
-                            pileup_resource.unwrap(),
-                            orientation_order,
-                            [normal_scatter_order, tumour_scatter_order],
-                        )
-                    } else {
-                        pipeline::run(args)
-                    }
-                }) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("run: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        Command::Germline(args) => args.run(),
     }
 }
 
@@ -2557,27 +2075,10 @@ fn selftest(mib: usize) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn resolve_run_alignments(
-    alignments: Option<pipeline::Alignments>,
-    save_output_as_bam: Option<bool>,
-    write_intermediates: bool,
-    pair_mode: bool,
-    stop_after_bqsr: bool,
-) -> pipeline::Alignments {
-    match (alignments, save_output_as_bam) {
-        (Some(mode), _) => mode,
-        (None, Some(true)) => pipeline::Alignments::Bam,
-        (None, Some(false)) => pipeline::Alignments::Cram,
-        (None, None) if write_intermediates || pair_mode || stop_after_bqsr => {
-            pipeline::Alignments::Bam
-        }
-        (None, None) => pipeline::Alignments::None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use germline::resolve_run_alignments;
 
     const RUN: &[&str] = &[
         "bmb",
@@ -2604,7 +2105,8 @@ mod tests {
     fn mismatch_penalty_cli() {
         for b in ["3", "4"] {
             let cli = parse(&["--sample", "P_S", "--prefix", "S", "--bwa-mismatch-penalty", b]).unwrap();
-            let Command::Germline { bwa_mismatch_penalty, .. } = cli.command else { panic!() };
+            let Command::Germline(args) = cli.command else { panic!() };
+            let bwa_mismatch_penalty = args.bwa_mismatch_penalty;
             assert_eq!(
                 bwa_mismatch_penalty.unwrap_or_default().mismatch_penalty().to_string(),
                 b
@@ -2626,8 +2128,8 @@ mod tests {
             .unwrap()
             .command
         {
-            Command::Germline { sample, prefix, .. } => assert_eq!(
-                (sample.as_deref().unwrap(), prefix.as_deref().unwrap()),
+            Command::Germline(args) => assert_eq!(
+                (args.sample.as_deref().unwrap(), args.prefix.as_deref().unwrap()),
                 ("P_S", "S")
             ),
             _ => panic!("not a run"),
@@ -2657,18 +2159,13 @@ mod tests {
             "auto",
         ])
         .unwrap();
-        let Command::Germline {
-            profile,
-            dense_sa_cache,
-            dense_sa_interval,
-            ..
-        } = cli.command
+        let Command::Germline(args) = cli.command
         else {
             panic!("not a run");
         };
-        assert_eq!(profile.as_deref(), Some("auto"));
-        assert!(dense_sa_cache.is_none());
-        assert!(dense_sa_interval.is_none());
+        assert_eq!(args.profile.as_deref(), Some("auto"));
+        assert!(args.dense_sa_cache.is_none());
+        assert!(args.dense_sa_interval.is_none());
     }
 
     #[test]
@@ -2749,26 +2246,19 @@ mod tests {
         let parse_run = |extra: &[&str]| {
             let mut flags = vec!["--sample", "P_S", "--prefix", "S"];
             flags.extend_from_slice(extra);
-            let Command::Germline {
-                alignments,
-                save_output_as_bam,
-                save_mapped,
-                write_intermediates,
-                samplesheet,
-                ..
-            } = parse(&flags).unwrap().command
+            let Command::Germline(args) = parse(&flags).unwrap().command
             else {
                 panic!("not a run");
             };
             (
                 resolve_run_alignments(
-                    alignments,
-                    save_output_as_bam,
-                    write_intermediates,
-                    samplesheet.is_some(),
+                    args.alignments,
+                    args.save_output_as_bam,
+                    args.write_intermediates,
+                    args.samplesheet.is_some(),
                     false,
                 ),
-                save_mapped.unwrap_or(write_intermediates),
+                args.save_mapped.unwrap_or(args.write_intermediates),
             )
         };
         assert_eq!(parse_run(&[]), (pipeline::Alignments::None, false));

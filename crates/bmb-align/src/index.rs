@@ -562,9 +562,8 @@ pub struct Index {
 }
 
 impl Index {
-    /// Load from a FASTA path or index prefix, preferring `<hint>.64.*` like
-    /// `bwa_idx_infer_prefix`.
-    pub fn load(hint: &Path) -> io::Result<Self> {
+    /// The files this build opens for a BWA index, in load order.
+    pub fn paths(hint: &Path) -> io::Result<[PathBuf; 5]> {
         let with = |p: &Path, ext: &str| {
             let mut s = p.as_os_str().to_owned();
             s.push(ext);
@@ -586,16 +585,23 @@ impl Index {
                 prefix.display()
             )));
         }
-        let bwt = Bwt::load(&with(&prefix, ".bwt"))?;
-        let sa = Sa::load(&with(&prefix, ".sa"), &bwt)?;
-        let bns = Bns::load(&with(&prefix, ".ann"), &with(&prefix, ".amb"))?;
+        Ok([".bwt", ".sa", ".ann", ".amb", ".pac"].map(|ext| with(&prefix, ext)))
+    }
+
+    /// Load from a FASTA path or index prefix, preferring `<hint>.64.*` like
+    /// `bwa_idx_infer_prefix`.
+    pub fn load(hint: &Path) -> io::Result<Self> {
+        let [bwt_path, sa_path, ann_path, amb_path, pac_path] = Self::paths(hint)?;
+        let bwt = Bwt::load(&bwt_path)?;
+        let sa = Sa::load(&sa_path, &bwt)?;
+        let bns = Bns::load(&ann_path, &amb_path)?;
         if bwt.seq_len != 2 * bns.l_pac as u64 {
             return Err(invalid(format!(
                 "BWT length {} is not twice l_pac {}",
                 bwt.seq_len, bns.l_pac
             )));
         }
-        let pac = Pac::load(&with(&prefix, ".pac"), bns.l_pac)?;
+        let pac = Pac::load(&pac_path, bns.l_pac)?;
         Ok(Self {
             bwt,
             sa,

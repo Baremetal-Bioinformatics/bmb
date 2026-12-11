@@ -876,7 +876,11 @@ pub fn run(args: &BenchArgs) -> ExitCode {
         let _ = fs::remove_dir_all(&workdir);
     }
 
-    ExitCode::from(verdict.exit_code())
+    if verdict == report::Verdict::Pass {
+        crate::exit_status::Status::Ok.into()
+    } else {
+        crate::exit_status::Status::Runtime.into()
+    }
 }
 
 #[cfg(test)]

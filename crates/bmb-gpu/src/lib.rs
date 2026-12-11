@@ -125,6 +125,21 @@ pub fn device_info(device: i32) -> Result<DeviceInfo, GpuError> {
     backend::device_info(device)
 }
 
+// Successful production kernels used by pipeline run reporting. Capability
+// probes and warmup never set this bit.
+static PIPELINE_GPU_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn record_pipeline_gpu_use() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !PIPELINE_GPU_USED.load(Relaxed) {
+        PIPELINE_GPU_USED.store(true, Relaxed);
+    }
+}
+
+pub fn pipeline_used_gpu() -> bool {
+    PIPELINE_GPU_USED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A [`HostBuf`](bmb_mem::HostBuf) registered with the GPU backend for its
 /// whole life (`bmb_host_register`): Metal wraps it once instead of on every
 /// launch that reads it (~85 ms per launch for the 3.2 GB BWT). CUDA reads host

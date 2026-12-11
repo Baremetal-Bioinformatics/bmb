@@ -122,7 +122,7 @@ fn sysctl_usize(key: &str) -> Option<usize> {
     sysctl(key)?.parse().ok()
 }
 
-fn cpu_model() -> String {
+pub(crate) fn cpu_model() -> String {
     #[cfg(target_os = "macos")]
     {
         if let Some(brand) = sysctl("machdep.cpu.brand_string") {

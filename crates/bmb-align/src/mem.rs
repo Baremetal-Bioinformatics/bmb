@@ -860,6 +860,7 @@ fn rescue_split(
                     match engine.compute(&tile_inputs, &mut out) {
                         Ok(t) => {
                             let mut s = stats.lock().unwrap();
+                            bmb_gpu::record_pipeline_gpu_use();
                             s.gpu_jobs += tile_inputs.len();
                             s.launches += 1;
                             s.pack += t.prep.as_secs_f64();
@@ -1106,7 +1107,10 @@ fn gpu_extend_side(
         .collect();
     let computed = std::time::Instant::now();
     let (mut out, timings) = match gpu.compute_groups(&groups, threads) {
-        Ok(t) => t,
+        Ok(t) => {
+            bmb_gpu::record_pipeline_gpu_use();
+            t
+        }
         Err(e) => {
             bmb_gpu::diag_gpu_error("GPU two-pass extension", &e);
             static WARNED: std::sync::Once = std::sync::Once::new();
@@ -1552,7 +1556,10 @@ fn align1_fused_extend_tile(
         .collect();
     let computed = std::time::Instant::now();
     let (out, timings) = match engine.compute(&params, &groups, threads) {
-        Ok(t) => t,
+        Ok(t) => {
+            bmb_gpu::record_pipeline_gpu_use();
+            t
+        }
         Err(e) => {
             bmb_gpu::diag_gpu_error("GPU fused extension", &e);
             static WARNED: std::sync::Once = std::sync::Once::new();
@@ -2029,7 +2036,10 @@ fn seed_retry(
 /// memory. Reads then seed on the CPU, which gives the same intervals.
 pub fn try_gpu_seeds(idx: &Index, reads: &[Read]) -> Option<GpuSeeds> {
     match gpu_seeds_result(idx, reads) {
-        Ok(seeds) => Some(seeds),
+        Ok(seeds) => {
+            bmb_gpu::record_pipeline_gpu_use();
+            Some(seeds)
+        }
         Err(e) => {
             bmb_gpu::diag_gpu_error("GPU seed search", &e);
             eprintln!(

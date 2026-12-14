@@ -81,3 +81,26 @@ fn bench_rejects_invalid_wall_meter_values_before_starting() {
         assert!(!work.exists(), "started a benchmark for {value}");
     }
 }
+
+#[test]
+fn malformed_manifest_fails_before_pipeline_launch() {
+    let dir = std::env::temp_dir().join(format!("bmb-bench-manifest-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("bad.tsv"), "# comment\nx\tbad\t1\n").unwrap();
+    let bench = Command::new(env!("CARGO_BIN_EXE_bmb"))
+        .current_dir(&dir)
+        .args([
+            "bench", "--tier", "manifest", "--manifest", "bad.tsv",
+            "--fastq1", "missing.R1", "--fastq2", "missing.R2",
+            "--reference", "missing.ref", "--targets", "missing.bed",
+            "--workdir", "work", "--out", "evidence.json",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&bench.stderr);
+    assert!(!bench.status.success());
+    assert!(stderr.contains("manifest line 2: expected SHA-256"), "{stderr}");
+    assert!(!dir.join("work/bmb-run.log").exists());
+    assert!(!dir.join("evidence.json").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}

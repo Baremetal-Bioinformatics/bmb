@@ -151,24 +151,33 @@ fn parse_stages_tsv(path: &Path) -> io::Result<(Vec<StageTiming>, Option<f64>, O
 fn parse_manifest(text: &str) -> Result<BTreeMap<String, ArtifactDigest>, String> {
     let mut out = BTreeMap::new();
     for (lineno, raw) in text.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with("artifact\t") {
+        let line = raw.trim_matches(' ');
+        if line.trim().is_empty() || line.trim_start().starts_with('#') || line == "artifact\tsha256\tcount" {
             continue;
         }
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 3 {
-            return Err(format!("manifest line {}: expected 3+ tab columns", lineno + 1));
+        let n = lineno + 1;
+        let mut cols = line.split('\t');
+        let (Some(key), Some(hash), Some(value), None) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            return Err(format!("manifest line {n}: expected 3 tab columns"));
+        };
+        if key.trim().is_empty() {
+            return Err(format!("manifest line {n}: empty artifact key"));
         }
-        let count: u64 = cols[2]
-            .parse()
-            .map_err(|_| format!("manifest line {}: bad count `{}`", lineno + 1, cols[2]))?;
-        out.insert(
-            cols[0].to_owned(),
-            ArtifactDigest {
-                sha256: cols[1].to_owned(),
-                count,
-            },
-        );
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("manifest line {n}: expected SHA-256 with 64 hex digits"));
+        }
+        let count = value.parse::<u64>().ok()
+            .filter(|_| value.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| format!("manifest line {n}: bad count `{value}`"))?;
+        let digest = ArtifactDigest { sha256: hash.to_ascii_lowercase(), count };
+        if out.insert(key.to_owned(), digest).is_some() {
+            return Err(format!("manifest line {n}: duplicate artifact `{key}`"));
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("manifest line {}: empty manifest (no artifacts)", text.lines().count() + 1));
     }
     Ok(out)
 }
@@ -631,6 +640,18 @@ pub fn run(args: &BenchArgs) -> ExitCode {
         }
     };
 
+    let golden = if args.write_manifest.is_some() {
+        BTreeMap::new()
+    } else {
+        match parse_manifest(&manifest_text) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("bench: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
     let run_dir = workdir.join("run");
     let exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -775,13 +796,6 @@ pub fn run(args: &BenchArgs) -> ExitCode {
         }
     }
 
-    let golden = match parse_manifest(&manifest_text) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("bench: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
     let manifest_sha256 = verify::sha256_hex(manifest_text.as_bytes());
     let artifacts = match gate_against(&descriptor, &golden, &run_dir, &prefix) {
         Ok(a) => a,
@@ -886,6 +900,49 @@ pub fn run(args: &BenchArgs) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_manifest_rows() {
+        let hash = "A".repeat(64);
+        let row = format!("x\t{hash}\t0");
+        assert_eq!(parse_manifest(&row).unwrap()["x"].sha256, hash.to_ascii_lowercase());
+        for (bad, reason) in [
+            (row.clone(), "duplicate artifact"),
+            (format!("y\t{hash}a\t1"), "SHA-256"),
+            (format!("y\t{}\t1", &hash[..63]), "SHA-256"),
+            (format!("y\t{}z\t1", &hash[..63]), "SHA-256"),
+            (format!("y\t{hash}\t-1"), "bad count"),
+            (format!("y\t{hash}\t18446744073709551616"), "bad count"),
+            (format!("\t{hash}\t1"), "empty artifact"),
+            (format!("y\t{hash}"), "3 tab columns"),
+            (format!("y\t{hash}\t1\textra"), "3 tab columns"),
+        ] {
+            let err = parse_manifest(&format!("# comment\n{row}\n{bad}")).err().unwrap();
+            assert!(err.contains("line 3:") && err.contains(reason), "{err}");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_manifests() {
+        for text in ["", "\n# comment\nartifact\tsha256\tcount\n"] {
+            assert!(parse_manifest(text).err().unwrap().contains("empty manifest"));
+        }
+    }
+
+    #[test]
+    fn committed_digest_manifests_parse() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reference");
+        let mut checked = 0;
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.to_string_lossy().ends_with(".digest.tsv") {
+                parse_manifest(&fs::read_to_string(&path).unwrap())
+                    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+    }
 
     // Two synthetic readings in the `powermetrics --samplers cpu_power,gpu_power`
     // "Combined Power" line format that the sampler parses.

@@ -162,6 +162,21 @@ class AgentFactoryCiTests(unittest.TestCase):
             primary.write_text("Explicit summary\n", encoding="utf-8")
             self.assertEqual(ci.read_summary(str(primary), str(fallback)), "Explicit summary")
 
+    def test_clean_runner_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "gha-creds-abc123.json").write_text("{}", encoding="utf-8")
+            (root / ".gemini" / "commands").mkdir(parents=True)
+            (root / ".gemini" / "commands" / "a.toml").write_text("x", encoding="utf-8")
+            (root / "gemini-artifacts").mkdir()
+            (root / "gemini-artifacts" / "stdout.log").write_text("hi", encoding="utf-8")
+            (root / "keep.rs").write_text("fn main() {}", encoding="utf-8")
+            ci.clean_runner_artifacts(root)
+            self.assertFalse((root / "gha-creds-abc123.json").exists())
+            self.assertFalse((root / ".gemini").exists())
+            self.assertFalse((root / "gemini-artifacts").exists())
+            self.assertTrue((root / "keep.rs").exists())
+
 
 class AgentFactoryLocalTests(unittest.TestCase):
     def test_eligibility_and_metal_filter(self) -> None:

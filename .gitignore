@@ -2,3 +2,5 @@
 *.part
 __pycache__/
 gha-creds-*.json
+.gemini/
+gemini-artifacts/

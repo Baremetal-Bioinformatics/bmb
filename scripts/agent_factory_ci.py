@@ -9,8 +9,10 @@ logic can be unit-tested locally.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -275,13 +277,50 @@ def cmd_post_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+RUNNER_ARTIFACT_DIRS = (".gemini", "gemini-artifacts")
+
+
+def clean_runner_artifacts(root: Path) -> None:
+    """Remove ephemeral CI runner/agent files so they are never committed into PRs."""
+    for cred_file in root.glob("gha-creds-*.json"):
+        cred_file.unlink(missing_ok=True)
+    for dirname in RUNNER_ARTIFACT_DIRS:
+        target = root / dirname
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+        elif target.exists():
+            target.unlink(missing_ok=True)
+
+
+def push_branch(repo: str, branch: str) -> None:
+    """Push branch using GH_TOKEN, overriding any revoked action-managed git credentials."""
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    if token:
+        run(["git", "remote", "set-url", "origin", f"https://github.com/{repo}.git"], check=False)
+        run(["git", "config", "--local", "--unset-all", "http.https://github.com/.extraheader"], check=False)
+        b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+        run(
+            [
+                "git",
+                "-c",
+                f"http.https://github.com/.extraheader=AUTHORIZATION: basic {b64}",
+                "push",
+                "--force-with-lease",
+                "-u",
+                "origin",
+                branch,
+            ],
+            capture=False,
+        )
+    else:
+        run(["git", "push", "--force-with-lease", "-u", "origin", branch], capture=False)
+
+
 def cmd_finalize_pr(args: argparse.Namespace) -> int:
     branch = args.branch
     issue_number = str(args.issue_number)
 
-    # Remove ephemeral GCP WIF credential files before staging so they can never be committed.
-    for cred_file in Path(".").glob("gha-creds-*.json"):
-        cred_file.unlink(missing_ok=True)
+    clean_runner_artifacts(Path("."))
 
     # Stage and commit any leftover working tree edits the agent made without committing.
     status = run(["git", "status", "--porcelain"]).stdout.strip()
@@ -298,7 +337,7 @@ def cmd_finalize_pr(args: argparse.Namespace) -> int:
     if test_proc.returncode != 0:
         raise SystemExit("cargo test --workspace --locked failed during PR finalization")
 
-    run(["git", "push", "--force-with-lease", "-u", "origin", branch])
+    push_branch(args.repo, branch)
 
     issue_proc = run(["gh", "api", f"repos/{args.repo}/issues/{issue_number}"])
     issue = json.loads(issue_proc.stdout)

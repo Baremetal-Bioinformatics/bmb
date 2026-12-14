@@ -43,3 +43,4 @@ machine, a zero-download smoke test, and your first germline VCF.
 | [FEATURECOUNTS.md](FEATURECOUNTS.md) · [SOLO-COUNT.md](SOLO-COUNT.md) | featureCounts and STARsolo counting notes |
 | [validation/](validation/) · [research/](research/) · [strategy/](strategy/) | Validation records, research notes and design notes |
 | [DIAG.md](DIAG.md) | `BMB_DIAG` memory-corruption diagnostics |
+| [AGENT-FACTORY.md](AGENT-FACTORY.md) | Issue-driven coding agent workflow (Claude, Codex, Gemini) and local Metal worker |

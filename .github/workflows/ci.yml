@@ -38,6 +38,8 @@ jobs:
         run: cargo build --workspace --all-targets --locked
       - name: Test
         run: cargo test --workspace --locked
+      - name: Test agent factory scripts
+        run: python3 -m unittest -v scripts/test_agent_factory.py
       - name: Build with Metal
         if: runner.os == 'macOS'
         run: cargo build -p bmb --features metal --locked

@@ -1,0 +1,391 @@
+# Issue-driven software factory for Baremetal-Bioinformatics/bmb.
+#
+# Supports three coding agent runtimes routed by issue label:
+#   - Claude Code (`agent:claude`, default) -> anthropics/claude-code-action@v1
+#   - OpenAI Codex (`agent:codex`)          -> openai/codex-action@v1
+#   - Gemini CLI (`agent:gemini`)           -> google-github-actions/run-gemini-cli@v0
+#
+# Security & gating rules (see docs/AGENT-FACTORY.md):
+#   - Never runs on untrusted `issues: [opened]` or public comments.
+#   - Verifies the triggering actor holds `admin` or `write` repository permission.
+#   - Skips `needs-metal` issues (handled by scripts/agent_factory_local.py on Apple Silicon).
+#   - Never pushes to `main` or auto-merges; opens draft PRs only after `cargo test`.
+name: agent-factory
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "GitHub issue number to process"
+        required: true
+        type: string
+      mode:
+        description: "plan (read-only comment) or implement (branch + draft PR)"
+        required: true
+        default: "implement"
+        type: choice
+        options:
+          - implement
+          - plan
+      agent:
+        description: "Agent runtime"
+        required: true
+        default: "claude"
+        type: choice
+        options:
+          - claude
+          - codex
+          - gemini
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-factory-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  route:
+    name: route & authorize
+    if: >-
+      github.repository == 'Baremetal-Bioinformatics/bmb' &&
+      (github.event_name == 'workflow_dispatch' ||
+       contains(fromJson('["agent:plan","ready-for-agent","agent:claude","agent:codex","agent:gemini"]'), github.event.label.name))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      proceed: ${{ steps.decide.outputs.proceed }}
+      issue_number: ${{ steps.decide.outputs.issue_number }}
+      mode: ${{ steps.decide.outputs.mode }}
+      agent: ${{ steps.decide.outputs.agent }}
+      branch: ${{ steps.decide.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Authorize actor and route issue
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/agent_factory_ci.py route \
+            --repo "${{ github.repository }}" \
+            --actor "${{ github.actor }}" \
+            --event-name "${{ github.event_name }}" \
+            --issue-number "${{ github.event.issue.number || inputs.issue_number }}" \
+            --trigger-label "${{ github.event.label.name }}" \
+            --dispatch-mode "${{ inputs.mode }}" \
+            --dispatch-agent "${{ inputs.agent }}"
+
+  claude:
+    name: agent (claude)
+    needs: route
+    if: needs.route.outputs.proceed == 'true' && needs.route.outputs.agent == 'claude'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Check Claude auth configured
+        env:
+          KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          RULE: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ORG: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+        run: |
+          if [ -z "$KEY" ] && { [ -z "$RULE" ] || [ -z "$ORG" ]; }; then
+            echo "::error::Configure Anthropic WIF repo variables (ANTHROPIC_FEDERATION_RULE_ID + ANTHROPIC_ORGANIZATION_ID) or ANTHROPIC_API_KEY secret."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Configure git & branch
+        if: needs.route.outputs.mode == 'implement'
+        run: |
+          git config user.name "bmb-agent[bot]"
+          git config user.email "bmb-agent[bot]@users.noreply.github.com"
+          git checkout -B "${{ needs.route.outputs.branch }}" origin/main
+      - name: Build prompt from issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/agent_factory_ci.py prepare-prompt \
+            --repo "${{ github.repository }}" \
+            --issue-number "${{ needs.route.outputs.issue_number }}" \
+            --mode "${{ needs.route.outputs.mode }}" \
+            --agent claude \
+            --branch "${{ needs.route.outputs.branch }}" \
+            --prompt-file /tmp/agent-prompt.md \
+            --summary-file /tmp/agent-summary.md
+      - name: Run Claude Code (plan)
+        if: needs.route.outputs.mode == 'plan'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic_service_account_id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          anthropic_workspace_id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          prompt: "Read AGENTS.md and /tmp/agent-prompt.md and follow every instruction in /tmp/agent-prompt.md."
+          claude_args: '--max-turns 20 --allowedTools "Read,Glob,Grep,Write"'
+      - name: Run Claude Code (implement)
+        if: needs.route.outputs.mode == 'implement'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic_service_account_id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          anthropic_workspace_id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          prompt: "Read AGENTS.md and /tmp/agent-prompt.md and follow every instruction in /tmp/agent-prompt.md."
+          claude_args: '--max-turns 45 --allowedTools "Bash,Read,Edit,Write,Glob,Grep"'
+      - name: Post plan comment
+        if: needs.route.outputs.mode == 'plan'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/agent_factory_ci.py post-plan \
+            --repo "${{ github.repository }}" \
+            --issue-number "${{ needs.route.outputs.issue_number }}" \
+            --agent claude \
+            --summary-file /tmp/agent-summary.md
+      - name: Test, push & open draft PR
+        if: needs.route.outputs.mode == 'implement'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/agent_factory_ci.py finalize-pr \
+            --repo "${{ github.repository }}" \
+            --issue-number "${{ needs.route.outputs.issue_number }}" \
+            --agent claude \
+            --branch "${{ needs.route.outputs.branch }}" \
+            --base main \
+            --summary-file /tmp/agent-summary.md \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+      - name: Mark issue needs-human on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/agent_factory_ci.py mark-failed \
+            --repo "${{ github.repository }}" \
+            --issue-number "${{ needs.route.outputs.issue_number }}" \
+            --agent claude \
+            --mode "${{ needs.route.outputs.mode }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+  codex:
+    name: agent (codex)
+    needs: route
+    if: needs.route.outputs.proceed == 'true' && needs.route.outputs.agent == 'codex'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Check Codex auth configured
+        env:
+          KEY: ${{ secrets.OPENAI_API_KEY }}
+          IDP: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
+          SA: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$KEY" ] && { [ -z "$IDP" ] || [ -z "$SA" ]; }; then
+            echo "::error::Configure OpenAI WIF repo variables (OPENAI_IDENTITY_PROVIDER_ID + OPENAI_SERVICE_ACCOUNT_ID) or OPENAI_API_KEY secret."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Configure git & branch
+        if: needs.route.outputs.mode == 'implement'
+        run: |
+          git config user.name "bmb-agent[bot]"
+          git config user.email "bmb-agent[bot]@users.noreply.github.com"
+          git checkout -B "${{ needs.route.outputs.branch }}" origin/main
+      - name: Build prompt from issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/agent_factory_ci.py prepare-prompt \
+            --repo "${{ github.repository }}" \
+            --issue-number "${{ needs.route.outputs.issue_number }}" \
+            --mode "${{ needs.route.outputs.mode }}" \
+            --agent codex \
+            --branch "${{ needs.route.outputs.branch }}" \
+            --prompt-file /tmp/agent-prompt.md \
+            --summary-file /tmp/agent-summary.md
+      - name: Run OpenAI Codex (OIDC)
+        if: vars.OPENAI_IDENTITY_PROVIDER_ID != '' && vars.OPENAI_SERVICE_ACCOUNT_ID != ''
+        uses: openai/codex-action@v1
+        with:
+          github-oidc: "true"
+          identity-provider-id: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
+          service-account-id: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}
+          oidc-audience: ${{ vars.OPENAI_OIDC_AUDIENCE || 'https://api.openai.com' }}
+          prompt-file: /tmp/agent-prompt.md
+          output-file: /tmp/agent-codex-final.md
+          sandbox: ${{ needs.route.outputs.mode == 'plan' && 'read-only' || 'workspace-write' }}
+      - name: Run OpenAI Codex (API key)
+        if: vars.OPENAI_IDENTITY_PROVIDER_ID == '' || vars.OPENAI_SERVICE_ACCOUNT_ID == ''
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          prompt-file: /tmp/agent-prompt.md
+          output-file: /tmp/agent-codex-final.md
+          sandbox: ${{ needs.route.outputs.mode == 'plan' && 'read-only' || 'workspace-write' }}
+      - name: Post plan comment
+        if: needs.route.outputs.mode == 'plan'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/agent_factory_ci.py post-plan \
+            --repo "${{ github.repository }}" \
+            --issue-number "${{ needs.route.outputs.issue_number }}" \
+            --agent codex \
+            --summary-file /tmp/agent-summary.md \
+            --fallback-summary-file /tmp/agent-codex-final.md
+      - name: Test, push & open draft PR
+        if: needs.route.outputs.mode == 'implement'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/agent_factory_ci.py finalize-pr \
+            --repo "${{ github.repository }}" \
+            --issue-number "${{ needs.route.outputs.issue_number }}" \
+            --agent codex \
+            --branch "${{ needs.route.outputs.branch }}" \
+            --base main \
+            --summary-file /tmp/agent-summary.md \
+            --fallback-summary-file /tmp/agent-codex-final.md \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+      - name: Mark issue needs-human on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/agent_factory_ci.py mark-failed \
+            --repo "${{ github.repository }}" \
+            --issue-number "${{ needs.route.outputs.issue_number }}" \
+            --agent codex \
+            --mode "${{ needs.route.outputs.mode }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+  gemini:
+    name: agent (gemini)
+    needs: route
+    if: needs.route.outputs.proceed == 'true' && needs.route.outputs.agent == 'gemini'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Check Gemini auth configured
+        env:
+          KEY: ${{ secrets.GEMINI_API_KEY }}
+          WIF: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          SA: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          PROJ: ${{ vars.GCP_PROJECT_ID }}
+        run: |
+          if [ -z "$KEY" ] && { [ -z "$WIF" ] || [ -z "$SA" ] || [ -z "$PROJ" ]; }; then
+            echo "::error::Configure GCP WIF repo variables (GCP_WORKLOAD_IDENTITY_PROVIDER + GCP_SERVICE_ACCOUNT + GCP_PROJECT_ID) or GEMINI_API_KEY secret."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Configure git & branch
+        if: needs.route.outputs.mode == 'implement'
+        run: |
+          git config user.name "bmb-agent[bot]"
+          git config user.email "bmb-agent[bot]@users.noreply.github.com"
+          git checkout -B "${{ needs.route.outputs.branch }}" origin/main
+      - name: Build prompt from issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/agent_factory_ci.py prepare-prompt \
+            --repo "${{ github.repository }}" \
+            --issue-number "${{ needs.route.outputs.issue_number }}" \
+            --mode "${{ needs.route.outputs.mode }}" \
+            --agent gemini \
+            --branch "${{ needs.route.outputs.branch }}" \
+            --prompt-file /tmp/agent-prompt.md \
+            --summary-file /tmp/agent-summary.md
+      - name: Run Gemini CLI (Vertex AI WIF)
+        if: vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && vars.GCP_SERVICE_ACCOUNT != '' && vars.GCP_PROJECT_ID != ''
+        uses: google-github-actions/run-gemini-cli@v0
+        with:
+          use_vertex_ai: "true"
+          gcp_project_id: ${{ vars.GCP_PROJECT_ID }}
+          gcp_location: ${{ vars.GCP_LOCATION || 'global' }}
+          gcp_workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          gcp_service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          prompt: "Read AGENTS.md and /tmp/agent-prompt.md and follow every instruction in /tmp/agent-prompt.md."
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run Gemini CLI (API key)
+        if: vars.GCP_WORKLOAD_IDENTITY_PROVIDER == '' || vars.GCP_SERVICE_ACCOUNT == '' || vars.GCP_PROJECT_ID == ''
+        uses: google-github-actions/run-gemini-cli@v0
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          prompt: "Read AGENTS.md and /tmp/agent-prompt.md and follow every instruction in /tmp/agent-prompt.md."
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Post plan comment
+        if: needs.route.outputs.mode == 'plan'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/agent_factory_ci.py post-plan \
+            --repo "${{ github.repository }}" \
+            --issue-number "${{ needs.route.outputs.issue_number }}" \
+            --agent gemini \
+            --summary-file /tmp/agent-summary.md
+      - name: Test, push & open draft PR
+        if: needs.route.outputs.mode == 'implement'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/agent_factory_ci.py finalize-pr \
+            --repo "${{ github.repository }}" \
+            --issue-number "${{ needs.route.outputs.issue_number }}" \
+            --agent gemini \
+            --branch "${{ needs.route.outputs.branch }}" \
+            --base main \
+            --summary-file /tmp/agent-summary.md \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+      - name: Mark issue needs-human on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/agent_factory_ci.py mark-failed \
+            --repo "${{ github.repository }}" \
+            --issue-number "${{ needs.route.outputs.issue_number }}" \
+            --agent gemini \
+            --mode "${{ needs.route.outputs.mode }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

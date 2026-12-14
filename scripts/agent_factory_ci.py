@@ -279,6 +279,10 @@ def cmd_finalize_pr(args: argparse.Namespace) -> int:
     branch = args.branch
     issue_number = str(args.issue_number)
 
+    # Remove ephemeral GCP WIF credential files before staging so they can never be committed.
+    for cred_file in Path(".").glob("gha-creds-*.json"):
+        cred_file.unlink(missing_ok=True)
+
     # Stage and commit any leftover working tree edits the agent made without committing.
     status = run(["git", "status", "--porcelain"]).stdout.strip()
     if status:

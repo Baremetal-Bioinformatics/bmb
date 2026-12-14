@@ -1,3 +1,4 @@
 /target
 *.part
 __pycache__/
+gha-creds-*.json

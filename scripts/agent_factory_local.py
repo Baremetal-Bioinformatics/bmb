@@ -246,8 +246,11 @@ def process_issue(args: argparse.Namespace, issue: dict[str, Any]) -> bool:
         )
 
         cli_cmd = build_agent_command(agent, prompt=prompt, fallback_summary=fallback_summary)
+        cli_env = os.environ.copy()
+        if agent == "gemini":
+            cli_env.setdefault("GEMINI_CLI_TRUST_WORKSPACE", "true")
         print(f"running {agent} in {worktree} ...")
-        agent_proc = subprocess.run(cli_cmd, cwd=worktree)
+        agent_proc = subprocess.run(cli_cmd, cwd=worktree, env=cli_env)
         if agent_proc.returncode != 0:
             raise RuntimeError(f"{agent} CLI exited with code {agent_proc.returncode}")
 

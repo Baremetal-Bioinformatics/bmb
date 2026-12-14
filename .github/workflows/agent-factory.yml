@@ -345,6 +345,7 @@ jobs:
           gcp_service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
           prompt: "Read AGENTS.md and /tmp/agent-prompt.md and follow every instruction in /tmp/agent-prompt.md."
         env:
+          GEMINI_CLI_TRUST_WORKSPACE: "true"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Run Gemini CLI (API key)
         if: vars.GCP_WORKLOAD_IDENTITY_PROVIDER == '' || vars.GCP_SERVICE_ACCOUNT == '' || vars.GCP_PROJECT_ID == ''
@@ -354,6 +355,7 @@ jobs:
           prompt: "Read AGENTS.md and /tmp/agent-prompt.md and follow every instruction in /tmp/agent-prompt.md."
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_CLI_TRUST_WORKSPACE: "true"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Post plan comment
         if: needs.route.outputs.mode == 'plan'

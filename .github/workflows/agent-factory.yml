@@ -195,13 +195,16 @@ jobs:
       contents: write
       issues: write
       pull-requests: write
+      id-token: write
     steps:
-      - name: Check secret configured
+      - name: Check Codex auth configured
         env:
           KEY: ${{ secrets.OPENAI_API_KEY }}
+          IDP: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
+          SA: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}
         run: |
-          if [ -z "$KEY" ]; then
-            echo "::error::OPENAI_API_KEY secret is not configured."
+          if [ -z "$KEY" ] && { [ -z "$IDP" ] || [ -z "$SA" ]; }; then
+            echo "::error::Configure OpenAI WIF repo variables (OPENAI_IDENTITY_PROVIDER_ID + OPENAI_SERVICE_ACCOUNT_ID) or OPENAI_API_KEY secret."
             exit 1
           fi
       - uses: actions/checkout@v4
@@ -228,22 +231,25 @@ jobs:
             --branch "${{ needs.route.outputs.branch }}" \
             --prompt-file /tmp/agent-prompt.md \
             --summary-file /tmp/agent-summary.md
-      - name: Run OpenAI Codex (plan)
-        if: needs.route.outputs.mode == 'plan'
+      - name: Run OpenAI Codex (OIDC)
+        if: vars.OPENAI_IDENTITY_PROVIDER_ID != '' && vars.OPENAI_SERVICE_ACCOUNT_ID != ''
+        uses: openai/codex-action@v1
+        with:
+          github-oidc: "true"
+          identity-provider-id: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
+          service-account-id: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}
+          oidc-audience: ${{ vars.OPENAI_OIDC_AUDIENCE || 'https://api.openai.com' }}
+          prompt-file: /tmp/agent-prompt.md
+          output-file: /tmp/agent-codex-final.md
+          sandbox: ${{ needs.route.outputs.mode == 'plan' && 'read-only' || 'workspace-write' }}
+      - name: Run OpenAI Codex (API key)
+        if: vars.OPENAI_IDENTITY_PROVIDER_ID == '' || vars.OPENAI_SERVICE_ACCOUNT_ID == ''
         uses: openai/codex-action@v1
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
           prompt-file: /tmp/agent-prompt.md
           output-file: /tmp/agent-codex-final.md
-          sandbox: read-only
-      - name: Run OpenAI Codex (implement)
-        if: needs.route.outputs.mode == 'implement'
-        uses: openai/codex-action@v1
-        with:
-          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
-          prompt-file: /tmp/agent-prompt.md
-          output-file: /tmp/agent-codex-final.md
-          sandbox: workspace-write
+          sandbox: ${{ needs.route.outputs.mode == 'plan' && 'read-only' || 'workspace-write' }}
       - name: Post plan comment
         if: needs.route.outputs.mode == 'plan'
         env:

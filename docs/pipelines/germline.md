@@ -23,6 +23,7 @@ New to `bmb`? Start with [GETTING-STARTED.md](../GETTING-STARTED.md).
 - **The iGenomes `GATK.GRCh38` reference directory.** See
   [Getting started, step 4](../GETTING-STARTED.md#4-get-the-reference). dbSNP and the
   BQSR known sites are read from inside it unless you pass `--dbsnp` or `--known-sites`.
+  A flat FASTA also works; see [Flat FASTA reference](#flat-fasta-reference).
 - **A targets BED**, the file sarek gets as `--intervals`. For a genome that is
   `Annotation/intervals/wgs_calling_regions_noseconds.hg38.bed` from the bundle. For an
   exome it is your capture kit's targets.
@@ -76,6 +77,36 @@ bmb germline ... --reports --wes
 
 [RUNNING.md](../RUNNING.md) covers hardware profiles, hand tuning, smaller machines and
 resuming a run with `--resume-from`. `bmb germline --help` lists every flag.
+
+## Flat FASTA reference
+
+`--reference` may name a FASTA file instead of the iGenomes directory. Then:
+
+- `<name>.fai` and the sequence dictionary `<stem>.dict` (GATK's naming: `genome.fa` →
+  `genome.dict`) must sit beside the FASTA.
+- The BWA index is found at `<fasta>.64.*`, then `<fasta>.*`. Pass `--bwa-index <prefix>`
+  for an index elsewhere. `bmb` doesn't build BWA indexes, and stops if the index has an
+  `.alt` file (no ALT-aware alignment).
+- `--dbsnp` and at least one `--known-sites` are required: there is no bundle to take them
+  from. To match a directory run, pass the bundle's three files in sarek's order: dbSNP,
+  `beta/Homo_sapiens_assembly38.known_indels.vcf.gz`,
+  `Mills_and_1000G_gold_standard.indels.hg38.vcf.gz`.
+
+```bash
+bmb germline --profile auto \
+  --fastq1 sample_R1.fastq.gz --fastq2 sample_R2.fastq.gz \
+  --reference /data/ref/genome.fa --bwa-index /data/ref/bwa/genome.fa \
+  --dbsnp /data/ref/dbsnp.vcf.gz \
+  --known-sites /data/ref/dbsnp.vcf.gz --known-sites /data/ref/known_indels.vcf.gz \
+  --targets targets.bed --sample PATIENT1_S1 --prefix S1 --outdir out/ --plan
+```
+
+The layout changes only where the files are read from. With the same iGenomes GRCh38 files
+renamed into a flat layout, the VCF is byte-identical to a directory run; a synthetic
+fixture test checks this. Any other FASTA, GRCh38 build or species is untested: the run
+is not exact and not gated, and `bmb verify` still uses the iGenomes directory. The
+read-group `DS` and the alignment headers name the FASTA path, so pass `--read-group-ds`
+when comparing BAM or CRAM headers with a sarek run.
 
 ## Check the run plan
 
@@ -147,7 +178,8 @@ bmb germline --caller deepvariant \
 
 ## Limits
 
-- GRCh38 from the iGenomes GATK bundle only. No ALT-aware alignment.
+- GRCh38 from the iGenomes GATK bundle only, as a directory or the same files in a
+  [flat layout](#flat-fasta-reference). No ALT-aware alignment.
 - The match is to sarek 3.10.0 as run on arm64, or on x86 with GATK's Java PairHMM.
   sarek's default x86 configuration (Intel GKL) calls about 2% of 30× records
   differently from both. See [STATUS.md](../STATUS.md#which-sarek) and

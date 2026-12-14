@@ -56,18 +56,23 @@ pub(crate) struct Args {
     /// Lane names as in the samplesheet, one per FASTQ pair (default L1, L2, ...).
     #[arg(long = "lane")]
     lanes: Vec<String>,
-    /// Reference directory laid out like iGenomes GATK.GRCh38, or a GRCh38 FASTA file when using `--caller deepvariant`.
+    /// Reference directory laid out like iGenomes GATK.GRCh38, or a FASTA file (with
+    /// `.fai` and `.dict` beside it; `--caller gatk` then needs `--dbsnp` and `--known-sites`).
     #[arg(long)]
     reference: PathBuf,
+    /// BWA index prefix (default: `<fasta>.64` then `<fasta>` for a FASTA `--reference`,
+    /// the iGenomes `BWAIndex` for a directory; unsupported with `--caller deepvariant`).
+    #[arg(long)]
+    bwa_index: Option<PathBuf>,
     /// Target intervals (BED), as passed to sarek with `--wes --intervals` (required for `--caller gatk`; unsupported with `--caller deepvariant`).
     #[arg(long, required_if_eq("caller", "gatk"))]
     targets: Option<PathBuf>,
     #[arg(long)]
     outdir: PathBuf,
-    /// dbSNP VCF; derived from the reference directory when omitted.
+    /// dbSNP VCF; derived from the reference directory when omitted (required with a FASTA `--reference`).
     #[arg(long)]
     dbsnp: Option<PathBuf>,
-    /// BQSR known-sites VCFs; the iGenomes bundle defaults are used when omitted.
+    /// BQSR known-sites VCFs; the iGenomes bundle defaults are used when omitted (required with a FASTA `--reference`).
     #[arg(long = "known-sites")]
     known_sites: Vec<PathBuf>,
     #[arg(long)]
@@ -188,6 +193,7 @@ impl Args {
             fastq2,
             lanes,
             reference,
+            bwa_index,
             targets,
             outdir,
             dbsnp,
@@ -265,6 +271,9 @@ impl Args {
                 }
                 if reports {
                     unsupported.push("--reports");
+                }
+                if bwa_index.is_some() {
+                    unsupported.push("--bwa-index");
                 }
                 if dbsnp.is_some() {
                     unsupported.push("--dbsnp");
@@ -344,6 +353,12 @@ impl Args {
                 .ok_or_else(|| CliError::input("--targets is required for --caller gatk"))?;
             run.inputs(fastq1.iter().chain(&fastq2).chain([&targets]));
             run.inputs(dbsnp.iter().chain(&known_sites).chain(&scatter_order));
+            if reference.is_file() && (dbsnp.is_none() || known_sites.is_empty()) {
+                return Err(CliError::input(format!(
+                    "--reference {} is a FASTA file: --caller gatk needs explicit --dbsnp and --known-sites",
+                    reference.display()
+                )));
+            }
             let resolved_profile = profile
                 .as_deref()
                 .map(|spec| {
@@ -412,6 +427,7 @@ impl Args {
                 fastq2,
                 lanes,
                 reference,
+                bwa_index,
                 targets,
                 outdir,
                 dbsnp,

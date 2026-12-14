@@ -48,7 +48,12 @@ pub struct Args {
     pub fastq2: Vec<PathBuf>,
     /// The samplesheet's lane names (default `L1`, `L2`, ...).
     pub lanes: Vec<String>,
+    /// An iGenomes `GATK.GRCh38` directory, or a FASTA file (see
+    /// [`reference_paths`]).
     pub reference: PathBuf,
+    /// BWA index prefix or FASTA path to infer it from (`--bwa-index`);
+    /// default: from the reference layout.
+    pub bwa_index: Option<PathBuf>,
     pub targets: PathBuf,
     pub outdir: PathBuf,
     pub dbsnp: Option<PathBuf>,
@@ -177,13 +182,29 @@ fn join_scoped<T>(
         .map_err(|_| other(format!("{what} thread panicked")))?
 }
 
+/// Whether `--reference` names a FASTA file (flat layout) rather than an
+/// iGenomes `GATK.GRCh38` directory.
+pub(crate) fn flat_reference(args: &Args) -> bool {
+    args.reference.is_file()
+}
+
+/// The FASTA, BWA index hint, dbSNP and BQSR known sites. In the iGenomes
+/// layout these come from fixed paths under `--reference`; with a flat FASTA
+/// file the BWA index defaults to `<fasta>.64.*` then `<fasta>.*`
+/// ([`Index::paths`]), and dbSNP and the known sites must be given
+/// ([`check_reference_layout`]). `--bwa-index` overrides the index in both.
 pub(crate) fn reference_paths(args: &Args) -> (PathBuf, PathBuf, PathBuf, Vec<PathBuf>) {
-    let fasta = args
-        .reference
-        .join("Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta");
-    let bwa = args
-        .reference
-        .join("Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64");
+    let (fasta, bwa) = if flat_reference(args) {
+        (args.reference.clone(), args.reference.clone())
+    } else {
+        (
+            args.reference
+                .join("Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta"),
+            args.reference
+                .join("Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64"),
+        )
+    };
+    let bwa = args.bwa_index.clone().unwrap_or(bwa);
     let bundle = args.reference.join("Annotation/GATKBundle");
     let dbsnp = args
         .dbsnp
@@ -199,6 +220,33 @@ pub(crate) fn reference_paths(args: &Args) -> (PathBuf, PathBuf, PathBuf, Vec<Pa
         args.known_sites.clone()
     };
     (fasta, bwa, dbsnp, known_sites)
+}
+
+/// A flat FASTA has no bundle to default dbSNP and the known sites from, so
+/// both must be explicit; its sequence dictionary (`<stem>.dict`, as GATK
+/// looks it up) must exist alongside it.
+pub(crate) fn check_reference_layout(args: &Args) -> io::Result<()> {
+    if !flat_reference(args) {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    if args.dbsnp.is_none() {
+        missing.push("--dbsnp");
+    }
+    if args.known_sites.is_empty() {
+        missing.push("--known-sites");
+    }
+    if !missing.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--reference {} is a FASTA file: give {} (there is no iGenomes bundle to default to)",
+                args.reference.display(),
+                missing.join(" and ")
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A chunk's FASTQ text shared by the aligner and the intermediate writer;
@@ -2088,6 +2136,9 @@ pub(crate) fn preflight(args: &Args, run: &mut Run, planning: bool) -> io::Resul
     let needs_fasta = from != Some(Resume::Align);
     if needs_fasta {
         inputs.extend([fasta.clone(), fai.clone()]);
+        if flat_reference(args) {
+            inputs.push(fasta.with_extension("dict"));
+        }
         if from != Some(Resume::Hc) {
             inputs.extend(known_sites);
             inputs.extend(args.known_sites_cache.iter().filter(|path| path.exists()).cloned());
@@ -2099,6 +2150,7 @@ pub(crate) fn preflight(args: &Args, run: &mut Run, planning: bool) -> io::Resul
     run.inputs(&inputs);
 
     check_identity(args)?;
+    check_reference_layout(args)?;
     crate::reports::check(args)?;
     if stop && args.alignments == Alignments::None {
         return Err(other("BMB_STOP_AFTER=bqsr requires --alignments bam or cram"));
@@ -4492,6 +4544,7 @@ pub(crate) mod identity_tests {
             fastq2: (0..pairs).map(|i| fastq(i, 2)).collect(),
             lanes: lanes.iter().map(|l| l.to_string()).collect(),
             reference: dir.join("ref"),
+            bwa_index: None,
             targets: dir.join("targets.bed"),
             stop_after_bqsr: false,
             outdir: dir.join("out"),
@@ -4884,6 +4937,123 @@ mod chunk_set_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A flat FASTA `--reference` (renamed, with its `.fai`, `.dict` and BWA
+    /// index beside it or under `--bwa-index`) and explicit dbSNP and known
+    /// sites call the same VCF bytes as the iGenomes directory layout.
+    #[test]
+    fn flat_fasta_reference_matches_igenomes_layout() {
+        use std::io::Read;
+
+        let dir = std::env::temp_dir().join(format!("bmb-flat-ref-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = crate::quick_fixture::generate(&dir.join("fixture")).unwrap();
+        let tree = &fixture.reference;
+        let bundle = tree.join("Annotation/GATKBundle");
+        let dbsnp = bundle.join("dbsnp_146.hg38.vcf.gz");
+        let known_sites = vec![
+            dbsnp.clone(),
+            bundle.join("beta/Homo_sapiens_assembly38.known_indels.vcf.gz"),
+            bundle.join("Mills_and_1000G_gold_standard.indels.hg38.vcf.gz"),
+        ];
+
+        // Flat layout: genome.fa + genome.fa.fai + genome.dict, with the
+        // `.64` index beside it, and a plain-prefix copy elsewhere.
+        let flat = dir.join("flat");
+        let index_dir = dir.join("index");
+        std::fs::create_dir_all(&flat).unwrap();
+        std::fs::create_dir_all(&index_dir).unwrap();
+        let fasta_dir = tree.join("Sequence/WholeGenomeFasta");
+        let fa = flat.join("genome.fa");
+        std::fs::copy(fasta_dir.join("Homo_sapiens_assembly38.fasta"), &fa).unwrap();
+        std::fs::copy(fasta_dir.join("Homo_sapiens_assembly38.fasta.fai"), flat.join("genome.fa.fai")).unwrap();
+        std::fs::copy(fasta_dir.join("Homo_sapiens_assembly38.dict"), flat.join("genome.dict")).unwrap();
+        for ext in ["bwt", "sa", "ann", "amb", "pac"] {
+            let src = tree.join(format!("Sequence/BWAIndex/Homo_sapiens_assembly38.fasta.64.{ext}"));
+            std::fs::copy(&src, flat.join(format!("genome.fa.64.{ext}"))).unwrap();
+            std::fs::copy(&src, index_dir.join(format!("other.{ext}"))).unwrap();
+        }
+
+        let make_args = |outdir: PathBuf, reference: PathBuf, bwa_index: Option<PathBuf>, explicit: bool| Args {
+            bwa_mismatch_penalty: Default::default(),
+            stop_after_bqsr: false,
+            fastq1: vec![fixture.fastq1.clone()],
+            fastq2: vec![fixture.fastq2.clone()],
+            lanes: vec!["L1".to_owned()],
+            reference,
+            bwa_index,
+            targets: fixture.targets.clone(),
+            outdir,
+            dbsnp: explicit.then(|| dbsnp.clone()),
+            known_sites: if explicit { known_sites.clone() } else { Vec::new() },
+            known_sites_cache: None,
+            dense_sa_cache: dir.join("sa0.unused"),
+            dense_sa_interval: 0,
+            scatter_order: None,
+            read_group_ds: Some(crate::quick_fixture::READ_GROUP_DS.to_owned()),
+            sample: crate::quick_fixture::SAMPLE_NAME.to_owned(),
+            prefix: crate::quick_fixture::PREFIX_NAME.to_owned(),
+            threads: 2,
+            write_intermediates: false,
+            spill_prep: false,
+            save_mapped: false,
+            alignments: Alignments::None,
+            keep_bams: false,
+            emit_gvcf: false,
+            reports: false,
+            wes: false,
+            reference_arch: None,
+            resume_from: None,
+        };
+        let read_vcf = |outdir: &Path| -> Vec<u8> {
+            let path = outdir.join(format!(
+                "{}.haplotypecaller.vcf.gz",
+                crate::quick_fixture::PREFIX_NAME
+            ));
+            let mut r = bmb_io::gzip::GzReader::open(&path).unwrap();
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).unwrap();
+            out
+        };
+
+        let flat_args = make_args(dir.join("unused"), fa.clone(), None, true);
+        let (f, b, d, k) = reference_paths(&flat_args);
+        assert_eq!((f, b, d, k), (fa.clone(), fa.clone(), dbsnp.clone(), known_sites.clone()));
+        assert_eq!(Index::paths(&fa).unwrap()[0], flat.join("genome.fa.64.bwt"));
+        let tree_args = make_args(dir.join("unused"), tree.clone(), None, false);
+        assert_eq!(reference_paths(&tree_args).3, known_sites);
+        let missing = make_args(dir.join("unused"), fa.clone(), None, false);
+        assert_eq!(
+            check_reference_layout(&missing).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let runs = [
+            ("igenomes-defaults", tree.clone(), None, false),
+            ("igenomes-explicit", tree.clone(), None, true),
+            ("flat", fa.clone(), None, true),
+            ("flat-bwa-index", fa.clone(), Some(index_dir.join("other")), true),
+        ];
+        let mut vcfs = Vec::new();
+        for (label, reference, bwa_index, explicit) in runs {
+            let out = dir.join(label);
+            run(make_args(out.clone(), reference, bwa_index, explicit)).unwrap();
+            vcfs.push((label, read_vcf(&out)));
+        }
+        let (_, expected) = &vcfs[0];
+        assert!(
+            expected
+                .split(|&b| b == b'\n')
+                .any(|l| !l.is_empty() && !l.starts_with(b"#")),
+            "expected at least one called variant in quick fixture"
+        );
+        for (label, vcf) in &vcfs[1..] {
+            assert_eq!(vcf, expected, "{label} VCF must match the iGenomes VCF byte for byte");
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// End-to-end FASTQ → VCF parity across diagnostic BAM mode, default fused
     /// in-memory VCF-only mode, and default fused streamed (`--spill-prep`)
     /// VCF-only mode: identical decompressed VCF bytes, and zero intermediate
@@ -4905,6 +5075,7 @@ mod chunk_set_tests {
             fastq2: vec![fixture.fastq2.clone()],
             lanes: vec!["L1".to_owned()],
             reference: fixture.reference.clone(),
+            bwa_index: None,
             targets: fixture.targets.clone(),
             outdir,
             dbsnp: None,
@@ -5027,6 +5198,7 @@ mod chunk_set_tests {
             fastq2: vec![fixture.fastq2.clone()],
             lanes: vec!["L1".to_owned()],
             reference: fixture.reference.clone(),
+            bwa_index: None,
             targets: fixture.targets.clone(),
             outdir,
             dbsnp: None,
@@ -5143,6 +5315,7 @@ mod chunk_set_tests {
                 fastq2: vec![fixture.fastq2.clone()],
                 lanes: vec!["L1".to_owned()],
                 reference: fixture.reference.clone(),
+            bwa_index: None,
                 targets: fixture.targets.clone(),
                 outdir,
                 dbsnp: None,

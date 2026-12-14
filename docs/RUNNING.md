@@ -8,6 +8,10 @@ reach for next: output formats, tuning by hand, and fitting runs onto smaller ma
 
 - `--reference` is a directory laid out like iGenomes `GATK.GRCh38`. dbSNP and the BQSR
   known sites are found inside it unless you pass `--dbsnp` or `--known-sites`.
+  It may instead be a FASTA file with `.fai` and `.dict` beside it; then `--dbsnp` and
+  `--known-sites` are required, and `--bwa-index` names the BWA index prefix if it isn't
+  at `<fasta>.64` or `<fasta>`. Only the iGenomes GRCh38 files are supported either way; see
+  [the germline guide](pipelines/germline.md#flat-fasta-reference).
 - `--targets` is the BED that sarek gets as `--intervals`: the calling regions for a genome,
   or the capture kit's targets for an exome.
 - `--sample` is the read-group `SM` and VCF sample name (sarek's `<patient>_<sample>`), and

@@ -299,12 +299,15 @@ jobs:
       pull-requests: write
       id-token: write
     steps:
-      - name: Check secret configured
+      - name: Check Gemini auth configured
         env:
           KEY: ${{ secrets.GEMINI_API_KEY }}
+          WIF: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          SA: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          PROJ: ${{ vars.GCP_PROJECT_ID }}
         run: |
-          if [ -z "$KEY" ]; then
-            echo "::error::GEMINI_API_KEY secret is not configured."
+          if [ -z "$KEY" ] && { [ -z "$WIF" ] || [ -z "$SA" ] || [ -z "$PROJ" ]; }; then
+            echo "::error::Configure GCP WIF repo variables (GCP_WORKLOAD_IDENTITY_PROVIDER + GCP_SERVICE_ACCOUNT + GCP_PROJECT_ID) or GEMINI_API_KEY secret."
             exit 1
           fi
       - uses: actions/checkout@v4
@@ -331,7 +334,20 @@ jobs:
             --branch "${{ needs.route.outputs.branch }}" \
             --prompt-file /tmp/agent-prompt.md \
             --summary-file /tmp/agent-summary.md
-      - name: Run Gemini CLI
+      - name: Run Gemini CLI (Vertex AI WIF)
+        if: vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && vars.GCP_SERVICE_ACCOUNT != '' && vars.GCP_PROJECT_ID != ''
+        uses: google-github-actions/run-gemini-cli@v0
+        with:
+          use_vertex_ai: "true"
+          gcp_project_id: ${{ vars.GCP_PROJECT_ID }}
+          gcp_location: ${{ vars.GCP_LOCATION || 'global' }}
+          gcp_workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          gcp_service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          prompt: "Read AGENTS.md and /tmp/agent-prompt.md and follow every instruction in /tmp/agent-prompt.md."
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run Gemini CLI (API key)
+        if: vars.GCP_WORKLOAD_IDENTITY_PROVIDER == '' || vars.GCP_SERVICE_ACCOUNT == '' || vars.GCP_PROJECT_ID == ''
         uses: google-github-actions/run-gemini-cli@v0
         with:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}

@@ -65,7 +65,10 @@ Create the label set once with `scripts/setup_factory_labels.sh`:
    - **Codex (`agent:codex`):** Preferred — secretless OIDC via repository **Variables**:
      `OPENAI_IDENTITY_PROVIDER_ID`, `OPENAI_SERVICE_ACCOUNT_ID`, and `OPENAI_OIDC_AUDIENCE`
      (fallback: `OPENAI_API_KEY` secret).
-   - **Gemini (`agent:gemini`):** `GEMINI_API_KEY` secret.
+   - **Gemini (`agent:gemini`):** Preferred — secretless GCP Workload Identity Federation +
+     Vertex AI via repository **Variables**: `GCP_PROJECT_ID`, `GCP_LOCATION`,
+     `GCP_WORKLOAD_IDENTITY_PROVIDER`, and `GCP_SERVICE_ACCOUNT` (fallback: `GEMINI_API_KEY`
+     secret).
 3. **Enable PR creation for GitHub Actions** in **Settings → Actions → General → Workflow permissions**:
    - Check **Allow GitHub Actions to create and approve pull requests**.
 4. **Branch protection on `main`:**

@@ -4,11 +4,19 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 struct Scratch(PathBuf);
+
+static SCRATCH_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 impl Scratch {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("bmb-run-summary-cli-{}", std::process::id()));
+        let count = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "bmb-run-summary-cli-{}-{count}",
+            std::process::id()
+        ));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -345,4 +353,254 @@ fn rna_missing_inputs_are_classified_and_summarized() {
         assert_eq!(report["status"], "failed");
         assert_eq!(report["failing_stage"], "input-validation");
     }
+}
+
+#[test]
+fn deepvariant_flags_rejected_outside_deepvariant() {
+    let scratch = Scratch::new();
+    let r1 = scratch.0.join("r1.fastq.gz");
+    let r2 = scratch.0.join("r2.fastq.gz");
+    let bed = scratch.0.join("targets.bed");
+    let reference = scratch.0.join("reference");
+    let model_dir = scratch.0.join("models");
+    let dv_index_cache = scratch.0.join("dv_cache.bin");
+
+    let base_germline = |out: &Path| {
+        let mut cmd = bmb();
+        cmd.arg("germline")
+            .arg("--fastq1")
+            .arg(&r1)
+            .arg("--fastq2")
+            .arg(&r2)
+            .arg("--reference")
+            .arg(&reference)
+            .arg("--targets")
+            .arg(&bed)
+            .arg("--outdir")
+            .arg(out)
+            .args(["--sample", "S", "--prefix", "S"]);
+        cmd
+    };
+
+    // 1. Default --caller gatk with --model-dir
+    let out_model = scratch.0.join("out-model-dir");
+    let output = base_germline(&out_model)
+        .arg("--model-dir")
+        .arg(&model_dir)
+        .output()
+        .unwrap();
+    expect_code(&output, 3);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--model-dir"));
+    assert!(stderr.contains("--caller gatk"));
+    let report = read_summary(&out_model);
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["exit_code"], 3);
+    assert_eq!(report["failing_stage"], "input-validation");
+    assert_eq!(report["outputs"], serde_json::json!([]));
+    assert!(report["error"].as_str().unwrap().contains("--model-dir"));
+    assert!(!out_model.join("S.haplotypecaller.vcf.gz").exists());
+    assert!(!out_model.join("stages.tsv").exists());
+
+    // 2. Default --caller gatk with --dv-index-cache
+    let out_cache = scratch.0.join("out-dv-cache");
+    let output = base_germline(&out_cache)
+        .arg("--dv-index-cache")
+        .arg(&dv_index_cache)
+        .output()
+        .unwrap();
+    expect_code(&output, 3);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--dv-index-cache"));
+    assert!(stderr.contains("--caller gatk"));
+    let report = read_summary(&out_cache);
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["exit_code"], 3);
+    assert_eq!(report["failing_stage"], "input-validation");
+    assert_eq!(report["outputs"], serde_json::json!([]));
+    assert!(report["error"].as_str().unwrap().contains("--dv-index-cache"));
+    assert!(!out_cache.join("S.haplotypecaller.vcf.gz").exists());
+    assert!(!out_cache.join("stages.tsv").exists());
+
+    // 3. Default --caller gatk with both flags together
+    let out_both = scratch.0.join("out-both");
+    let output = base_germline(&out_both)
+        .arg("--model-dir")
+        .arg(&model_dir)
+        .arg("--dv-index-cache")
+        .arg(&dv_index_cache)
+        .output()
+        .unwrap();
+    expect_code(&output, 3);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--model-dir"));
+    assert!(stderr.contains("--dv-index-cache"));
+    assert!(stderr.contains("--caller gatk"));
+    let report = read_summary(&out_both);
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["exit_code"], 3);
+    assert_eq!(report["failing_stage"], "input-validation");
+    assert_eq!(report["outputs"], serde_json::json!([]));
+    let err_str = report["error"].as_str().unwrap();
+    assert!(err_str.contains("--model-dir"));
+    assert!(err_str.contains("--dv-index-cache"));
+    assert!(!out_both.join("S.haplotypecaller.vcf.gz").exists());
+    assert!(!out_both.join("stages.tsv").exists());
+
+    // 4. Default --caller gatk with --no-run-json
+    let out_no_summary = scratch.0.join("out-no-summary");
+    let output = base_germline(&out_no_summary)
+        .arg("--model-dir")
+        .arg(&model_dir)
+        .arg("--no-run-json")
+        .output()
+        .unwrap();
+    expect_code(&output, 3);
+    assert!(!out_no_summary.exists());
+
+    // 5. --plan --json with invalid combinations (side-effect-free)
+    let planned_model = scratch.0.join("planned-model");
+    let output = base_germline(&planned_model)
+        .arg("--model-dir")
+        .arg(&model_dir)
+        .args(["--plan", "--json"])
+        .output()
+        .unwrap();
+    expect_code(&output, 3);
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["status"], "failed");
+    assert_eq!(plan["exit_code"], 3);
+    assert!(plan["error"].as_str().unwrap().contains("--model-dir"));
+    assert!(!planned_model.exists());
+
+    let planned_cache = scratch.0.join("planned-cache");
+    let output = base_germline(&planned_cache)
+        .arg("--dv-index-cache")
+        .arg(&dv_index_cache)
+        .args(["--plan", "--json"])
+        .output()
+        .unwrap();
+    expect_code(&output, 3);
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["status"], "failed");
+    assert_eq!(plan["exit_code"], 3);
+    assert!(plan["error"].as_str().unwrap().contains("--dv-index-cache"));
+    assert!(!planned_cache.exists());
+
+    let planned_both = scratch.0.join("planned-both");
+    let output = base_germline(&planned_both)
+        .arg("--model-dir")
+        .arg(&model_dir)
+        .arg("--dv-index-cache")
+        .arg(&dv_index_cache)
+        .args(["--plan", "--json"])
+        .output()
+        .unwrap();
+    expect_code(&output, 3);
+    let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["status"], "failed");
+    assert_eq!(plan["exit_code"], 3);
+    assert!(plan["error"].as_str().unwrap().contains("--model-dir"));
+    assert!(plan["error"].as_str().unwrap().contains("--dv-index-cache"));
+    assert!(!planned_both.exists());
+
+    // 6. Explicit --caller gatk with either flag
+    let out_explicit_model = scratch.0.join("out-explicit-model");
+    let output = base_germline(&out_explicit_model)
+        .args(["--caller", "gatk"])
+        .arg("--model-dir")
+        .arg(&model_dir)
+        .output()
+        .unwrap();
+    expect_code(&output, 3);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--model-dir"));
+    assert!(stderr.contains("--caller gatk"));
+
+    let out_explicit_cache = scratch.0.join("out-explicit-cache");
+    let output = base_germline(&out_explicit_cache)
+        .args(["--caller", "gatk"])
+        .arg("--dv-index-cache")
+        .arg(&dv_index_cache)
+        .output()
+        .unwrap();
+    expect_code(&output, 3);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--dv-index-cache"));
+    assert!(stderr.contains("--caller gatk"));
+
+    // 7. --samplesheet with either flag (rejected before heavy work)
+    let somatic_cmd = |out: &Path| {
+        let mut cmd = bmb();
+        cmd.arg("germline")
+            .arg("--samplesheet")
+            .arg(scratch.0.join("samplesheet.csv"))
+            .arg("--reference")
+            .arg(&reference)
+            .arg("--germline-resource")
+            .arg(scratch.0.join("germline_resource.vcf.gz"))
+            .arg("--panel-of-normals")
+            .arg(scratch.0.join("pon.vcf.gz"))
+            .arg("--pileup-resource")
+            .arg(scratch.0.join("pileup.vcf.gz"))
+            .arg("--outdir")
+            .arg(out);
+        cmd
+    };
+
+    let out_somatic_model = scratch.0.join("out-somatic-model");
+    let output = somatic_cmd(&out_somatic_model)
+        .arg("--model-dir")
+        .arg(&model_dir)
+        .output()
+        .unwrap();
+    expect_code(&output, 3);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--model-dir"));
+    assert!(stderr.contains("--samplesheet"));
+    assert!(!out_somatic_model.exists());
+
+    let out_somatic_cache = scratch.0.join("out-somatic-cache");
+    let output = somatic_cmd(&out_somatic_cache)
+        .arg("--dv-index-cache")
+        .arg(&dv_index_cache)
+        .output()
+        .unwrap();
+    expect_code(&output, 3);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--dv-index-cache"));
+    assert!(stderr.contains("--samplesheet"));
+    assert!(!out_somatic_cache.exists());
+
+    // 8. Valid --caller deepvariant with --model-dir / --dv-index-cache is unchanged
+    let dv_r1 = scratch.0.join("dv_r1.fastq.gz");
+    let dv_r2 = scratch.0.join("dv_r2.fastq.gz");
+    let dv_ref = scratch.0.join("dv_ref.fasta");
+    fs::write(&dv_r1, b"").unwrap();
+    fs::write(&dv_r2, b"").unwrap();
+    fs::write(&dv_ref, b"").unwrap();
+    let out_dv = scratch.0.join("out-dv");
+    let output = bmb()
+        .arg("germline")
+        .args(["--caller", "deepvariant"])
+        .arg("--fastq1")
+        .arg(&dv_r1)
+        .arg("--fastq2")
+        .arg(&dv_r2)
+        .arg("--reference")
+        .arg(&dv_ref)
+        .arg("--outdir")
+        .arg(&out_dv)
+        .args(["--sample", "S", "--prefix", "S"])
+        .arg("--model-dir")
+        .arg(&model_dir)
+        .arg("--dv-index-cache")
+        .arg(&dv_index_cache)
+        .args(["--plan", "--json"])
+        .output()
+        .unwrap();
+    let code = output.status.code().unwrap_or(-1);
+    assert_ne!(code, 3);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("unsupported option"));
 }

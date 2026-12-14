@@ -58,10 +58,12 @@ Create the label set once with `scripts/setup_factory_labels.sh`:
    ```bash
    scripts/setup_factory_labels.sh Baremetal-Bioinformatics/bmb
    ```
-2. **Add provider API secrets** in GitHub (**Settings → Secrets and variables → Actions**):
-   - `ANTHROPIC_API_KEY` (for `agent:claude` / default)
-   - `OPENAI_API_KEY` (for `agent:codex`)
-   - `GEMINI_API_KEY` (for `agent:gemini`)
+2. **Configure provider credentials** in GitHub (**Settings → Secrets and variables → Actions**):
+   - **Claude (`agent:claude` / default):** Preferred — secretless OIDC via repository **Variables**:
+     `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`,
+     and `ANTHROPIC_WORKSPACE_ID` (fallback: `ANTHROPIC_API_KEY` secret).
+   - **Codex (`agent:codex`):** `OPENAI_API_KEY` secret.
+   - **Gemini (`agent:gemini`):** `GEMINI_API_KEY` secret.
 3. **Enable PR creation for GitHub Actions** in **Settings → Actions → General → Workflow permissions**:
    - Check **Allow GitHub Actions to create and approve pull requests**.
 4. **Branch protection on `main`:**

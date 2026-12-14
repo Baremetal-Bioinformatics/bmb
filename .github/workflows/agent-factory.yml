@@ -94,12 +94,14 @@ jobs:
       pull-requests: write
       id-token: write
     steps:
-      - name: Check secret configured
+      - name: Check Claude auth configured
         env:
           KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          RULE: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ORG: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
         run: |
-          if [ -z "$KEY" ]; then
-            echo "::error::ANTHROPIC_API_KEY secret is not configured."
+          if [ -z "$KEY" ] && { [ -z "$RULE" ] || [ -z "$ORG" ]; }; then
+            echo "::error::Configure Anthropic WIF repo variables (ANTHROPIC_FEDERATION_RULE_ID + ANTHROPIC_ORGANIZATION_ID) or ANTHROPIC_API_KEY secret."
             exit 1
           fi
       - uses: actions/checkout@v4
@@ -131,6 +133,10 @@ jobs:
         uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic_service_account_id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          anthropic_workspace_id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
           prompt: "Read AGENTS.md and /tmp/agent-prompt.md and follow every instruction in /tmp/agent-prompt.md."
           claude_args: '--max-turns 20 --allowedTools "Read,Glob,Grep,Write"'
       - name: Run Claude Code (implement)
@@ -138,6 +144,10 @@ jobs:
         uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          anthropic_federation_rule_id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          anthropic_organization_id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          anthropic_service_account_id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          anthropic_workspace_id: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
           prompt: "Read AGENTS.md and /tmp/agent-prompt.md and follow every instruction in /tmp/agent-prompt.md."
           claude_args: '--max-turns 45 --allowedTools "Bash,Read,Edit,Write,Glob,Grep"'
       - name: Post plan comment

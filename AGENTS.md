@@ -150,15 +150,33 @@ point to `bmb verify` on a Linux machine.
 
 ## Changing the code
 
-- `cargo test --workspace` must pass. It includes a check that every `bmb` command and flag
-  shown in README.md, docs/README.md, GETTING-STARTED.md and docs/pipelines/ exists;
-  `bmb dev cli-flags` prints the full list as JSON.
-- Don't run `cargo fmt`: the tree isn't rustfmt-clean, and a reformat buries the change.
-  Match the surrounding style.
-- No bioinformatics or compression libraries (htslib, noodles, rust-bio, flate2, …).
-  `bmb-io` has its own inflate and a zlib-exact deflate.
-- `unsafe` is denied except in `bmb-mem`, `bmb-gpu` and `bmb-simd`; every NEON kernel has a
-  portable twin that must match exactly.
-- For exact pipelines the reference tool's source is the spec, bugs included. A change to a
-  Track 1 stage needs evidence that outputs are unchanged; see
-  [docs/GATES.md](docs/GATES.md) and [REPRODUCE.md](REPRODUCE.md).
+- **Current GPU priority: Apple Silicon / Metal.** Metal shaders and ObjC++ shims live in
+  `crates/bmb-gpu/shim/metal/` behind `crates/bmb-gpu/shim/bmb_gpu.h` and build with
+  `--features metal`. Register resident host buffers once via `RegBuf` (`bmb_host_register`)
+  rather than re-wrapping per launch. CUDA (`--features cuda`) and HIP (`--features hip`)
+  must continue compiling without regressions on portable builds.
+- **Required checks before opening a PR:**
+  - `cargo test --workspace --locked` must pass. It checks every `bmb` command and flag shown
+    in `README.md`, `docs/README.md`, `docs/GETTING-STARTED.md`, `AGENTS.md`, and
+    `docs/pipelines/` (`bmb dev cli-flags` prints the full CLI schema as JSON).
+  - On Apple Silicon, also run `cargo build --release -p bmb --features metal --locked` and
+    `target/release/bmb bench --tier quick` (expect `PASS`). On 24 GiB Macs, serialize heavy
+    builds/runs with `lockf -k /tmp/bmb-heavy.lock <cmd>` to avoid OOM from parallel jobs.
+- **Style & dependencies:**
+  - Don't run `cargo fmt`: the tree isn't rustfmt-clean, and a reformat buries the diff. Match
+    the surrounding style by hand.
+  - No bioinformatics or compression libraries (htslib, noodles, rust-bio, flate2, …).
+    `bmb-io` has its own inflate and a zlib-exact deflate.
+  - `unsafe` is denied workspace-wide except in `bmb-mem`, `bmb-gpu` and `bmb-simd`. Every
+    NEON kernel keeps a portable twin that must match bit-for-bit.
+  - Large streaming buffers and indexes use `bmb_mem::HostBuf`.
+- **Two-track contract ([ADR-0001](docs/adr/0001-two-gate-native-pipelines.md)):**
+  - **Track 1 (exact parity):** the reference tool's source is the spec, bugs included. Changes
+    to Track 1 stages need evidence that outputs are unchanged ([docs/GATES.md](docs/GATES.md),
+    [REPRODUCE.md](REPRODUCE.md)).
+  - **Track 2 (`--caller deepvariant`):** governed by GIAB science gates plus determinism and
+    strict input/flag validation.
+  - Any GPU optimization must beat the saturated CPU arm on the same hardware to ship.
+- **Autonomous issue workflow:** see [docs/AGENT-FACTORY.md](docs/AGENT-FACTORY.md). Work on a
+  dedicated branch, open a **draft PR** referencing `Closes #<issue>`, include exact gate
+  commands and outputs in the PR description, and leave merges to a maintainer.

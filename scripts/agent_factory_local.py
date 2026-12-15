@@ -4,9 +4,9 @@
 Polls open `ready-for-agent` issues (by default scoped to `needs-metal`), verifies
 that the `ready-for-agent` label was applied by a repository maintainer (`admin`
 or `write`), checks out an isolated git worktree off `origin/main`, runs the
-selected local CLI agent (`claude`, `codex`, or `gemini`), verifies tests and the
-Metal build + `bmb bench --tier quick` under a serialization lock, and opens a
-draft PR.
+selected local CLI agent (`claude`, `codex`, or `gemini`), verifies workspace and
+Metal-feature GPU tests plus `bmb doctor --json` and `bmb bench --tier quick`
+under a serialization lock, and opens a draft PR.
 
 Designed so your Mac never needs to run as a public self-hosted Actions runner.
 """
@@ -14,9 +14,12 @@ Designed so your Mac never needs to run as a public self-hosted Actions runner.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
+import math
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -139,43 +142,257 @@ def verify_maintainer_labeler(repo: str, issue_number: int, allowed_labelers: se
     return False, f"labeler @{labeler} has permission {perm!r}"
 
 
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+CARGO_TEST_RESULT_RE = re.compile(
+    r"^test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;\s+(\d+)\s+measured;\s+(\d+)\s+filtered out",
+    re.MULTILINE,
+)
+CARGO_TEST_CASE_OK_RE = re.compile(r"^test\s+(\S+)\s+\.\.\.\s+ok\s*$", re.MULTILINE)
+BENCH_PASS_RE = re.compile(r"^\s*(bmb bench:\s+PASS\b.*)$", re.MULTILINE)
+BENCH_BACKEND_RE = re.compile(r"^\s*Host:.*backend:\s*([A-Za-z0-9_-]+)\)", re.MULTILINE)
+
+BMB_GPU_METAL_TESTS = (
+    "gpu_sums_host_buffer_in_place",
+    "tickets_match_synchronous_results",
+)
+BMB_ALIGN_METAL_TESTS = (
+    "long_rescue_windows_match_cpu",
+    "bounded_launches_match_one_launch",
+    "every_kernel_width_matches_cpu",
+    "paired_calls_match_cpu",
+    "out_of_range_scoring_goes_to_the_cpu",
+)
+BMB_DV_GPU_TESTS = (
+    "gpu_bootstrap_repairs_long_fragments_and_reuses_model",
+    "gpu_wave31_pair_mapq",
+    "gpu_k51_recovers_copy_42",
+)
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
+def parse_cargo_test_output(output: str) -> dict[str, Any]:
+    clean = strip_ansi(output)
+    matches = list(CARGO_TEST_RESULT_RE.finditer(clean))
+    passed = sum(int(m.group(2)) for m in matches)
+    failed = sum(int(m.group(3)) for m in matches)
+    ignored = sum(int(m.group(4)) for m in matches)
+    all_ok = bool(matches) and all(m.group(1) == "ok" for m in matches)
+    passed_tests = set(CARGO_TEST_CASE_OK_RE.findall(clean))
+    return {
+        "summaries": len(matches),
+        "passed": passed,
+        "failed": failed,
+        "ignored": ignored,
+        "all_ok": all_ok,
+        "passed_tests": passed_tests,
+    }
+
+
+def validate_exit_zero(proc: subprocess.CompletedProcess[str]) -> tuple[bool, str]:
+    return proc.returncode == 0, ""
+
+
+def validate_cargo_test(
+    proc: subprocess.CompletedProcess[str],
+    *,
+    min_passed: int = 1,
+    required_tests: tuple[str, ...] = (),
+) -> tuple[bool, str]:
+    combined = (proc.stdout + "\n" + proc.stderr).strip()
+    parsed = parse_cargo_test_output(combined)
+    if proc.returncode != 0:
+        if parsed["summaries"] > 0:
+            return False, f"{parsed['passed']} passed, {parsed['failed']} failed"
+        return False, ""
+    if parsed["summaries"] == 0:
+        return False, "no cargo test summary found"
+    if not parsed["all_ok"] or parsed["failed"] > 0:
+        return False, f"{parsed['passed']} passed, {parsed['failed']} failed"
+    if parsed["passed"] < min_passed:
+        return False, f"expected at least {min_passed} passed tests, got {parsed['passed']}"
+    missing = [
+        req
+        for req in required_tests
+        if not any(name == req or name.endswith(f"::{req}") for name in parsed["passed_tests"])
+    ]
+    if missing:
+        return False, f"missing required GPU test(s): {', '.join(missing)}"
+    return True, f"{parsed['passed']} passed, {parsed['failed']} failed"
+
+
+def validate_doctor_metal_json(stdout: str) -> tuple[bool, str]:
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        return False, f"invalid JSON from bmb doctor --json: {exc}"
+    if not isinstance(data, dict):
+        return False, "bmb doctor --json did not return a JSON object"
+
+    host = data.get("host")
+    if not isinstance(host, dict):
+        return False, "bmb doctor --json missing host object"
+
+    backend = host.get("gpu_backend")
+    if backend != "metal":
+        return False, f"expected host.gpu_backend == 'metal', got {backend!r}"
+
+    gpu_name = host.get("gpu")
+    if not isinstance(gpu_name, str) or not gpu_name.strip():
+        return False, f"expected non-empty host.gpu device name, got {gpu_name!r}"
+
+    bmb_info = data.get("bmb")
+    if isinstance(bmb_info, dict):
+        features = bmb_info.get("features")
+        if isinstance(features, list) and "metal" not in features:
+            return False, f"bmb.features missing 'metal': {features!r}"
+
+    checks = data.get("checks")
+    micro = checks.get("micro_bench") if isinstance(checks, dict) else None
+    if not isinstance(micro, dict):
+        return False, "bmb doctor --json missing checks.micro_bench object"
+
+    gpu_error = micro.get("gpu_error")
+    if gpu_error:
+        return False, f"bmb doctor micro_bench reported gpu_error: {gpu_error}"
+
+    gpu_skip = micro.get("gpu_skip_reason")
+    if gpu_skip:
+        return False, f"bmb doctor micro_bench skipped GPU: {gpu_skip}"
+
+    bw = micro.get("gpu_sum_gib_s")
+    if isinstance(bw, bool) or not isinstance(bw, (int, float)) or not math.isfinite(bw) or bw <= 0:
+        return False, f"expected finite positive checks.micro_bench.gpu_sum_gib_s, got {bw!r}"
+
+    kernel_ms = micro.get("gpu_kernel_ms")
+    if kernel_ms is not None:
+        if isinstance(kernel_ms, bool) or not isinstance(kernel_ms, (int, float)) or not math.isfinite(kernel_ms) or kernel_ms <= 0:
+            return False, f"expected finite positive checks.micro_bench.gpu_kernel_ms, got {kernel_ms!r}"
+
+    detail = f"backend={backend}, gpu={gpu_name.strip()}, gpu_sum_gib_s={bw:.1f}"
+    if kernel_ms is not None:
+        detail += f" ({kernel_ms:.2f} ms)"
+    return True, detail
+
+
+def validate_doctor_proc(proc: subprocess.CompletedProcess[str]) -> tuple[bool, str]:
+    if proc.returncode != 0:
+        return False, "bmb doctor failed"
+    return validate_doctor_metal_json(proc.stdout)
+
+
+def validate_bench_quick(output: str, *, require_metal_backend: bool = True) -> tuple[bool, str]:
+    clean = strip_ansi(output)
+    verdict_match = BENCH_PASS_RE.search(clean)
+    if not verdict_match:
+        return False, "missing explicit `bmb bench: PASS` verdict line"
+    if require_metal_backend:
+        backend_match = BENCH_BACKEND_RE.search(clean)
+        if backend_match and backend_match.group(1) != "metal":
+            return False, f"bmb bench reported non-metal backend: {backend_match.group(1)!r}"
+    return True, verdict_match.group(1).strip()
+
+
+def validate_bench_proc(proc: subprocess.CompletedProcess[str]) -> tuple[bool, str]:
+    if proc.returncode != 0:
+        return False, "bmb bench failed"
+    combined = (proc.stdout + "\n" + proc.stderr).strip()
+    return validate_bench_quick(combined, require_metal_backend=True)
+
+
 def run_local_gates(
     worktree: Path,
     *,
     lock_path: str,
     run_metal_gate: bool,
+    system: str | None = None,
 ) -> tuple[bool, list[str]]:
     reports: list[str] = []
-    steps: list[tuple[str, list[str], bool]] = [
-        ("cargo test --workspace --locked", ["cargo", "test", "--workspace", "--locked"], False),
-    ]
-    if run_metal_gate and platform.system().lower() == "darwin":
-        steps.append(
-            (
-                "cargo build --release -p bmb --features metal --locked",
-                ["cargo", "build", "--release", "-p", "bmb", "--features", "metal", "--locked"],
-                False,
-            )
+    plat = (system or platform.system()).lower()
+
+    if run_metal_gate and plat != "darwin":
+        reports.append(
+            f"- Metal GPU gate: FAIL (requires macOS / Apple Silicon, current platform is {plat!r}; pass --no-metal-gate to skip)"
         )
-        steps.append(
-            (
-                "target/release/bmb bench --tier quick",
-                [str(worktree / "target/release/bmb"), "bench", "--tier", "quick"],
-                True,
-            )
+        return False, reports
+
+    steps: list[tuple[str, list[str], Callable[[subprocess.CompletedProcess[str]], tuple[bool, str]]]] = [
+        (
+            "cargo test --workspace --locked",
+            ["cargo", "test", "--workspace", "--locked"],
+            lambda proc: validate_cargo_test(proc, min_passed=1),
+        ),
+    ]
+    if run_metal_gate:
+        dv_cmd = [
+            "cargo", "test", "-p", "bmb-dv", "--features", "metal", "--locked",
+            "--", "--ignored", *BMB_DV_GPU_TESTS,
+        ]
+        steps.extend(
+            [
+                (
+                    "cargo test -p bmb-gpu --features metal --locked",
+                    ["cargo", "test", "-p", "bmb-gpu", "--features", "metal", "--locked"],
+                    lambda proc: validate_cargo_test(
+                        proc,
+                        min_passed=1,
+                        required_tests=BMB_GPU_METAL_TESTS,
+                    ),
+                ),
+                (
+                    "cargo test -p bmb-align --features metal --locked",
+                    ["cargo", "test", "-p", "bmb-align", "--features", "metal", "--locked"],
+                    lambda proc: validate_cargo_test(
+                        proc,
+                        min_passed=1,
+                        required_tests=BMB_ALIGN_METAL_TESTS,
+                    ),
+                ),
+                (
+                    " ".join(dv_cmd),
+                    dv_cmd,
+                    lambda proc: validate_cargo_test(
+                        proc,
+                        min_passed=len(BMB_DV_GPU_TESTS),
+                        required_tests=BMB_DV_GPU_TESTS,
+                    ),
+                ),
+                (
+                    "cargo build --release -p bmb --features metal --locked",
+                    ["cargo", "build", "--release", "-p", "bmb", "--features", "metal", "--locked"],
+                    validate_exit_zero,
+                ),
+                (
+                    "target/release/bmb doctor --json --bench-mib 64",
+                    [str(worktree / "target/release/bmb"), "doctor", "--json", "--bench-mib", "64"],
+                    validate_doctor_proc,
+                ),
+                (
+                    "target/release/bmb bench --tier quick",
+                    [str(worktree / "target/release/bmb"), "bench", "--tier", "quick"],
+                    validate_bench_proc,
+                ),
+            ]
         )
 
-    for label, cmd, require_pass_text in steps:
-        wrapped = wrap_heavy(cmd, lock_path)
+    for label, cmd, validator in steps:
+        wrapped = wrap_heavy(cmd, lock_path, system=system)
         proc = subprocess.run(wrapped, cwd=worktree, text=True, capture_output=True)
-        combined = (proc.stdout + "\n" + proc.stderr).strip()
-        tail = "\n".join(combined.splitlines()[-8:])
-        ok = proc.returncode == 0 and (not require_pass_text or "PASS" in combined)
-        reports.append(f"- `{label}`: {'PASS' if ok else 'FAIL'} (exit {proc.returncode})")
+        ok, detail = validator(proc)
+        suffix = f"; {detail}" if detail else ""
+        reports.append(f"- `{label}`: {'PASS' if ok else 'FAIL'} (exit {proc.returncode}{suffix})")
         if not ok:
+            combined = (proc.stdout + "\n" + proc.stderr).strip()
+            tail = "\n".join(combined.splitlines()[-8:])
             if tail:
                 reports.append(f"  ```text\n  {tail}\n  ```")
             return False, reports
+
+    if not run_metal_gate:
+        reports.append("- Metal GPU gate: SKIPPED (`--no-metal-gate`)")
+
     return True, reports
 
 
@@ -189,6 +406,13 @@ def process_issue(args: argparse.Namespace, issue: dict[str, Any]) -> bool:
     ok_auth, auth_msg = verify_maintainer_labeler(args.repo, issue_number, args.allowed_labelers)
     if not ok_auth:
         print(f"skip #{issue_number}: {auth_msg}", file=sys.stderr)
+        return False
+
+    if not args.no_metal_gate and platform.system().lower() != "darwin":
+        print(
+            f"skip #{issue_number}: Metal gate requires macOS / Apple Silicon (pass --no-metal-gate to skip)",
+            file=sys.stderr,
+        )
         return False
 
     branch = f"agent/issue-{issue_number}-{agent}"
@@ -239,11 +463,21 @@ def process_issue(args: argparse.Namespace, issue: dict[str, Any]) -> bool:
             branch=branch,
             plan_output_path=str(summary_file),
         )
+        dv_tests = " ".join(BMB_DV_GPU_TESTS)
         prompt += (
             "\nAdditional local Apple Silicon / Metal worker note:\n"
             f"- Wrap heavy cargo/bmb runs with `{ ' '.join(wrap_heavy(['<cmd>'], args.lock_file)) }`.\n"
-            "- If touching Metal kernels or pipeline stages, build with `--features metal` and verify `bmb bench --tier quick`.\n"
         )
+        if not args.no_metal_gate:
+            prompt += (
+                "- Local Metal gates require real Apple Silicon GPU execution before opening a draft PR:\n"
+                "  `cargo test -p bmb-gpu --features metal --locked`,\n"
+                "  `cargo test -p bmb-align --features metal --locked`,\n"
+                f"  `cargo test -p bmb-dv --features metal --locked -- --ignored {dv_tests}`,\n"
+                "  `cargo build --release -p bmb --features metal --locked`,\n"
+                "  `target/release/bmb doctor --json --bench-mib 64` (verifies `metal` backend + positive GPU bandwidth), and\n"
+                "  `target/release/bmb bench --tier quick` (verifies explicit `bmb bench: PASS`).\n"
+            )
 
         cli_cmd = build_agent_command(agent, prompt=prompt, fallback_summary=fallback_summary)
         cli_env = os.environ.copy()
@@ -371,7 +605,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--allowed-labelers", default="", help="Comma-separated GitHub logins allowed to dispatch (default: any repo admin/write collaborator)")
     p.add_argument("--lock-file", default="/tmp/bmb-heavy.lock", help="Lock file for heavy builds/runs")
     p.add_argument("--worktree-root", default="", help="Directory for temporary isolated worktrees")
-    p.add_argument("--no-metal-gate", action="store_true", help="Skip macOS --features metal build and bench --tier quick")
+    p.add_argument(
+        "--no-metal-gate",
+        action="store_true",
+        help="Skip macOS Metal-feature GPU tests, --features metal release build, doctor --json, and bench --tier quick",
+    )
     p.add_argument("--allow-assigned", action="store_true", help="Also consider already-assigned issues")
     p.add_argument("--keep-worktree", action="store_true", help="Keep the git worktree after completion for debugging")
     p.add_argument("--dry-run", action="store_true", help="Print eligible issues without claiming or modifying anything")

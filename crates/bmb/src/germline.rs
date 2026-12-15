@@ -9,6 +9,7 @@ enum GermlineCaller {
     /// Exact GATK 4.6.2.0 HaplotypeCaller (record-identical to nf-core/sarek).
     Gatk,
     /// Clean-room GPU minimizer aligner + DeepVariant 1.10.0 (Small Model MLP + FP8 CUDA / FP16 Metal Inception-v3).
+    /// Requires a GRCh38 FASTA with an adjacent `.fai` index.
     Deepvariant,
 }
 
@@ -56,7 +57,7 @@ pub(crate) struct Args {
     /// Lane names as in the samplesheet, one per FASTQ pair (default L1, L2, ...).
     #[arg(long = "lane")]
     lanes: Vec<String>,
-    /// Reference directory laid out like iGenomes GATK.GRCh38, or a GRCh38 FASTA file with an adjacent .fai index when using `--caller deepvariant`.
+    /// Reference directory laid out like iGenomes GATK.GRCh38, or a GRCh38 FASTA file when using `--caller deepvariant`.
     #[arg(long)]
     reference: PathBuf,
     /// Target intervals (BED), as passed to sarek with `--wes --intervals` (required for `--caller gatk`; unsupported with `--caller deepvariant`).

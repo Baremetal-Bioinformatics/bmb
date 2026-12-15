@@ -19,7 +19,7 @@
 
 Great science. Less machinery. Full measurements, dates, and platforms: [RESULTS.md](RESULTS.md) · [docs/STATUS.md](docs/STATUS.md) · [baremetalbio.dev](https://baremetalbio.dev/).
 
-[Proposed roadmap to v1.0](docs/ROADMAP.md)
+[Roadmap to v1.0](docs/ROADMAP.md)
 
 ## Quick start
 

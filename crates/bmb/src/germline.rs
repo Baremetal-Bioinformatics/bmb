@@ -56,7 +56,7 @@ pub(crate) struct Args {
     /// Lane names as in the samplesheet, one per FASTQ pair (default L1, L2, ...).
     #[arg(long = "lane")]
     lanes: Vec<String>,
-    /// Reference directory laid out like iGenomes GATK.GRCh38, or a GRCh38 FASTA file when using `--caller deepvariant`.
+    /// Reference directory laid out like iGenomes GATK.GRCh38, or a GRCh38 FASTA file with an adjacent .fai index when using `--caller deepvariant`.
     #[arg(long)]
     reference: PathBuf,
     /// Target intervals (BED), as passed to sarek with `--wes --intervals` (required for `--caller gatk`; unsupported with `--caller deepvariant`).
@@ -458,7 +458,7 @@ impl Args {
         })();
         match result {
             Ok(Some(status)) => status,
-            Err(error) if plan_options.plan => plan_options.fail(error),
+            Err(error) if plan_options.plan => plan_options.fail(&run, error),
             result => run.finish("run", result.map(|_| ())),
         }
     }

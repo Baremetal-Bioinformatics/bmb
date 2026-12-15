@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use crate::doctor::{FitEntry, FitTiming, HardwareProfile};
 use crate::exit_status::{Error, Status};
-use crate::run_summary::{Device, bytes_json, path_json};
+use crate::run_summary::{Device, Run, bytes_json, path_json, with_suffix};
 use crate::verify::report::Json;
 
 pub(crate) const FLAG: &str = "plan";
@@ -31,9 +31,9 @@ pub(crate) struct Plan<'a> {
 }
 
 impl Options {
-    pub fn print(&self, plan: &Plan<'_>) {
+    pub fn print(&self, run: &Run, plan: &Plan<'_>) {
         if self.json {
-            let json = Json::obj(vec![
+            let json = run.report(vec![
                 ("schema", Json::str(SCHEMA)),
                 ("status", Json::str("ready")),
                 ("exit_code", Json::Int(Status::Ok as i64)),
@@ -109,7 +109,7 @@ impl Options {
         }
     }
 
-    pub fn fail(&self, error: Error) -> ExitCode {
+    pub fn fail(&self, run: &Run, error: Error) -> ExitCode {
         let status = if error.status == Status::Runtime {
             Status::Environment
         } else {
@@ -118,7 +118,7 @@ impl Options {
         if self.json {
             print!(
                 "{}",
-                Json::obj(vec![
+                run.report(vec![
                     ("schema", Json::str(SCHEMA)),
                     ("status", Json::str("failed")),
                     ("exit_code", Json::Int(status as i64)),
@@ -249,7 +249,7 @@ pub(crate) fn gatk(
         if !no_summary {
             outputs.push(args.outdir.join(crate::run_summary::FILE_NAME));
         }
-        options.print(&Plan {
+        options.print(run, &Plan {
             caller: "gatk",
             device: preflight.device,
             profile: run.profile.as_deref(),
@@ -286,6 +286,26 @@ pub(crate) fn deepvariant(
         readable_file(path).map_err(Error::input)?;
     }
     check_output_path(outdir)?;
+    let fai = with_suffix(&cfg.ref_fasta, ".fai");
+    run.inputs([&fai]);
+    let contents = std::fs::read_to_string(&fai)
+        .map_err(|e| Error::input(format!("{}: {e}", fai.display())))?;
+    let summary = bmb_dv::index::classify_fai(&contents)
+        .map_err(|e| Error::input(format!("{}: {e}", fai.display())))?;
+    if options.plan && !options.json {
+        for (label, group) in [
+            ("Called", &summary.called),
+            ("Excluded ALT/HLA", &summary.alt_hla),
+            ("Dropped non-primary", &summary.dropped),
+        ] {
+            println!("{label}: {} contigs ({} bp) {}", group.names.len(), group.bp,
+                group.names.join(", "));
+        }
+    }
+    for warning in &summary.warnings {
+        eprintln!("DeepVariant warning: {warning}");
+    }
+    run.contigs = Some(summary);
     let device = bmb_gpu::dv::dv_is_available()
         .then(Device::gpu)
         .flatten()
@@ -311,7 +331,7 @@ pub(crate) fn deepvariant(
         if !no_summary {
             outputs.push(outdir.join(crate::run_summary::FILE_NAME));
         }
-        options.print(&Plan {
+        options.print(run, &Plan {
             caller: "deepvariant",
             device,
             profile: None,
@@ -333,4 +353,46 @@ pub(crate) fn deepvariant(
         None => run.stages.begin(stage),
     })?;
     Ok(None)
+}
+
+#[test]
+fn deepvariant_cli_checks_contigs_before_device() {
+    use clap::Parser;
+    use std::fs;
+
+    if bmb_gpu::dv::dv_is_available() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("bmb-dv-plan-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let fasta = dir.join("tiny.fa");
+    let fai = with_suffix(&fasta, ".fai");
+    let reads = dir.join("reads.fq");
+    let out = dir.join("out");
+    fs::write(&reads, "@r\nA\n+\nI\n").unwrap();
+    let invoke = |extra: &[&str]| {
+        let args = [
+            "bmb", "germline", "--caller", "deepvariant", "--sample", "test",
+            "--prefix", "test", "--fastq1", reads.to_str().unwrap(),
+            "--fastq2", reads.to_str().unwrap(), "--reference", fasta.to_str().unwrap(),
+            "--outdir", out.to_str().unwrap(),
+        ];
+        let cli = crate::Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).unwrap();
+        let crate::Command::Germline(args) = cli.command else { panic!() };
+        args.run()
+    };
+    fs::write(&fasta, ">23\nA\n").unwrap();
+    fs::write(&fai, "23\t1\t4\t1\t2\n").unwrap();
+    assert_eq!(invoke(&["--plan"]), ExitCode::from(3));
+    fs::write(&fasta, ">23\nA\n>1\nC\n").unwrap();
+    fs::write(&fai, "23\t1\t4\t1\t2\n1\t1\t9\t1\t2\n").unwrap();
+    assert_eq!(invoke(&["--plan", "--json"]), ExitCode::from(4));
+    assert!(!out.exists());
+    assert_eq!(invoke(&[]), ExitCode::from(4));
+    let report: serde_json::Value = serde_json::from_slice(
+        &fs::read(out.join("run.json")).unwrap(),
+    ).unwrap();
+    assert_eq!(report["contigs"]["dropped"]["names"][0], "23");
+    assert_eq!(report["contigs"]["grch38_length_mismatches"][0], "1");
+    fs::remove_dir_all(dir).unwrap();
 }

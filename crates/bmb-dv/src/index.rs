@@ -180,6 +180,122 @@ pub fn default_cache_path(ref_digest: &[u8; 32]) -> io::Result<PathBuf> {
     )))
 }
 
+fn excluded(name: &str) -> bool {
+    name.ends_with("_alt") || name.starts_with("HLA-")
+}
+
+// GRCh38 primary sequence lengths in PRIMARY_CONTIG_SPEC order.
+const GRCH38_BP: [u32; N_PRIMARY_CONTIGS] = [
+    248956422, 242193529, 198295559, 190214555, 181538259, 170805979,
+    159345973, 145138636, 138394717, 133797422, 135086622, 133275309,
+    114364328, 107043718, 101991189, 90338345, 83257441, 80373285,
+    58617616, 64444167, 46709983, 50818468, 156040895, 57227415, 16569,
+];
+
+#[derive(Default)]
+pub struct ContigGroup {
+    pub names: Vec<String>,
+    pub bp: u64,
+}
+
+#[derive(Default)]
+pub struct ContigSummary {
+    pub called: ContigGroup,
+    pub alt_hla: ContigGroup,
+    pub dropped: ContigGroup,
+    pub length_mismatches: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Classify FAI names and lengths using the index's first-match alias policy.
+pub fn classify_fai(fai: &str) -> io::Result<ContigSummary> {
+    let mut names = Vec::new();
+    let mut lengths = Vec::new();
+    for (i, line) in fai.lines().enumerate() {
+        let mut fields = line.split('\t');
+        let name = fields.next().unwrap_or_default();
+        let bp = fields.next().and_then(|s| s.parse::<u32>().ok())
+            .filter(|&bp| bp > 0 && !name.is_empty())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData,
+                format!("invalid contig name or length on line {}", i + 1)))?;
+        names.push(name.to_owned());
+        lengths.push(bp);
+    }
+    let (_, slots) = resolve_primary_contigs(&names)?;
+    let mut summary = ContigSummary::default();
+    for ((name, bp), slot) in names.into_iter().zip(lengths).zip(slots) {
+        let group = if slot.is_some() {
+            // Slots are compacted when chromosomes are absent.
+            let index = PRIMARY_CONTIG_SPEC.iter()
+                .position(|&(a, b)| name == a || name == b).unwrap();
+            if bp != GRCH38_BP[index] {
+                summary.length_mismatches.push(name.clone());
+            }
+            &mut summary.called
+        } else if excluded(&name) {
+            &mut summary.alt_hla
+        } else {
+            &mut summary.dropped
+        };
+        group.bp += u64::from(bp);
+        group.names.push(name);
+    }
+    if !summary.dropped.names.is_empty() || !summary.alt_hla.names.is_empty() {
+        summary.warnings.push(format!(
+            "Dropped {} non-primary contigs ({} bp) from calling and excluded {} ALT/HLA contigs ({} bp)",
+            summary.dropped.names.len(), summary.dropped.bp,
+            summary.alt_hla.names.len(), summary.alt_hla.bp,
+        ));
+    }
+    if !summary.length_mismatches.is_empty() {
+        summary.warnings.push(format!("Called contig lengths differ from GRCh38: {}",
+            summary.length_mismatches.join(", ")));
+    }
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod fai_tests {
+    use super::*;
+
+    #[test]
+    fn grch38_aliases_preserve_primary_order() {
+        for ucsc in [true, false] {
+            let names: Vec<_> = PRIMARY_CONTIG_SPEC.iter().rev()
+                .map(|&(a, b)| if ucsc { a } else { b }.to_owned()).collect();
+            let fai: String = names.iter().zip(GRCH38_BP.iter().rev())
+                .map(|(name, bp)| format!("{name}\t{bp}\t0\t60\t61\n")).collect();
+            let summary = classify_fai(&fai).unwrap();
+            assert_eq!(summary.called.names, names);
+            assert!(summary.warnings.is_empty());
+            assert_eq!(resolve_primary_contigs(&summary.called.names).unwrap().0,
+                (0..25).rev().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn numeric_assembly_discloses_uncalled_bases() {
+        let fai: String = (1..=30).map(|i| format!("{i}\t10\t0\t10\t11\n")).collect();
+        let summary = classify_fai(&fai).unwrap();
+        assert_eq!(summary.called.bp, 220);
+        assert_eq!(summary.dropped.names.len(), 8);
+        assert_eq!(summary.dropped.bp, 80);
+        assert_eq!(summary.length_mismatches.len(), 22);
+        assert_eq!(summary.warnings.len(), 2);
+    }
+
+    #[test]
+    fn sparse_aliases_and_exclusions() {
+        let s = classify_fai("MT\t16569\nchrM\t1\nHLA-A\t2\nx_alt\t3\n").unwrap();
+        assert_eq!(s.called.names, ["MT"]);
+        assert_eq!(s.dropped.names, ["chrM"]);
+        assert_eq!(s.alt_hla.bp, 5);
+        assert!(s.length_mismatches.is_empty());
+        assert!(classify_fai("scaffold\t1\n").is_err());
+        assert!(classify_fai("chr1\tbad\n").is_err());
+    }
+}
+
 /// Resolve primary contigs by name (never by positional index) in canonical order
 /// `chr1..chr22, chrX, chrY, chrM` (or Ensembl `1..22, X, Y, MT`).
 pub fn resolve_primary_contigs(
@@ -687,8 +803,6 @@ impl MinimizerIndex {
         let mut cur_seq: Vec<u8> = Vec::new();
         let mut keep = false;
 
-        let is_keep = |nm: &str| !nm.ends_with("_alt") && !nm.starts_with("HLA-");
-
         for line in reader.split(b'\n') {
             let mut line = line?;
             if line.last() == Some(&b'\r') {
@@ -707,7 +821,7 @@ impl MinimizerIndex {
                     .position(|&b| b == b' ' || b == b'\t')
                     .unwrap_or(header.len());
                 cur_name = String::from_utf8_lossy(&header[..end]).into_owned();
-                keep = is_keep(&cur_name);
+                keep = !excluded(&cur_name);
             } else if keep {
                 cur_seq.extend(line.iter().map(|&b| base_to_2bit(b)));
             }

@@ -19,6 +19,8 @@
 
 Great science. Less machinery. Full measurements, dates, and platforms: [RESULTS.md](RESULTS.md) · [docs/STATUS.md](docs/STATUS.md) · [baremetalbio.dev](https://baremetalbio.dev/).
 
+[Roadmap to v1.0](docs/ROADMAP.md)
+
 ## Quick start
 
 The full walkthrough, from build to first VCF, is [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md). Each pipeline has a guide in [docs/pipelines/](docs/README.md#use-bmb), and every page is indexed in [docs/README.md](docs/README.md).

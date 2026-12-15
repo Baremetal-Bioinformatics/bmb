@@ -578,7 +578,9 @@ fn deepvariant_flags_rejected_outside_deepvariant() {
     let dv_ref = scratch.0.join("dv_ref.fasta");
     fs::write(&dv_r1, b"").unwrap();
     fs::write(&dv_r2, b"").unwrap();
-    fs::write(&dv_ref, b"").unwrap();
+    // Supply an indexed primary contig so the plan reaches device/model preflight.
+    fs::write(&dv_ref, b">chr1\nA\n").unwrap();
+    fs::write(scratch.0.join("dv_ref.fasta.fai"), b"chr1\t1\t6\t1\t2\n").unwrap();
     let out_dv = scratch.0.join("out-dv");
     let output = bmb()
         .arg("germline")
@@ -599,8 +601,8 @@ fn deepvariant_flags_rejected_outside_deepvariant() {
         .args(["--plan", "--json"])
         .output()
         .unwrap();
-    let code = output.status.code().unwrap_or(-1);
-    assert_ne!(code, 3);
+    // No models are installed in this scratch directory, even on GPU hosts.
+    expect_code(&output, 4);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("unsupported option"));
 }

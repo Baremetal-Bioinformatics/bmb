@@ -35,7 +35,13 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release -p bmb ${{ matrix.features }} --locked
+        run: |
+          # Override the Spark-specific target-cpu=native in .cargo/config.toml.
+          # The Linux ARM archive must run on baseline Armv8-A without SVE.
+          if [[ "${{ matrix.target }}" == aarch64-unknown-linux-gnu ]]; then
+            export RUSTFLAGS="-C target-cpu=generic"
+          fi
+          cargo build --release -p bmb ${{ matrix.features }} --locked
       - name: Package tarball and SHA-256
         run: |
           tag=dev

@@ -209,6 +209,45 @@ fn flat_fasta_reference_plans_runs_and_fails_cleanly() {
     command.arg("--bwa-index").arg(index.join("missing"));
     let (output, _) = plan(command);
     expect_code(&output, 3);
+    // Two equal-sized sequences make a swapped index invisible to size checks.
+    let tiny = scratch.0.join("tiny");
+    let reference = flat_copy(&tree, &tiny);
+    fs::write(&reference, ">chr1\nACGT\n>chr2\nTGCA\n").unwrap();
+    let fai = tiny.join("genome.fa.fai");
+    let dict = tiny.join("genome.dict");
+    let ann = index.join("other.ann");
+    fs::write(&fai, "chr1\t4\t6\t4\t5\nchr2\t4\t17\t4\t5\n").unwrap();
+    fs::write(&dict, "@SQ\tSN:chr1\tLN:4\n@SQ\tSN:chr2\tLN:4\n").unwrap();
+    fs::write(&ann, "8 2 11\n0 chr1\n0 4 0\n0 chr2\n4 4 0\n").unwrap();
+    for (i, (path, bad)) in [
+        (&fai, "chr2\t4\t6\t4\t5\nchr1\t4\t17\t4\t5\n"),
+        (&fai, "chr1\t4\t6\t4\t5\nchr2\t4\t16\t4\t5\n"),
+        (&fai, "chr1\t4\t6\t4\t5\n"),
+        (&dict, "@SQ\tSN:chr1\tLN:4\n@SQ\tSN:chr1\tLN:4\n"),
+        (&dict, "@SQ\tSN:chr1\tLN:5\n@SQ\tSN:chr2\tLN:4\n"),
+        (&dict, "@SQ\tSN:chr1\tLN:4\tLN:4\n"),
+        (&ann, "8 2 11\n0 chr1\n0 4 0\n0 chr3\n4 4 0\n"),
+        (&ann, "8 2 11\n0 chr1\n0 4 0\n0 chr2\n3 4 0\n"),
+        (&ann, "8 2 11\n0 chr1\n0 4 0\n0 chr2\n"),
+    ].into_iter().enumerate() {
+        let original = fs::read(path).unwrap();
+        fs::write(path, bad).unwrap();
+        let out = scratch.0.join(format!("mismatch-{i}"));
+        for planning in [true, false] {
+            let mut cmd = germline(&reference, &out, true, true);
+            cmd.arg("--bwa-index").arg(index.join("other"));
+            if planning {
+                cmd.args(["--plan", "--json"]);
+            }
+            let output = cmd.output().unwrap();
+            expect_code(&output, 3);
+            let diagnostic = String::from_utf8_lossy(if planning { &output.stdout } else { &output.stderr });
+            assert!(diagnostic.contains(path.to_str().unwrap()), "{diagnostic}");
+            assert!(!out.join("mapped").exists() && !out.join("stages.tsv").exists());
+            assert_eq!(out.exists(), !planning);
+        }
+        fs::write(path, original).unwrap();
+    }
     let output = bmb()
         .args(["germline", "--caller", "deepvariant", "--fastq1", "a", "--fastq2", "b"])
         .arg("--reference")

@@ -101,6 +101,12 @@ bmb germline --profile auto \
   --targets targets.bed --sample PATIENT1_S1 --prefix S1 --outdir out/ --plan
 ```
 
+For both layouts, preflight checks the FASTA header positions and sequence boundaries,
+then compares ordered names and lengths in the FASTA index, dictionary and selected
+BWA `.ann`, including cumulative BWA offsets. Resume steps only check the files
+they consume. These checks cannot detect a base substitution or a different binary
+index with the same metadata. Verify file digests against a trusted manifest for that.
+
 The layout changes only where the files are read from. With the same iGenomes GRCh38 files
 renamed into a flat layout, the VCF is byte-identical to a directory run; a synthetic
 fixture test checks this. Any other FASTA, GRCh38 build or species is untested: the run

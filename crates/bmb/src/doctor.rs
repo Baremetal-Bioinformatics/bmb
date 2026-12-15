@@ -435,11 +435,26 @@ fn micro_bench_json(b: &BenchResult) -> Json {
 }
 
 fn build_hint(host: &Host) -> Option<String> {
-    if host.gpu_backend == "none" && host.arch == "aarch64" && host.os.starts_with("macOS") {
+    use bmb_gpu::{GpuError, metal_status};
+    if host.gpu_compiled_backend == "none" && host.arch == "aarch64" && host.os.starts_with("macOS") {
         return Some(
             "This binary was built without Metal. Rebuild with `cargo build --release -p bmb --features metal` to enable Apple Silicon GPU acceleration."
                 .to_owned(),
         );
+    }
+    if let Some(err) = &host.gpu_init_error {
+        let backend = &host.gpu_compiled_backend;
+        return Some(match err {
+            GpuError::Metal(metal_status::NM_LIBRARY) => format!(
+                "This binary was built with Metal, but its embedded metallib failed to load ({err}), so the GPU is not used. Check the Metal loader diagnostic. If the shaders require a newer OS, update macOS or rebuild on this Mac with `cargo build --release -p bmb --features metal`."
+            ),
+            GpuError::Metal(metal_status::NM_NO_DEVICE) => format!(
+                "This binary was built with Metal, but no Metal device or command queue could be opened ({err}), so the GPU is not used. Run bmb in a session with GPU access and check device availability."
+            ),
+            _ => format!(
+                "This binary was built with {backend}, but the GPU failed to initialize ({err}), so the GPU is not used."
+            ),
+        });
     }
     if host.gpu_backend == "cuda" && host.gpu_pageable_memory == Some(false) {
         let vram_note = match host.gpu_working_set_gib {
@@ -453,6 +468,54 @@ fn build_hint(host: &Host) -> Option<String> {
         ));
     }
     None
+}
+
+fn host_json(host: &Host) -> Json {
+    Json::obj(vec![
+        ("arch", Json::str(&host.arch)),
+        ("cpu", Json::str(&host.cpu)),
+        ("cores", Json::Int(host.cores as i64)),
+        (
+            "p_cores",
+            host.p_cores.map_or(Json::Null, |n| Json::Int(n as i64)),
+        ),
+        (
+            "e_cores",
+            host.e_cores.map_or(Json::Null, |n| Json::Int(n as i64)),
+        ),
+        ("memory_gib", Json::Int(host.memory_gib as i64)),
+        ("gpu", Json::opt_str(host.gpu.as_deref())),
+        ("gpu_backend", Json::str(&host.gpu_backend)),
+        ("gpu_compiled_backend", Json::str(&host.gpu_compiled_backend)),
+        (
+            "gpu_init_error",
+            Json::opt_str(host.gpu_init_error.as_ref().map(|e| e.to_string()).as_deref()),
+        ),
+        (
+            "gpu_cores",
+            host.gpu_cores.map_or(Json::Null, |n| Json::Int(n as i64)),
+        ),
+        (
+            "gpu_working_set_gib",
+            host.gpu_working_set_gib
+                .map_or(Json::Null, |n| Json::Int(n as i64)),
+        ),
+        (
+            "gpu_max_buffer_gib",
+            host.gpu_max_buffer_gib
+                .map_or(Json::Null, |n| Json::Int(n as i64)),
+        ),
+        (
+            "gpu_pageable_memory",
+            match host.gpu_pageable_memory {
+                Some(true) => Json::str("true"),
+                Some(false) => Json::str("false"),
+                None => Json::Null,
+            },
+        ),
+        ("os", Json::str(&host.os)),
+        ("kernel", Json::str(&host.kernel)),
+    ])
 }
 
 fn format_env_prefix(profile: &HardwareProfile) -> String {
@@ -577,49 +640,7 @@ pub fn run(args: &DoctorArgs) -> ExitCode {
                     ("features", Json::Arr(features)),
                 ]),
             ),
-            (
-                "host",
-                Json::obj(vec![
-                    ("arch", Json::str(&host.arch)),
-                    ("cpu", Json::str(&host.cpu)),
-                    ("cores", Json::Int(host.cores as i64)),
-                    (
-                        "p_cores",
-                        host.p_cores.map_or(Json::Null, |n| Json::Int(n as i64)),
-                    ),
-                    (
-                        "e_cores",
-                        host.e_cores.map_or(Json::Null, |n| Json::Int(n as i64)),
-                    ),
-                    ("memory_gib", Json::Int(host.memory_gib as i64)),
-                    ("gpu", Json::opt_str(host.gpu.as_deref())),
-                    ("gpu_backend", Json::str(&host.gpu_backend)),
-                    (
-                        "gpu_cores",
-                        host.gpu_cores.map_or(Json::Null, |n| Json::Int(n as i64)),
-                    ),
-                    (
-                        "gpu_working_set_gib",
-                        host.gpu_working_set_gib
-                            .map_or(Json::Null, |n| Json::Int(n as i64)),
-                    ),
-                    (
-                        "gpu_max_buffer_gib",
-                        host.gpu_max_buffer_gib
-                            .map_or(Json::Null, |n| Json::Int(n as i64)),
-                    ),
-                    (
-                        "gpu_pageable_memory",
-                        match host.gpu_pageable_memory {
-                            Some(true) => Json::str("true"),
-                            Some(false) => Json::str("false"),
-                            None => Json::Null,
-                        },
-                    ),
-                    ("os", Json::str(&host.os)),
-                    ("kernel", Json::str(&host.kernel)),
-                ]),
-            ),
+            ("host", host_json(&host)),
             (
                 "checks",
                 Json::obj(vec![
@@ -729,12 +750,16 @@ pub fn run(args: &DoctorArgs) -> ExitCode {
                 .map_or_else(String::new, |g| format!(", {g} GiB working set"));
             println!("  GPU:      {name} [backend: {}{cores}{ws}]", host.gpu_backend);
         }
-        None => {
-            println!(
+        None => match &host.gpu_init_error {
+            Some(err) => println!(
+                "  GPU:      none active (compiled backend: {}; init failed: {err})",
+                host.gpu_compiled_backend
+            ),
+            None => println!(
                 "  GPU:      none active (compiled backend: {})",
-                host::compiled_gpu_backend()
-            );
-        }
+                host.gpu_compiled_backend
+            ),
+        },
     }
     println!("  OS:       {} (kernel {})", host.os, host.kernel);
 
@@ -814,6 +839,8 @@ mod tests {
             memory_gib: mem,
             gpu: (backend != "none").then(|| "Test GPU".to_owned()),
             gpu_backend: backend.to_owned(),
+            gpu_compiled_backend: backend.to_owned(),
+            gpu_init_error: None,
             gpu_cores: Some(20),
             gpu_working_set_gib: Some(mem),
             gpu_max_buffer_gib: None,
@@ -918,5 +945,102 @@ mod tests {
         };
         let rendered_active = micro_bench_json(&active).render();
         assert!(rendered_active.contains("\"gpu_skip_reason\": null"));
+    }
+
+    /// An Apple Silicon Mac as `host::probe` would report it for a binary
+    /// built with `compiled` whose device query returned `init`.
+    fn mac_host(compiled: &str, init: Result<(), bmb_gpu::GpuError>) -> Host {
+        let mut h = fake_host("aarch64", 24, "metal");
+        h.os = "macOS 26.1 (25B78)".to_owned();
+        h.gpu_compiled_backend = compiled.to_owned();
+        if compiled == "none" || init.is_err() {
+            h.gpu = None;
+            h.gpu_backend = "none".to_owned();
+            h.gpu_cores = None;
+            h.gpu_working_set_gib = None;
+            h.gpu_pageable_memory = None;
+        }
+        h.gpu_init_error = init.err();
+        h
+    }
+
+    /// The sealed report fields that depend on the host, as `run` builds them.
+    fn sealed_host_report(host: &Host) -> String {
+        let hint = build_hint(host);
+        let (text, _) = report::seal(Json::obj(vec![
+            ("schema", Json::str(DOCTOR_SCHEMA)),
+            ("host", host_json(host)),
+            ("hint", Json::opt_str(hint.as_deref())),
+            ("report_sha256", Json::str("")),
+        ]));
+        assert_eq!(report::check_seal(&text), Some(true), "{text}");
+        text
+    }
+
+    #[test]
+    fn cpu_only_mac_build_is_told_to_rebuild_with_metal() {
+        let host = mac_host("none", Ok(()));
+        let hint = build_hint(&host).expect("hint");
+        assert!(hint.starts_with("This binary was built without Metal."), "{hint}");
+        assert!(hint.contains("--features metal"), "{hint}");
+        let text = sealed_host_report(&host);
+        assert!(text.contains("\"gpu_compiled_backend\": \"none\""), "{text}");
+        assert!(text.contains("\"gpu_init_error\": null"), "{text}");
+    }
+
+    #[test]
+    fn metal_build_without_a_device_is_not_told_to_rebuild() {
+        use bmb_gpu::{GpuError, metal_status};
+        let host = mac_host("metal", Err(GpuError::Metal(metal_status::NM_NO_DEVICE)));
+        let hint = build_hint(&host).expect("hint");
+        assert!(hint.starts_with("This binary was built with Metal"), "{hint}");
+        assert!(hint.contains("NM_NO_DEVICE"), "{hint}");
+        assert!(hint.contains("session with GPU access"), "{hint}");
+        assert!(!hint.contains("built without Metal"), "{hint}");
+        let text = sealed_host_report(&host);
+        assert!(text.contains("\"gpu_backend\": \"none\""), "{text}");
+        assert!(text.contains("\"gpu_compiled_backend\": \"metal\""), "{text}");
+        assert!(
+            text.contains("\"gpu_init_error\": \"Metal shim error 1001 (NM_NO_DEVICE: "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn metal_build_whose_metallib_fails_to_load_names_the_cause() {
+        use bmb_gpu::{GpuError, metal_status};
+        let host = mac_host("metal", Err(GpuError::Metal(metal_status::NM_LIBRARY)));
+        let hint = build_hint(&host).expect("hint");
+        assert!(hint.starts_with("This binary was built with Metal"), "{hint}");
+        assert!(hint.contains("metallib failed to load"), "{hint}");
+        assert!(hint.contains("update macOS"), "{hint}");
+        assert!(!hint.contains("built without Metal"), "{hint}");
+        let text = sealed_host_report(&host);
+        assert!(
+            text.contains("\"gpu_init_error\": \"Metal shim error 1002 (NM_LIBRARY: "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn working_metal_build_has_no_hint() {
+        let host = mac_host("metal", Ok(()));
+        assert_eq!(build_hint(&host), None);
+        let text = sealed_host_report(&host);
+        assert!(text.contains("\"gpu_backend\": \"metal\""), "{text}");
+        assert!(text.contains("\"gpu_init_error\": null"), "{text}");
+        assert!(text.contains("\"hint\": null"), "{text}");
+    }
+
+    #[test]
+    fn other_gpu_init_failures_get_a_generic_hint() {
+        let mut host = mac_host("metal", Err(bmb_gpu::GpuError::Metal(1003)));
+        let hint = build_hint(&host).expect("hint");
+        assert!(hint.contains("built with metal, but the GPU failed to initialize"), "{hint}");
+        host.arch = "x86_64".to_owned();
+        host.gpu_compiled_backend = "cuda".to_owned();
+        host.gpu_init_error = Some(bmb_gpu::GpuError::Cuda(100));
+        let hint = build_hint(&host).expect("hint");
+        assert!(hint.contains("built with cuda"), "{hint}");
     }
 }

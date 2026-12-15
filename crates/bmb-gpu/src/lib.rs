@@ -53,13 +53,61 @@ impl fmt::Display for GpuError {
             // The `hip` build reuses the CUDA variant for hipError_t values.
             #[cfg(feature = "hip")]
             GpuError::Cuda(code) => write!(f, "HIP error {code}"),
-            GpuError::Metal(code) => write!(f, "Metal shim error {code}"),
+            GpuError::Metal(code) => match metal_status::describe(*code) {
+                Some((name, what)) => write!(f, "Metal shim error {code} ({name}: {what})"),
+                None => write!(f, "Metal shim error {code}"),
+            },
             GpuError::HostMemory(message) => write!(f, "host memory allocation failed: {message}"),
         }
     }
 }
 
 impl std::error::Error for GpuError {}
+
+/// The Metal shim's status codes (`shim/metal/bmb_metal_internal.h`). They are
+/// plain integers so a CPU-only build can name a [`GpuError::Metal`] too.
+pub mod metal_status {
+    pub const NM_UNSUPPORTED: i32 = 1000;
+    pub const NM_NO_DEVICE: i32 = 1001;
+    pub const NM_LIBRARY: i32 = 1002;
+    pub const NM_PIPELINE: i32 = 1003;
+    pub const NM_WRAP: i32 = 1004;
+    pub const NM_ALLOC: i32 = 1005;
+    pub const NM_COMMAND: i32 = 1006;
+    pub const NM_INVALID: i32 = 1007;
+
+    /// The name and meaning of a shim status, or `None` for an unknown code.
+    pub fn describe(code: i32) -> Option<(&'static str, &'static str)> {
+        Some(match code {
+            NM_UNSUPPORTED => ("NM_UNSUPPORTED", "kernel not supported by the Metal backend"),
+            // nm_get also reports a failed newCommandQueue as NM_NO_DEVICE.
+            NM_NO_DEVICE => ("NM_NO_DEVICE", "no Metal device or command queue could be opened"),
+            NM_LIBRARY => ("NM_LIBRARY", "the embedded metallib failed to load"),
+            NM_PIPELINE => ("NM_PIPELINE", "a compute pipeline could not be created"),
+            NM_WRAP => (
+                "NM_WRAP",
+                "host memory could not be wrapped as a Metal buffer (larger than maxBufferLength?)",
+            ),
+            NM_ALLOC => ("NM_ALLOC", "a Metal buffer allocation failed"),
+            NM_COMMAND => ("NM_COMMAND", "a command buffer or encoder failed"),
+            NM_INVALID => ("NM_INVALID", "invalid argument to the Metal shim"),
+            _ => return None,
+        })
+    }
+}
+
+/// Set once the first failed [`GpuHostBuf::register`] has been reported.
+static REGISTER_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The warning for a buffer of `bytes` the backend refused to register.
+fn register_warning(bytes: usize, err: &GpuError) -> String {
+    format!(
+        "bmb-gpu: warning: could not register a {:.1} MiB host buffer with the GPU ({err}). \
+         Launches that read it wrap it on every call, which is slower and fails if the buffer \
+         exceeds the device's buffer limit. Later registration failures are not reported.",
+        bytes as f64 / (1u64 << 20) as f64
+    )
+}
 
 /// With `BMB_DIAG` (docs/DIAG.md): a failed GPU call is fatal, never a
 /// silent CPU fallback. A fault on a guard page leaves a sticky CUDA error,
@@ -155,8 +203,20 @@ pub struct GpuHostBuf {
 impl GpuHostBuf {
     /// Register `buf`. If the backend refuses, the buffer stays usable and
     /// unregistered: launches then wrap it per call (same results).
+    /// The first refusal in a process prints one warning to stderr.
     pub fn register(buf: bmb_mem::HostBuf) -> Self {
-        let registered = host_register(&buf);
+        let registered = match host_register(&buf) {
+            Ok(registered) => registered,
+            Err(err) => {
+                use std::sync::atomic::Ordering::Relaxed;
+                if matches!(err, GpuError::Metal(_)) && buf.accessible_len() > 0
+                    && !REGISTER_WARNED.swap(true, Relaxed)
+                {
+                    eprintln!("{}", register_warning(buf.accessible_len(), &err));
+                }
+                false
+            }
+        };
         Self { buf, registered }
     }
 
@@ -187,12 +247,15 @@ impl Drop for GpuHostBuf {
     }
 }
 
+/// `Ok(true)`: registered. `Ok(false)`: no backend to register with (not a
+/// failure). `Err`: the backend refused the buffer.
 #[cfg(any(feature = "cuda", feature = "metal"))]
-fn host_register(buf: &bmb_mem::HostBuf) -> bool {
+fn host_register(buf: &bmb_mem::HostBuf) -> Result<bool, GpuError> {
     // The mapping covers whole 2 MiB pages past `len` (only `len`'s own pages
     // with BMB_DIAG's guard pages).
     let mapped = buf.accessible_len();
-    unsafe { ffi_common::bmb_host_register(buf.as_ptr().cast(), mapped) == 0 }
+    ffi_common::check(unsafe { ffi_common::bmb_host_register(buf.as_ptr().cast(), mapped) })
+        .map(|()| true)
 }
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -201,8 +264,8 @@ fn host_unregister(buf: &bmb_mem::HostBuf) {
 }
 
 #[cfg(not(any(feature = "cuda", feature = "metal")))]
-fn host_register(_buf: &bmb_mem::HostBuf) -> bool {
-    false
+fn host_register(_buf: &bmb_mem::HostBuf) -> Result<bool, GpuError> {
+    Ok(false)
 }
 
 #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -924,7 +987,7 @@ mod ffi_common {
             code => Err(GpuError::Cuda(code)),
             // NM_UNSUPPORTED: a kernel the Metal shim has not ported.
             #[cfg(feature = "metal")]
-            1000 => Err(GpuError::Unavailable),
+            super::metal_status::NM_UNSUPPORTED => Err(GpuError::Unavailable),
             #[cfg(feature = "metal")]
             code => Err(GpuError::Metal(code)),
         }
@@ -1854,6 +1917,57 @@ mod tests {
             engine.compute(&[input], &mut out),
             Err(GpuError::Unavailable)
         ));
+    }
+
+    #[test]
+    fn metal_status_names_match_the_shim_header() {
+        let header = include_str!("../shim/metal/bmb_metal_internal.h");
+        let mut seen = 0;
+        for line in header.lines() {
+            let Some((name, code)) = line.trim().trim_end_matches(',').split_once(" = ") else {
+                continue;
+            };
+            let Ok(code) = code.parse::<i32>() else { continue };
+            if code == 0 {
+                assert_eq!(name, "NM_OK");
+                continue;
+            }
+            let (described, _) = metal_status::describe(code)
+                .unwrap_or_else(|| panic!("{name} = {code} has no description"));
+            assert_eq!(described, name, "status {code}");
+            seen += 1;
+        }
+        assert_eq!(seen, 8, "every NM_* status in bmb_metal_internal.h is named");
+        assert_eq!(metal_status::describe(42), None);
+    }
+
+    #[test]
+    fn metal_errors_display_their_name() {
+        assert_eq!(
+            GpuError::Metal(metal_status::NM_LIBRARY).to_string(),
+            "Metal shim error 1002 (NM_LIBRARY: the embedded metallib failed to load)"
+        );
+        assert!(GpuError::Metal(metal_status::NM_NO_DEVICE)
+            .to_string()
+            .contains("no Metal device or command queue"));
+        assert_eq!(GpuError::Metal(9).to_string(), "Metal shim error 9");
+    }
+
+    #[test]
+    fn register_warning_names_size_and_cause() {
+        let w = register_warning(3 << 30, &GpuError::Metal(metal_status::NM_WRAP));
+        assert!(w.starts_with("bmb-gpu: warning: could not register a 3072.0 MiB host buffer"), "{w}");
+        assert!(w.contains("NM_WRAP"), "{w}");
+        assert!(w.contains("maxBufferLength"), "{w}");
+        assert!(w.contains("wrap it on every call"), "{w}");
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    #[test]
+    fn register_without_a_backend_is_not_a_failure() {
+        let buf = GpuHostBuf::register(bmb_mem::HostBuf::new(1 << 20).unwrap());
+        assert!(!buf.is_registered());
+        assert!(!REGISTER_WARNED.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[cfg(any(feature = "cuda", feature = "metal"))]

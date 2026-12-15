@@ -16,7 +16,13 @@ pub struct Host {
     pub e_cores: Option<usize>,
     pub memory_gib: u64,
     pub gpu: Option<String>,
+    /// The backend in use: the compiled one if its device opened, else `none`.
     pub gpu_backend: String,
+    /// The backend this binary was built with (`compiled_gpu_backend`).
+    pub gpu_compiled_backend: String,
+    /// Why the compiled backend's device failed to open; `None` when it opened
+    /// or when no backend was compiled in.
+    pub gpu_init_error: Option<bmb_gpu::GpuError>,
     pub gpu_cores: Option<i32>,
     pub gpu_working_set_gib: Option<u64>,
     pub gpu_max_buffer_gib: Option<u64>,
@@ -210,12 +216,14 @@ fn kernel() -> String {
 
 pub fn probe() -> Host {
     let (p_cores, e_cores) = core_topology();
-    let gpu_info = bmb_gpu::device_info(0).ok();
-    let gpu_backend = if gpu_info.is_some() {
-        compiled_gpu_backend().to_owned()
-    } else {
-        "none".to_owned()
+    let compiled = compiled_gpu_backend();
+    let (gpu_info, gpu_init_error) = match bmb_gpu::device_info(0) {
+        Ok(info) => (Some(info), None),
+        // Without a compiled backend every call is Unavailable: not a failure.
+        Err(_) if compiled == "none" => (None, None),
+        Err(e) => (None, Some(e)),
     };
+    let gpu_backend = if gpu_info.is_some() { compiled } else { "none" }.to_owned();
     let gpu = gpu_info.as_ref().map(|i| i.name.clone());
     let gpu_cores = gpu_info.as_ref().map(|i| i.multiprocessors);
     let gpu_working_set_gib = gpu_info
@@ -234,6 +242,8 @@ pub fn probe() -> Host {
         memory_gib: memory_gib(),
         gpu,
         gpu_backend,
+        gpu_compiled_backend: compiled.to_owned(),
+        gpu_init_error,
         gpu_cores,
         gpu_working_set_gib,
         gpu_max_buffer_gib,
@@ -272,5 +282,11 @@ mod tests {
         assert!(!h.os.is_empty());
         assert!(!h.kernel.is_empty());
         assert_ne!(h.cpu, "unknown", "expected a detected CPU model");
+        assert_eq!(h.gpu_compiled_backend, compiled_gpu_backend());
+        if h.gpu_compiled_backend == "none" {
+            assert_eq!(h.gpu_backend, "none");
+            assert_eq!(h.gpu_init_error, None);
+        }
+        assert!(h.gpu.is_none() || h.gpu_init_error.is_none());
     }
 }

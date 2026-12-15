@@ -227,8 +227,8 @@ class AgentFactoryLocalTests(unittest.TestCase):
         self.assertEqual(local.build_agent_command("codex", prompt="hi", fallback_summary=fb, env={})[:2], ["codex", "exec"])
         self.assertEqual(local.build_agent_command("gemini", prompt="hi", fallback_summary=fb, env={})[0], "gemini")
         self.assertEqual(
-            local.build_agent_command("gemini", prompt="hi", fallback_summary=fb, env={"BMB_GEMINI_CMD": "my-gemini --yolo"}),
-            ["my-gemini", "--yolo", "hi"],
+            local.build_agent_command("gemini", prompt="hi", fallback_summary=fb, env={"BMB_GEMINI_CMD": "agy --mode accept-edits --disable-slash-commands -p"}),
+            ["agy", "--mode", "accept-edits", "--disable-slash-commands", "-p", "hi"],
         )
 
     @staticmethod
@@ -306,14 +306,26 @@ class AgentFactoryLocalTests(unittest.TestCase):
             "  Host:     Apple M4 Max (64 GiB, backend: metal)\n"
         )
         return [
+            self._proc(stdout=""),
             self._proc(stdout=ws_out),
             self._proc(stdout=gpu_out),
             self._proc(stdout=align_out),
             self._proc(stdout=dv_out),
-            self._proc(stdout=""),
             self._proc(stdout=self._doctor_json()),
             self._proc(stdout=bench_out),
         ]
+
+    def test_metal_build_failure_stops_before_fixtures(self) -> None:
+        with mock.patch.object(local.subprocess, "run", return_value=self._proc(stdout="", returncode=101)) as run:
+            ok, reports = local.run_local_gates(
+                Path("/tmp/wt"), lock_path="/tmp/test.lock", run_metal_gate=True, system="Darwin",
+            )
+        self.assertFalse(ok)
+        run.assert_called_once()
+        self.assertIn("cargo build --release", reports[0])
+
+    def test_bench_pass_without_backend_is_insufficient(self) -> None:
+        self.assertFalse(local.validate_bench_quick("bmb bench: PASS")[0])
 
     def test_run_local_gates_metal_happy_path(self) -> None:
         responses = self._happy_metal_outputs()
@@ -329,14 +341,16 @@ class AgentFactoryLocalTests(unittest.TestCase):
         cmds = [call.args[0] for call in m_run.call_args_list]
         for cmd in cmds:
             self.assertEqual(cmd[:3], ["lockf", "-k", "/tmp/test.lock"])
-        self.assertEqual(cmds[0][3:], ["cargo", "test", "--workspace", "--locked"])
-        self.assertEqual(cmds[1][3:], ["cargo", "test", "-p", "bmb-gpu", "--features", "metal", "--locked"])
-        self.assertEqual(cmds[2][3:], ["cargo", "test", "-p", "bmb-align", "--features", "metal", "--locked"])
+        self.assertEqual(cmds[0][3:], ["cargo", "build", "--release", "-p", "bmb", "--features", "metal", "--locked"])
+        gate_env = m_run.call_args_list[1].kwargs["env"]
+        self.assertEqual(gate_env["BMB_QC_BIN"], str(Path("/tmp/wt").resolve() / "target/release/bmb"))
+        self.assertEqual(cmds[1][3:], ["cargo", "test", "--workspace", "--locked"])
+        self.assertEqual(cmds[2][3:], ["cargo", "test", "-p", "bmb-gpu", "--features", "metal", "--locked"])
+        self.assertEqual(cmds[3][3:], ["cargo", "test", "-p", "bmb-align", "--features", "metal", "--locked"])
         self.assertEqual(
-            cmds[3][3:],
+            cmds[4][3:],
             ["cargo", "test", "-p", "bmb-dv", "--features", "metal", "--locked", "--", "--ignored", *local.BMB_DV_GPU_TESTS],
         )
-        self.assertEqual(cmds[4][3:], ["cargo", "build", "--release", "-p", "bmb", "--features", "metal", "--locked"])
         self.assertEqual(cmds[5][3:], ["/tmp/wt/target/release/bmb", "doctor", "--json", "--bench-mib", "64"])
         self.assertEqual(cmds[6][3:], ["/tmp/wt/target/release/bmb", "bench", "--tier", "quick"])
 
@@ -379,7 +393,7 @@ class AgentFactoryLocalTests(unittest.TestCase):
     def test_run_local_gates_rejects_zero_test_matches_and_missing_gpu_tests(self) -> None:
         # 1) Zero tests matched for bmb-dv ignored GPU tests (even with exit 0)
         responses = self._happy_metal_outputs()
-        responses[3] = self._proc(
+        responses[4] = self._proc(
             stdout="running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out; finished in 0.00s\n"
         )
         with mock.patch.object(local.subprocess, "run", side_effect=responses) as m_run:
@@ -390,12 +404,12 @@ class AgentFactoryLocalTests(unittest.TestCase):
                 system="Darwin",
             )
         self.assertFalse(ok)
-        self.assertEqual(m_run.call_count, 4)
+        self.assertEqual(m_run.call_count, 5)
         self.assertIn("expected at least 3 passed tests, got 0", "\n".join(reports))
 
         # 2) bmb-gpu runs only CPU-only stub/unit tests, omitting Metal GPU tests
         responses = self._happy_metal_outputs()
-        responses[1] = self._proc(
+        responses[2] = self._proc(
             stdout="running 1 test\ntest tests::stub_reports_unavailable ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
         )
         with mock.patch.object(local.subprocess, "run", side_effect=responses) as m_run:
@@ -406,12 +420,12 @@ class AgentFactoryLocalTests(unittest.TestCase):
                 system="Darwin",
             )
         self.assertFalse(ok)
-        self.assertEqual(m_run.call_count, 2)
+        self.assertEqual(m_run.call_count, 3)
         self.assertIn("gpu_sums_host_buffer_in_place", "\n".join(reports))
 
         # 3) bmb-align runs unit tests without tests/ksw_align2_gpu.rs
         responses = self._happy_metal_outputs()
-        responses[2] = self._proc(
+        responses[3] = self._proc(
             stdout="running 4 tests\ntest ksw::tests::basic ... ok\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
         )
         with mock.patch.object(local.subprocess, "run", side_effect=responses) as m_run:
@@ -422,12 +436,12 @@ class AgentFactoryLocalTests(unittest.TestCase):
                 system="Darwin",
             )
         self.assertFalse(ok)
-        self.assertEqual(m_run.call_count, 3)
+        self.assertEqual(m_run.call_count, 4)
         self.assertIn("long_rescue_windows_match_cpu", "\n".join(reports))
 
     def test_run_local_gates_rejects_failed_gpu_tests(self) -> None:
         responses = self._happy_metal_outputs()
-        responses[1] = self._proc(
+        responses[2] = self._proc(
             stdout=(
                 "running 8 tests\n"
                 "test tests::gpu_sums_host_buffer_in_place ... FAILED\n"
@@ -443,7 +457,7 @@ class AgentFactoryLocalTests(unittest.TestCase):
                 system="Darwin",
             )
         self.assertFalse(ok)
-        self.assertEqual(m_run.call_count, 2)
+        self.assertEqual(m_run.call_count, 3)
         joined = "\n".join(reports)
         self.assertIn("FAIL (exit 101; 7 passed, 1 failed)", joined)
 

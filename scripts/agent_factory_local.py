@@ -154,6 +154,7 @@ BENCH_BACKEND_RE = re.compile(r"^\s*Host:.*backend:\s*([A-Za-z0-9_-]+)\)", re.MU
 BMB_GPU_METAL_TESTS = (
     "gpu_sums_host_buffer_in_place",
     "tickets_match_synchronous_results",
+    "align_session_rejects_zero_capacity",
 )
 BMB_ALIGN_METAL_TESTS = (
     "long_rescue_windows_match_cpu",
@@ -290,7 +291,9 @@ def validate_bench_quick(output: str, *, require_metal_backend: bool = True) -> 
         return False, "missing explicit `bmb bench: PASS` verdict line"
     if require_metal_backend:
         backend_match = BENCH_BACKEND_RE.search(clean)
-        if backend_match and backend_match.group(1) != "metal":
+        if not backend_match:
+            return False, "bmb bench did not report a backend"
+        if backend_match.group(1) != "metal":
             return False, f"bmb bench reported non-metal backend: {backend_match.group(1)!r}"
     return True, verdict_match.group(1).strip()
 
@@ -326,6 +329,9 @@ def run_local_gates(
         ),
     ]
     if run_metal_gate:
+        # bam_stats_goldens needs the release CLI in a fresh worktree.
+        build = ["cargo", "build", "--release", "-p", "bmb", "--features", "metal", "--locked"]
+        steps.insert(0, (" ".join(build), build, validate_exit_zero))
         dv_cmd = [
             "cargo", "test", "-p", "bmb-dv", "--features", "metal", "--locked",
             "--", "--ignored", *BMB_DV_GPU_TESTS,
@@ -360,11 +366,6 @@ def run_local_gates(
                     ),
                 ),
                 (
-                    "cargo build --release -p bmb --features metal --locked",
-                    ["cargo", "build", "--release", "-p", "bmb", "--features", "metal", "--locked"],
-                    validate_exit_zero,
-                ),
-                (
                     "target/release/bmb doctor --json --bench-mib 64",
                     [str(worktree / "target/release/bmb"), "doctor", "--json", "--bench-mib", "64"],
                     validate_doctor_proc,
@@ -377,15 +378,20 @@ def run_local_gates(
             ]
         )
 
+    gate_env = os.environ.copy()
+    if run_metal_gate:
+        target = worktree.resolve() / "target"
+        gate_env["CARGO_TARGET_DIR"] = str(target)
+        gate_env["BMB_QC_BIN"] = str(target / "release/bmb")
+
     for label, cmd, validator in steps:
         wrapped = wrap_heavy(cmd, lock_path, system=system)
-        proc = subprocess.run(wrapped, cwd=worktree, text=True, capture_output=True)
+        proc = subprocess.run(wrapped, cwd=worktree, env=gate_env, text=True, capture_output=True)
         ok, detail = validator(proc)
         suffix = f"; {detail}" if detail else ""
         reports.append(f"- `{label}`: {'PASS' if ok else 'FAIL'} (exit {proc.returncode}{suffix})")
         if not ok:
-            combined = (proc.stdout + "\n" + proc.stderr).strip()
-            tail = "\n".join(combined.splitlines()[-8:])
+            tail = "\n".join(proc.stdout.splitlines()[-16:] + proc.stderr.splitlines()[-8:])
             if tail:
                 reports.append(f"  ```text\n  {tail}\n  ```")
             return False, reports
@@ -471,10 +477,10 @@ def process_issue(args: argparse.Namespace, issue: dict[str, Any]) -> bool:
         if not args.no_metal_gate:
             prompt += (
                 "- Local Metal gates require real Apple Silicon GPU execution before opening a draft PR:\n"
+                "  Build `cargo build --release -p bmb --features metal --locked` before workspace tests for BAM fixtures,\n"
                 "  `cargo test -p bmb-gpu --features metal --locked`,\n"
                 "  `cargo test -p bmb-align --features metal --locked`,\n"
                 f"  `cargo test -p bmb-dv --features metal --locked -- --ignored {dv_tests}`,\n"
-                "  `cargo build --release -p bmb --features metal --locked`,\n"
                 "  `target/release/bmb doctor --json --bench-mib 64` (verifies `metal` backend + positive GPU bandwidth), and\n"
                 "  `target/release/bmb bench --tier quick` (verifies explicit `bmb bench: PASS`).\n"
             )

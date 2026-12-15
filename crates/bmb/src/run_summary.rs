@@ -165,6 +165,53 @@ fn unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bool {
         && (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec())
 }
 
+#[derive(Default)]
+pub(crate) struct Execution {
+    pub requested: String,
+    pub planned: Option<&'static str>,
+    pub observed: Option<&'static str>,
+    pub fallback: Option<&'static str>,
+}
+
+impl Execution {
+    pub fn select(&mut self, gpu_enabled: bool, compiled: &'static str, probe: impl FnOnce() -> Option<Device>) -> Device {
+        let device = if gpu_enabled {
+            probe().unwrap_or_else(Device::cpu)
+        } else {
+            Device::cpu()
+        };
+        let backend = device.backend;
+        self.planned = Some(backend);
+        self.fallback = match (self.requested.as_str(), backend) {
+            ("cpu", "cpu") => None,
+            (_, "cpu") if compiled == "none" => Some("cpu-only-build"),
+            (_, "cpu") if gpu_enabled => Some("gpu-unavailable"),
+            ("auto", "cpu") => self.fallback,
+            (_, "cpu") => Some("gpu-disabled-for-stages"),
+            ("auto" | "gpu", _) => None,
+            (wanted, actual) if wanted != actual => Some("backend-overridden"),
+            _ => None,
+        };
+        device
+    }
+
+    fn observe(&mut self, gpu: bool, completed: bool, compiled: &'static str) {
+        if gpu {
+            self.observed = Some(compiled);
+            self.fallback = match self.requested.as_str() {
+                "auto" | "gpu" => None,
+                wanted if wanted == compiled => None,
+                _ => Some("backend-overridden"),
+            };
+        } else if completed {
+            self.observed = Some("cpu");
+            if self.planned.is_some_and(|p| p != "cpu") {
+                self.fallback = Some("no-gpu-work-observed");
+            }
+        }
+    }
+}
+
 pub(crate) struct Run {
     outdir: PathBuf,
     before: Option<Inventory>,
@@ -178,6 +225,7 @@ pub(crate) struct Run {
     start_utc: String,
     pub stages: Stages,
     pub device: Option<Device>,
+    pub execution: Execution,
     pub profile: Option<String>,
 }
 
@@ -205,11 +253,22 @@ impl Run {
             start_utc,
             stages: Stages::default(),
             device: None,
+            execution: Execution { requested: "auto".into(), ..Execution::default() },
             profile: std::env::var("BMB_PROFILE_APPLIED").ok(),
         }
     }
 
     pub fn report(&self, mut fields: Vec<(&'static str, Json)>) -> Json {
+        if self.pipeline == "germline" {
+            fields.extend([
+                ("requested_backend", Json::str(&self.execution.requested)),
+                ("planned_backend", Json::opt_str(self.execution.planned)),
+                ("observed_backend", Json::opt_str(self.execution.observed)),
+                ("fallback_reason", Json::opt_str(self.execution.fallback)),
+                ("verification_scope", Json::str("none")),
+            ]);
+        }
+        fields.push(("verification", Json::str("not-run")));
         if let Some(s) = &self.contigs {
             fn strings(values: &[String]) -> Json {
                 Json::Arr(values.iter().map(Json::str).collect())
@@ -238,6 +297,13 @@ impl Run {
     }
 
     pub fn finish(mut self, command: &str, result: Result<(), Error>) -> ExitCode {
+        if self.pipeline == "germline" && self.device.is_some() {
+            self.execution.observe(
+                bmb_gpu::pipeline_used_gpu(),
+                result.is_ok() && self.caller == Some("gatk"),
+                crate::verify::host::compiled_gpu_backend(),
+            );
+        }
         if let Some(device) = self.device.as_mut()
             && device.backend == "cpu"
             && bmb_gpu::pipeline_used_gpu()
@@ -331,7 +397,6 @@ impl Run {
                 Json::opt_str(error.map(|_| self.stages.current.as_str())),
             ),
             ("error", Json::opt_str(error.map(|e| e.message.as_str()))),
-            ("verification", Json::str("not-run")),
         ]);
         fs::create_dir_all(&self.outdir)?;
         let serial = self.started.elapsed().as_nanos();
@@ -391,4 +456,24 @@ pub(crate) fn star_index_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
             .into_iter()
             .filter(|path| path.exists()),
     )
+}
+
+#[test]
+fn execution_distinguishes_probe_failure_and_kernel_use() {
+    let mut execution = Execution { requested: "metal".into(), ..Execution::default() };
+    let device = execution.select(true, "metal", || None);
+    assert_eq!(device.backend, "cpu");
+    assert_eq!(execution.fallback, Some("gpu-unavailable"));
+    execution.observe(false, false, "metal");
+    assert_eq!(execution.observed, None);
+    execution.observe(false, true, "metal");
+    assert_eq!(execution.observed, Some("cpu"));
+    assert_eq!(execution.fallback, Some("gpu-unavailable"));
+
+    execution.select(true, "metal", || Some(Device { backend: "metal", name: "test".into() }));
+    execution.observe(false, true, "metal");
+    assert_eq!(execution.fallback, Some("no-gpu-work-observed"));
+    execution.observe(true, false, "metal");
+    assert_eq!(execution.observed, Some("metal"));
+    assert_eq!(execution.fallback, None);
 }

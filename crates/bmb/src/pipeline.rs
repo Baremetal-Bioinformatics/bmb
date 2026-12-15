@@ -2262,11 +2262,9 @@ pub(crate) fn preflight(args: &Args, run: &mut Run, planning: bool) -> io::Resul
             || std::env::var("BMB_GPU_RESCUE").as_deref() == Ok("1")
             || (cfg!(feature = "hip") && std::env::var("BMB_GPU_RESCUE").as_deref() != Ok("0")));
     let gpu_hc = !stop && from != Some(Resume::Align) && bmb_hc::caller::gpu_pairhmm_enabled();
-    let device = if gpu_align || gpu_hc {
-        Device::gpu().unwrap_or_else(Device::cpu)
-    } else {
-        Device::cpu()
-    };
+    let device = run.execution.select(
+        gpu_align || gpu_hc, crate::verify::host::compiled_gpu_backend(), Device::gpu,
+    );
     Ok(Preflight { stages, outputs, device, fastq_bytes, reference_bases, minimum_index_bytes })
 }
 

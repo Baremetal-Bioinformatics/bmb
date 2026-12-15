@@ -231,6 +231,27 @@ impl Args {
             Some(track),
             Some(&reference),
         );
+        run.execution.requested = if caller == GermlineCaller::Deepvariant {
+            "gpu"
+        } else if profile.as_deref() == Some("auto") {
+            "auto"
+        } else if profile.as_deref().or(run.profile.as_deref()) == Some("cpu-workstation") {
+            "cpu"
+        } else if std::env::var_os("BMB_GPU_SEED").is_some()
+            || std::env::var("BMB_GPU_RESCUE").as_deref() == Ok("1")
+            || std::env::var("BMB_GPU").as_deref() == Ok("1")
+        {
+            "gpu"
+        } else if std::env::var("BMB_GPU").as_deref() == Ok("0") {
+            "cpu"
+        } else {
+            "auto"
+        }.into();
+        if profile.is_none() && run.profile.is_some() && caller == GermlineCaller::Gatk
+            && let Ok(requested) = std::env::var("BMB_BENCH_REQUESTED_BACKEND")
+        {
+            run.execution.requested = requested;
+        }
         let result = (|| -> Result<Option<ExitCode>, CliError> {
             if caller == GermlineCaller::Deepvariant {
                 let mut unsupported: Vec<&str> = Vec::new();
@@ -351,10 +372,19 @@ impl Args {
                     if spec.ends_with(".tsv") {
                         run.inputs([std::path::Path::new(spec)]);
                     }
-                    doctor::resolve_profile(spec, &verify::host::probe()).map_err(CliError::input)
+                    let host = verify::host::probe();
+                    if spec == "auto" && host.gpu_backend == "none"
+                        && verify::host::compiled_gpu_backend() != "none"
+                    {
+                        run.execution.fallback = Some("gpu-unavailable");
+                    }
+                    doctor::resolve_profile(spec, &host).map_err(CliError::input)
                 })
                 .transpose()?;
             if let Some(p) = &resolved_profile {
+                if profile.as_deref() != Some("auto") {
+                    run.execution.requested = if p.backend == "none" { "cpu".into() } else { p.backend.clone() };
+                }
                 if let Some(status) = run_plan::apply_profile(p)? {
                     return Ok(Some(status));
                 }

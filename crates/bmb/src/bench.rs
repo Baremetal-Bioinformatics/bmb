@@ -694,6 +694,12 @@ pub fn run(args: &BenchArgs) -> ExitCode {
         }
     }
     cmd.env("BMB_PROFILE_APPLIED", &profile.id);
+    // The child sees the resolved profile environment, not the original request.
+    cmd.env("BMB_BENCH_REQUESTED_BACKEND", match args.profile.as_str() {
+        "auto" => "auto",
+        _ if profile.backend == "none" => "cpu",
+        _ => &profile.backend,
+    });
     cmd.stdout(Stdio::null());
     let log_path = workdir.join("bmb-run.log");
     let log_file = match fs::File::create(&log_path) {

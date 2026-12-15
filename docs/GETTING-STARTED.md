@@ -1,10 +1,10 @@
 # Getting started
 
-This guide takes you from a fresh checkout to your first germline VCF. The build takes a
+This guide takes you from installation to your first germline VCF. The build takes a
 few minutes and the smoke test takes seconds. The reference download (12 GB) and the first
 run, which also builds an index cache, take longer.
 
-1. [Build `bmb`](#1-build-bmb)
+1. [Install or build `bmb`](#1-build-bmb)
 2. [Check the machine](#2-check-the-machine) with `bmb doctor`
 3. [Run the smoke test](#3-run-the-smoke-test) with `bmb bench --tier quick`
 4. [Get the reference](#4-get-the-reference)
@@ -16,9 +16,11 @@ Then: [other pipelines](#other-pipelines), [native DeepVariant](#native-deepvari
 
 ## 1. Build `bmb`
 
-`bmb` is built from source. There are no prebuilt binaries yet.
+For Linux x86-64, Linux arm64 and Apple Silicon, you can [install a v0.1.0 archive](RELEASE-0.1.md)
+and put the executable on your PATH. Then continue with [the machine check](#2-check-the-machine).
+The Linux downloads are CPU-only. Build from source for CUDA or HIP.
 
-You need Rust ([rustup](https://rustup.rs)). The repository pins its toolchain in
+To build from source, you need Rust ([rustup](https://rustup.rs)). The repository pins its toolchain in
 `rust-toolchain.toml`, and rustup installs that version on the first build. A GPU
 build also needs your platform's GPU toolkit:
 

@@ -19,10 +19,10 @@ pub(crate) struct Args {
     caller: GermlineCaller,
     /// Directory containing DeepVariant 1.10.0 model files (`small_model_wgs_1.10.0.bin`,
     /// `dv110_inception_v3_folded.bin`, `dv110_schedule.txt`); defaults to
-    /// `$BMB_DV_MODEL_DIR` or `~/.cache/bmb/models/dv110/`.
+    /// `$BMB_DV_MODEL_DIR` or `~/.cache/bmb/models/dv110/` (unsupported outside `--caller deepvariant`).
     #[arg(long)]
     model_dir: Option<PathBuf>,
-    /// Optional cached minimizer index path for `--caller deepvariant` (defaults to `$XDG_CACHE_HOME/bmb/index/` or `~/.cache/bmb/index/dv_min21_51_m512_<16-hex-sha256-prefix>.bin`).
+    /// Optional cached minimizer index path for `--caller deepvariant` (defaults to `$XDG_CACHE_HOME/bmb/index/` or `~/.cache/bmb/index/dv_min21_51_m512_<16-hex-sha256-prefix>.bin`; unsupported outside `--caller deepvariant`).
     #[arg(long)]
     dv_index_cache: Option<PathBuf>,
     /// BWA mismatch penalty (3 or 4; default 4, sarek uses 3 for tumour samples; unsupported with `--caller deepvariant`).
@@ -338,6 +338,25 @@ impl Args {
                     &outdir,
                     no_run_json,
                 );
+            }
+
+            let mut unsupported: Vec<&str> = Vec::new();
+            if model_dir.is_some() {
+                unsupported.push("--model-dir");
+            }
+            if dv_index_cache.is_some() {
+                unsupported.push("--dv-index-cache");
+            }
+            if !unsupported.is_empty() {
+                let mode = if pair {
+                    "--samplesheet"
+                } else {
+                    "--caller gatk"
+                };
+                return Err(CliError::input(format!(
+                    "unsupported option(s) for {mode}: {} (only supported with --caller deepvariant)",
+                    unsupported.join(", ")
+                )));
             }
 
             let targets = targets

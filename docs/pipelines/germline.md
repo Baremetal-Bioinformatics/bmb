@@ -120,6 +120,21 @@ Add `--plan` to the germline command to open its required input files, check sam
 
 A ready plan lists the stages and expected output locations. Peak RSS is a workload estimate when the selected doctor fit profile has a matching measurement. Timing is reported as “no estimate” when there is no matching measurement. The exit code is 0 for ready, 3 for invalid input, or 4 when a required resource is unavailable. [Exit codes](../EXIT-CODES.md)
 
+The plan and `run.json` keep their existing schema versions and `backend` fields.
+Use these additional fields to distinguish intent from execution:
+
+- `requested_backend` records `auto`, a profile backend, or a CPU or GPU request
+  from runtime settings. DeepVariant requires `gpu`.
+- `planned_backend` records the preflight choice, or `null` before selection.
+- `observed_backend` is `null` for plans and when execution is unknown. A GPU name
+  such as `metal` means at least one production GPU batch succeeded. Other stages
+  can still use the CPU. A completed GATK run with no such batch reports `cpu`.
+- `fallback_reason` is normally `null`. It can indicate a CPU-only build,
+  an unavailable GPU, a stage or configuration override, or no observed GPU work.
+  A small workload can finish without dispatching a GPU batch.
+- `verification` stays `not-run` and `verification_scope` is `none`. A completed
+  run alone establishes no agreement with a reference run.
+
 ## Outputs
 
 Files land directly in `--outdir`:

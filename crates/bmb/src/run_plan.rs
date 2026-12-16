@@ -84,6 +84,10 @@ impl Options {
                 "germline ready ({}, {} on {})",
                 plan.caller, plan.device.backend, plan.device.name
             );
+            println!("Requested: {}; observed: not run; verification: not run (scope: none)", run.execution.requested);
+            if let Some(reason) = run.execution.fallback {
+                println!("Fallback: {reason}");
+            }
             if let Some(profile) = plan.profile {
                 println!("Profile: {profile}");
             }
@@ -310,10 +314,12 @@ pub(crate) fn deepvariant(
         .then(Device::gpu)
         .flatten()
         .ok_or_else(|| {
+            run.execution.fallback = Some("gpu-unavailable");
             Error::environment(
                 "DeepVariant requires an available CUDA or Metal device and a matching build",
             )
         })?;
+    run.execution.planned = Some(device.backend);
     let models =
         bmb_dv::ModelPaths::resolve(cfg.model_dir.as_deref()).map_err(Error::environment)?;
     let model_files = [&models.sm_weights, &models.inc_weights, &models.schedule];
@@ -392,6 +398,10 @@ fn deepvariant_cli_checks_contigs_before_device() {
     let report: serde_json::Value = serde_json::from_slice(
         &fs::read(out.join("run.json")).unwrap(),
     ).unwrap();
+    assert_eq!(report["requested_backend"], "gpu");
+    assert_eq!(report["fallback_reason"], "gpu-unavailable");
+    assert_eq!(report.get("observed_backend"), Some(&serde_json::Value::Null));
+    assert_eq!(report["verification"], "not-run");
     assert_eq!(report["contigs"]["dropped"]["names"][0], "23");
     assert_eq!(report["contigs"]["grch38_length_mismatches"][0], "1");
     fs::remove_dir_all(dir).unwrap();

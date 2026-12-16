@@ -83,6 +83,11 @@ fn germline_summary_and_plan_use_the_quick_fixture() {
     assert_eq!(report["exit_code"], 0);
     assert_eq!(report["profile"], "cpu-workstation");
     assert_eq!(report["backend"], "cpu");
+    assert_eq!(report["requested_backend"], "cpu");
+    assert_eq!(report["planned_backend"], "cpu");
+    assert_eq!(report["observed_backend"], "cpu");
+    assert_eq!(report["fallback_reason"], Value::Null);
+    assert_eq!(report["verification_scope"], "none");
     assert_eq!(report["bmb_version"], env!("CARGO_PKG_VERSION"));
     assert!(
         report["argv"]
@@ -195,6 +200,11 @@ fn germline_summary_and_plan_use_the_quick_fixture() {
     assert_eq!(plan["status"], "ready");
     assert_eq!(plan["profile"], "cpu-workstation");
     assert_eq!(plan["backend"], "cpu");
+    assert_eq!(plan["requested_backend"], "cpu");
+    assert_eq!(plan["planned_backend"], "cpu");
+    assert_eq!(plan.get("observed_backend"), Some(&Value::Null));
+    assert_eq!(plan["verification"], "not-run");
+    assert_eq!(plan["verification_scope"], "none");
     assert_eq!(plan["stages"][0], "prep");
     assert_eq!(plan["time_estimate"], "no estimate");
     assert!(plan["estimated_peak_rss_bytes"].as_u64().unwrap() > 0);
@@ -206,6 +216,19 @@ fn germline_summary_and_plan_use_the_quick_fixture() {
             .any(|p| p.as_str().unwrap().ends_with("/run.json"))
     );
     assert!(!planned.exists());
+
+    if !cfg!(any(feature = "cuda", feature = "metal", feature = "hip")) {
+        let cmd = germline(&planned, &r1, &bed);
+        let args: Vec<_> = cmd.get_args().take_while(|a| *a != "--profile").collect();
+        let output = bmb().args(args).args(["--profile", "auto", "--plan", "--json"])
+            .output().unwrap();
+        expect_code(&output, 0);
+        let auto: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(auto["requested_backend"], "auto");
+        assert_eq!(auto["planned_backend"], "cpu");
+        assert_eq!(auto["fallback_reason"], "cpu-only-build");
+        assert_eq!(auto.get("observed_backend"), Some(&Value::Null));
+    }
 
     // The alignment gate hands the resume path /dev/null for read-group
     // metadata and reads the real data from the previously written chunks.
@@ -227,6 +250,9 @@ fn germline_summary_and_plan_use_the_quick_fixture() {
     expect_code(&output, 3);
     let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(plan["status"], "failed");
+    assert_eq!(plan.get("planned_backend"), Some(&Value::Null));
+    assert_eq!(plan.get("observed_backend"), Some(&Value::Null));
+    assert_eq!(plan["verification"], "not-run");
     assert!(plan["error"].as_str().unwrap().contains("BED"));
     assert!(!planned.exists());
 
@@ -238,6 +264,9 @@ fn germline_summary_and_plan_use_the_quick_fixture() {
     expect_code(&output, 3);
     let report = read_summary(&failed);
     assert_eq!(report["status"], "failed");
+    assert_eq!(report.get("observed_backend"), Some(&Value::Null));
+    assert_eq!(report["verification"], "not-run");
+    assert_eq!(report["verification_scope"], "none");
     assert_eq!(report["exit_code"], 3);
     assert_eq!(report["failing_stage"], "input-validation");
     assert!(

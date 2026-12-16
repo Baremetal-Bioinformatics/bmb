@@ -1301,6 +1301,7 @@ pub fn run_pass1_align(
                         session.align_batch(r1, r2, cur, &mut scratch, out)
                     }
                     .map_err(|e| io::Error::other(format!("GPU minalign failed: {e}")))?;
+                    bmb_gpu::record_pipeline_gpu_use();
                     gpu_busy_s += tg0.elapsed().as_secs_f64();
                 }
             }

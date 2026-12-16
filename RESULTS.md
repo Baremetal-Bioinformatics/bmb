@@ -378,8 +378,8 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
     lists 17 HG002 and 11 HG001 replicates). We have not checked whether these exact FASTQs were
     among them. The F1 scores above are therefore not held-out model accuracy. `bmb`'s own aligner
     and realigner were tuned on HG002 only, so HG001 does test that tuning. HG003, which Google
-    excludes from training, and a separate score for `chr20–22`, which it also excludes, have not
-    been run on this version. Earlier versions of this page called HG001 held-out.
+    excludes from training, and a separate score for `chr20–22`, which it also excludes, are not
+    reported here yet. Earlier versions of this page called HG001 held-out.
   - **HG001 depth:** HG001 was evaluated at 20× depth (`32.3%` fewer reads than 30× HG002), where
     sensitivity is naturally lower (`0.9925` vs. `0.9940`).
   - **Wall-meter energy:** An earlier `578 s` DGX Spark `BMBDVIX3` run (`0.9945` F1) drew `25.2 Wh`

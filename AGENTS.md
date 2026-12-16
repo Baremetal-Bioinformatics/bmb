@@ -63,6 +63,10 @@ call the result gated, not exact.
    copy, pass it as `--reuse <dir>` with a fresh `--dest` instead of pointing `--reference`
    at it: a full copy includes the BWA index's `.alt` file, and `bmb` has no ALT-aware
    alignment and stops if it finds one. No other genome or GRCh38 build is supported.
+   `--reference` may also be the FASTA file itself (`.fai` and `.dict` beside it, BWA
+   index at `<fasta>.64`, `<fasta>` or `--bwa-index <prefix>`); then `--dbsnp` and
+   `--known-sites` must be given. Use it only for the same iGenomes files in another
+   layout; see [docs/pipelines/germline.md](docs/pipelines/germline.md#flat-fasta-reference).
 2. **Map the request onto flags.** From a sarek samplesheet row
    (`patient,sample,lane,fastq_1,fastq_2`):
    - `--sample` is `<patient>_<sample>` (VCF sample name, read-group `SM`).

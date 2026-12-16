@@ -1,11 +1,9 @@
-# v0.1 release candidate guide
+# Install bmb v0.1.0
 
 [Release checklist](https://github.com/Baremetal-Bioinformatics/bmb/issues/27) ·
-[Published releases](https://github.com/Baremetal-Bioinformatics/bmb/releases)
+[Download v0.1.0](https://github.com/Baremetal-Bioinformatics/bmb/releases/tag/v0.1.0)
 
-These instructions apply once the archive and its matching checksum are available.
-Until then, [build from source](GETTING-STARTED.md). No source checkout or reference
-download is needed for the archive smoke test.
+The archive includes the executable and its smoke test. You can run it without a source checkout or reference download.
 
 ## Check a download
 
@@ -20,7 +18,7 @@ including on machines with NVIDIA hardware.
 
 Download both `bmb-<tag>-<target>.tar.gz` and its `.tar.gz.sha256` file into an empty
 directory. From that directory, set the tag and target to match the files. A manual
-branch build uses `dev` as its tag. The following example uses the planned v0.1.0 name.
+branch build uses `dev` as its tag. This example uses the Apple Silicon archive.
 
 ```bash
 set -e
@@ -38,7 +36,7 @@ tar -xzf "$name.tar.gz"
 ```
 
 Stop on any failure. Expect PASS for 41/41 synthetic artifacts. Keep the evidence file
-and the doctor output. The executable can now be copied into a directory on your PATH.
+and the doctor output. To use the extracted executable in this shell, run `export PATH="$PWD/$name:$PATH"`.
 A quick PASS covers the embedded fixture only. It establishes neither actual GPU use
 nor agreement on a user's sample.
 
@@ -57,7 +55,7 @@ even when a specific output comparison passes.
 | Single-cell RNA | STARsolo | Exact counting comparison on PBMC 1k v3 only. |
 | RNA variants | STAR and GATK | Gated against the hand-run chain. Stock nf-core/rnavar comparison remains open. |
 
-For the separate release qualification, record the archive digest, candidate commit,
+For release qualification, record the archive digest, commit,
 actual backend and the [tier0 manifest](../reference/tier0-wes-20261008-r1.digest.tsv)
 comparison on each host in [#26](https://github.com/Baremetal-Bioinformatics/bmb/issues/26).
 See [verification requirements](VERIFY.md) for the original read-group

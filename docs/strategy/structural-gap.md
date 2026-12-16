@@ -249,6 +249,11 @@ VCF digests pass. BAM mode is record- and header-identical to before.
   recording) is never a CRAM's recorded source.
 - On resume at HC it is refused, as is a recal whose md parent is not the md beside it:
   resume from bqsr instead.
+- A recal's `.gen` also records digests of the targets BED and the reference `.fai`, and of
+  the known-sites names and sizes. Resume at HC refuses a recal made with others, or one
+  with no such record.
+- A run that starts over beside earlier streams leaves `<prefix>.restarted` until its own
+  stream is recorded (or the old ones are gone). Resume at BQSR or HC refuses while it exists.
 - On resume at BQSR an unrecorded md is recorded under a new generation.
 - `BamStream::open` accepts any BAM. The EOF/footer check applies only to the pipeline's
   own streams.

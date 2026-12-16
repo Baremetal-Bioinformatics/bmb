@@ -36,7 +36,7 @@ Opt in to published alignment files or diagnostic stage-boundary artifacts when 
 | `--alignments bam` (or `--save-output-as-bam true`) | `--save_output_as_bam` | Publish `md.bam`, `recal.bam`, metrics and recalibration table |
 | `--alignments cram` (or `--save-output-as-bam false`) | default (no `--save_output_as_bam`) | Publish CRAM instead of BAM for duplicate-marked and recalibrated alignments |
 | `--save-mapped true` | `--save_mapped` | Publish per-chunk sorted BAMs in `mapped/` |
-| `--write-intermediates` | diagnostic / gate mode | Publish all stage-boundary artifacts (chunk FASTQs, chunk BAMs, `md.bam`, `recal.bam`, metrics, recalibration table) |
+| `--write-intermediates` | diagnostic / gate mode | Publish all stage-boundary artifacts (chunk FASTQs, chunk BAMs, `md.bam`, `recal.bam`, metrics, recalibration table). Rejected with `--alignments none` |
 | `--emit-gvcf` | `--joint_germline` | GVCF with reference-confidence blocks and single-sample `joint_germline.vcf.gz` |
 | `--reports` (`--wes` for exomes) | default QC | fastp, FastQC text, samtools stats, mosdepth, bcftools and vcftools reports in sarek's layout (fused in-flight across all alignment modes; whole run only). With `--alignments none` or `bam` the alignment reports are the ones sarek writes with `--save_output_as_bam` (`.bam.stats`, BAM semantics); CRAM-mode report parity is not yet gated on a full tier ([GATES.md](GATES.md)) |
 

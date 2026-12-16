@@ -151,8 +151,10 @@ fn a_failed_rerun_does_not_resume_the_earlier_reads() {
     let failed = f.germline(&out, &cut, &bed, &mode);
     assert_eq!(failed.status.code(), Some(1), "{}", String::from_utf8_lossy(&failed.stderr));
     for from in ["bqsr", "hc"] {
-        let flags = ["--alignments", "bam", "--resume-from", from];
-        expect(&f.germline(&out, &cut, &bed, &flags), 3, "started over and stopped");
+        for plan in [&["--plan"][..], &[]] {
+            let flags = [&["--alignments", "bam", "--resume-from", from], plan].concat();
+            expect(&f.germline(&out, &cut, &bed, &flags), 3, "started over and stopped");
+        }
     }
     // Nothing of the earlier run was lost: without the marker it still resumes.
     let marker = out.join("S1.restarted");

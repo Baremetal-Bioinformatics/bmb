@@ -94,9 +94,22 @@ python3 scripts/agent_factory_local.py --repo Baremetal-Bioinformatics/bmb --iss
 python3 scripts/agent_factory_local.py --repo Baremetal-Bioinformatics/bmb --require-label needs-metal --poll-seconds 300
 ```
 
+For local Google tasks with Antigravity, set
+`BMB_GEMINI_CMD="agy --mode accept-edits --disable-slash-commands -p"`.
+The worker appends the prompt as one argument. Headless sessions need permission for
+any commands they run. The cloud workflow keeps its own CLI configuration.
+
 By default the local worker:
 - verifies the issue was labeled by a repository `admin`/`write` maintainer,
 - skips issues that are assigned or have open `blocked_by` dependencies,
 - checks out an isolated worktree off `origin/main`,
-- runs `cargo test --workspace --locked`, `cargo build --release -p bmb --features metal --locked`, and `target/release/bmb bench --tier quick` under `lockf -k /tmp/bmb-heavy.lock`, and
-- opens a **draft PR** with the exact gate outputs (or marks the issue `needs-human` on failure).
+- runs the local workspace and Apple Silicon / Metal GPU gates serially under `lockf -k /tmp/bmb-heavy.lock`:
+  1. `cargo build --release -p bmb --features metal --locked` (build the worktree CLI before the BAM statistics fixtures),
+  2. `cargo test --workspace --locked` (requires non-zero passing tests and zero failures),
+  3. `cargo test -p bmb-gpu --features metal --locked` (requires Metal GPU tests including `gpu_sums_host_buffer_in_place` and `tickets_match_synchronous_results`),
+  4. `cargo test -p bmb-align --features metal --locked` (requires the `tests/ksw_align2_gpu.rs` GPU suite),
+  5. `cargo test -p bmb-dv --features metal --locked -- --ignored gpu_bootstrap_repairs_long_fragments_and_reuses_model gpu_wave31_pair_mapq gpu_k51_recovers_copy_42` (requires all 3 ignored GPU tests to pass),
+  6. `target/release/bmb doctor --json --bench-mib 64` (verifies `host.gpu_backend == "metal"`, a detected GPU device, no GPU error/skip, and finite positive `checks.micro_bench.gpu_sum_gib_s` bandwidth so silent CPU fallback is rejected), and
+  7. `target/release/bmb bench --tier quick` (requires both a `bmb bench: PASS` verdict and a `metal` backend),
+- rejects zero-test matches, failed GPU tests, or CPU-only `bmb doctor --json` output by marking the issue `needs-human` instead of opening a draft PR, and
+- opens a **draft PR** with the exact gate outputs (pass counts, `bmb doctor` GPU backend/bandwidth summary, and `bmb bench: PASS` line). Pass `--no-metal-gate` to skip the Metal-specific checks and run only `cargo test --workspace --locked`.

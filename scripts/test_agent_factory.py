@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 import sys
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -224,9 +227,305 @@ class AgentFactoryLocalTests(unittest.TestCase):
         self.assertEqual(local.build_agent_command("codex", prompt="hi", fallback_summary=fb, env={})[:2], ["codex", "exec"])
         self.assertEqual(local.build_agent_command("gemini", prompt="hi", fallback_summary=fb, env={})[0], "gemini")
         self.assertEqual(
-            local.build_agent_command("gemini", prompt="hi", fallback_summary=fb, env={"BMB_GEMINI_CMD": "my-gemini --yolo"}),
-            ["my-gemini", "--yolo", "hi"],
+            local.build_agent_command("gemini", prompt="hi", fallback_summary=fb, env={"BMB_GEMINI_CMD": "agy --mode accept-edits --disable-slash-commands -p"}),
+            ["agy", "--mode", "accept-edits", "--disable-slash-commands", "-p", "hi"],
         )
+
+    @staticmethod
+    def _proc(stdout: str = "", stderr: str = "", returncode: int = 0) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+    @staticmethod
+    def _doctor_json(
+        *,
+        backend: str = "metal",
+        gpu: str | None = "Apple M4 Max",
+        features: list[str] | None = None,
+        gpu_sum_gib_s: float | None = 185.4,
+        gpu_kernel_ms: float | None = 0.34,
+        gpu_error: str | None = None,
+        gpu_skip_reason: str | None = None,
+    ) -> str:
+        payload = {
+            "schema": "bmb-doctor/2",
+            "bmb": {
+                "version": "0.1.0",
+                "build_profile": "release",
+                "features": ["metal", "mimalloc"] if features is None else features,
+            },
+            "host": {
+                "arch": "aarch64",
+                "cpu": "Apple M4 Max",
+                "gpu": gpu,
+                "gpu_backend": backend,
+            },
+            "checks": {
+                "quality_sum_selfcheck": {"status": "PASS", "cases": 64},
+                "micro_bench": {
+                    "mib": 64,
+                    "cpu_sum_gib_s": 22.1,
+                    "gpu_sum_gib_s": gpu_sum_gib_s,
+                    "gpu_kernel_ms": gpu_kernel_ms,
+                    "gpu_skip_reason": gpu_skip_reason,
+                    "gpu_error": gpu_error,
+                },
+            },
+        }
+        return json.dumps(payload)
+
+    def _happy_metal_outputs(self) -> list[subprocess.CompletedProcess[str]]:
+        ws_out = (
+            "running 12 tests\n"
+            "test cli_schema::tests::docs_show_only_real_flags ... ok\n"
+            "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n"
+        )
+        gpu_out = (
+            "running 8 tests\n"
+            "test dv::tests::align_session_rejects_zero_capacity ... ok\n"
+            "test fused::tests::tickets_match_synchronous_results ... ok\n"
+            "test tests::gpu_sums_host_buffer_in_place ... ok\n"
+            "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s\n"
+            "running 0 tests\n"
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        )
+        align_out = (
+            "running 5 tests\n"
+            + "\n".join(f"test {name} ... ok" for name in local.BMB_ALIGN_METAL_TESTS)
+            + "\ntest result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s\n"
+        )
+        dv_out = (
+            "running 3 tests\n"
+            + "\n".join(f"test align::tests::{name} ... ok" for name in local.BMB_DV_GPU_TESTS)
+            + "\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 1.10s\n"
+            "running 0 tests\n"
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        )
+        bench_out = (
+            "\n"
+            "bmb bench: PASS — 7/7 artifacts identical; 12 VCF records\n"
+            "  Host:     Apple M4 Max (64 GiB, backend: metal)\n"
+        )
+        return [
+            self._proc(stdout=""),
+            self._proc(stdout=ws_out),
+            self._proc(stdout=gpu_out),
+            self._proc(stdout=align_out),
+            self._proc(stdout=dv_out),
+            self._proc(stdout=self._doctor_json()),
+            self._proc(stdout=bench_out),
+        ]
+
+    def test_metal_build_failure_stops_before_fixtures(self) -> None:
+        with mock.patch.object(local.subprocess, "run", return_value=self._proc(stdout="", returncode=101)) as run:
+            ok, reports = local.run_local_gates(
+                Path("/tmp/wt"), lock_path="/tmp/test.lock", run_metal_gate=True, system="Darwin",
+            )
+        self.assertFalse(ok)
+        run.assert_called_once()
+        self.assertIn("cargo build --release", reports[0])
+
+    def test_bench_pass_without_backend_is_insufficient(self) -> None:
+        self.assertFalse(local.validate_bench_quick("bmb bench: PASS")[0])
+
+    def test_run_local_gates_metal_happy_path(self) -> None:
+        responses = self._happy_metal_outputs()
+        with mock.patch.object(local.subprocess, "run", side_effect=responses) as m_run:
+            ok, reports = local.run_local_gates(
+                Path("/tmp/wt"),
+                lock_path="/tmp/test.lock",
+                run_metal_gate=True,
+                system="Darwin",
+            )
+        self.assertTrue(ok, reports)
+        self.assertEqual(m_run.call_count, 7)
+        cmds = [call.args[0] for call in m_run.call_args_list]
+        for cmd in cmds:
+            self.assertEqual(cmd[:3], ["lockf", "-k", "/tmp/test.lock"])
+        self.assertEqual(cmds[0][3:], ["cargo", "build", "--release", "-p", "bmb", "--features", "metal", "--locked"])
+        gate_env = m_run.call_args_list[1].kwargs["env"]
+        self.assertEqual(gate_env["BMB_QC_BIN"], str(Path("/tmp/wt").resolve() / "target/release/bmb"))
+        self.assertEqual(cmds[1][3:], ["cargo", "test", "--workspace", "--locked"])
+        self.assertEqual(cmds[2][3:], ["cargo", "test", "-p", "bmb-gpu", "--features", "metal", "--locked"])
+        self.assertEqual(cmds[3][3:], ["cargo", "test", "-p", "bmb-align", "--features", "metal", "--locked"])
+        self.assertEqual(
+            cmds[4][3:],
+            ["cargo", "test", "-p", "bmb-dv", "--features", "metal", "--locked", "--", "--ignored", *local.BMB_DV_GPU_TESTS],
+        )
+        self.assertEqual(cmds[5][3:], ["/tmp/wt/target/release/bmb", "doctor", "--json", "--bench-mib", "64"])
+        self.assertEqual(cmds[6][3:], ["/tmp/wt/target/release/bmb", "bench", "--tier", "quick"])
+
+        joined = "\n".join(reports)
+        self.assertIn("8 passed, 0 failed", joined)
+        self.assertIn("5 passed, 0 failed", joined)
+        self.assertIn("3 passed, 0 failed", joined)
+        self.assertIn("backend=metal", joined)
+        self.assertIn("gpu_sum_gib_s=185.4", joined)
+        self.assertIn("bmb bench: PASS", joined)
+
+    def test_run_local_gates_rejects_cpu_only_doctor_json(self) -> None:
+        bad_doctors = [
+            self._doctor_json(backend="none", gpu=None, features=["mimalloc"], gpu_sum_gib_s=None, gpu_kernel_ms=None),
+            self._doctor_json(backend="metal", gpu_sum_gib_s=0.0),
+            self._doctor_json(backend="metal", gpu_sum_gib_s=None, gpu_error="Metal unavailable"),
+            self._doctor_json(backend="metal", gpu_skip_reason="discrete_cuda_vram_staging"),
+            self._doctor_json(backend="metal", features=["mimalloc"]),
+            "not json at all",
+        ]
+        for bad_json in bad_doctors:
+            responses = self._happy_metal_outputs()
+            responses[5] = self._proc(stdout=bad_json)
+            with mock.patch.object(local.subprocess, "run", side_effect=responses) as m_run:
+                ok, reports = local.run_local_gates(
+                    Path("/tmp/wt"),
+                    lock_path="/tmp/test.lock",
+                    run_metal_gate=True,
+                    system="Darwin",
+                )
+            self.assertFalse(ok, f"expected reject for doctor output: {bad_json!r}")
+            self.assertEqual(m_run.call_count, 6)
+            self.assertIn("FAIL", "\n".join(reports))
+
+        ok_nan, _ = local.validate_doctor_metal_json(
+            '{"host":{"gpu_backend":"metal","gpu":"Apple M4"},"checks":{"micro_bench":{"gpu_sum_gib_s":NaN}}}'
+        )
+        self.assertFalse(ok_nan)
+
+    def test_run_local_gates_rejects_zero_test_matches_and_missing_gpu_tests(self) -> None:
+        # 1) Zero tests matched for bmb-dv ignored GPU tests (even with exit 0)
+        responses = self._happy_metal_outputs()
+        responses[4] = self._proc(
+            stdout="running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out; finished in 0.00s\n"
+        )
+        with mock.patch.object(local.subprocess, "run", side_effect=responses) as m_run:
+            ok, reports = local.run_local_gates(
+                Path("/tmp/wt"),
+                lock_path="/tmp/test.lock",
+                run_metal_gate=True,
+                system="Darwin",
+            )
+        self.assertFalse(ok)
+        self.assertEqual(m_run.call_count, 5)
+        self.assertIn("expected at least 3 passed tests, got 0", "\n".join(reports))
+
+        # 2) bmb-gpu runs only CPU-only stub/unit tests, omitting Metal GPU tests
+        responses = self._happy_metal_outputs()
+        responses[2] = self._proc(
+            stdout="running 1 test\ntest tests::stub_reports_unavailable ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+        )
+        with mock.patch.object(local.subprocess, "run", side_effect=responses) as m_run:
+            ok, reports = local.run_local_gates(
+                Path("/tmp/wt"),
+                lock_path="/tmp/test.lock",
+                run_metal_gate=True,
+                system="Darwin",
+            )
+        self.assertFalse(ok)
+        self.assertEqual(m_run.call_count, 3)
+        self.assertIn("gpu_sums_host_buffer_in_place", "\n".join(reports))
+
+        # 3) bmb-align runs unit tests without tests/ksw_align2_gpu.rs
+        responses = self._happy_metal_outputs()
+        responses[3] = self._proc(
+            stdout="running 4 tests\ntest ksw::tests::basic ... ok\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+        )
+        with mock.patch.object(local.subprocess, "run", side_effect=responses) as m_run:
+            ok, reports = local.run_local_gates(
+                Path("/tmp/wt"),
+                lock_path="/tmp/test.lock",
+                run_metal_gate=True,
+                system="Darwin",
+            )
+        self.assertFalse(ok)
+        self.assertEqual(m_run.call_count, 4)
+        self.assertIn("long_rescue_windows_match_cpu", "\n".join(reports))
+
+    def test_run_local_gates_rejects_failed_gpu_tests(self) -> None:
+        responses = self._happy_metal_outputs()
+        responses[2] = self._proc(
+            stdout=(
+                "running 8 tests\n"
+                "test tests::gpu_sums_host_buffer_in_place ... FAILED\n"
+                "test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s\n"
+            ),
+            returncode=101,
+        )
+        with mock.patch.object(local.subprocess, "run", side_effect=responses) as m_run:
+            ok, reports = local.run_local_gates(
+                Path("/tmp/wt"),
+                lock_path="/tmp/test.lock",
+                run_metal_gate=True,
+                system="Darwin",
+            )
+        self.assertFalse(ok)
+        self.assertEqual(m_run.call_count, 3)
+        joined = "\n".join(reports)
+        self.assertIn("FAIL (exit 101; 7 passed, 1 failed)", joined)
+
+    def test_run_local_gates_rejects_weak_bench_pass_and_cpu_bench_backend(self) -> None:
+        # Substring "PASS" in unrelated text must not satisfy explicit `bmb bench: PASS`
+        responses = self._happy_metal_outputs()
+        responses[6] = self._proc(stdout="note: PASS criteria not met\nbmb bench: FAIL — 1 of 7 artifacts differ\n")
+        with mock.patch.object(local.subprocess, "run", side_effect=responses):
+            ok, reports = local.run_local_gates(
+                Path("/tmp/wt"),
+                lock_path="/tmp/test.lock",
+                run_metal_gate=True,
+                system="Darwin",
+            )
+        self.assertFalse(ok)
+        self.assertIn("missing explicit `bmb bench: PASS`", "\n".join(reports))
+
+        # `bmb bench: PASS` with CPU-only backend line must be rejected
+        responses = self._happy_metal_outputs()
+        responses[6] = self._proc(
+            stdout="bmb bench: PASS — 7/7 artifacts identical\n  Host: Apple M4 (24 GiB, backend: none)\n"
+        )
+        with mock.patch.object(local.subprocess, "run", side_effect=responses):
+            ok, reports = local.run_local_gates(
+                Path("/tmp/wt"),
+                lock_path="/tmp/test.lock",
+                run_metal_gate=True,
+                system="Darwin",
+            )
+        self.assertFalse(ok)
+        self.assertIn("non-metal backend", "\n".join(reports))
+
+    def test_run_local_gates_preserves_no_metal_gate(self) -> None:
+        ws_out = "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+        for plat in ("Darwin", "Linux"):
+            with mock.patch.object(local.subprocess, "run", return_value=self._proc(stdout=ws_out)) as m_run:
+                ok, reports = local.run_local_gates(
+                    Path("/tmp/wt"),
+                    lock_path="/tmp/test.lock",
+                    run_metal_gate=False,
+                    system=plat,
+                )
+            self.assertTrue(ok, reports)
+            self.assertEqual(m_run.call_count, 1)
+            self.assertIn("SKIPPED (`--no-metal-gate`)", "\n".join(reports))
+
+    def test_run_local_gates_rejects_non_darwin_when_metal_gate_enabled(self) -> None:
+        with mock.patch.object(local.subprocess, "run") as m_run:
+            ok, reports = local.run_local_gates(
+                Path("/tmp/wt"),
+                lock_path="/tmp/test.lock",
+                run_metal_gate=True,
+                system="Linux",
+            )
+        self.assertFalse(ok)
+        self.assertEqual(m_run.call_count, 0)
+        self.assertIn("requires macOS / Apple Silicon", "\n".join(reports))
+
+    def test_parse_cargo_test_output_strips_ansi(self) -> None:
+        colored = (
+            "test tests::gpu_sums_host_buffer_in_place ... \x1b[32mok\x1b[0m\n"
+            "test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n"
+        )
+        parsed = local.parse_cargo_test_output(colored)
+        self.assertTrue(parsed["all_ok"])
+        self.assertEqual(parsed["passed"], 1)
+        self.assertEqual(parsed["failed"], 0)
+        self.assertIn("tests::gpu_sums_host_buffer_in_place", parsed["passed_tests"])
 
 
 if __name__ == "__main__":

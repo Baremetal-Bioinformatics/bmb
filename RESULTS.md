@@ -377,9 +377,25 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
     1.10 WGS training set ([Google's table](https://github.com/google/deepvariant/blob/r1.10/docs/deepvariant-details-training-data.md)
     lists 17 HG002 and 11 HG001 replicates). We have not checked whether these exact FASTQs were
     among them. The F1 scores above are therefore not held-out model accuracy. `bmb`'s own aligner
-    and realigner were tuned on HG002 only, so HG001 does test that tuning. HG003, which Google
-    excludes from training, and a separate score for `chr20–22`, which it also excludes, are not
-    reported here yet. Earlier versions of this page called HG001 held-out.
+    and realigner were tuned on HG002 only, so HG001 does test that tuning. Google keeps HG003
+    and `chr20–22` out of training, so those are scored separately in the next table. Earlier
+    versions of this page called HG001 held-out.
+
+    | Sample, library and depth | In training set | F1 `chr1–22` | F1 `chr20–22` | SNP F1 | Non-SNP F1 |
+    |---|---|---:|---:|---:|---:|
+    | HG002, PCR-free, 30× | yes | 0.9960 | 0.9958 | 0.9962 | 0.9950 |
+    | HG001, PCR-free, 20× | yes | 0.9939 | 0.9936 | 0.9946 | 0.9890 |
+    | HG003, PCR-plus, 20× | **no** | **0.9838** | 0.9837 | 0.9930 | **0.9245** |
+    | HG004, PCR-plus, 20× | yes | 0.9828 | 0.9823 | 0.9925 | 0.9205 |
+
+    One M5 Ultra (Metal), commit `dcb4123`, 2026-12-11, GIAB v4.2.1, `rtg vcfeval` 3.12.1,
+    all PASS calls. SNP and non-SNP scores are for `chr1–22`. On the two PCR-free samples, the
+    chromosomes the model never saw score within 0.0003 of the full set.
+  - **PCR-amplified libraries:** non-SNP F1 drops to about 0.92 on both PCR-plus samples, mostly from
+    false one-base indels in homopolymers of eight bases or more. HG004 is in the training set and
+    scores no better than HG003. Library, sample and depth all differ from the HG002 run, so these
+    runs don't separate their effects, and upstream DeepVariant has not been run on the same reads.
+    Use PCR-free libraries with `--caller deepvariant` if indels matter.
   - **HG001 depth:** HG001 was evaluated at 20× depth (`32.3%` fewer reads than 30× HG002), where
     sensitivity is naturally lower (`0.9925` vs. `0.9940`).
   - **Wall-meter energy:** An earlier `578 s` DGX Spark `BMBDVIX3` run (`0.9945` F1) drew `25.2 Wh`

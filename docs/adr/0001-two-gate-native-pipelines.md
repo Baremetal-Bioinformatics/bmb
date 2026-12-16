@@ -5,7 +5,8 @@
 - **Amended:** 2026-12-16. The science gate listed HG001 and HG004 as held-out samples. Both are in
   [DeepVariant 1.10's WGS training data](https://github.com/google/deepvariant/blob/r1.10/docs/deepvariant-details-training-data.md),
   as is HG002. The gate now requires HG003 and a separate `chr20–22` score, which that training
-  excludes. Neither has been reported for the current version, so the science gate is open.
+  excludes. Both are now in [RESULTS](../../RESULTS.md#training-overlap). The gate stays open while
+  the PCR-plus indel errors are investigated.
 - **Context:** `bmb` germline, somatic, and RNA-seq pipelines (`bmb run`)
 
 ## Context

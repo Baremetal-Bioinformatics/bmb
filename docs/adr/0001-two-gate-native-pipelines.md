@@ -2,6 +2,11 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-09
+- **Amended:** 2026-12-16. The science gate listed HG001 and HG004 as held-out samples. Both are in
+  [DeepVariant 1.10's WGS training data](https://github.com/google/deepvariant/blob/r1.10/docs/deepvariant-details-training-data.md),
+  as is HG002. The gate now requires HG003 and a separate `chr20–22` score, which that training
+  excludes. Both are now in [RESULTS](../../RESULTS.md#training-overlap). The gate stays open while
+  the PCR-plus indel errors are investigated.
 - **Context:** `bmb` germline, somatic, and RNA-seq pipelines (`bmb run`)
 
 ## Context
@@ -23,7 +28,7 @@ Treating science-gated native pipelines as ad-hoc exceptions creates friction in
 
 ### Track 2: Science-Gated Native Pipelines (e.g., `bmb run --caller deepvariant`)
 - **Contract (Two-Gate Discipline):**
-  1. **Science Gate:** Evaluated against community biological truth benchmarks (GIAB v4.2.1 `rtg vcfeval` across HG002 plus held-out GIAB samples such as HG001/HG003/HG004) on matched references and disclosed command lines. Accuracy claims must compare like-for-like references (e.g., primary/no-ALT vs ALT-aware) and never hide precision, recall, or reference differences.
+  1. **Science Gate:** Evaluated against community biological truth benchmarks (GIAB v4.2.1 `rtg vcfeval` across HG002 plus at least one sample held out from the model's training data; for DeepVariant 1.10 WGS that is HG003, not HG001 or HG004) on matched references and disclosed command lines. Accuracy claims must compare like-for-like references (e.g., primary/no-ALT vs ALT-aware) and never hide precision, recall, or reference differences. Report `chr20–22` separately, and say which samples and regions the model was trained on.
   2. **Systems Gate:** Deterministic output across repeated runs on the same hardware, strict input/cache/model validation, zero `unsafe` outside permitted crates, clean macOS/non-CUDA builds, and explicit rejection of unsupported CLI flags.
 - **Labeling:** CLI help and VCF headers explicitly identify the native caller and model weights (e.g. `##source=bmb-dv` rather than mimicking upstream DeepVariant's own `##source=` string). Never claim "bit-exact" or "full upstream parity" where aligner inputs, quantization, or RNG differ.
 

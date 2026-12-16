@@ -341,7 +341,7 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
 |---|---|---:|---|---:|---:|---:|---|
 | **HG002 30×** (`SRR14724532`, `711.6M` reads) | 1× Apple Mac Studio M5 Ultra (Metal 3.1 + FP16 `MPSGraph`, `batch=256`) | **4 min 48 s** (`288.4 s`: P1 `150.9 s` + P2 `130.6 s`) | `0.9980 / 0.9940 /` **`0.9960`** (`3,867,052` TP; `@ Q4: 30,922` err) | **`0.9962`** | **`0.9950`** | `31,076` (`7,604` + `23,472`) | `-27.8%` errors vs initial `0.9945` (`43,053`); `chr20` 2× bit-identical; `26,269 img/s` Pass 2 |
 | **HG002 30×** (`SRR14724532`, `711.6M` reads) | 1× NVIDIA DGX Spark (CUDA FP8-E4M3 Graph, `batch=256`) | **12 min 54 s** (`774.2 s`: P1 `441.3 s` + P2 `325.7 s`) | `0.9981 / 0.9940 /` **`0.9960`** (`3,867,096` TP; `@ Q4: 30,748` err) | **`0.9962`** | **`0.9950`** | `30,953` (`7,525` + `23,428`) | `-28.0%` errors vs initial `0.9945` (`43,003`); `chr20` 2× bit-identical; `10,360 img/s` Pass 2 |
-| **HG001 20×** (held-out NovaSeq PCR-free, `481.5M` reads) | 1× NVIDIA DGX Spark (CUDA FP8-E4M3 Graph, `batch=256`) | **9 min 15 s** (`555.1 s`: P1 `229.9 s` + P2 `318.0 s`) | `0.9955 / 0.9925 /` **`0.9940`** (`0.9941` @ Q4; `3,693,944` TP) | **`0.9947`** | **`0.9891`** | `44,649` (`16,582` + `28,067`) | `-20.9%` errors vs initial `0.9924` (`56,419`); unseen female (XX) sample, zero HG001 tuning |
+| **HG001 20×** (NovaSeq PCR-free, `481.5M` reads) | 1× NVIDIA DGX Spark (CUDA FP8-E4M3 Graph, `batch=256`) | **9 min 15 s** (`555.1 s`: P1 `229.9 s` + P2 `318.0 s`) | `0.9955 / 0.9925 /` **`0.9940`** (`0.9941` @ Q4; `3,693,944` TP) | **`0.9947`** | **`0.9891`** | `44,649` (`16,582` + `28,067`) | `-20.9%` errors vs initial `0.9924` (`56,419`); female (XX) sample that `bmb` was not tuned on, though it is in [DeepVariant's training data](#training-overlap) |
 
 - **Matching alignment and candidate counts (CUDA vs. Metal):** On 30× HG002, CUDA FP8 and Metal
   FP16 keep the exact same count of `MQ >= 5` reads (`660,334,858`; `99.07%` mapped, `97.05%` proper
@@ -373,6 +373,33 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
     the 25 primary contigs (`chr1–22`, `chrX`, `chrY`, `chrM`).
   - **Output format:** `bmb-dv` writes `.vcf.gz` + `.vcf.gz.tbi` (`##source=bmb-dv`,
     `GT:GQ:DP:AD:VAF:PL`, `PASS`/`RefCall`/`LowQual`/`NoCall`) and does not emit an aligned BAM/CRAM.
+  - <a id="training-overlap"></a>**Training overlap:** HG002 and HG001 are both in the DeepVariant
+    1.10 WGS training set ([Google's table](https://github.com/google/deepvariant/blob/r1.10/docs/deepvariant-details-training-data.md)
+    lists 17 HG002 and 11 HG001 replicates). We have not checked whether these exact FASTQs were
+    among them. The F1 scores above are therefore not held-out model accuracy. `bmb`'s own aligner
+    and realigner were tuned on HG002 only, so HG001 does test that tuning. Google keeps HG003
+    and `chr20–22` out of training, so those are scored separately in the next table. Earlier
+    versions of this page called HG001 held-out.
+
+    | Sample, library and depth | In training set | F1 `chr1–22` | F1 `chr20–22` | SNP F1 | Non-SNP F1 |
+    |---|---|---:|---:|---:|---:|
+    | HG002, PCR-free, 30× | yes | 0.9960 | 0.9958 | 0.9962 | 0.9950 |
+    | HG001, PCR-free, 20× | yes | 0.9939 | 0.9936 | 0.9946 | 0.9890 |
+    | HG003, PCR-free, 30× | **no** | **0.9958** | 0.9958 | 0.9959 | 0.9953 |
+    | HG003, PCR-free, 20× | **no** | 0.9934 | 0.9937 | 0.9941 | 0.9888 |
+    | HG003, PCR-plus, 20× | **no** | **0.9838** | 0.9837 | 0.9930 | **0.9245** |
+    | HG004, PCR-plus, 20× | yes | 0.9828 | 0.9823 | 0.9925 | 0.9205 |
+
+    One M5 Ultra (Metal), commit `dcb4123`, scored from one run each, 2026-12-11 (HG003 PCR-free: 12-16),
+    GIAB v4.2.1, `rtg vcfeval` 3.12.1, all PASS calls. SNP and non-SNP scores are for `chr1–22`. HG003
+    reads are Google's `HG003.novaseq.pcr-free.{20x,30x}` and `pcr-plus.20x`. On PCR-free reads,
+    HG003 scores within 0.0005 of the trained-on sample at the same depth, and `chr20–22` within
+    0.0003 of the full set. The 30× HG003 run took 5 min 4 s and peaked at 73.8 GB.
+  - **PCR-amplified libraries:** at 20×, HG003's non-SNP F1 is 0.9888 from a PCR-free library and 0.9245
+    from a PCR-plus one. Most of the loss is false one-base indels in homopolymers of eight bases
+    or more. HG004, which is in the training set, drops the same way. Upstream DeepVariant has not
+    been run on the same reads, so we can't say how much of the loss comes from `bmb`.
+    Use PCR-free libraries with `--caller deepvariant` if indels matter.
   - **HG001 depth:** HG001 was evaluated at 20× depth (`32.3%` fewer reads than 30× HG002), where
     sensitivity is naturally lower (`0.9925` vs. `0.9940`).
   - **Wall-meter energy:** An earlier `578 s` DGX Spark `BMBDVIX3` run (`0.9945` F1) drew `25.2 Wh`

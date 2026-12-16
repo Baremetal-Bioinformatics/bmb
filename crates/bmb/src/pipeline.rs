@@ -2195,6 +2195,7 @@ pub(crate) fn preflight(args: &Args, run: &mut Run, planning: bool) -> io::Resul
         }
         Some(Resume::Bqsr) => {
             stages.push("bqsr");
+            check_not_restarted(&args.outdir, &args.prefix)?;
             let (md, generation) = find_stream(&args.outdir, &args.prefix, "md");
             run.inputs([&md]);
             if generation.is_none() {
@@ -2203,10 +2204,12 @@ pub(crate) fn preflight(args: &Args, run: &mut Run, planning: bool) -> io::Resul
             inputs.push(md);
         }
         Some(Resume::Hc) => {
+            check_not_restarted(&args.outdir, &args.prefix)?;
             let (md, md_id) = find_stream(&args.outdir, &args.prefix, "md");
             let (recal, recal_id) = find_stream(&args.outdir, &args.prefix, "recal");
             run.inputs([&recal]);
-            let parent = check_hc_resume(&md, md_id.as_ref(), &recal, recal_id.as_ref())?;
+            let parent =
+                check_hc_resume(&md, md_id.as_ref(), &recal, recal_id.as_ref(), &recal_inputs(args)?)?;
             if args.alignments == Alignments::Cram
                 && !cram_complete(&args.outdir, &args.prefix, "md", Some(&parent))
             {
@@ -2296,6 +2299,16 @@ pub(crate) fn preflight(args: &Args, run: &mut Run, planning: bool) -> io::Resul
             stages.push("reports");
             outputs.push(args.outdir.join("reports"));
         }
+        if !stop && from != Some(Resume::Hc) {
+            let stale = stale_outputs(args, from, &outputs);
+            if !stale.is_empty() {
+                return Err(other(format!(
+                    "{} holds an earlier run's outputs that this run would not replace: {}. Use another --outdir, or remove them first",
+                    args.outdir.display(),
+                    stale.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                )));
+            }
+        }
     }
     let gpu_align = aligns
         && (std::env::var_os("BMB_GPU_SEED").is_some()
@@ -2331,8 +2344,14 @@ pub(crate) fn run_with_stages(args: Args, stages: &mut Stages) -> io::Result<()>
         None | Some(Resume::Align) => Some(lanes(&args)?),
         Some(_) => None,
     };
+    if matches!(args.resume_from, Some(Resume::Bqsr | Resume::Hc)) {
+        check_not_restarted(&args.outdir, &args.prefix)?;
+    }
     stages.begin("output-setup");
     create_dir_all_synced(&args.outdir)?;
+    if matches!(args.resume_from, None | Some(Resume::Markdup)) {
+        mark_restart(&args.outdir, &args.prefix)?;
+    }
     // Resolve (and validate) the BAM compression mode before any work.
     eprintln!(
         "BAM compression: {:?} ({})",
@@ -3043,6 +3062,43 @@ struct StreamId {
     order: u128,
     /// For a recal stream: the generation of the md stream it was made from.
     parent: Option<String>,
+    /// For a recal stream: what else shaped it ([`recal_inputs`]). `None` when an
+    /// older binary recorded it.
+    inputs: Option<RecalInputs>,
+}
+
+/// The inputs other than the md stream that decide a recal stream's records,
+/// as recorded in its `.gen`: digests of the target BED, of the reference's
+/// `.fai`, and of the known-sites files' names and sizes (hashing those files
+/// whole would take longer than some resumes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecalInputs {
+    targets: String,
+    reference: String,
+    known_sites: String,
+}
+
+fn recal_inputs(args: &Args) -> io::Result<RecalInputs> {
+    let digest = |path: &Path| -> io::Result<String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        Ok(crate::verify::sha256_hex(&bytes))
+    };
+    let (fasta, _, _, known_sites) = reference_paths(args);
+    let mut sites: Vec<String> = known_sites
+        .iter()
+        .map(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let size = std::fs::metadata(path).map_or_else(|_| "missing".to_owned(), |m| m.len().to_string());
+            format!("{name}\t{size}\n")
+        })
+        .collect();
+    sites.sort();
+    Ok(RecalInputs {
+        targets: digest(&args.targets)?,
+        reference: digest(&with_suffix(&fasta, ".fai"))?,
+        known_sites: crate::verify::sha256_hex(sites.concat().as_bytes()),
+    })
 }
 
 /// A fresh generation: write time (ns, hex) and process.
@@ -3094,21 +3150,34 @@ fn gen_path(stream: &Path) -> PathBuf {
 fn stream_id(path: &Path) -> Option<StreamId> {
     let meta = std::fs::metadata(path).ok()?;
     bmb_io::bamstream::check_complete(path).ok()?;
-    let recorded = || -> Option<(String, Option<String>)> {
+    let recorded = || -> Option<(String, Option<String>, Option<RecalInputs>)> {
         let text = std::fs::read_to_string(gen_path(path)).ok()?;
         let mut lines = text.lines();
         (lines.next()? == "bmb-stream 1").then_some(())?;
         let generation = lines.next()?.strip_prefix("generation ")?.to_owned();
         let size: u64 = lines.next()?.strip_prefix("size ")?.parse().ok()?;
         let parent = lines.next()?.strip_prefix("parent ")?;
+        let inputs = match lines.next() {
+            None => None,
+            Some(line) => {
+                let mut fields = line.strip_prefix("inputs ")?.split(' ').map(str::to_owned);
+                let inputs = RecalInputs {
+                    targets: fields.next()?,
+                    reference: fields.next()?,
+                    known_sites: fields.next()?,
+                };
+                fields.next().is_none().then_some(inputs)
+            }
+        };
         (lines.next().is_none() && size == meta.len()).then_some(())?;
-        Some((generation, (parent != "-").then(|| parent.to_owned())))
+        Some((generation, (parent != "-").then(|| parent.to_owned()), inputs))
     };
     Some(match recorded() {
-        Some((generation, parent)) => StreamId {
+        Some((generation, parent, inputs)) => StreamId {
             order: generation_order(&generation),
             generation: Some(generation),
             parent,
+            inputs,
         },
         None => StreamId {
             generation: None,
@@ -3119,6 +3188,7 @@ fn stream_id(path: &Path) -> Option<StreamId> {
                 .ok()?
                 .as_nanos(),
             parent: None,
+            inputs: None,
         },
     })
 }
@@ -3126,12 +3196,16 @@ fn stream_id(path: &Path) -> Option<StreamId> {
 /// A resume at HaplotypeCaller takes only a recal stream with a recorded
 /// generation and md parent, beside (if any) the md stream it was made
 /// from: a run that rewrote md and stopped before recal leaves the old
-/// recal beside the new md, which must not be published together.
+/// recal beside the new md, which must not be published together. The stream
+/// must also have been made with the targets, reference and known sites this
+/// run names: HaplotypeCaller would otherwise call reads filtered and
+/// recalibrated for other inputs, and exit 0.
 fn check_hc_resume(
     md: &Path,
     md_id: Option<&StreamId>,
     recal: &Path,
     recal_id: Option<&StreamId>,
+    now: &RecalInputs,
 ) -> io::Result<String> {
     let id = recal_id.ok_or_else(|| {
         other(format!("no complete recal stream to resume HaplotypeCaller from ({} or its spill file)", recal.display()))
@@ -3151,18 +3225,116 @@ fn check_hc_resume(
             md.display()
         )));
     }
+    let Some(made) = &id.inputs else {
+        return Err(other(format!(
+            "{} has no record of the targets it was made with (an older bmb); resume from bqsr",
+            recal.display()
+        )));
+    };
+    if made.reference != now.reference {
+        return Err(other(format!(
+            "{} was made with another --reference; rerun from the FASTQs",
+            recal.display()
+        )));
+    }
+    for (flag, made, now) in [
+        ("--targets", &made.targets, &now.targets),
+        ("--known-sites", &made.known_sites, &now.known_sites),
+    ] {
+        if made != now {
+            return Err(other(format!(
+                "{} was made with different {flag}; resume from bqsr to use this run's",
+                recal.display()
+            )));
+        }
+    }
     Ok(parent.clone())
+}
+
+/// Marks an outdir where a run started over beside an earlier run's md or
+/// recal stream and has not yet replaced it. Until it does, those streams hold
+/// another run's reads, so no resume may take them.
+fn restart_path(outdir: &Path, prefix: &str) -> PathBuf {
+    outdir.join(format!("{prefix}.restarted"))
+}
+
+/// Before a run that will rewrite md: durably mark any earlier streams.
+fn mark_restart(outdir: &Path, prefix: &str) -> io::Result<()> {
+    let earlier = ["md", "recal"]
+        .iter()
+        .any(|kind| [false, true].iter().any(|&i| stream_path(outdir, prefix, kind, i).exists()));
+    if earlier {
+        let marker = restart_path(outdir, prefix);
+        File::create(&marker)?.sync_all()?;
+        sync_parent(&marker)?;
+    }
+    Ok(())
+}
+
+/// Once this run's own stream is recorded, or the earlier ones are gone.
+fn clear_restart(outdir: &Path, prefix: &str) -> io::Result<()> {
+    let marker = restart_path(outdir, prefix);
+    if marker.exists() {
+        remove_if_present(&marker)?;
+        sync_parent(&marker)?;
+    }
+    Ok(())
+}
+
+fn check_not_restarted(outdir: &Path, prefix: &str) -> io::Result<()> {
+    let marker = restart_path(outdir, prefix);
+    if marker.exists() {
+        return Err(other(format!(
+            "a later run in {} started over and stopped before it replaced the md and recal streams, which are an earlier run's; \
+             rerun from the FASTQs, or remove {} to resume the earlier run",
+            outdir.display(),
+            marker.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Published files of an earlier run that a run from `from` on would neither
+/// rewrite nor still describe: `outputs` is what it writes. Left in place they
+/// read as this run's results (`bmb dev digest` picks a gVCF over a VCF).
+fn stale_outputs(args: &Args, from: Option<Resume>, outputs: &[PathBuf]) -> Vec<PathBuf> {
+    let (outdir, prefix) = (&args.outdir, &args.prefix);
+    let file = |suffix: &str| outdir.join(format!("{prefix}.{suffix}"));
+    let gvcf = file("haplotypecaller.g.vcf.gz");
+    let mut published = vec![
+        file("haplotypecaller.vcf.gz"),
+        file("recal.table"),
+        sarek_cram_path(outdir, prefix, "recal"),
+    ];
+    // The joint VCF's name has no prefix: it is this sample's only beside its gVCF.
+    if gvcf.exists() {
+        published.push(outdir.join("joint_variant_calling/joint_germline.vcf.gz"));
+    }
+    published.push(gvcf);
+    if from.is_none_or(|from| from <= Resume::Markdup) {
+        published.extend([file("md.metrics"), sarek_cram_path(outdir, prefix, "md")]);
+    }
+    published.retain(|path| path.exists() && !outputs.contains(path));
+    published
 }
 
 /// Record `generation` for the complete stream at `path` (durably: written,
 /// synced, renamed, directory synced).
-fn write_stream_id(path: &Path, generation: &str, parent: Option<&str>) -> io::Result<()> {
+fn write_stream_id(
+    path: &Path,
+    generation: &str,
+    parent: Option<&str>,
+    inputs: Option<&RecalInputs>,
+) -> io::Result<()> {
     bmb_io::bamstream::check_complete(path)?;
     let size = std::fs::metadata(path)?.len();
-    let text = format!(
+    let mut text = format!(
         "bmb-stream 1\ngeneration {generation}\nsize {size}\nparent {}\n",
         parent.unwrap_or("-")
     );
+    if let Some(RecalInputs { targets, reference, known_sites }) = inputs {
+        text.push_str(&format!("inputs {targets} {reference} {known_sites}\n"));
+    }
     let sidecar = gen_path(path);
     let tmp = with_suffix(&sidecar, ".tmp");
     let mut f = File::create(&tmp)?;
@@ -3297,6 +3469,7 @@ fn finish_run(
     // `.nspill` for `md` in streamed mode.
     let skip_md_bam = skip_md_bam(args);
     let md_internal = internal || (streamed && skip_md_bam);
+    let run_inputs = recal_inputs(args)?;
     // The streams this run writes (each with a fresh generation), and the
     // complete ones a resumed run reads ([`find_stream`]).
     let (outdir, prefix) = (&args.outdir, &args.prefix);
@@ -3320,7 +3493,7 @@ fn finish_run(
                 "resume: {} has no recorded generation; recording {generation} (md.cram is made again from it)",
                 md_output.display()
             );
-            write_stream_id(&md_output, &generation, None)?;
+            write_stream_id(&md_output, &generation, None, None)?;
             Some(StreamId {
                 generation: Some(generation),
                 ..id
@@ -3331,7 +3504,7 @@ fn finish_run(
     // A resume at HaplotypeCaller: recal's md parent (only needed when CRAM
     // publication may regenerate md.cram alongside HC).
     let recal_parent = if streamed && from == Resume::Hc {
-        Some(check_hc_resume(&md_output, md_id.as_ref(), &recal_bam, recal_id.as_ref())?)
+        Some(check_hc_resume(&md_output, md_id.as_ref(), &recal_bam, recal_id.as_ref(), &run_inputs)?)
     } else {
         None
     };
@@ -3360,13 +3533,19 @@ fn finish_run(
     }
     if (vcf_only || (!streamed && cram_mode)) && from <= Resume::Bqsr {
         invalidate_stream(outdir, prefix, "recal")?;
+        if !streamed {
+            // Neither stream is left, and this run records none.
+            clear_restart(outdir, prefix)?;
+        }
     }
     // Once a rewritten stream is durable: record its generation, then
     // retire the other format's copy (until then, older, it is ignored).
     let record_stream = |kind: &str, path: &Path, generation: &str, parent: Option<&str>| {
-        write_stream_id(path, generation, parent)?;
+        let inputs = (kind == "recal").then_some(&run_inputs);
+        write_stream_id(path, generation, parent, inputs)?;
         let other = stream_path(outdir, prefix, kind, !bmb_io::spill::is_spill_path(path));
-        retire_alternate(path, &other)
+        retire_alternate(path, &other)?;
+        clear_restart(outdir, prefix)
     };
     let recal_table = if emit_diagnostics {
         args.outdir.join(format!("{}.recal.table", args.prefix))
@@ -4129,7 +4308,7 @@ mod cram_output_tests {
         assert_eq!(md, dir.join("s.md.nspill"));
         for f in [&md, &recal] {
             write_stream(f, &header);
-            write_stream_id(f, "g1", None).unwrap();
+            write_stream_id(f, "g1", None, None).unwrap();
         }
         write_sarek_cram(&header, &fasta, &fa, &dir, "s", "md", 1, "g1", 1, |_| Ok(())).unwrap();
         remove_internal_stream(&dir, "s", "recal", &recal, "g1").unwrap();
@@ -4170,14 +4349,14 @@ mod cram_output_tests {
         let (path, id) = find_stream(&dir, "s", "md");
         assert_eq!((path, id), (bam.clone(), None), "neither: the BAM's path");
         write_stream(&spill, &header);
-        write_stream_id(&spill, &new_generation(), None).unwrap();
+        write_stream_id(&spill, &new_generation(), None, None).unwrap();
         write_stream(&bam, &header);
         let older = new_generation();
         let newer = new_generation();
-        write_stream_id(&bam, &older, None).unwrap();
-        write_stream_id(&spill, &newer, None).unwrap();
+        write_stream_id(&bam, &older, None, None).unwrap();
+        write_stream_id(&spill, &newer, None, None).unwrap();
         assert_eq!(find_stream(&dir, "s", "md").0, spill, "the later generation");
-        write_stream_id(&bam, &new_generation(), None).unwrap();
+        write_stream_id(&bam, &new_generation(), None, None).unwrap();
         assert_eq!(find_stream(&dir, "s", "md").0, bam);
         // The BAM cut before its EOF marker: a complete-looking stream
         // that would read cleanly, but is not taken.
@@ -4204,7 +4383,7 @@ mod cram_output_tests {
         let md = stream_path(&dir, "s", "md", false);
         write_stream(&md, &header);
         let a = new_generation();
-        write_stream_id(&md, &a, None).unwrap();
+        write_stream_id(&md, &a, None, None).unwrap();
         write_sarek_cram(&header, &fasta, &fa, &dir, "s", "md", 1, &a, 1, |_| Ok(())).unwrap();
         assert!(cram_complete(&dir, "s", "md", Some(&a)));
         // Run B rewrites md (BAM mode: no CRAM written).
@@ -4212,7 +4391,7 @@ mod cram_output_tests {
         assert!(!cram_complete(&dir, "s", "md", None), "rewrite drops the marker");
         write_stream(&md, &header);
         let b = new_generation();
-        write_stream_id(&md, &b, None).unwrap();
+        write_stream_id(&md, &b, None, None).unwrap();
         // Even with A's marker back, it names A's stream, not B's.
         write_sarek_cram(&header, &fasta, &fa, &dir, "s", "md", 1, &a, 1, |_| Ok(())).unwrap();
         let (_, id) = find_stream(&dir, "s", "md");
@@ -4230,31 +4409,55 @@ mod cram_output_tests {
         let (_, _, header) = tiny_fasta(&dir);
         let md = stream_path(&dir, "s", "md", false);
         let recal = stream_path(&dir, "s", "recal", false);
+        let digest = |s: &str| crate::verify::sha256_hex(s.as_bytes());
+        let inputs = RecalInputs {
+            targets: digest("targets"),
+            reference: digest("reference"),
+            known_sites: digest("known sites"),
+        };
         let a = new_generation();
         write_stream(&md, &header);
-        write_stream_id(&md, &a, None).unwrap();
+        write_stream_id(&md, &a, None, None).unwrap();
         write_stream(&recal, &header);
-        write_stream_id(&recal, &new_generation(), Some(&a)).unwrap();
+        write_stream_id(&recal, &new_generation(), Some(&a), Some(&inputs)).unwrap();
         let ids = || (find_stream(&dir, "s", "md").1, find_stream(&dir, "s", "recal").1);
         let (m, r) = ids();
-        assert_eq!(check_hc_resume(&md, m.as_ref(), &recal, r.as_ref()).unwrap(), a);
+        assert_eq!(check_hc_resume(&md, m.as_ref(), &recal, r.as_ref(), &inputs).unwrap(), a);
+        // The same streams, for a run with another input of each kind.
+        for (other, expected) in [
+            (RecalInputs { targets: digest("x"), ..inputs.clone() }, "different --targets"),
+            (RecalInputs { reference: digest("x"), ..inputs.clone() }, "another --reference"),
+            (RecalInputs { known_sites: digest("x"), ..inputs.clone() }, "different --known-sites"),
+        ] {
+            let e = check_hc_resume(&md, m.as_ref(), &recal, r.as_ref(), &other).unwrap_err();
+            assert!(e.to_string().contains(expected), "{e}");
+        }
+        // A record from before bmb kept the inputs: refused, not assumed equal.
+        let recorded = std::fs::read_to_string(gen_path(&recal)).unwrap();
+        let older: String = recorded.lines().take(4).map(|l| format!("{l}\n")).collect();
+        std::fs::write(gen_path(&recal), older).unwrap();
+        let (m, r) = ids();
+        assert!(r.as_ref().unwrap().generation.is_some());
+        let e = check_hc_resume(&md, m.as_ref(), &recal, r.as_ref(), &inputs).unwrap_err();
+        assert!(e.to_string().contains("older bmb"), "{e}");
+        std::fs::write(gen_path(&recal), recorded).unwrap();
         // B's md takes the name: its writer drops A's record first, so
         // until B records it, md is unrecorded (not A's).
         write_stream(&md, &header);
         assert!(!gen_path(&md).exists());
         let (m, r) = ids();
         assert_eq!(m.as_ref().unwrap().generation, None);
-        assert!(check_hc_resume(&md, m.as_ref(), &recal, r.as_ref()).is_err());
+        assert!(check_hc_resume(&md, m.as_ref(), &recal, r.as_ref(), &inputs).is_err());
         // B recorded its md: still not recal's parent.
-        write_stream_id(&md, &new_generation(), None).unwrap();
+        write_stream_id(&md, &new_generation(), None, None).unwrap();
         let (m, r) = ids();
-        assert!(check_hc_resume(&md, m.as_ref(), &recal, r.as_ref()).is_err());
+        assert!(check_hc_resume(&md, m.as_ref(), &recal, r.as_ref(), &inputs).is_err());
         // An unrecorded recal is never an HC input, md or not.
         std::fs::remove_file(gen_path(&recal)).unwrap();
         std::fs::remove_file(&md).unwrap();
         let (m, r) = ids();
         assert!(m.is_none());
-        assert!(check_hc_resume(&md, m.as_ref(), &recal, r.as_ref()).is_err());
+        assert!(check_hc_resume(&md, m.as_ref(), &recal, r.as_ref(), &inputs).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -4268,7 +4471,7 @@ mod cram_output_tests {
         let spill = stream_path(&dir, "s", "md", true);
         write_stream(&bam, &header);
         let old = new_generation();
-        write_stream_id(&bam, &old, None).unwrap();
+        write_stream_id(&bam, &old, None, None).unwrap();
         // The rewrite (as spill) starts, and is cut short: nothing under
         // the spill name, and the BAM is still there and found.
         begin_stream_rewrite(&dir, "s", "md").unwrap();
@@ -4282,7 +4485,7 @@ mod cram_output_tests {
         assert_eq!(find_stream(&dir, "s", "md").0, bam);
         // Finished and recorded: the BAM goes.
         write_stream(&spill, &header);
-        write_stream_id(&spill, &new_generation(), None).unwrap();
+        write_stream_id(&spill, &new_generation(), None, None).unwrap();
         retire_alternate(&spill, &bam).unwrap();
         assert!(!bam.exists() && !gen_path(&bam).exists());
         assert_eq!(find_stream(&dir, "s", "md").0, spill);

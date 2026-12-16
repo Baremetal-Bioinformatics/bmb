@@ -73,10 +73,10 @@ bmb germline ... --reports --wes
 | `--save-mapped true` | `--save_mapped` | Publish the per-chunk sorted BAMs in `mapped/` |
 | `--emit-gvcf` | `--joint_germline` | GVCF with reference-confidence blocks, plus a single-sample `joint_germline.vcf.gz` |
 | `--reports` (with `--wes` for exomes) | default QC | fastp, FastQC text, samtools stats, mosdepth, bcftools and vcftools reports in sarek's layout |
-| `--write-intermediates` | none | Every stage-boundary artifact, for debugging and gating |
+| `--write-intermediates` | none | Every stage-boundary artifact, for debugging and gating. Rejected with `--alignments none`, which publishes no `md.bam` or `recal.bam` |
 
-[RUNNING.md](../RUNNING.md) covers hardware profiles, hand tuning, smaller machines and
-resuming a run with `--resume-from`. `bmb germline --help` lists every flag.
+[RUNNING.md](../RUNNING.md) covers hardware profiles, hand tuning and smaller machines.
+`bmb germline --help` lists every flag.
 
 ## Flat FASTA reference
 
@@ -150,6 +150,26 @@ Files land directly in `--outdir`:
 | `stages.tsv` | Wall time per stage for a completed GATK run |
 | `run.json` | Run metadata on success or failure, including inputs and outputs with sizes, stage timings, peak RSS in bytes, selected hardware profile and the exit code. Disable it with `--no-run-json`. |
 | `<prefix>.deepvariant.vcf.gz` and `.tbi` | `--caller deepvariant` |
+
+### Reusing an output directory
+
+A run stops with exit code 3, before any work, in these cases. `--plan` reports them too.
+
+- **Another mode's outputs are there.** For example, a default run in a directory that holds
+  this prefix's gVCF or CRAMs would leave them beside the new VCF as if they matched it. Use
+  another `--outdir`, or remove the files the message lists. Running the same mode again
+  replaces its own outputs. `reports/` and `mapped/` aren't checked.
+- **`--resume-from hc` with other inputs.** The recalibrated reads were filtered and
+  recalibrated for one `--targets` BED, reference and set of known sites. To change the
+  targets or known sites, use `--resume-from bqsr`. To change the reference, start from the
+  FASTQs. Reads recalibrated by an older `bmb` have no record of their inputs, so they also
+  need `--resume-from bqsr`.
+- **`--resume-from bqsr` or `hc` after a rerun that failed early.** The reads in the directory
+  are still the previous run's. Rerun from the FASTQs, or remove `<prefix>.restarted` to
+  resume the previous run.
+
+A resume doesn't read the FASTQs, so it can't tell whether `--fastq1` and `--fastq2` still
+name the files the alignments came from.
 
 The VCF header is identical to sarek's apart from `##GATKCommandLine`, which records the
 command that ran.

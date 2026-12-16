@@ -390,6 +390,11 @@ impl Args {
                 )));
             }
 
+            if write_intermediates && alignments == Some(pipeline::Alignments::None) {
+                return Err(CliError::input(
+                    "--write-intermediates publishes md.bam and recal.bam, so it cannot be combined with --alignments none; drop one of them",
+                ));
+            }
             let targets = targets
                 .ok_or_else(|| CliError::input("--targets is required for --caller gatk"))?;
             run.inputs(fastq1.iter().chain(&fastq2).chain([&targets]));

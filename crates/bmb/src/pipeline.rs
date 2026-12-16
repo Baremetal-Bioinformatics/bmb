@@ -2136,9 +2136,7 @@ pub(crate) fn preflight(args: &Args, run: &mut Run, planning: bool) -> io::Resul
     let needs_fasta = from != Some(Resume::Align);
     if needs_fasta {
         inputs.extend([fasta.clone(), fai.clone()]);
-        if flat_reference(args) {
-            inputs.push(fasta.with_extension("dict"));
-        }
+        inputs.push(fasta.with_extension("dict"));
         if from != Some(Resume::Hc) {
             inputs.extend(known_sites);
             inputs.extend(args.known_sites_cache.iter().filter(|path| path.exists()).cloned());
@@ -2155,9 +2153,11 @@ pub(crate) fn preflight(args: &Args, run: &mut Run, planning: bool) -> io::Resul
     if stop && args.alignments == Alignments::None {
         return Err(other("BMB_STOP_AFTER=bqsr requires --alignments bam or cram"));
     }
+    let mut ann = None;
     let mut minimum_index_bytes = 0;
     if aligns {
         let paths = Index::paths(&bwa)?;
+        ann = Some(paths[2].clone());
         run.inputs(&paths);
         // The BWT loader holds the whole payload in a HostBuf.
         minimum_index_bytes = readable_file(&paths[0])?.saturating_sub(40);
@@ -2225,19 +2225,7 @@ pub(crate) fn preflight(args: &Args, run: &mut Run, planning: bool) -> io::Resul
     }
     let mut reference_bases = None;
     if needs_fasta {
-        let index = bmb_io::fasta::read_fai(&fai)?;
-        if index.is_empty() {
-            return Err(other(format!("{}: empty FASTA index", fai.display())));
-        }
-        let fasta_size = std::fs::metadata(&fasta)?.len();
-        for entry in &index {
-            let end = (entry.len / entry.line_bases).checked_mul(entry.line_width)
-                .and_then(|span| span.checked_add(entry.len % entry.line_bases))
-                .and_then(|span| entry.offset.checked_add(span));
-            if end.is_none_or(|end| end > fasta_size) {
-                return Err(other(format!("{} extends past end of {}", entry.name, fasta.display())));
-            }
-        }
+        let index = crate::reference_metadata::check(&fasta, &fai, ann.as_deref())?;
         reference_bases = Some(index.iter().fold(0_u64, |sum, entry| sum.saturating_add(entry.len)));
         let contigs: Vec<_> = index.into_iter()
             .map(|entry| (entry.name.into_bytes(), entry.len as i64)).collect();

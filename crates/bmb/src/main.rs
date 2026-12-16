@@ -15,6 +15,7 @@ mod fetch;
 mod hc_groups;
 mod germline;
 mod pipeline;
+mod reference_metadata;
 mod quick_fixture;
 mod rnaseq;
 mod rnavar;

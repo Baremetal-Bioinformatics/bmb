@@ -385,16 +385,20 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
     |---|---|---:|---:|---:|---:|
     | HG002, PCR-free, 30× | yes | 0.9960 | 0.9958 | 0.9962 | 0.9950 |
     | HG001, PCR-free, 20× | yes | 0.9939 | 0.9936 | 0.9946 | 0.9890 |
+    | HG003, PCR-free, 30× | **no** | **0.9958** | 0.9958 | 0.9959 | 0.9953 |
+    | HG003, PCR-free, 20× | **no** | 0.9934 | 0.9937 | 0.9941 | 0.9888 |
     | HG003, PCR-plus, 20× | **no** | **0.9838** | 0.9837 | 0.9930 | **0.9245** |
     | HG004, PCR-plus, 20× | yes | 0.9828 | 0.9823 | 0.9925 | 0.9205 |
 
-    One M5 Ultra (Metal), commit `dcb4123`, 2026-12-11, GIAB v4.2.1, `rtg vcfeval` 3.12.1,
-    all PASS calls. SNP and non-SNP scores are for `chr1–22`. On the two PCR-free samples, the
-    chromosomes the model never saw score within 0.0003 of the full set.
-  - **PCR-amplified libraries:** non-SNP F1 drops to about 0.92 on both PCR-plus samples, mostly from
-    false one-base indels in homopolymers of eight bases or more. HG004 is in the training set and
-    scores no better than HG003. Library, sample and depth all differ from the HG002 run, so these
-    runs don't separate their effects, and upstream DeepVariant has not been run on the same reads.
+    One M5 Ultra (Metal), commit `dcb4123`, scored from one run each, 2026-12-11 (HG003 PCR-free: 12-16),
+    GIAB v4.2.1, `rtg vcfeval` 3.12.1, all PASS calls. SNP and non-SNP scores are for `chr1–22`. HG003
+    reads are Google's `HG003.novaseq.pcr-free.{20x,30x}` and `pcr-plus.20x`. On PCR-free reads,
+    HG003 scores within 0.0005 of the trained-on sample at the same depth, and `chr20–22` within
+    0.0003 of the full set. The 30× HG003 run took 5 min 4 s and peaked at 73.8 GB.
+  - **PCR-amplified libraries:** at 20×, HG003's non-SNP F1 is 0.9888 from a PCR-free library and 0.9245
+    from a PCR-plus one. Most of the loss is false one-base indels in homopolymers of eight bases
+    or more. HG004, which is in the training set, drops the same way. Upstream DeepVariant has not
+    been run on the same reads, so we can't say how much of the loss comes from `bmb`.
     Use PCR-free libraries with `--caller deepvariant` if indels matter.
   - **HG001 depth:** HG001 was evaluated at 20× depth (`32.3%` fewer reads than 30× HG002), where
     sensitivity is naturally lower (`0.9925` vs. `0.9940`).

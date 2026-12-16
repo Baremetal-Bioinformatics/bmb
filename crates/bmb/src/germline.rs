@@ -9,6 +9,7 @@ enum GermlineCaller {
     /// Exact GATK 4.6.2.0 HaplotypeCaller (record-identical to nf-core/sarek).
     Gatk,
     /// Clean-room GPU minimizer aligner + DeepVariant 1.10.0 (Small Model MLP + FP8 CUDA / FP16 Metal Inception-v3).
+    /// Requires a GRCh38 FASTA with an adjacent `.fai` index.
     Deepvariant,
 }
 
@@ -493,7 +494,7 @@ impl Args {
         })();
         match result {
             Ok(Some(status)) => status,
-            Err(error) if plan_options.plan => plan_options.fail(error),
+            Err(error) if plan_options.plan => plan_options.fail(&run, error),
             result => run.finish("run", result.map(|_| ())),
         }
     }

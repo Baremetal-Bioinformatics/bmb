@@ -172,6 +172,7 @@ pub(crate) struct Run {
     caller: Option<&'static str>,
     track: Option<&'static str>,
     reference: Option<PathBuf>,
+    pub contigs: Option<bmb_dv::index::ContigSummary>,
     inputs: BTreeSet<PathBuf>,
     started: Instant,
     start_utc: String,
@@ -198,6 +199,7 @@ impl Run {
             caller,
             track,
             reference: reference.map(Path::to_owned),
+            contigs: None,
             inputs: BTreeSet::new(),
             started,
             start_utc,
@@ -205,6 +207,29 @@ impl Run {
             device: None,
             profile: std::env::var("BMB_PROFILE_APPLIED").ok(),
         }
+    }
+
+    pub fn report(&self, mut fields: Vec<(&'static str, Json)>) -> Json {
+        if let Some(s) = &self.contigs {
+            fn strings(values: &[String]) -> Json {
+                Json::Arr(values.iter().map(Json::str).collect())
+            }
+            fn group(g: &bmb_dv::index::ContigGroup) -> Json {
+                Json::obj(vec![
+                    ("count", Json::Int(g.names.len() as i64)),
+                    ("bp", bytes_json(Some(g.bp))),
+                    ("names", strings(&g.names)),
+                ])
+            }
+            fields.push(("contigs", Json::obj(vec![
+                ("called", group(&s.called)),
+                ("alt_hla", group(&s.alt_hla)),
+                ("dropped", group(&s.dropped)),
+                ("grch38_length_mismatches", strings(&s.length_mismatches)),
+                ("warnings", strings(&s.warnings)),
+            ])));
+        }
+        Json::obj(fields)
     }
 
     pub fn inputs(&mut self, paths: impl IntoIterator<Item = impl AsRef<Path>>) {
@@ -267,7 +292,7 @@ impl Run {
             })
             .collect();
         let device = self.device.as_ref();
-        let json = Json::obj(vec![
+        let json = self.report(vec![
             ("schema", Json::str(SCHEMA)),
             ("bmb_version", Json::str(env!("CARGO_PKG_VERSION"))),
             ("git_commit", Json::opt_str(option_env!("BMB_COMMIT"))),

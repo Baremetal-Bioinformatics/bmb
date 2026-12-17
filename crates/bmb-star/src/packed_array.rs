@@ -265,7 +265,7 @@ impl PackedArray {
         let first = (first_bit / 8) as usize;
         let dst = &mut self.as_bytes_mut()[first..end_bit.div_ceil(8) as usize];
         let below = (1u8 << (first_bit % 8)) - 1;
-        let above = if end_bit % 8 == 0 { 0 } else { u8::MAX << (end_bit % 8) };
+        let above = if end_bit.is_multiple_of(8) { 0 } else { u8::MAX << (end_bit % 8) };
         let (head, tail) = (dst[0] & below, dst[dst.len() - 1] & above);
         let n = dst.len();
         dst.copy_from_slice(&run.bytes[..n]);

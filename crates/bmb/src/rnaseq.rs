@@ -417,7 +417,7 @@ impl Args {
                             let sorted = postalign.sort(genomic, &pool)?;
                             timing.lap(lap_label("coordinate sort"));
                             timing.begin(&outputs);
-                            postalign.mark_and_write(sorted, qc_ref, &strand, &pool)
+                            postalign.mark_and_write(sorted, qc_ref, strand, &pool)
                         }
                         align::Genomic::Spill(header, shards) => {
                             let sorted = postalign.sort_spill(header, shards, &pool)?;
@@ -427,11 +427,12 @@ impl Args {
                         }
                     })();
                     // Salmon comes first in the pipeline, so its error does too.
-                    if outputs_written.is_err() && let Some(salmon) = salmon.take() {
-                        if let Err(error) = salmon.join().expect("Salmon panicked") {
-                            salmon_failed.set(true);
-                            outputs_written = Err(error);
-                        }
+                    if outputs_written.is_err()
+                        && let Some(salmon) = salmon.take()
+                        && let Err(error) = salmon.join().expect("Salmon panicked")
+                    {
+                        salmon_failed.set(true);
+                        outputs_written = Err(error);
                     }
                     if salmon_failed.get() {
                         timing.begin(lap_label("Salmon"));

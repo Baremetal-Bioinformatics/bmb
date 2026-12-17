@@ -898,7 +898,12 @@ impl SaMerge<'_> {
             }
             used = total % 64;
         }
-        tail.copy_from_slice(&word.to_le_bytes()[..tail.len()]);
+        // Leftover bits that need eight bytes fill a whole word, not the tail.
+        let bytes = word.to_le_bytes();
+        match words.next() {
+            Some(last) => *last = bytes,
+            None => tail.copy_from_slice(&bytes[..tail.len()]),
+        }
     }
 
     #[inline]
@@ -959,7 +964,8 @@ fn update_sai_in_place(index: &mut StarIndex, gsj: &[u8], ind_array: &[[u64; 2]]
                 let i_sj1 = i_sj;
                 let mut ind1 = fun_calc_sai(&gsj[ind_array[i_sj][1] as usize..], i_l);
                 let target = (ii - level_start) as i64;
-                while ind1 < target && ind_array[i_sj][0] <= i_sa2 {
+                // STAR compares `rank - 1 < iSA2` unsigned, so the scan never steps past rank 0.
+                while ind1 < target && ind_array[i_sj][0].wrapping_sub(1) < i_sa2 {
                     i_sj += 1;
                     if i_sj >= n_ind {
                         ind1 = i64::MIN;
@@ -1185,6 +1191,76 @@ mod tests {
         let prepared = sjdb_prepare(&loci, &index, &params, None).unwrap();
         assert_eq!(prepared.sjdb_n, 1);
         assert_eq!(prepared.gsj.as_ptr() as usize % bmb_mem::HUGE_PAGE, 0);
+    }
+
+    /// Junction suffixes AA, AA and AC all sort before the genome's first suffix, AG. STAR's scan
+    /// stops at the second AA, so AC stays absent although a suffix starts with it.
+    #[test]
+    fn prefix_index_scan_stops_at_rank_zero_like_star() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../bmb/tests/fixtures/rnaseq-spill/index");
+        let mut index = StarIndex::load(&path, &mut StarParams::rnaseq_preset()).unwrap();
+        let absent = index.sa_i_mark_absent_mask_c;
+        index.g_sa_index_nbases = 2;
+        index.sa_index_start = vec![0, 4, 20];
+        index.sa_i = PackedArray::allocate(index.sa_i.word_length(), 20).unwrap();
+        for ii in 0..4 {
+            index.sa_i.set(ii, ii);
+        }
+        // AA and AC are absent and carry the position of AG, the first suffix.
+        for ii in 0..16 {
+            index.sa_i.set(4 + ii, if ii < 2 { absent } else { ii - 2 });
+        }
+        update_sai_in_place(&mut index, &[0, 0, 0, 0, 0, 1], &[[0, 0], [0, 2], [0, 4]], 17);
+        assert_eq!([4, 5, 6, 7].map(|ii| index.sa_i.get(ii)), [0, 3 | absent, 3, 4]);
+    }
+
+    /// The last entries must be written for every length of the final 64-bit word, over a buffer
+    /// that holds other data: the search takes its upper bound from the last entry.
+    #[test]
+    fn packed_sa_merge_writes_the_last_entries_at_every_length() {
+        let word_len = 33;
+        let bit_mask = (1u64 << word_len) - 1;
+        for old_count in SA_BLOCK_ENTRIES - 2..SA_BLOCK_ENTRIES + 64 {
+            let insertions = [[0, 3], [old_count / 2, 12]];
+            let new_count = old_count + 2;
+            let merge = SaMerge {
+                word_len,
+                bit_mask,
+                old_n_genome: 4_000_000,
+                new_n_genome: 4_000_010,
+                chr_start_end: 4_000_000,
+                n_gsj: 10,
+                n_gsj_new: 10,
+                sjdb_length: 10,
+                strand_bit: 1 << 32,
+                old_sj_ind: &[],
+                insertions: &insertions,
+            };
+            let headroom = 64;
+            let mut raw = vec![0xa5; headroom + PackedArray::byte_len(word_len, old_count)];
+            let mut expected = Vec::new();
+            for i in 0..old_count {
+                if i == 0 {
+                    expected.push(4_000_003);
+                }
+                if i == old_count / 2 {
+                    expected.push((1 << 32) | 2);
+                }
+                let val = i | ((i & 1) << 32);
+                PackedArray::set_at(&mut raw, headroom, word_len, bit_mask, i, val);
+                expected.push(val + (i & 1) * 10);
+            }
+            let mut allocated = vec![0x5a; PackedArray::byte_len(word_len, new_count)];
+            merge.to_new(&raw[headroom..], &mut allocated, new_count);
+            merge.in_place(&mut raw, headroom, 0, new_count);
+            for (i, &want) in expected.iter().enumerate() {
+                for (name, bytes) in [("new", &allocated), ("in place", &raw)] {
+                    let got = PackedArray::get_at(bytes, 0, word_len, bit_mask, i as u64);
+                    assert_eq!(got, want, "{name}: entry {i} of {new_count}");
+                }
+            }
+        }
     }
 
     #[test]

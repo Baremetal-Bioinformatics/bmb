@@ -920,7 +920,7 @@ fn in_score_range(
     max_score_mate: &[i32; 2],
     params: &StarParams,
 ) -> bool {
-    let score = score + params.out_filter_multimap_score_range;
+    let score = score.saturating_add(params.out_filter_multimap_score_range);
     score >= w_tr.first().map_or(0, |t| t.max_score)
         || mate.is_some_and(|mate| score >= max_score_mate[mate as usize])
 }
@@ -1824,6 +1824,13 @@ mod tests {
             motifs[(got.1 + 1) as usize] += 1;
         }
         assert!(motifs.iter().all(|&n| n > 50), "{motifs:?}");
+    }
+
+    #[test]
+    fn a_huge_score_range_keeps_every_alignment() {
+        let mut params = StarParams::rnaseq_preset();
+        params.out_filter_multimap_score_range = i32::MAX - 100;
+        assert!(in_score_range(150, None, &[], &[0; 2], &params));
     }
 
     #[test]

@@ -1113,7 +1113,11 @@ impl<'a> SaiUpdate<'a> {
             if i_sj < ind.len() && (i_sa1 & self.absent_flag) != 0 {
                 let target = (ii - self.level.start) as i64;
                 let mut next = i_sj;
-                while next < ind.len() && ind[next][0] <= i_sa2 && self.kmer(next) < target {
+                // STAR compares `rank - 1 < iSA2` unsigned, so the scan never steps past rank 0.
+                while next < ind.len()
+                    && ind[next][0].wrapping_sub(1) < i_sa2
+                    && self.kmer(next) < target
+                {
                     next += 1;
                 }
                 if next < ind.len() && ind[next][0] <= i_sa2 && self.kmer(next) == target {
@@ -1283,6 +1287,29 @@ mod tests {
         assert_eq!(prepared.gsj.as_ptr() as usize % bmb_mem::HUGE_PAGE, 0);
     }
 
+    /// Junction suffixes AA, AA and AC all sort before the genome's first suffix, AG. STAR's scan
+    /// stops at the second AA, so AC stays absent although a suffix starts with it.
+    #[test]
+    fn prefix_index_scan_stops_at_rank_zero_like_star() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../bmb/tests/fixtures/rnaseq-spill/index");
+        let mut index = StarIndex::load(&path, &mut StarParams::rnaseq_preset()).unwrap();
+        let absent = index.sa_i_mark_absent_mask_c;
+        index.g_sa_index_nbases = 2;
+        index.sa_index_start = vec![0, 4, 20];
+        index.sa_i = PackedArray::allocate(index.sa_i.word_length(), 20).unwrap();
+        for ii in 0..4 {
+            index.sa_i.set(ii, ii);
+        }
+        // AA and AC are absent and carry the position of AG, the first suffix.
+        for ii in 0..16 {
+            index.sa_i.set(4 + ii, if ii < 2 { absent } else { ii - 2 });
+        }
+        let insertions = [[0, 0], [0, 2], [0, 4]];
+        update_sai_in_place(&mut index, &[0, 0, 0, 0, 0, 1], &insertions, 17, SAI_BLOCK_ENTRIES);
+        assert_eq!([4, 5, 6, 7].map(|ii| index.sa_i.get(ii)), [0, 3 | absent, 3, 4]);
+    }
+
     /// The last entries must be written for every length of the final 64-bit word, over a buffer
     /// that holds other data: the search takes its upper bound from the last entry.
     #[test]
@@ -1428,7 +1455,7 @@ mod tests {
                     let i_sj1 = i_sj;
                     let mut ind1 = fun_calc_sai(&gsj[ind_array[i_sj][1] as usize..], i_l);
                     let target = (ii - level_start) as i64;
-                    while ind1 < target && ind_array[i_sj][0] <= i_sa2 {
+                    while ind1 < target && ind_array[i_sj][0].wrapping_sub(1) < i_sa2 {
                         i_sj += 1;
                         if i_sj >= n_ind {
                             ind1 = i64::MIN;

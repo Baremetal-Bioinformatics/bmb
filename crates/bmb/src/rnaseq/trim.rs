@@ -122,7 +122,7 @@ pub(super) fn run(
             },
             |(trimmed, checks)| {
                 for (tx, batch) in batches.iter().zip(checks) {
-                    tx.send(batch).map_err(|_| {
+                    tx.send(Some(batch)).map_err(|_| {
                         io::Error::new(io::ErrorKind::BrokenPipe, "FastQC worker stopped")
                     })?;
                 }
@@ -131,6 +131,9 @@ pub(super) fn run(
         );
         if trimmed.is_ok() {
             output.finish();
+            for tx in &batches {
+                let _ = tx.send(None); // A stopped worker has an error.
+            }
         }
         drop(batches);
         if !workers.is_empty() {
@@ -284,12 +287,16 @@ impl Batch {
     }
 }
 
-fn write_fastqc(batches: Receiver<Batch>, name: &str, dir: &Path) -> io::Result<()> {
+/// Write a report once `None` says that every batch has arrived.
+fn write_fastqc(batches: Receiver<Option<Batch>>, name: &str, dir: &Path) -> io::Result<()> {
     let mut report = Accumulator::default();
-    for Batch { pairs, mate, counts } in batches {
+    for batch in batches {
+        let Some(Batch { pairs, mate, counts }) = batch else {
+            return report.write(name, dir);
+        };
         report.add(pairs[mate].iter(), counts?)?;
     }
-    report.write(name, dir)
+    Ok(()) // Trimming stopped early, and has the error.
 }
 
 /// Connect the trimmer to STAR. Read pairs wait in memory, or in the file at `spill`.
@@ -689,6 +696,23 @@ mod tests {
                 drop(output);
                 assert_eq!(end.join().unwrap().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
             });
+        }
+    }
+
+    #[test]
+    fn a_report_needs_every_batch() {
+        let scratch = super::super::ScratchDir::new().unwrap();
+        let pairs = batch(&["@a", "@b"]);
+        for (complete, dir) in [(false, "partial"), (true, "complete")] {
+            let (tx, rx) = sync_channel(2);
+            tx.send(Some(Batch::new(&pairs, 0))).unwrap();
+            if complete {
+                tx.send(None).unwrap();
+            }
+            drop(tx);
+            let dir = scratch.0.join(dir);
+            write_fastqc(rx, "a.fastq", &dir).unwrap();
+            assert_eq!(dir.join("fastqc_data.txt").exists(), complete);
         }
     }
 

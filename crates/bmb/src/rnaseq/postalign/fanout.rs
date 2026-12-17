@@ -216,8 +216,8 @@ pub(super) fn in_order<W: Send, B: Default + Send>(
         let emitted = (0..n).try_for_each(|i| {
             let (built, spare) = &queues[i % count];
             // Only a panic, raised again below, ends a queue early.
-            let Ok(batch) = built.recv() else { return Ok(()) };
-            let mut batch = batch?;
+            let panicked = |_| io::Error::other("a batch builder panicked");
+            let mut batch = built.recv().map_err(panicked)??;
             emit(&mut batch)?;
             let _ = spare.send(batch);
             Ok(())
@@ -319,6 +319,24 @@ mod tests {
             if i == 5 { Err(fail(i)) } else { Ok(()) }
         });
         assert_eq!(error.unwrap_err().to_string(), "batch 5");
+    }
+
+    #[test]
+    fn nothing_is_emitted_after_a_panicked_batch() {
+        let mut seen = Vec::new();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let build = |_: &mut (), i: usize, batch: &mut usize| {
+                assert!(i != 4, "batch 4");
+                *batch = i;
+                Ok(())
+            };
+            in_order(100, &mut [(); 3], build, |&mut i| {
+                seen.push(i);
+                Ok(())
+            })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(seen, [0, 1, 2, 3]);
     }
 
     #[test]

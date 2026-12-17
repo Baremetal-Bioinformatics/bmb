@@ -1569,6 +1569,8 @@ pub struct Classified {
     records: Vec<io::Result<Pass1>>,
     /// The read group and name of each paired record.
     keys: Vec<u8>,
+    /// Place and bytes of the first invalid record, to report it by its final number.
+    invalid: Option<(usize, Vec<u8>)>,
 }
 
 impl Classified {
@@ -1583,6 +1585,7 @@ impl Classified {
     pub fn clear(&mut self) {
         self.records.clear();
         self.keys.clear();
+        self.invalid = None;
     }
 }
 
@@ -1597,7 +1600,7 @@ impl Classifier {
     /// Add the next record to `batch`. An invalid one is an error only once the finder
     /// reaches it.
     pub fn classify(&self, raw: &[u8], batch: &mut Classified) {
-        let Classified { records, keys } = batch;
+        let Classified { records, keys, invalid } = batch;
         let mut record = pass1_classify(raw, records.len(), &self.rgs, self.compat);
         if let Ok(Pass1::Paired(_, rg, name, _)) = &mut record {
             for range in rg.iter_mut().chain([name]) {
@@ -1605,6 +1608,9 @@ impl Classifier {
                 keys.extend_from_slice(&raw[range.clone()]);
                 *range = start..keys.len();
             }
+        }
+        if record.is_err() && invalid.is_none() {
+            *invalid = Some((records.len(), raw.to_vec()));
         }
         records.push(record);
     }
@@ -1667,6 +1673,10 @@ impl DuplicateFinder {
 
     /// [`Self::add`] for records already classified by [`Self::classifier`].
     pub fn add_classified(&mut self, batch: &mut Classified) -> io::Result<()> {
+        if let Some((i, raw)) = batch.invalid.take() {
+            let Classifier { rgs, compat } = &self.classifier;
+            batch.records[i] = pass1_classify(&raw, self.records + i, rgs, *compat);
+        }
         let keys = batch.keys.as_slice();
         self.pair(&mut batch.records, self.records, &|_| keys)
     }
@@ -1972,6 +1982,31 @@ mod tests {
     #[test]
     fn quality_sum_matches_a_plain_loop() {
         assert_eq!(super::quality_sum_selfcheck(), Ok(300));
+    }
+
+    #[test]
+    fn classified_records_report_errors_by_their_final_number() {
+        let record = |flag: u16| {
+            // A paired record at the start of the first contig, named "a", without tags.
+            let mut raw = vec![0u8; 32];
+            raw[8] = 2;
+            raw[14..16].copy_from_slice(&flag.to_le_bytes());
+            raw.extend(b"a\0");
+            raw
+        };
+        let header = Header { text: b"@RG\tID:rg\tLB:lib\n".to_vec(), refs: Vec::new() };
+        let mut finder = DuplicateFinder::with_header(header, MarkdupCompat::default());
+        let (classifier, mut batch) = (finder.classifier(), Classified::default());
+        for _ in 0..3 {
+            classifier.classify(&record(0x900), &mut batch);
+        }
+        finder.add_classified(&mut batch).unwrap();
+        batch.clear();
+        for flag in [0x900, 0x1, 0x1] {
+            classifier.classify(&record(flag), &mut batch);
+        }
+        let error = finder.add_classified(&mut batch).unwrap_err().to_string();
+        assert!(error.contains("record 4 "), "{error}");
     }
 
     #[test]

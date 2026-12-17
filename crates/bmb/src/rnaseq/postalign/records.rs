@@ -94,6 +94,8 @@ struct Shard {
     len: u64,
     /// Coordinate and offset of every [`SAMPLE_RECORDS`]th record, from the first.
     samples: Vec<(u64, u64)>,
+    /// The same for the last record.
+    last: (u64, u64),
 }
 
 pub(in crate::rnaseq) struct Shards {
@@ -214,11 +216,13 @@ impl Shard {
         // The open file is all that is needed, and its space is free once that is dropped.
         fs::remove_file(path)?;
         let mut samples = Vec::with_capacity(order.len().div_ceil(SAMPLE_RECORDS));
+        let mut last = (0, 0);
         let mut len = 0;
         let mut writer = BufWriter::with_capacity(1 << 20, file);
         for (n, place) in order.iter().enumerate() {
+            last = (place.0, len);
             if n % SAMPLE_RECORDS == 0 {
-                samples.push((place.0, len));
+                samples.push(last);
             }
             let record = records.record(place);
             writer.write_all(record)?;
@@ -226,7 +230,7 @@ impl Shard {
         }
         writer.flush()?;
         let file = writer.into_inner().map_err(io::IntoInnerError::into_error)?;
-        Ok(Self { file, len, samples })
+        Ok(Self { file, len, samples, last })
     }
 }
 
@@ -336,7 +340,11 @@ impl Ranges {
         for (i, shard) in self.shards.iter().enumerate() {
             let samples = &shard.samples;
             let from = samples.partition_point(|&(key, at)| (key, i, at) <= first);
-            let from = samples[from.saturating_sub(1)].1;
+            let from = if (shard.last.0, i, shard.last.1) < first {
+                shard.len // Nothing is left.
+            } else {
+                samples[from.saturating_sub(1)].1
+            };
             let to = end.map_or(samples.len(), |end| {
                 samples.partition_point(|&(key, at)| (key, i, at) < end)
             });

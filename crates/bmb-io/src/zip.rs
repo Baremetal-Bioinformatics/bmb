@@ -9,16 +9,16 @@ const HEADER: u32 = 0x0403_4b50;
 const DIRECTORY: u32 = 0x0201_4b50;
 const END: u32 = 0x0605_4b50;
 
-/// An archive of `(name, contents)` files.
+/// An archive of `(name, contents)` entries. A name that ends in `/` is a folder.
 pub fn archive(files: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
     let too_large = |_| io::Error::new(io::ErrorKind::InvalidInput, "too much data for a plain ZIP archive");
     let count = u16::try_from(files.len()).map_err(too_large)?;
     let (mut out, mut directory) = (Vec::new(), Vec::new());
     for &(name, data) in files {
         let offset = u32::try_from(out.len()).map_err(too_large)?;
-        // Shared by both headers: version 1.0, no flags, stored, midnight, 1980-01-01.
+        // Shared by both headers: version 2.0, no flags, stored, midnight, 1980-01-01.
         let mut common = Vec::with_capacity(26);
-        for value in [10u16, 0, 0, 0, 0x21] {
+        for value in [20u16, 0, 0, 0, 0x21] {
             common.extend_from_slice(&value.to_le_bytes());
         }
         let size = u32::try_from(data.len()).map_err(too_large)?;
@@ -34,10 +34,12 @@ pub fn archive(files: &[(&str, &[u8])]) -> io::Result<Vec<u8>> {
         out.extend_from_slice(data);
 
         directory.extend_from_slice(&DIRECTORY.to_le_bytes());
-        directory.extend_from_slice(&[10, 3]); // made by version 1.0 on Unix
+        directory.extend_from_slice(&[20, 3]); // made by version 2.0 on Unix
         directory.extend_from_slice(&common);
         directory.extend_from_slice(&[0; 6]); // no comment, disk 0, binary
-        directory.extend_from_slice(&(0o100_644u32 << 16).to_le_bytes());
+        // Unix mode, and the DOS folder flag.
+        let mode = if name.ends_with('/') { 0o040_755u32 << 16 | 0x10 } else { 0o100_644 << 16 };
+        directory.extend_from_slice(&mode.to_le_bytes());
         directory.extend_from_slice(&offset.to_le_bytes());
         directory.extend_from_slice(name.as_bytes());
     }
@@ -60,7 +62,8 @@ mod tests {
 
     #[test]
     fn the_directory_points_at_every_file() {
-        let files: [(&str, &[u8]); 3] = [("d/a.txt", b"123456789"), ("d/empty", b""), ("d/b.txt", b"two\n")];
+        let files: [(&str, &[u8]); 4] =
+            [("d/a.txt", b"123456789"), ("e/", b""), ("d/empty", b""), ("d/b.txt", b"two\n")];
         let zip = archive(&files).unwrap();
         let u16_at = |at: usize| u16::from_le_bytes(zip[at..at + 2].try_into().unwrap()) as usize;
         let u32_at = |at: usize| u32::from_le_bytes(zip[at..at + 4].try_into().unwrap()) as usize;

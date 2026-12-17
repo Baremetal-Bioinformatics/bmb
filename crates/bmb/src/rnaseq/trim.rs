@@ -303,7 +303,8 @@ fn write_fastqc(batches: Receiver<Option<Batch>>, name: &str, dir: &Path) -> io:
 
 fn zip_report(dir: &Path) -> io::Result<()> {
     let folder = dir.file_name().and_then(|n| n.to_str()).expect("a UTF-8 report name");
-    let mut files = Vec::new();
+    // As in FastQC's own ZIP files, the folder comes first: MultiQC takes its name from there.
+    let mut files = vec![(format!("{folder}/"), Vec::new())];
     for name in ["summary.txt", "fastqc_data.txt"] {
         files.push((format!("{folder}/{name}"), std::fs::read(dir.join(name))?));
     }
@@ -725,7 +726,12 @@ mod tests {
             let dir = scratch.0.join(dir);
             write_fastqc(rx, "a.fastq", &dir).unwrap();
             assert_eq!(dir.join("fastqc_data.txt").exists(), complete);
-            assert_eq!(dir.with_extension("zip").exists(), complete);
+            let zip = fs::read(dir.with_extension("zip"));
+            assert_eq!(zip.is_ok(), complete);
+            if let Ok(zip) = zip {
+                // The first entry is the empty folder, so the next header follows its name.
+                assert_eq!(&zip[30..43], b"complete/PK\x03\x04");
+            }
         }
     }
 

@@ -8,7 +8,7 @@ use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
-use bmb_io::bam::{self, RecordSet, RecordView};
+use bmb_io::bam::{self, RecordView};
 
 /// Batches queued per worker. The slowest consumer sets the pace; a longer
 /// queue only holds more of the stream in memory.
@@ -26,10 +26,6 @@ pub(super) trait Consumer: Send {
             records = rest;
         }
         Ok(())
-    }
-
-    fn set(&mut self, set: &RecordSet) -> io::Result<()> {
-        (0..set.len()).try_for_each(|i| self.record(set.record(i)))
     }
 }
 
@@ -50,8 +46,8 @@ impl<F: FnMut(&[u8], RecordView<'_>) -> io::Result<()> + Send> Consumer for Each
     }
 }
 
-/// Hands `consumer` one stretch of records in every `of`, starting with number
-/// `share`. Together, `of` shares see each record once.
+/// Hands `consumer` one batch in every `of`, starting with number `share`.
+/// Together, `of` shares see each record once.
 pub(super) struct Share<C> {
     consumer: C,
     share: usize,
@@ -59,15 +55,12 @@ pub(super) struct Share<C> {
     seen: usize,
 }
 
-/// Records in one stretch when there are no batches to follow.
-const SHARE_RECORDS: usize = 4096;
-
 impl<C> Share<C> {
     pub(super) fn new(consumer: C, share: usize, of: usize) -> Self {
         Self { consumer, share, of, seen: 0 }
     }
 
-    /// Whether the next stretch belongs to this share.
+    /// Whether the next batch belongs to this share.
     fn turn(&mut self) -> bool {
         let mine = self.seen % self.of == self.share;
         self.seen += 1;
@@ -82,16 +75,6 @@ impl<C: Consumer> Consumer for Share<C> {
 
     fn batch(&mut self, records: &[u8]) -> io::Result<()> {
         if self.turn() { self.consumer.batch(records) } else { Ok(()) }
-    }
-
-    fn set(&mut self, set: &RecordSet) -> io::Result<()> {
-        for start in (0..set.len()).step_by(SHARE_RECORDS) {
-            if self.turn() {
-                let end = set.len().min(start + SHARE_RECORDS);
-                (start..end).try_for_each(|i| self.consumer.record(set.record(i)))?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -154,26 +137,6 @@ impl<'a> Fanout<'a> {
             workers[i % n].push(task);
         }
         workers
-    }
-
-    /// Run every consumer over a resident record set.
-    pub(super) fn run_set(self, set: &RecordSet) -> io::Result<()> {
-        thread::scope(|scope| {
-            let workers: Vec<_> = self
-                .workers()
-                .into_iter()
-                .map(|mut tasks| {
-                    scope.spawn(move || -> io::Result<Busy> {
-                        for task in &mut tasks {
-                            task.run(|consumer| consumer.set(set))?;
-                        }
-                        Ok(busy(&tasks))
-                    })
-                })
-                .collect();
-            report(join(workers)?);
-            Ok(())
-        })
     }
 
     /// Run every consumer over the batches `produce` hands to its argument.

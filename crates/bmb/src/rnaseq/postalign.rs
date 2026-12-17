@@ -11,8 +11,8 @@ use bmb_count::{Annotation, CountOptions, FeatureCountsAccumulator};
 use bmb_io::bam::{self, Header, RecordSet, RecordView};
 use bmb_io::bamstream::{SliceBamReader, StreamWriter};
 use bmb_markdup::{
-    MarkdupCompat, Options, files_header_with_compat, mark_files_stream_only_with_compat,
-    mark_sets_with_compat,
+    MarkdupCompat, Options, SetMarker, files_header_with_compat,
+    mark_files_stream_only_with_compat,
 };
 use bmb_qc::samtools_flagstat::Flagstat;
 use bmb_qc::samtools_idxstats::Idxstats;
@@ -53,10 +53,17 @@ impl QcReference {
             Some(records) if Some(records.len()) == bed_records => records,
             _ => gtf_to_bed12_records(BufReader::new(File::open(filtered)?))?,
         };
-        let bed = RseqcBedModel::from_bed12(&records);
-        let dup = DupRadarAnnotation::from_gtf_file(filtered, "exon")?;
         let attribute = biotype_attribute(filtered)?;
-        let features = Annotation::read(filtered, attribute, "exon")?;
+        let (bed, (dup, features)) = rayon::join(
+            || RseqcBedModel::from_bed12(&records),
+            || {
+                rayon::join(
+                    || DupRadarAnnotation::from_gtf_file(filtered, "exon"),
+                    || Annotation::read(filtered, attribute, "exon"),
+                )
+            },
+        );
+        let (dup, features) = (dup?, features?);
         let gtf_name = super::basename(filtered)?.to_owned();
         let bed_name = super::basename(bed_path)?.to_owned();
         Ok(Self {
@@ -164,9 +171,23 @@ impl<'a> Pipeline<'a> {
         }
     }
 
-    pub(super) fn mark(&self, sorted: RecordSet) -> io::Result<RecordSet> {
+    /// Mark duplicates in resident records and write every output. `strand` is
+    /// asked for only once the duplicates are known.
+    pub(super) fn mark_and_write(
+        &self,
+        sorted: RecordSet,
+        reference: Option<&QcReference>,
+        strand: impl FnOnce() -> io::Result<u8>,
+        pool: &rayon::ThreadPool,
+    ) -> io::Result<()> {
         let options = self.mark_options(Vec::new());
-        mark_sets_with_compat(vec![sorted], &options, MarkdupCompat::Picard350).map(|(set, _)| set)
+        let marker = SetMarker::new(&sorted, &options, MarkdupCompat::Picard350)?;
+        let header = marker.header().clone();
+        self.write_records(&header, reference, strand()?, pool, |fanout| {
+            fanout.run_stream(|emit| marker.stream(&options, emit).map(|_| ()))
+        })?;
+        drop(sorted);
+        Ok(())
     }
 
     pub(super) fn mark_and_write_spill(
@@ -184,19 +205,6 @@ impl<'a> Pipeline<'a> {
                 mark_files_stream_only_with_compat(&options, compat, emit).map(|_| ())
             })?;
             fs::remove_file(&options.inputs[0])
-        })
-    }
-
-    pub(super) fn write(
-        &self,
-        marked: RecordSet,
-        reference: Option<&QcReference>,
-        strand: u8,
-        pool: &rayon::ThreadPool,
-    ) -> io::Result<()> {
-        let header = marked.header.clone();
-        self.write_records(&header, reference, strand, pool, move |fanout| {
-            fanout.run_set(&marked)
         })
     }
 

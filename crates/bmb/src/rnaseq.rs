@@ -218,13 +218,22 @@ impl Args {
         let prepare = || {
             let start = Instant::now();
             let bed_records = pool.install(|| self.prepare_annotation(&filtered, &bed))?;
-            let tx2gene = tximport::build_tx2gene(BufReader::new(File::open(&filtered)?))?;
-            let gene_map = GeneMap::load(&filtered)?;
-            let qc_ref = (!self.skip_qc)
-                .then(|| {
-                    pool.install(|| postalign::QcReference::load(&filtered, &bed, bed_records))
-                })
-                .transpose()?;
+            let ((tx2gene, gene_map), qc_ref) = pool.install(|| {
+                rayon::join(
+                    || {
+                        rayon::join(
+                            || tximport::build_tx2gene(BufReader::new(File::open(&filtered)?)),
+                            || GeneMap::load(&filtered),
+                        )
+                    },
+                    || {
+                        (!self.skip_qc)
+                            .then(|| postalign::QcReference::load(&filtered, &bed, bed_records))
+                            .transpose()
+                    },
+                )
+            });
+            let (tx2gene, gene_map, qc_ref) = (tx2gene?, gene_map?, qc_ref?);
             eprintln!("Reference preparation {:.3}s", start.elapsed().as_secs_f64());
             Ok::<_, io::Error>((tx2gene, gene_map, qc_ref))
         };
@@ -340,37 +349,24 @@ impl Args {
                         run_salmon(sample, threads, &gene_map, &root, &transcripts, fragments)
                     })
                 });
-                let strand = |timing: &mut Timing<'_>| {
-                    timing.begin(lap_label("waiting for Salmon"));
-                    let strand = salmon.join().expect("Salmon panicked")?;
-                    timing.lap(lap_label("waiting for Salmon"));
-                    Ok::<_, io::Error>(strand)
-                };
+                let strand = || salmon.join().expect("Salmon panicked");
+                let qc_ref = qc_ref.as_ref();
+                let outputs = lap_label("Picard MarkDuplicates + BAM and QC outputs");
                 match genomic {
                     align::Genomic::Memory(genomic) => {
                         let sorted = postalign.sort(genomic, &pool)?;
                         timing.lap(lap_label("coordinate sort"));
-                        timing.begin(lap_label("Picard MarkDuplicates"));
-                        let marked = postalign.mark(sorted)?;
-                        timing.lap(lap_label("Picard MarkDuplicates"));
-                        let strand = strand(&mut timing)?;
-                        timing.begin(lap_label("BAM + QC outputs"));
-                        postalign.write(marked, qc_ref.as_ref(), strand, &pool)?;
-                        timing.lap(lap_label(if self.skip_qc {
-                            "BAM + BAI + samtools stats"
-                        } else {
-                            "BAM + BAI + samtools stats + RNA-seq BAM QC + featureCounts"
-                        }));
+                        timing.begin(&outputs);
+                        postalign.mark_and_write(sorted, qc_ref, strand, &pool)?;
                     }
                     align::Genomic::Spill(header, shards) => {
                         let sorted = postalign.sort_spill(header, shards)?;
                         timing.lap(lap_label("coordinate sort"));
-                        let strand = strand(&mut timing)?;
-                        timing.begin(lap_label("streamed Picard MarkDuplicates + BAM outputs"));
-                        postalign.mark_and_write_spill(sorted, qc_ref.as_ref(), strand, &pool)?;
-                        timing.lap(lap_label("streamed Picard MarkDuplicates + BAM outputs"));
+                        timing.begin(&outputs);
+                        postalign.mark_and_write_spill(sorted, qc_ref, strand()?, &pool)?;
                     }
                 }
+                timing.lap(outputs);
                 Ok::<_, CliError>(())
             })?;
         }

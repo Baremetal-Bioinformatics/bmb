@@ -1659,15 +1659,7 @@ pub fn mark_sets_with_compat(
     let sel = select_duplicates(ends, merged.len());
     lap("select", &mut t);
 
-    let pg_id = String::from_utf8_lossy(&header.text)
-        .lines()
-        .rfind(|l| l.starts_with("@PG"))
-        .and_then(|l| {
-            l.split('\t')
-                .find_map(|f| f.strip_prefix("ID:"))
-                .map(str::to_owned)
-        })
-        .unwrap();
+    let pg_id = own_pg_id(&header);
     let threads = opts.threads.max(1);
     // The output stream: header, then every re-encoded record in order.
     let mut stream =
@@ -1702,6 +1694,75 @@ pub fn mark_sets_with_compat(
         metrics::write_file(&opts.metrics, &opts.pg_command_line, &result, &sel.hist)?;
     }
     Ok((set, result))
+}
+
+/// Duplicates selected in one resident, coordinate-sorted set. Holding them apart
+/// from the rewrite lets the caller set up the stream's consumers in between.
+pub struct SetMarker<'a> {
+    set: &'a RecordSet,
+    header: Header,
+    selected: Selection,
+}
+
+impl<'a> SetMarker<'a> {
+    pub fn new(set: &'a RecordSet, opts: &Options, compat: MarkdupCompat) -> io::Result<Self> {
+        let inputs = std::slice::from_ref(&set.header);
+        let header = header::merged_header(inputs, &opts.pg_version, &opts.pg_command_line)?;
+        let start = std::time::Instant::now();
+        let ends = build_read_ends(set, &header, opts.threads, compat)?;
+        let selected = select_duplicates(ends, set.len());
+        eprintln!("markdup stage select: {:.1}s", start.elapsed().as_secs_f64());
+        Ok(Self { set, header, selected })
+    }
+
+    /// The header of the marked records.
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// Hand `sink` every batch of marked records, as [`mark_files_with`] does.
+    pub fn stream(
+        self,
+        opts: &Options,
+        mut sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<DuplicationMetrics> {
+        let pg_id = own_pg_id(&self.header);
+        let mut m = metrics::Accumulator::new(&self.header);
+        let mut bufs = vec![Vec::new(); opts.threads.max(1)];
+        let mut stream = Vec::new();
+        for start in (0..self.set.len()).step_by(REWRITE_BATCH) {
+            let end = (start + REWRITE_BATCH).min(self.set.len());
+            rewrite_batch(
+                &|i| self.set.record(start + i),
+                &self.selected.duplicate[start..end],
+                pg_id.as_bytes(),
+                &mut bufs,
+                &mut m,
+                &mut stream,
+                None,
+            )?;
+            sink(&mut stream)?;
+            stream.clear();
+        }
+        let result = m.finish(self.selected.optical);
+        if !opts.metrics.as_os_str().is_empty() {
+            metrics::write_file(&opts.metrics, &opts.pg_command_line, &result, &self.selected.hist)?;
+        }
+        Ok(result)
+    }
+}
+
+/// ID of the @PG line that marking added, the header's last.
+fn own_pg_id(header: &Header) -> String {
+    String::from_utf8_lossy(&header.text)
+        .lines()
+        .rfind(|l| l.starts_with("@PG"))
+        .and_then(|l| {
+            l.split('\t')
+                .find_map(|f| f.strip_prefix("ID:"))
+                .map(str::to_owned)
+        })
+        .unwrap()
 }
 
 #[cfg(test)]

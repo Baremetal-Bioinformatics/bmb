@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use clap::{Args as ClapArgs, ValueEnum};
 use bmb_io::gzip::GzReader;
-use bmb_quant::{GeneMap, GeneMapSource, InMemoryOptions, LibraryType};
-use bmb_rnaseq_qc::{ref_prep, tximport};
+use bmb_quant::{GeneMap, InMemoryOptions, LibraryType};
+use bmb_rnaseq_qc::{ref_prep, summarized_experiment, tximport};
 use bmb_star::index::StarIndex;
 use bmb_star::params::{StarParams, TwoPassMode};
 use bmb_star::runner::{MappingOptions, run_alignment_with_options};
@@ -482,6 +482,27 @@ impl Args {
         tximport::merge_salmon(tx2gene, &sample_quants)?.write_all(&root)?;
         timing.lap("tximport");
 
+        timing.begin("SummarizedExperiment");
+        let sheet = self.samplesheet.as_ref().map(fs::read_to_string).transpose()?;
+        let sheet = if let Some(csv) = &sheet {
+            summarized_experiment::SampleSheet::Csv(csv)
+        } else {
+            let sample = &samples[0];
+            summarized_experiment::SampleSheet::Single([
+                &sample.name,
+                path_str(&sample.r1[0])?,
+                path_str(&sample.r2[0])?,
+                match sample.strandedness {
+                    Strandedness::Auto => "auto",
+                    Strandedness::Forward => "forward",
+                    Strandedness::Reverse => "reverse",
+                    Strandedness::Unstranded => "unstranded",
+                },
+            ])
+        };
+        summarized_experiment::write_all(&root, sheet)?;
+        timing.lap("SummarizedExperiment");
+
         timing.print();
         Ok(())
     }
@@ -497,7 +518,7 @@ fn run_salmon(
     fragments: bmb_quant::FragmentSink,
 ) -> io::Result<LibraryType> {
     let start = Instant::now();
-    let quant = bmb_quant::run_in_memory(
+    let quant = bmb_quant::run_star_salmon(
         transcripts,
         fragments,
         &InMemoryOptions {
@@ -506,7 +527,8 @@ fn run_salmon(
             incompat_prior: 0.0,
             threads,
         },
-        Some(GeneMapSource::Loaded(gene_map)),
+        gene_map,
+        &sample.name,
     )?;
     let library = quant.expected_format.parse()?;
     eprintln!(
@@ -701,6 +723,20 @@ mod tests {
                         let end = start + bytes[start..].iter().position(|&b| b == b'\n').unwrap();
                         bytes.splice(start..end, b"<rate>".iter().copied());
                     }
+                    if path.ends_with("aux_info/meta_info.json") {
+                        let mut meta: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        let object = meta.as_object_mut().unwrap();
+                        for key in ["start_time", "end_time", "total_time_seconds", "peak_rss_kb"] {
+                            assert!(object.remove(key).is_some(), "{key}");
+                        }
+                        bytes = serde_json::to_vec(&meta).unwrap();
+                    }
+                    if path.ends_with("logs/salmon_quant.log") {
+                        let log = std::str::from_utf8(&bytes).unwrap();
+                        bytes = log.lines()
+                            .filter(|line| !line.starts_with("start: ") && !line.starts_with("end:   "))
+                            .collect::<Vec<_>>().join("\n").into_bytes();
+                    }
                     files.insert(path.strip_prefix(root).unwrap().to_owned(), bytes);
                 }
             }
@@ -771,7 +807,7 @@ mod tests {
             fs::remove_dir_all(&out).unwrap();
         }
         let (first, others) = results.split_first().unwrap();
-        assert_eq!(first.len(), 69);
+        assert_eq!(first.len(), 75);
         for other in others {
             assert_eq!(
                 first.keys().collect::<Vec<_>>(),
@@ -780,6 +816,44 @@ mod tests {
             for (path, bytes) in first {
                 assert!(bytes == &other[path], "output differs: {}", path.display());
             }
+        }
+    }
+
+    #[test]
+    fn samplesheet_spill_publishes_cohort_and_sample_reports() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rnaseq-spill");
+        let temp = ScratchDir::new().unwrap();
+        let out = temp.0.join("out");
+        let sheet = temp.0.join("samplesheet.csv");
+        let r1 = fixture.join("r1.fq.gz");
+        let r2 = fixture.join("r2.fq.gz");
+        fs::write(&sheet, format!(
+            "sample,fastq_1,fastq_2,strandedness,group,unused\n2,{0},{1},auto,b,NA\n10,{0},{1},forward,a,NA\n2,{0},{1},auto,b,NA\n",
+            r1.display(), r2.display(),
+        )).unwrap();
+        let paths = ["index", "tiny.fa", "tiny.gtf"].map(|name| fixture.join(name));
+        let [index, fasta, gtf] = paths.each_ref().map(|path| path.to_str().unwrap());
+        let args = TestCli::try_parse_from([
+            "rnaseq", "--samplesheet", sheet.to_str().unwrap(), "--genome-dir", index,
+            "--fasta", fasta, "--gtf", gtf, "--outdir", out.to_str().unwrap(),
+            "--no-gpu", "--skip-qc", "--threads", "2", "--spill",
+        ]).unwrap().args;
+        let mut run = Run::new(&args.outdir, false, "rnaseq", None, None, None);
+        args.run_with_shard_limit(1 << 10, &mut run).unwrap();
+        let root = out.join("star_salmon");
+        let counts = fs::read_to_string(root.join("salmon.merged.gene_counts.tsv")).unwrap();
+        assert_eq!(counts.lines().next(), Some("gene_id\tgene_name\t10\t2"));
+        for kind in ["gene", "transcript"] {
+            assert!(root.join(format!("salmon.merged.{kind}.SummarizedExperiment.rds")).is_file());
+        }
+        for sample in ["10", "2"] {
+            let dir = root.join(sample);
+            for path in ["cmd_info.json", "aux_info/meta_info.json", "libParams/flenDist.txt", "logs/salmon_quant.log"] {
+                assert!(dir.join(path).is_file());
+            }
+            let meta: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join("aux_info/meta_info.json")).unwrap()).unwrap();
+            assert_eq!(meta["incomplete_meta_info_fields"][0]["field"], "alignment_provenance");
         }
     }
 

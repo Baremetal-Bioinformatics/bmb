@@ -25,12 +25,35 @@ use bmb_star::runner::{
     run_star_to_disk_with_options,
 };
 use bmb_star::seed::{
-    CpuSeedBatcher, EncodedRead, SeedResult, WaveSeedWorkspace, compare_seq_to_genome,
+    CpuSeedBatcher, EncodedRead, SeedResult, WaveReadBatch, WaveSeedBatcher, WaveSeedWorkspace, compare_seq_to_genome,
     mmp_search_single, seed_read,
 };
+use bmb_star::filter::{AlignResult, select_and_filter};
 use bmb_star::sink::CollectingAlignSink;
 use bmb_star::sjdb_insert::{SjdbLoci, sjdb_insert_loci};
+use bmb_star::stitch::{StitchResult, stitch_all_windows, stitch_windows_that_matter};
 use bmb_star::transcriptome::Mt19937;
+use bmb_star::window::WindowWorkspace;
+
+/// CPU seeding with batches spread over several wavefront threads.
+struct SeveralWorkers;
+
+impl WaveSeedBatcher for SeveralWorkers {
+    fn search_wave(
+        &self,
+        index: &StarIndex,
+        params: &StarParams,
+        batch: &WaveReadBatch<'_>,
+        queries: &[bmb_gpu::StarSeedQuery],
+        hits: &mut [bmb_gpu::StarSeedHit],
+    ) -> Result<f32, bmb_gpu::GpuError> {
+        CpuSeedBatcher.search_wave(index, params, batch, queries, hits)
+    }
+
+    fn workers(&self) -> usize {
+        3
+    }
+}
 
 fn assert_wave_seeds_for_fastq(index: &StarIndex, params: &StarParams) {
     let mut source = DiskFastxSource::new(params.read_files_in.clone()).unwrap();
@@ -50,7 +73,91 @@ fn assert_wave_seeds_for_fastq(index: &StarIndex, params: &StarParams) {
                 String::from_utf8_lossy(&read.name)
             );
         }
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        assert_gpu_seeds(index, params, &reads);
     }
+}
+
+/// Every GPU hit must equal the CPU's, and so must the seeds built from them.
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn assert_gpu_seeds(index: &StarIndex, params: &StarParams, reads: &[EncodedRead]) {
+    use bmb_star::seed::{GpuSeedBatcher, VerifyingGpuSeedBatcher, WaveSeedBatcher};
+
+    let gpu = VerifyingGpuSeedBatcher(GpuSeedBatcher::new().unwrap());
+    let mut workspace = WaveSeedWorkspace::default();
+    // Once wrapping the index per launch and once with it registered.
+    for shared in [Vec::new(), gpu.index_buffers(index)] {
+        bmb_gpu::with_registered(&shared, || {
+            let (seeds, _) = workspace.seed_batch(&gpu, index, params, reads).unwrap();
+            for (read, seed) in reads.iter().zip(seeds) {
+                let mut cpu = SeedResult::default();
+                seed_read(index, read, params, &mut cpu);
+                assert_eq!(*seed, cpu, "{:?}", String::from_utf8_lossy(&read.name));
+            }
+        });
+    }
+}
+
+/// Random pairs over both strands, with mismatches, N runs, repeats, junction
+/// and chromosome ends, so every kernel path runs on the device.
+#[cfg(any(feature = "cuda", feature = "metal"))]
+#[test]
+fn gpu_seeds_match_cpu_on_random_pairs() {
+    let tmp = std::env::temp_dir().join(format!("bmb_star_gpu_random_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let (chr1, chr2) = build_mini_star_index(&tmp);
+    let mut params = StarParams::rnaseq_preset();
+    let index = StarIndex::load(&tmp, &mut params).unwrap();
+    let spliced = [&chr1[..200], &chr1[400..]].concat();
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) as usize % n
+    };
+    let mut reads = Vec::new();
+    for i in 0..4000 {
+        let mut mates = [0, 1].map(|_| {
+            let from = [&chr1, &chr2, &spliced][below(3)];
+            let len = 20 + below(131);
+            // Include windows that touch either end of the sequence.
+            let start = match below(8) {
+                0 => 0,
+                1 => from.len() - len,
+                _ => below(from.len() - len + 1),
+            };
+            let mut mate = to_ascii(&from[start..start + len]).into_bytes();
+            for _ in 0..below(6) {
+                mate[below(len)] = b"ACGTN"[below(5)];
+            }
+            if below(20) == 0 {
+                mate.fill(b"ACGTN"[below(5)]);
+            }
+            if below(2) == 0 {
+                mate = revcomp_ascii(std::str::from_utf8(&mate).unwrap()).into_bytes();
+            }
+            mate
+        });
+        let second = std::mem::take(&mut mates[1]);
+        let first = std::mem::take(&mut mates[0]);
+        let quals = [vec![b'I'; first.len()], vec![b'I'; second.len()]];
+        let [q1, q2] = quals;
+        reads.push(EncodedRead::encode(
+            format!("random_{i}").into_bytes(),
+            b'N',
+            true,
+            first,
+            q1,
+            (i % 4 != 0).then_some((second, q2)),
+            &params,
+        ));
+    }
+    assert_gpu_seeds(&index, &params, &reads);
+    // Repeats now exceed the limit, so the overflow flag is compared too.
+    params.seed_multimap_nmax = 1;
+    assert_gpu_seeds(&index, &params, &reads);
+    fs::remove_dir_all(tmp).unwrap();
 }
 
 fn assert_wave_disk_outputs_match(cpu_params: &StarParams, tmp: &Path) {
@@ -633,6 +740,152 @@ fn build_reference_sa_and_sai(
     (sa_vals, sa_i)
 }
 
+/// Write an index of `chromosomes`, all with a known GT/AG intron at the same place.
+fn write_star_index(dir: &Path, chromosomes: &[Vec<u8>], intron: std::ops::Range<usize>) {
+    const BIN_BITS: u32 = 10;
+    const STRAND_BIT: u8 = 32;
+    const PREFIX: u64 = 5;
+    const OVERHANG: usize = 40;
+
+    fs::create_dir_all(dir).unwrap();
+    let start = |i: usize| i << BIN_BITS;
+    let mut genome = vec![5; start(chromosomes.len())];
+    let mut junctions = Vec::new();
+    for (i, chromosome) in chromosomes.iter().enumerate() {
+        genome[start(i)..][..chromosome.len()].copy_from_slice(chromosome);
+        junctions.extend(&chromosome[intron.start - OVERHANG..intron.start]);
+        junctions.extend(&chromosome[intron.end..intron.end + OVERHANG]);
+        junctions.push(5);
+    }
+    genome.extend(junctions);
+    let (suffixes, prefixes) = build_reference_sa_and_sai(&genome, STRAND_BIT, PREFIX);
+    let mut sa = PackedArray::allocate(u64::from(STRAND_BIT) + 1, suffixes.len() as u64).unwrap();
+    for (i, &suffix) in suffixes.iter().enumerate() {
+        sa.set(i as u64, suffix);
+    }
+    let mut sa_index = PREFIX.to_le_bytes().to_vec();
+    let mut before = 0_u64;
+    for length in 0..=PREFIX {
+        sa_index.extend(before.to_le_bytes());
+        before += 1 << (2 * (length + 1));
+    }
+    sa_index.extend(prefixes.as_bytes());
+
+    let n = chromosomes.len();
+    let lines = |line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+    let write = |name: &str, text: String| fs::write(dir.join(name), text).unwrap();
+    write("chrName.txt", lines(&|i| format!("chr{i}\n")));
+    write("chrLength.txt", lines(&|i| format!("{}\n", chromosomes[i].len())));
+    write("chrStart.txt", lines(&|i| format!("{}\n", start(i))) + &format!("{}\n", start(n)));
+    let junction = |i| format!("{}\t{}\t1\t0\t0\t1\n", start(i) + intron.start, start(i) + intron.end - 1);
+    write("sjdbInfo.txt", format!("{n}\t{OVERHANG}\n") + &lines(&junction));
+    write(
+        "genomeParameters.txt",
+        format!(
+            "### GstrandBit {STRAND_BIT}\nversionGenome\t2.7.4a\ngenomeSAindexNbases\t{PREFIX}\n\
+             genomeChrBinNbits\t{BIN_BITS}\ngenomeSAsparseD\t1\nsjdbOverhang\t{OVERHANG}\n\
+             genomeFileSizes\t{} {}\n",
+            genome.len(),
+            sa.length_byte()
+        ),
+    );
+    fs::write(dir.join("Genome"), &genome).unwrap();
+    fs::write(dir.join("SA"), sa.as_bytes()).unwrap();
+    fs::write(dir.join("SAindex"), sa_index).unwrap();
+}
+
+/// Read pairs from a family of similar chromosomes, some of which share only a part. Many
+/// windows of a read then hold one mate, or worse copies of both.
+#[test]
+fn skipping_windows_keeps_the_reported_alignments() {
+    const INTRON: std::ops::Range<usize> = 350..500;
+
+    let tmp = std::env::temp_dir().join(format!("bmb_star_skip_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let mut random = Mt19937::new(11);
+    let mut below = |n: usize| random.next_u32() as usize % n;
+    let ancestor: Vec<u8> = (0..900).map(|_| below(4) as u8).collect();
+    let mut chromosomes = Vec::new();
+    for i in 0..14 {
+        let mut copy = ancestor.clone();
+        for base in &mut copy {
+            if below(100) < i {
+                *base = below(4) as u8;
+            }
+        }
+        if i % 3 == 1 {
+            let from = below(600);
+            copy[from..from + 300].fill_with(|| below(4) as u8);
+        }
+        copy[INTRON.start..INTRON.start + 2].copy_from_slice(&[2, 3]);
+        copy[INTRON.end - 2..INTRON.end].copy_from_slice(&[0, 2]);
+        chromosomes.push(copy);
+    }
+    write_star_index(&tmp, &chromosomes, INTRON);
+
+    let mut params = StarParams::rnaseq_preset();
+    let index = StarIndex::load(&tmp, &mut params).unwrap();
+    let mut windows = WindowWorkspace::new(params.win_bin_n);
+    let (mut all, mut some) = (StitchResult::default(), StitchResult::default());
+    let (mut expected, mut got) = (AlignResult::default(), AlignResult::default());
+    let (mut buffers, mut skipped, mut reported) = (Vec::new(), 0, 0);
+    for i in 0..6_000 {
+        params.out_filter_multimap_score_range = [1, 1, 0, 12][i % 4];
+        let chromosome = &chromosomes[below(14)];
+        let template = match below(2) {
+            0 => chromosome.clone(),
+            _ => [&chromosome[..INTRON.start], &chromosome[INTRON.end..]].concat(),
+        };
+        let length = 120 + below(250);
+        let from = below(template.len() - length);
+        let mut lengths = [40 + below(61), 40 + below(61)];
+        // A short mate adds little to what the other one scores alone.
+        if below(3) == 0 {
+            lengths[below(2)] = 5 + below(12);
+        }
+        let mut starts = [from, from + length - lengths[1]];
+        // The seeds of mates in the wrong order share a window, but not an alignment.
+        if below(4) == 0 {
+            starts = [from + length - lengths[0], from];
+        }
+        let noise = below(4) == 0;
+        let mut mate = |from: usize, bases: usize| {
+            let mut mate = template[from..from + bases].to_vec();
+            for _ in 0..below(5) {
+                mate[below(bases)] = below(5) as u8;
+            }
+            if noise {
+                mate[below(bases)..].fill_with(|| below(4) as u8);
+            }
+            to_ascii(&mate)
+        };
+        let first = mate(starts[0], lengths[0]);
+        let second = revcomp_ascii(&mate(starts[1], lengths[1]));
+        let (first, second) = if below(2) == 0 { (first, second) } else { (second, first) };
+        let quality = |mate: &str| vec![b'I'; mate.len()];
+        let (quality_1, quality_2) = (quality(&first), quality(&second));
+        let second = (below(10) > 0).then(|| (second.into_bytes(), quality_2));
+        let name = format!("pair_{i}").into_bytes();
+        let read =
+            EncodedRead::encode(name, b'N', true, first.into_bytes(), quality_1, second, &params);
+
+        let mut seeds = SeedResult::default();
+        seed_read(&index, &read, &params, &mut seeds);
+        windows.build_windows(&index, &seeds.pieces, read.l_read, &params);
+        stitch_all_windows(&windows, &read, &index, &params, &mut all);
+        stitch_windows_that_matter(&windows, &read, &index, &params, &mut some, &mut buffers);
+        skipped += usize::from(some.window_transcripts.len() < all.window_transcripts.len());
+        let outcome = select_and_filter(&all, &read, &index, &params, &mut expected);
+        assert_eq!(select_and_filter(&some, &read, &index, &params, &mut got), outcome);
+        assert_eq!(got.n_tr, expected.n_tr);
+        assert_eq!(got.alignments, expected.alignments);
+        assert_eq!(some.best(), all.best());
+        reported += expected.n_tr;
+    }
+    assert!(skipped > 1_000 && reported > 6_000, "{skipped} skipped, {reported} reported");
+    fs::remove_dir_all(tmp).unwrap();
+}
+
 #[test]
 fn sjdb_insert_matches_from_scratch_sa_and_sai() {
     let tmp = std::env::temp_dir().join(format!("bmb_star_sjdb_{}", std::process::id()));
@@ -1163,12 +1416,15 @@ fn transcriptome_sam_plus_minus_strands_ban_single_end_and_sink_parity() {
         .unwrap();
     let mut encoded_source = InMemoryEncodedSource::new(encoded);
     mem_source.rewind().unwrap();
-    for source in [
-        &mut mem_source as &mut dyn ReadBatchSource,
-        &mut encoded_source,
+    let mut again = encoded_source.clone();
+    for (source, backend) in [
+        (&mut mem_source as &mut dyn ReadBatchSource, &CpuSeedBatcher as &dyn WaveSeedBatcher),
+        (&mut encoded_source, &CpuSeedBatcher),
+        (&mut again, &SeveralWorkers),
     ] {
         assert!(source.as_sendable().is_some());
         let mut wave_params = cpu_params.clone();
+        wave_params.run_thread_n = 3;
         let mut wave_index = StarIndex::load(&idx_dir, &mut wave_params).unwrap();
         let mut wave_sink = CollectingAlignSink::with_raw_bam();
         let summary = run_alignment_with_options(
@@ -1179,7 +1435,7 @@ fn transcriptome_sam_plus_minus_strands_ban_single_end_and_sink_parity() {
             false,
             MappingOptions {
                 batch_size: NonZeroUsize::MIN,
-                wavefront: Some(&CpuSeedBatcher),
+                wavefront: Some(backend),
             },
         )
         .unwrap();
@@ -1276,6 +1532,56 @@ fn reverse_prefix_reaching_read_pos_zero_does_not_underflow() {
     assert_eq!(timing.queries, 2);
     assert_eq!(seeds, &[cpu]);
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// A backend that must not be asked for anything.
+struct NoDevice;
+
+impl WaveSeedBatcher for NoDevice {
+    fn search_wave(
+        &self,
+        _: &StarIndex,
+        _: &StarParams,
+        _: &WaveReadBatch<'_>,
+        _: &[bmb_gpu::StarSeedQuery],
+        _: &mut [bmb_gpu::StarSeedHit],
+    ) -> Result<f32, bmb_gpu::GpuError> {
+        panic!("the mapper finds these seeds itself");
+    }
+}
+
+#[test]
+fn reads_the_device_cannot_take_are_seeded_on_the_cpu() {
+    let tmp = std::env::temp_dir().join(format!("bmb_star_cpu_seeds_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    build_mini_star_index(&tmp);
+    // With capped searches a piece can have an N in it. The device has 16-bit lengths.
+    for (bases, seed_search_lmax) in [(b"NAAAT".to_vec(), 5), (vec![b'N'; 65_536], 0)] {
+        let logs = [None, Some(&NoDevice as &dyn WaveSeedBatcher)].map(|wavefront| {
+            let mut params = StarParams::default();
+            params.seed_split_min = 4;
+            params.seed_search_lmax = seed_search_lmax;
+            let mut index = StarIndex::load(&tmp, &mut params).unwrap();
+            let quality = vec![b'I'; bases.len()];
+            let read =
+                EncodedRead::encode(b"r".to_vec(), b'N', true, bases.clone(), quality, None, &params);
+            let mut source = InMemoryEncodedSource::new(vec![read]);
+            let mut sink = CollectingAlignSink::with_raw_bam();
+            let options = MappingOptions { wavefront, ..MappingOptions::default() };
+            let summary = run_alignment_with_options(
+                &mut index,
+                &mut params,
+                &mut source,
+                &mut sink,
+                false,
+                options,
+            )
+            .unwrap();
+            summary.stats.format_log_final(0.0)
+        });
+        assert_eq!(logs[0], logs[1]);
+    }
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -1393,7 +1699,7 @@ fn wavefront_preserves_star_empty_seed_interval() {
         .unwrap();
     assert_eq!(seeds, std::slice::from_ref(&expected));
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "metal"))]
     {
         use bmb_star::seed::{GpuSeedBatcher, VerifyingGpuSeedBatcher};
 

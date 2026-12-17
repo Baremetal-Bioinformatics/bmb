@@ -18,6 +18,7 @@ pub(crate) struct Distribution {
     pub pmf: Vec<f64>,
     pub cmf: Vec<f64>,
     means: Vec<f64>,
+    pub mean: f64,
 }
 
 impl Distribution {
@@ -49,6 +50,10 @@ impl Distribution {
         normalize(&mut pmf);
         // from_log_pmf reconstructs hist/tot_mass, then cache normalizes again.
         let total = pmf.iter().copied().fold(f64::NEG_INFINITY, log_add);
+        let length_mass = pmf.iter().enumerate().skip(1)
+            .map(|(i, &p)| (i as f64).ln() + p)
+            .fold(f64::NEG_INFINITY, log_add);
+        let mean = (length_mass - total).exp();
         for p in &mut pmf {
             *p -= total;
         }
@@ -76,7 +81,7 @@ impl Distribution {
                 }
             })
             .collect();
-        Self { pmf, cmf, means }
+        Self { pmf, cmf, means, mean }
     }
 
     pub fn effective_length(&self, length: usize) -> f64 {

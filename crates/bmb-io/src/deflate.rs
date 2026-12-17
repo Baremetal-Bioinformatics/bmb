@@ -950,7 +950,7 @@ impl ZlibFast {
         self.next_in = 0;
         self.avail_in = input.len();
         if self.lazy {
-            return self.deflate_slow(input, out, capacity, last);
+            return self.deflate_slow(input, out, capacity, last, true);
         }
         let base = out.len();
         loop {
@@ -1015,11 +1015,15 @@ impl ZlibFast {
         out: &mut Vec<u8>,
         capacity: usize,
         last: bool,
+        finish: bool,
     ) -> Finish {
         let base = out.len();
         loop {
             if self.lookahead < MIN_LOOKAHEAD {
                 self.fill_window(input);
+                if !finish && self.lookahead < MIN_LOOKAHEAD {
+                    return Finish::Done;
+                }
                 if self.lookahead == 0 {
                     break;
                 }
@@ -1222,6 +1226,86 @@ impl Deflate for HtsjdkDeflater {
         {
             Finish::Done => out.extend_from_slice(&self.scratch),
             Finish::OutOfSpace => Stored.deflate(input, out),
+        }
+    }
+}
+
+/// Streaming gzip with zlib's default level, a zero mtime and Unix OS byte.
+/// Each write gives the deflater more input without ending its current block.
+pub struct GzipWriter<W> {
+    out: W,
+    compressor: ZlibFast,
+    compressed: Vec<u8>,
+    crc: crate::crc32::Crc32,
+    length: u32,
+}
+
+impl<W: std::io::Write> GzipWriter<W> {
+    pub fn new(mut out: W) -> std::io::Result<Self> {
+        out.write_all(&[31, 139, 8, 0, 0, 0, 0, 0, 0, 3])?;
+        let mut compressor = ZlibFast::new(6);
+        compressor.reset();
+        Ok(Self {
+            out,
+            compressor,
+            compressed: Vec::new(),
+            crc: crate::crc32::Crc32::new(),
+            length: 0,
+        })
+    }
+
+    fn push(&mut self, bytes: &[u8], finish: bool) -> std::io::Result<()> {
+        self.compressor.next_in = 0;
+        self.compressor.avail_in = bytes.len();
+        self.compressor.deflate_slow(bytes, &mut self.compressed, usize::MAX, true, finish);
+        self.out.write_all(&self.compressed)?;
+        self.compressed.clear();
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> std::io::Result<()> {
+        self.push(&[], true)?;
+        self.out.write_all(&self.crc.finish().to_le_bytes())?;
+        self.out.write_all(&self.length.to_le_bytes())?;
+        self.out.flush()
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for GzipWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        for chunk in bytes.chunks(64 * 1024) {
+            self.push(chunk, false)?;
+        }
+        self.crc = self.crc.update(bytes);
+        self.length = self.length.wrapping_add(bytes.len() as u32);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+#[cfg(test)]
+mod gzip_writer_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn chunked_level_six_matches_whole_stream() {
+        let input: Vec<u8> = (0..150_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> (i % 13)) as u8)
+            .collect();
+        let mut raw = Vec::new();
+        ZlibDeflater::new(6).compress(&input, &mut raw);
+        for size in [1, 251, 8192, 32768, 65536] {
+            let mut gzip = Vec::new();
+            let mut writer = GzipWriter::new(&mut gzip).unwrap();
+            for chunk in input.chunks(size) {
+                writer.write_all(chunk).unwrap();
+            }
+            writer.finish().unwrap();
+            assert_eq!(&gzip[10..gzip.len() - 8], raw);
         }
     }
 }

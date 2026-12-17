@@ -1,5 +1,6 @@
 //! FastQC 0.12.1 default FASTQ text reports. See docs/spec/qc-fastqc.md.
 mod contaminants;
+mod counts;
 mod distribution;
 mod duplication;
 mod float;
@@ -7,6 +8,7 @@ mod java_map;
 
 use float::java;
 use bmb_io::gzip::GzReader;
+pub use counts::Counts;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -39,10 +41,100 @@ pub fn fastqc(input: &Path, outdir: &Path, input_name: Option<&str>) -> io::Resu
     } else {
         Box::new(File::open(input)?)
     };
-    let [data, summary] = reports(BufReader::with_capacity(1 << 20, reader), name)?;
+    write(reports(BufReader::with_capacity(1 << 20, reader), name)?, outdir)
+}
+
+fn write([data, summary]: [String; 2], outdir: &Path) -> io::Result<()> {
     fs::create_dir_all(outdir)?;
     fs::write(outdir.join("fastqc_data.txt"), data)?;
     fs::write(outdir.join("summary.txt"), summary)
+}
+
+/// A report on reads that arrive in batches, in file order.
+/// Other threads can make the [`Counts`], which are most of the work.
+#[derive(Default)]
+pub struct Accumulator {
+    stats: Stats,
+    /// Whether the first read looks like colorspace.
+    colorspace: Option<bool>,
+}
+
+impl Accumulator {
+    /// Add the name, bases and qualities of some reads. `counts` must be for the same reads.
+    pub fn add<'a>(
+        &mut self,
+        records: impl IntoIterator<Item = (&'a [u8], &'a [u8], &'a [u8])>,
+        mut counts: Counts,
+    ) -> io::Result<()> {
+        if counts.reads == 0 {
+            return Ok(());
+        }
+        let colorspace = *self.colorspace.get_or_insert(counts.colorspace);
+        self.stats.colorspace = colorspace;
+        if colorspace {
+            counts = Counts::default();
+        }
+        let mut bases = Vec::new();
+        for (id, seq, qual) in records {
+            let (mut seq, qual) = (trim_cr(seq), trim_cr(qual));
+            if colorspace {
+                bases.clear();
+                bases.extend_from_slice(seq);
+                convert_colorspace(&mut bases)?;
+                seq = &bases;
+                counts.add(seq, qual)?;
+            }
+            self.stats.add_in_order(trim_cr(id), seq, qual);
+        }
+        self.stats.add_counts(&counts);
+        Ok(())
+    }
+
+    /// Write the same files as [`fastqc`].
+    pub fn write(self, name: &str, outdir: &Path) -> io::Result<()> {
+        write(self.stats.render(name)?, outdir)
+    }
+}
+
+fn trim_cr(mut line: &[u8]) -> &[u8] {
+    while let [rest @ .., b'\r'] = line {
+        line = rest;
+    }
+    line
+}
+
+fn looks_like_colorspace(seq: &[u8]) -> bool {
+    seq.len() > 1
+        && b"GATCN".contains(&seq[0].to_ascii_uppercase())
+        && seq[1..].iter().all(|b| b".0123456".contains(b))
+}
+
+/// FastQFile.convertColorspaceToBases: missing colour poisons the rest.
+fn convert_colorspace(seq: &mut Vec<u8>) -> io::Result<()> {
+    seq.make_ascii_uppercase();
+    let Some(&first) = seq.first() else {
+        return Ok(());
+    };
+    let mut base = first;
+    if !b"ACGT".contains(&base) {
+        return Err(invalid("invalid colorspace primer"));
+    }
+    for i in 1..seq.len() {
+        base = if base == b'N' || b".456".contains(&seq[i]) {
+            b'N'
+        } else if let Some(color) = seq[i].checked_sub(b'0').filter(|&v| v < 4) {
+            let b = b"ACGT"
+                .iter()
+                .position(|&v| v == base)
+                .ok_or_else(|| invalid("invalid colorspace primer"))?;
+            b"ACGT"[b ^ color as usize]
+        } else {
+            return Err(invalid("invalid colorspace base"));
+        };
+        seq[i - 1] = base;
+    }
+    seq.pop();
+    Ok(())
 }
 
 /// Reusable four-line buffers, as in bmb-prep's private `Fastq` reader;
@@ -50,6 +142,7 @@ pub fn fastqc(input: &Path, outdir: &Path, input_name: Option<&str>) -> io::Resu
 pub fn reports(mut reader: impl BufRead, name: &str) -> io::Result<[String; 2]> {
     let mut lines: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::new());
     let mut stats = Stats::default();
+    let mut counts = Counts::default();
     let mut colorspace = None;
     loop {
         for (i, line) in lines.iter_mut().enumerate() {
@@ -57,6 +150,7 @@ pub fn reports(mut reader: impl BufRead, name: &str) -> io::Result<[String; 2]> 
                 line.clear();
                 if reader.read_until(b'\n', line)? == 0 {
                     if i == 0 {
+                        stats.add_counts(&counts);
                         return stats.render(name);
                     }
                     return Err(invalid("truncated FASTQ record"));
@@ -72,37 +166,17 @@ pub fn reports(mut reader: impl BufRead, name: &str) -> io::Result<[String; 2]> 
         if !lines[0].starts_with(b"@") || !lines[2].starts_with(b"+") {
             return Err(invalid("malformed FASTQ record"));
         }
-        lines[1].make_ascii_uppercase();
-        let cs = *colorspace.get_or_insert_with(|| {
-            lines[1].len() > 1
-                && b"GATCN".contains(&lines[1][0])
-                && lines[1][1..].iter().all(|b| b".0123456".contains(b))
-        });
-        if cs && !lines[1].is_empty() {
-            // FastQFile.convertColorspaceToBases: missing colour poisons the rest.
-            let seq = &mut lines[1];
-            let mut base = seq[0];
-            if !b"ACGT".contains(&base) {
-                return Err(invalid("invalid colorspace primer"));
-            }
-            for i in 1..seq.len() {
-                base = if base == b'N' || b".456".contains(&seq[i]) {
-                    b'N'
-                } else if let Some(color) = seq[i].checked_sub(b'0').filter(|&v| v < 4) {
-                    let b = b"ACGT"
-                        .iter()
-                        .position(|&v| v == base)
-                        .ok_or_else(|| invalid("invalid colorspace primer"))?;
-                    b"ACGT"[b ^ color as usize]
-                } else {
-                    return Err(invalid("invalid colorspace base"));
-                };
-                seq[i - 1] = base;
-            }
-            seq.pop();
+        let cs = *colorspace.get_or_insert_with(|| looks_like_colorspace(&lines[1]));
+        if cs {
+            convert_colorspace(&mut lines[1])?;
         }
         stats.colorspace = cs;
-        stats.add(&lines[0], &lines[1], &lines[3])?;
+        counts.add(&lines[1], &lines[3])?;
+        stats.add_in_order(&lines[0], &lines[1], &lines[3]);
+        // The counters are small.
+        if counts.reads == 1 << 20 {
+            stats.add_counts(&std::mem::take(&mut counts));
+        }
     }
 }
 
@@ -168,7 +242,9 @@ struct Stats {
     averages: BTreeMap<usize, u64>,
     gc: distribution::Gc,
     dup: duplication::Dup,
-    adapter: [Vec<u64>; 6],
+    /// Reads whose first hit of each adapter starts at this position.
+    adapter_starts: Vec<[u64; ADAPTERS.len()]>,
+    /// Length of the longest read, if that is over 12.
     longest: usize,
     tiles: BTreeMap<i32, Vec<Quality>>,
     tile_ignore: bool,
@@ -177,57 +253,53 @@ struct Stats {
     tile_length: usize,
 }
 impl Stats {
-    fn add(&mut self, id: &[u8], seq: &[u8], qual: &[u8]) -> io::Result<()> {
-        if qual.iter().any(|&q| !(33..=126).contains(&q)) {
-            return Err(invalid("invalid quality character"));
-        }
-        self.count += 1;
-        self.total_bases += seq.len() as u64;
-        self.bases.resize(self.bases.len().max(seq.len()), [0; 6]);
-        if self.lengths.len() <= seq.len() {
-            self.lengths.resize(seq.len() + 1, 0);
-        }
-        self.lengths[seq.len()] += 1;
-        for (i, &b) in seq.iter().enumerate() {
-            self.bases[i][match b {
-                b'G' => 0,
-                b'A' => 1,
-                b'T' => 2,
-                b'C' => 3,
-                b'N' => 4,
-                _ => 5,
-            }] += 1;
-        }
-        self.quals
-            .resize_with(self.quals.len().max(qual.len()), Quality::default);
-        let mut sum = 0;
-        for (i, &q) in qual.iter().enumerate() {
-            self.quals[i].add(q);
-            sum += q as usize;
-        }
-        if !qual.is_empty() {
-            *self.averages.entry(sum / qual.len()).or_default() += 1;
-        }
+    /// Add a read to the statistics that depend on the order of the reads.
+    fn add_in_order(&mut self, id: &[u8], seq: &[u8], qual: &[u8]) {
         self.gc.add(seq);
         self.dup.add(seq);
-        // Store only first-hit increments; expansion inherits the previous tail.
-        // This is equivalent to Adapter.expandLengthTo's cumulative counts.
-        if seq.len() > self.longest && seq.len() > 12 {
-            self.longest = seq.len();
-            for v in &mut self.adapter {
-                let tail = v.last().copied().unwrap_or(0);
-                v.resize(self.longest - 11, tail);
-            }
-        }
-        for (a, (_, adapter)) in ADAPTERS.iter().enumerate() {
-            if let Some(i) = seq.windows(adapter.len()).position(|v| v == *adapter) {
-                for v in self.adapter[a].iter_mut().skip(i) {
-                    *v += 1;
-                }
-            }
-        }
         self.add_tile(id, qual);
-        Ok(())
+    }
+    /// Add the counts for the reads that follow those counted so far.
+    fn add_counts(&mut self, counts: &Counts) {
+        fn grow<T: Clone + Default>(totals: &mut Vec<T>, len: usize) {
+            totals.resize(totals.len().max(len), T::default());
+        }
+        self.count += counts.reads;
+        self.total_bases += counts.total_bases;
+        grow(&mut self.bases, counts.bases.len());
+        for (totals, counts) in self.bases.iter_mut().zip(&counts.bases) {
+            for (total, &n) in totals.iter_mut().zip(counts) {
+                *total += n as u64;
+            }
+        }
+        grow(&mut self.quals, counts.quals.len());
+        for (quality, counts) in self.quals.iter_mut().zip(&counts.quals) {
+            for (total, &n) in quality.counts.iter_mut().zip(counts) {
+                *total += n as u64;
+                quality.total += n as u64;
+            }
+        }
+        grow(&mut self.lengths, counts.lengths.len());
+        for (total, &n) in self.lengths.iter_mut().zip(&counts.lengths) {
+            *total += n as u64;
+        }
+        for (average, &n) in counts.averages.iter().enumerate().filter(|(_, n)| **n > 0) {
+            *self.averages.entry(average).or_default() += n as u64;
+        }
+        // Adapter.java has nowhere to count a hit in a read of 12 bases
+        // until it has seen a longer read.
+        if self.longest > 0 {
+            for (total, n) in self.adapter_starts[0].iter_mut().zip(counts.early_hits) {
+                *total += n as u64;
+            }
+        }
+        self.longest = self.longest.max(counts.longest);
+        grow(&mut self.adapter_starts, counts.adapter_starts.len());
+        for (totals, counts) in self.adapter_starts.iter_mut().zip(&counts.adapter_starts) {
+            for (total, &n) in totals.iter_mut().zip(counts) {
+                *total += n as u64;
+            }
+        }
     }
     fn add_tile(&mut self, id: &[u8], qual: &[u8]) {
         if self.tile_ignore || qual.is_empty() {
@@ -474,12 +546,19 @@ impl Stats {
                 write!(body, "\t{name}").unwrap();
             }
             body.push('\n');
-            for (a, b) in groups(self.longest - 11) {
+            // Each position counts the adapters that start there or before.
+            let mut adapters = self.adapter_starts;
+            for i in 1..adapters.len() {
+                for a in 0..ADAPTERS.len() {
+                    adapters[i][a] += adapters[i - 1][a];
+                }
+            }
+            for (a, b) in groups(adapters.len()) {
                 write!(body, "{}", label(a, b)).unwrap();
-                for positions in &self.adapter {
+                for adapter in 0..ADAPTERS.len() {
                     let mut total = 0.0;
-                    for &n in &positions[a - 1..b] {
-                        total += (n as f64 * 100.0) / self.count as f64;
+                    for counts in &adapters[a - 1..b] {
+                        total += (counts[adapter] as f64 * 100.0) / self.count as f64;
                     }
                     total /= (b - a + 1) as f64;
                     status = status.max(above(total, 5.0, 10.0));
@@ -621,6 +700,51 @@ mod tests {
         assert_eq!(&groups(151)[8..11], [(9, 9), (10, 14), (15, 19)]);
         assert_eq!(groups(151).last(), Some(&(150, 151)));
         assert_eq!(&groups(1001)[8..11], [(9, 9), (10, 19), (20, 39)]);
+    }
+    #[test]
+    fn batches_give_the_same_report_as_one_stream() {
+        let adapter = ADAPTERS[0].1;
+        let mixed = (0..12_000usize).map(|i| {
+            // Reads of 12 bases come first: FastQC ignores their adapters.
+            let len = if i < 50 { 12 } else { 8 + i * 7 % 120 };
+            let mut seq: Vec<u8> = (0..len).map(|j| b"ACGTacgtN"[(i * 31 + j * j) % 9]).collect();
+            if i % 3 == 0 && len >= 12 {
+                let at = i % (len - 11);
+                seq[at..at + 12].copy_from_slice(adapter);
+            }
+            seq
+        });
+        let colors = (0..300usize).map(|i| {
+            let colors = (0..20).map(|j| b"0123."[(i * 7 + j * j) % 5]);
+            std::iter::once(b'T').chain(colors).collect()
+        });
+        for seqs in [mixed.collect::<Vec<_>>(), colors.collect(), Vec::new()] {
+            let records: Vec<_> = seqs
+                .iter()
+                .enumerate()
+                .map(|(i, seq)| {
+                    let id = format!("@a:1:f:1:{}:2:{i}", 1101 + i / 500).into_bytes();
+                    let qual = (0..seq.len()).map(|j| b'#' + ((i + j * 5) % 40) as u8);
+                    (id, seq, qual.collect::<Vec<_>>())
+                })
+                .collect();
+            let mut file = Vec::new();
+            for (id, seq, qual) in &records {
+                file.extend([id, *seq, &b"+".to_vec(), qual].map(|l| [l, &b"\n"[..]].concat()).concat());
+            }
+            let expected = reports(file.as_slice(), "x").unwrap();
+            assert!(records.is_empty() || expected[0].contains(">>Adapter Content"));
+            for size in [1, 7, 60, 4096] {
+                let mut report = Accumulator::default();
+                for batch in records.chunks(size) {
+                    let batch = || batch.iter().map(|(id, seq, qual)| (&id[..], &seq[..], &qual[..]));
+                    report.add(batch(), Counts::of(batch()).unwrap()).unwrap();
+                    report.add([], Counts::default()).unwrap();
+                }
+                assert!(report.stats.render("x").unwrap() == expected, "batches of {size}");
+            }
+        }
+        assert!(Counts::of([(&b"@r"[..], &b"A"[..], &b" "[..])]).is_err());
     }
     #[test]
     fn tile_sampling_uses_first_10000_then_each_tenth() {

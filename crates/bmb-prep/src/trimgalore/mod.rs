@@ -675,6 +675,13 @@ struct StreamBatchResult {
     pair_stats: PairValidationStats,
 }
 
+struct StreamBatchStats {
+    seq: u64,
+    r1: TrimStats,
+    r2: TrimStats,
+    pair: PairValidationStats,
+}
+
 struct DiskBatchResult {
     seq: u64,
     bytes_r1: Vec<u8>,
@@ -937,9 +944,25 @@ pub fn run_paired_streaming<S: PairBatchSink>(
     config: &Config,
     sink: &mut S,
 ) -> io::Result<RunResult> {
+    let result =
+        run_paired_prepared(r1_path, r2_path, config, |_, batch| batch, |batch| sink.on_batch(batch))?;
+    sink.finish()?;
+    Ok(result)
+}
+
+/// Like [`run_paired_streaming`], with part of the caller's work done on the trimming threads.
+/// `prepare` gets each batch with the reads it was trimmed from, in any order. `on_batch` gets
+/// what it returns, in input order.
+pub fn run_paired_prepared<T: Send>(
+    r1_path: &Path,
+    r2_path: &Path,
+    config: &Config,
+    prepare: impl Fn([RecordSlab; 2], TrimmedBatch) -> T + Sync,
+    on_batch: impl FnMut(T) -> io::Result<()>,
+) -> io::Result<RunResult> {
     let (resolved, detection) = resolve_config(r1_path, r2_path, config)?;
     let (stats_r1, stats_r2, pair_stats) =
-        run_paired_streaming_resolved(r1_path, r2_path, &resolved, sink)?;
+        run_paired_prepared_resolved(r1_path, r2_path, &resolved, prepare, on_batch)?;
     Ok(RunResult {
         resolved,
         detection,
@@ -950,11 +973,12 @@ pub fn run_paired_streaming<S: PairBatchSink>(
     })
 }
 
-fn run_paired_streaming_resolved<S: PairBatchSink>(
+fn run_paired_prepared_resolved<T: Send>(
     r1_path: &Path,
     r2_path: &Path,
     resolved: &ResolvedConfig,
-    sink: &mut S,
+    prepare: impl Fn([RecordSlab; 2], TrimmedBatch) -> T + Sync,
+    mut on_batch: impl FnMut(T) -> io::Result<()>,
 ) -> io::Result<(TrimStats, TrimStats, PairValidationStats)> {
     let params = &resolved.params;
     let cores = resolved.cores;
@@ -998,10 +1022,9 @@ fn run_paired_streaming_resolved<S: PairBatchSink>(
             total_r1.merge(&res.stats_r1);
             total_r2.merge(&res.stats_r2);
             total_pair.merge(&res.pair_stats);
-            sink.on_batch(res.batch)?;
+            on_batch(prepare([slab_r1, slab_r2], res.batch))?;
             seq += 1;
         }
-        sink.finish()?;
         return Ok((total_r1, total_r2, total_pair));
     }
 
@@ -1012,16 +1035,23 @@ fn run_paired_streaming_resolved<S: PairBatchSink>(
         work_txs.push(tx);
         work_rxs.push(rx);
     }
-    let (res_tx, res_rx) = mpsc::sync_channel::<StreamBatchResult>(cores * 2);
+    let (res_tx, res_rx) = mpsc::sync_channel::<(StreamBatchStats, T)>(cores * 2);
 
     std::thread::scope(|s| -> io::Result<(TrimStats, TrimStats, PairValidationStats)> {
         for rx in work_rxs {
             let rtx = res_tx.clone();
+            let prepare = &prepare;
             s.spawn(move || {
                 let mut scratch = WorkerScratch::new();
                 while let Ok(Some((seq, slab_r1, slab_r2))) = rx.recv() {
                     let res = process_streaming_batch(seq, &slab_r1, &slab_r2, params, &mut scratch);
-                    if rtx.send(res).is_err() {
+                    let stats = StreamBatchStats {
+                        seq,
+                        r1: res.stats_r1,
+                        r2: res.stats_r2,
+                        pair: res.pair_stats,
+                    };
+                    if rtx.send((stats, prepare([slab_r1, slab_r2], res.batch))).is_err() {
                         break;
                     }
                 }
@@ -1032,19 +1062,19 @@ fn run_paired_streaming_resolved<S: PairBatchSink>(
         let reader_handle = s.spawn(move || read_pair_batches(r1_path, r2_path, &work_txs));
 
         let mut expected: u64 = 0;
-        let mut pending: BTreeMap<u64, StreamBatchResult> = BTreeMap::new();
+        let mut pending: BTreeMap<u64, (StreamBatchStats, T)> = BTreeMap::new();
         let mut total_r1 = TrimStats::with_adapter_count(params.adapters.len());
         let mut total_r2 = TrimStats::with_adapter_count(params.r2_adapter_count());
         let mut total_pair = PairValidationStats::default();
         let mut sink_err: Option<io::Error> = None;
 
         'collect: while let Ok(res) = res_rx.recv() {
-            pending.insert(res.batch.seq, res);
-            while let Some(r) = pending.remove(&expected) {
-                total_r1.merge(&r.stats_r1);
-                total_r2.merge(&r.stats_r2);
-                total_pair.merge(&r.pair_stats);
-                if let Err(e) = sink.on_batch(r.batch) {
+            pending.insert(res.0.seq, res);
+            while let Some((stats, prepared)) = pending.remove(&expected) {
+                total_r1.merge(&stats.r1);
+                total_r2.merge(&stats.r2);
+                total_pair.merge(&stats.pair);
+                if let Err(e) = on_batch(prepared) {
                     sink_err = Some(e);
                     break 'collect;
                 }
@@ -1062,7 +1092,6 @@ fn run_paired_streaming_resolved<S: PairBatchSink>(
         if let Some(e) = reader_err.or(sink_err) {
             return Err(e);
         }
-        sink.finish()?;
         Ok((total_r1, total_r2, total_pair))
     })
 }

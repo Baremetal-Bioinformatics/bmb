@@ -20,6 +20,7 @@ mod inference;
 mod input;
 mod intake;
 mod library;
+mod metadata;
 pub use intake::{FragmentBatch, FragmentSink, TranscriptAlignment};
 pub use library::LibraryType;
 mod output;
@@ -97,6 +98,12 @@ pub struct Quantification {
     pub ambiguous: HostArray<u32>,
     /// Normalized fragment probabilities indexed by lengths 0..=1000.
     pub fragment_pmf: Vec<f64>,
+    fragment_mean: f64,
+    detected_format: Option<LibraryType>,
+    num_orphans: u64,
+    dropped_mass: f64,
+    scores: fragment::ScoreTags,
+    programs: Vec<metadata::Program>,
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -165,7 +172,7 @@ where
         .iter()
         .map(|r| String::from_utf8_lossy(&r.name).into_owned())
         .collect();
-    quantify_fragments(
+    let (mut quantification, side) = quantify_fragments(
         &settings,
         names,
         lengths,
@@ -173,7 +180,9 @@ where
         tally,
         &mut clock,
         during_inference,
-    )
+    )?;
+    quantification.programs = metadata::programs(&header.text);
+    Ok((quantification, side))
 }
 
 /// Quantify fragments pushed in memory, without writing files. `transcripts`
@@ -195,6 +204,31 @@ pub fn run_in_memory(
     options: &InMemoryOptions,
     gene_map: Option<GeneMapSource<'_>>,
 ) -> io::Result<Quantification> {
+    run_in_memory_with_reports(transcripts, sink, options, gene_map, None)
+}
+
+/// Publish Salmon's alignment-mode reports using the nf-core staged names.
+/// STAR TranscriptomeSAM has no program records in its header.
+pub fn run_star_salmon(
+    transcripts: &[TranscriptInfo],
+    sink: FragmentSink,
+    options: &InMemoryOptions,
+    gene_map: &GeneMap,
+    sample: &str,
+) -> io::Result<Quantification> {
+    run_in_memory_with_reports(
+        transcripts, sink, options, Some(GeneMapSource::Loaded(gene_map)), Some(sample),
+    )
+}
+
+fn run_in_memory_with_reports(
+    transcripts: &[TranscriptInfo],
+    sink: FragmentSink,
+    options: &InMemoryOptions,
+    gene_map: Option<GeneMapSource<'_>>,
+    sample: Option<&str>,
+) -> io::Result<Quantification> {
+    let reporting = sample.map(|_| metadata::Clock::start());
     if let Some(GeneMapSource::Loaded(map)) = gene_map {
         map.check_nonempty()?;
     }
@@ -210,7 +244,19 @@ pub fn run_in_memory(
         Some(GeneMapSource::Loaded(map)) => Some(map),
         _ => parsed.as_ref(),
     };
+    let run = reporting.map(metadata::Clock::finish);
     write_outputs(&options.output, &quantification, map)?;
+    if let Some((sample, run)) = sample.zip(run) {
+        metadata::write(
+            &options.output,
+            &format!("{sample}.Aligned.toTranscriptome.out.bam"),
+            "genome.transcripts.fa",
+            sample,
+            &options.lib_type,
+            &quantification,
+            run,
+        )?;
+    }
     Ok(quantification)
 }
 
@@ -305,6 +351,7 @@ where
         opposite,
         same,
         detection: detection_counts,
+        scores,
     } = tally;
     let distribution =
         fld::Distribution::new(if opposite.iter().sum::<u64>() >= same.iter().sum() {
@@ -389,6 +436,7 @@ where
     let mut num_mapped = 0u64;
     let mut num_compatible = 0u64;
     let mut num_incompatible = 0u64;
+    let mut num_orphans = 0;
     let mut builders = Vec::with_capacity(partials.len());
     for part in partials {
         for (a, b) in format_counts.iter_mut().zip(part.format_counts) {
@@ -397,6 +445,7 @@ where
         num_mapped += part.num_mapped;
         num_compatible += part.num_compatible;
         num_incompatible += part.num_incompatible;
+        num_orphans += part.num_orphans;
         builders.push(part.builder);
     }
     let classes = inference::Builder::merge_and_finish(builders, &effective_lengths);
@@ -411,7 +460,7 @@ where
         let infer = pool.install(|| inference::optimize(&classes, n));
         (infer, side.join().expect("inference side task panicked"))
     });
-    let (counts, iterations, converged) = infer_res?;
+    let (counts, iterations, converged, dropped_mass) = infer_res?;
     let side_val = side_res?;
     phase("inference", clock);
     let mut unique = HostArray::<u32>::zeroed(n)?;
@@ -457,6 +506,15 @@ where
             unique,
             ambiguous,
             fragment_pmf: distribution.pmf.iter().map(|p| p.exp()).collect(),
+            fragment_mean: distribution.mean,
+            detected_format: (if paired { detected } else { None }).or_else(|| {
+                (!matches!(settings.lib_type, "A" | "IU" | "U")).then_some(requested)
+                    .filter(|f| *f != LibraryType::Auto)
+            }),
+            num_orphans,
+            dropped_mass,
+            scores,
+            programs: Vec::new(),
         },
         side_val,
     ))
@@ -491,6 +549,7 @@ struct Visited {
     num_mapped: u64,
     num_compatible: u64,
     num_incompatible: u64,
+    num_orphans: u64,
 }
 
 #[inline]
@@ -541,6 +600,8 @@ impl Second<'_> {
         }
         let scratch = &mut acc.scratch;
         scratch.raw_weights.clear();
+        let mut any_pair = false;
+        let mut any_orphan = false;
         for hit in hits {
             let incompatible = expected.is_some_and(|f| !f.compatible(hit));
             if incompatible && self.incompat_prior <= 0.0 {
@@ -551,12 +612,15 @@ impl Second<'_> {
             if incompatible {
                 weight += self.incompat_prior_ln;
             }
+            any_pair |= hit.status == Status::Pair;
+            any_orphan |= matches!(hit.status, Status::Left | Status::Right);
             scratch.raw_weights.push((hit.tid, weight));
         }
         if scratch.raw_weights.is_empty() {
             return;
         }
         acc.num_mapped += 1;
+        acc.num_orphans += u64::from(any_orphan && !any_pair);
         if scratch.raw_weights.len() == 1 {
             let (tid, w) = scratch.raw_weights[0];
             if w.is_finite() {
@@ -649,13 +713,24 @@ fn placement_log_weight(
 
 /// Quantify and write quant.sf, optional quant.genes.sf, and auxiliary files.
 pub fn run(options: &Options) -> io::Result<Quantification> {
+    let reporting = metadata::Clock::start();
     let gene_map_path = options.gene_map.as_deref();
     let (quantification, gene_map) = quantify_inner(options, move || {
         gene_map_path.map(GeneMap::load).transpose()
     })?;
     let start =
         std::env::var_os("BMB_QUANT_INFERENCE_TIMING").map(|_| std::time::Instant::now());
+    let run = reporting.finish();
     output::write_with_gene_map(&options.output, &quantification, gene_map.as_ref())?;
+    metadata::write(
+        &options.output,
+        &options.alignments.to_string_lossy(),
+        &options.transcripts.to_string_lossy(),
+        &options.output.to_string_lossy(),
+        &options.lib_type,
+        &quantification,
+        run,
+    )?;
     if let Some(t) = start {
         eprintln!(
             "salmon-quant timing: output {:.3}s",

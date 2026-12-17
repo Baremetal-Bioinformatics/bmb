@@ -19,6 +19,7 @@ impl Key {
         let len = seq.len().min(50);
         let mut bases = [0; 50];
         bases[..len].copy_from_slice(&seq[..len]);
+        bases.make_ascii_uppercase();
         Self {
             bases,
             len: len as u8,

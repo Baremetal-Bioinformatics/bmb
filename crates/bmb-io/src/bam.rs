@@ -136,6 +136,15 @@ pub fn write_raw_record<W: Write>(w: &mut W, raw: &[u8]) -> io::Result<()> {
     w.write_all(raw)
 }
 
+/// The first of consecutive records, without its `block_size`, and the ones after it.
+#[inline]
+pub fn split_record(records: &[u8]) -> io::Result<(&[u8], &[u8])> {
+    records
+        .split_first_chunk::<4>()
+        .and_then(|(len, rest)| rest.split_at_checked(u32::from_le_bytes(*len) as usize))
+        .ok_or_else(|| invalid("truncated BAM record batch"))
+}
+
 /// Zero-copy view of the fixed fields, name and CIGAR of a raw record (as
 /// returned by [`read_raw_record`]), for scans that do not need full decoding.
 #[derive(Clone, Copy)]
@@ -233,6 +242,12 @@ impl<'a> RecordView<'a> {
         let b = self.0[self.seq_start() + i / 2];
         let code = if i.is_multiple_of(2) { b >> 4 } else { b & 0xf };
         SEQ_CODES[code as usize]
+    }
+
+    /// The bases as stored: 4 bits each, the first in the high half of a byte.
+    pub fn packed_seq(&self) -> &'a [u8] {
+        let start = self.seq_start();
+        &self.0[start..start + self.l_seq().div_ceil(2)]
     }
 
     fn l_seq(&self) -> usize {

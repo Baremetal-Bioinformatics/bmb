@@ -12,6 +12,7 @@ pub mod r_fmt;
 pub mod ref_prep;
 pub mod rseqc;
 pub mod tximport;
+pub mod summarized_experiment;
 
 use std::io;
 use std::path::Path;
@@ -111,6 +112,31 @@ impl<'a> RnaseqBamQc<'a> {
         self.rseqc.push_record(rec)?;
         self.dupradar.push_record(rec);
         Ok(())
+    }
+
+    /// The three consumers, to feed on separate threads instead of through
+    /// [`Self::push_record`]. Each needs every record, in order.
+    /// `records_processed` then stays zero.
+    pub fn consumers(
+        &mut self,
+    ) -> (
+        &mut CoverageAccumulator,
+        &mut RseqcAccumulator<'a>,
+        &mut DupRadarAccumulator<'a>,
+    ) {
+        (&mut self.coverage, &mut self.rseqc, &mut self.dupradar)
+    }
+
+    /// The three consumers, to finish separately instead of through
+    /// [`Self::finish`].
+    pub fn into_consumers(
+        self,
+    ) -> (
+        CoverageAccumulator,
+        RseqcAccumulator<'a>,
+        DupRadarAccumulator<'a>,
+    ) {
+        (self.coverage, self.rseqc, self.dupradar)
     }
 
     /// Feed a slice of raw BAM record byte buffers (without `block_size` prefix), e.g. from

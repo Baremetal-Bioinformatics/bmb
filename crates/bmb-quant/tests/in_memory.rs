@@ -9,7 +9,7 @@ use bmb_io::bam::{BinRule, Header, IntType, Record, RecordSet, Reference, Value}
 use bmb_quant::{
     FragmentBatch, FragmentSink, GeneMap, GeneMapSource, InMemoryOptions, LibraryType, Options,
     Quantification, TranscriptAlignment, TranscriptInfo, quantify, quantify_in_memory, run,
-    run_in_memory, validate_transcripts_fasta,
+    run_in_memory, run_star_salmon, validate_transcripts_fasta,
 };
 
 struct Lcg(u64);
@@ -500,7 +500,43 @@ fn assert_same(a: &Quantification, b: &Quantification, what: &str) {
     );
 }
 
+/// Written by `run` and `run_star_salmon` but not by `run_in_memory`.
+const REPORTS: [&str; 4] = [
+    "aux_info/meta_info.json",
+    "cmd_info.json",
+    "libParams/flenDist.txt",
+    "logs/salmon_quant.log",
+];
+
+/// The run reports agree except for run times, memory, paths and the BAM's
+/// program records, which only the BAM path can know.
+fn assert_same_reports(a: &Path, b: &Path) {
+    let read = |dir: &Path, f: &str| std::fs::read_to_string(dir.join(f)).unwrap();
+    let meta = |dir: &Path| {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&read(dir, "aux_info/meta_info.json")).unwrap();
+        let fields = v.as_object_mut().unwrap();
+        for key in ["start_time", "end_time", "total_time_seconds", "peak_rss_kb"] {
+            assert!(fields.remove(key).is_some(), "{key}");
+        }
+        for key in ["meta_info_complete", "incomplete_meta_info_fields", "alignment_provenance"] {
+            fields.remove(key);
+        }
+        v
+    };
+    assert_eq!(meta(a), meta(b), "{} vs {}", a.display(), b.display());
+    let log = |dir: &Path| {
+        let text = read(dir, "logs/salmon_quant.log");
+        let timed = |l: &&str| !l.starts_with("start:") && !l.starts_with("end:");
+        text.lines().filter(timed).map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(log(a), log(b), "{} vs {}", a.display(), b.display());
+    assert!(read(a, "libParams/flenDist.txt") == read(b, "libParams/flenDist.txt"));
+    assert!(b.join("cmd_info.json").is_file());
+}
+
 /// Every file under `a` exists under `b` with the same bytes, and vice versa.
+/// Leaves out the run reports, which `assert_same_reports` compares.
 fn assert_same_files(a: &Path, b: &Path) {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -515,8 +551,10 @@ fn assert_same_files(a: &Path, b: &Path) {
     let (mut fa, mut fb) = (Vec::new(), Vec::new());
     walk(a, a, &mut fa);
     walk(b, b, &mut fb);
-    fa.sort();
-    fb.sort();
+    for files in [&mut fa, &mut fb] {
+        files.retain(|f| !REPORTS.iter().any(|r| f == Path::new(r)));
+        files.sort();
+    }
     assert_eq!(fa, fb, "{} vs {}", a.display(), b.display());
     for f in &fa {
         assert!(
@@ -576,6 +614,20 @@ fn check_library(fx: &Fixture, records: &[Record], lib: &str, prior: f64) {
         );
     }
 
+    // The nf-core entry point writes the same files and the same reports.
+    let star = run_star_salmon(
+        &transcripts(),
+        sink(&groups, n),
+        &fx.in_memory(lib, prior, &format!("star-{tag}")),
+        &map,
+        "sample",
+    )
+    .unwrap();
+    assert_same(&bam, &star, &format!("{tag} star_salmon"));
+    let dirs = ["bam", "star"].map(|d| fx.dir.join(format!("{d}-{tag}")));
+    assert_same_files(&dirs[0], &dirs[1]);
+    assert_same_reports(&dirs[0], &dirs[1]);
+
     // Quantify-only entry points agree too.
     let q = quantify(&fx.options(lib, prior, "unused")).unwrap();
     let m = quantify_in_memory(
@@ -595,6 +647,12 @@ fn paired_end_libraries_match_the_bam_path_bit_for_bit() {
     let fx = Fixture::new("pe-isr", &records);
     let s = sink(&groups(&records), LENGTHS.len());
     assert_eq!(s.detected_library_type(), Some(LibraryType::Isr));
+    let formats = s.unique_pair_formats();
+    let (sense, antisense) =
+        (formats[LibraryType::Isf as usize], formats[LibraryType::Isr as usize]);
+    let bias = s.strand_mapping_bias().unwrap();
+    assert_eq!(bias, sense as f64 / (sense + antisense) as f64);
+    assert!(bias < 0.5);
     assert!(s.unique_pair_formats()[LibraryType::Isr as usize] > 1000);
     for (lib, prior) in [
         ("ISR", 0.0),
@@ -620,6 +678,12 @@ fn isf_oriented_auto_detection_matches() {
     let fx = Fixture::new("pe-isf", &records);
     let s = sink(&groups(&records), LENGTHS.len());
     assert_eq!(s.detected_library_type(), Some(LibraryType::Isf));
+    let formats = s.unique_pair_formats();
+    let (sense, antisense) =
+        (formats[LibraryType::Isf as usize], formats[LibraryType::Isr as usize]);
+    let bias = s.strand_mapping_bias().unwrap();
+    assert_eq!(bias, sense as f64 / (sense + antisense) as f64);
+    assert!(bias > 0.5);
     for (lib, prior) in [("A", 0.0), ("ISF", 0.0), ("IU", 0.01)] {
         check_library(&fx, &records, lib, prior);
     }

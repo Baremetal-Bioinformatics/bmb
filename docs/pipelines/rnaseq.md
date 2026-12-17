@@ -5,8 +5,8 @@ skipped) in one process. It runs Trim Galore 2.3.0 with FastQC, STAR 2.7.11b two
 `TranscriptomeSAM`, Salmon 2.7.0, tximport, Picard 3.5.0 MarkDuplicates, samtools 1.24, UCSC
 bigWig, RSeQC 5.0.4, dupRadar 1.38.0 and featureCounts 2.1.1. No BAM is written between stages.
 
-Status: **gated on DGX Spark, with documented residuals.** "Matches" means a published file is
-byte-identical to the reference's file, or identical under a normalization written in
+Status: **gated on DGX Spark and Apple Silicon (M5 Ultra), with documented residuals.** "Matches"
+means a published file is byte-identical to the reference's file, or identical under a normalization written in
 [GATES.md](../GATES.md) (for example, gzip decoded, or command-line provenance removed). BAMs are
 compared by records and header.
 
@@ -15,9 +15,10 @@ Commands below assume `bmb` is on your `PATH`, for example `target/release/bmb` 
 
 ## What you need
 
-- **Hardware.** Gated on NVIDIA DGX Spark, both with CUDA STAR seeding and with CPU STAR on the
-  same machine. GPU seeding needs a `--features cuda` build. Other builds run STAR on the CPU. No
-  other platform has been gated for this pipeline yet.
+- **Hardware.** Gated on a Mac Studio (M5 Ultra) with Metal and CPU STAR seeding, and on NVIDIA
+  DGX Spark with CUDA and CPU seeding. The Spark gates ran on an earlier build, and the CUDA path
+  has not been rerun since. GPU seeding needs a `--features metal` or `--features cuda` build.
+  Other builds run STAR on the CPU.
 - **Reads.** Paired-end FASTQs (`.fastq` or `.fastq.gz`). Single-end samples are rejected.
 - **Samplesheet (optional).** The nf-core/rnaseq CSV with columns `sample,fastq_1,fastq_2,strandedness`.
   Rows that share a `sample` are lanes; they are concatenated in row order and must agree on
@@ -30,9 +31,10 @@ Commands below assume `bmb` is on your `PATH`, for example `target/release/bmb` 
   The full `genomeGenerate` command line is not published yet. The simplest way to get a
   matching index is to let nf-core/rnaseq 3.27.0 build it once from the same FASTA and GTF.
   On GRCh38 the index is about 30 GB on disk ([STAR spec](../spec/star.md)).
-- **Memory.** On 20 million read pairs the in-memory run peaked at 61.5 GiB (CPU) and 64.0 GiB
-  (GPU). `--spill` brought the GPU run to 43.1 GiB. Spill turns on automatically when a sample's
-  FASTQs exceed 4 GiB. Scratch files go to the system temporary directory (`TMPDIR`).
+- **Memory.** On 20 million read pairs the in-memory run peaked at 62.4 GiB (CPU) and 63.9 GiB
+  (GPU) on the Mac Studio. With 93 million pairs, where spill is on, it peaked at 54.4 GiB (CPU)
+  and 57.8 GiB (GPU). `--spill` brought the 20-million-pair GPU run on the Spark to 43.1 GiB.
+  Spill turns on automatically when a sample's FASTQs exceed 4 GiB. Scratch files go to the system temporary directory (`TMPDIR`).
 
 ## Run it
 
@@ -64,12 +66,17 @@ Common variants:
 
 | Flag | Effect |
 |---|---|
-| `--strandedness reverse` | Set the protocol in single-sample mode (default `auto`, inferred by Salmon) |
-| `--no-gpu` | CPU STAR seeding in a CUDA build. Output is identical to the GPU path |
+| `--strandedness reverse` | Set the protocol in single-sample mode (default `auto`, see below) |
+| `--no-gpu` | CPU STAR seeding in a GPU build. Output is identical to the GPU path |
 | `--spill` / `--no-spill` | Force disk spill to bound memory, or keep everything in memory |
 | `--skip-qc` | Skip FastQC, featureCounts, bigWig, RSeQC and dupRadar |
 | `--emit-star-bams` | Also publish STAR's unsorted genomic and transcriptome BAMs |
 | `--threads N`, `--batch-size N` | Worker threads; read pairs per STAR batch |
+
+`auto` uses nf-core's rule: forward or reverse when at least 80% of Salmon's uniquely mapped pairs
+point that way, otherwise unstranded. nf-core measures this on a sample of 1 million reads and `bmb`
+on all of them, so a library within sampling error of 80% can come out differently. Set the protocol
+if you know it.
 
 ## Outputs
 
@@ -77,20 +84,34 @@ The layout follows nf-core/rnaseq's `star_salmon` results tree:
 
 ```text
 rnaseq-out/
-  fastqc/raw/, fastqc/trim/       fastqc_data.txt and summary.txt of each FastQC report
+  fastqc/raw/, fastqc/trim/       fastqc_data.txt and summary.txt of each report, in a folder and a zip
   trimgalore/                     *_trimming_report.txt
   star_salmon/
     log/<sample>.Log.final.out, <sample>.SJ.out.tab
     <sample>/quant.sf, quant.genes.sf, lib_format_counts.json, aux_info/
+    <sample>/cmd_info.json, aux_info/meta_info.json
+    <sample>/libParams/flenDist.txt, logs/salmon_quant.log
     salmon.merged.*.tsv           all ten gene and transcript tables (tximport)
+    salmon.merged.{gene,transcript}.SummarizedExperiment.rds
     <sample>.markdup.sorted.bam, .bai
     picard_metrics/               MarkDuplicates metrics
     samtools_stats/               stats, flagstat, idxstats
     bigwig/, rseqc/, dupradar/, featurecounts/
 ```
 
+The Salmon reports record the staged filenames, fragment-length distribution, alignment
+and quantification counts, and run timing and peak memory. The two RDS files contain the
+merged assays and sample and feature metadata. In single-sample mode, sample metadata
+uses the read paths as given and keeps the requested strandedness, including `auto`.
+The RDS files need plain ASCII tables and text gene IDs. If yours differ, `bmb` prints a
+warning and leaves those files out. All other outputs are still written.
+
 Trimmed FASTQs stay in memory and are not published. StringTie and the MultiQC report are not
-produced, nor are FastQC's HTML and zip files.
+produced, nor are FastQC's HTML pages and images or the PDF plots. To make the MultiQC report
+yourself, run MultiQC on the output folder with nf-core/rnaseq's own `multiqc_config.yml`.
+
+Salmon runs alongside the BAM and QC steps. If it fails, the command fails too, but BAM and QC
+files that were already finished stay in the output folder.
 
 ## Check it
 
@@ -115,7 +136,8 @@ alignments change from run to run. `bmb bench` and `bmb verify` cover germline o
 
 ## Limits and known residuals
 
-- **dupRadar fit.** The two printed coefficients differ in their last digits. The reference's
+- **dupRadar fit.** The two printed coefficients differ from the 8th significant digit on, about
+  as much as they do between two reference runs on GM12878. The reference's
   values depend on R's glibc math and OpenBLAS's threaded reduction order; the port uses portable
   math. Measured residuals are pinned in [rnaseq-residuals](../validation/rnaseq-residuals/), and
   the trace is in [RNA-seq exactness diagnostics](../GATES.md#rna-seq-exactness-diagnostics).
@@ -136,8 +158,18 @@ alignments change from run to run. `bmb bench` and `bmb verify` cover germline o
 
 ## Measured
 
-On one DGX Spark, NA12716 at 20 million read pairs, against 43–45 minutes for the nf-core
-reference:
+On one Mac Studio (M5 Ultra), with input files not cached, against stock nf-core/rnaseq on the same
+machine:
+
+- **GM12878, 93 million pairs: 170 s on the CPU, 160 s with the GPU,** against 6,184–6,273 s.
+- **NA12716, 20 million pairs: 36.3 s on the CPU, 34.3 s with the GPU,** against 1,921–1,956 s,
+  or 870 s for stock with its reference files ready-made and no host file share (24×).
+
+Stock ran its containers in a Linux VM, one sample at a time. What that means for the comparison,
+and every output file, is in [rnaseq-mac-studio.md](../validation/rnaseq-mac-studio.md).
+
+On one DGX Spark with an earlier build, NA12716 at 20 million read pairs, against 43–45 minutes for
+the nf-core reference:
 
 - **210.4 s GPU / 255.3 s CPU**, warm-cache medians, measured before the review fixes.
 - **260.9 s GPU / 291.4 s CPU** with inputs evicted, one run per arm after the review fixes. This

@@ -2,6 +2,7 @@ use std::io;
 
 /// Preserve samtools' actual circular pileup semantics, including the full
 /// flush's size-1 endpoint and realloc_buffers' byte-count memcpy.
+#[derive(Clone)]
 pub(super) struct Ring {
     pub pos: i64,
     start: usize,

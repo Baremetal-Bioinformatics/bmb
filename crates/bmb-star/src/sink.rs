@@ -24,6 +24,7 @@ use crate::index::StarIndex;
 use crate::params::StarParams;
 use crate::seed::EncodedRead;
 use crate::stitch::Transcript;
+use crate::projection::Projections;
 use crate::transcriptome::Transcriptome;
 
 /// Per-read alignment outputs delivered in deterministic input read order to [`AlignOutputSink`].
@@ -37,7 +38,7 @@ pub struct MappedRead {
     pub genomic: Vec<Transcript>,
     /// Projected transcriptome alignments (`alignT[0..nAlignT]`) with `primary_flag` already
     /// assigned in exact input read order by `mt19937`, when requested, enabled, and mapped.
-    pub transcriptome: Vec<Transcript>,
+    pub transcriptome: Projections,
 }
 
 impl MappedRead {
@@ -46,21 +47,20 @@ impl MappedRead {
             read_idx: 0,
             outcome: MapOutcome::UnmappedOther,
             genomic: Vec::new(),
-            transcriptome: Vec::new(),
+            transcriptome: Projections::default(),
         }
     }
 
     pub(crate) fn reset(&mut self, read_idx: usize, outcome: MapOutcome) {
         self.read_idx = read_idx;
         self.outcome = outcome;
-        for alignments in [&mut self.genomic, &mut self.transcriptome] {
-            let len = alignments.len();
-            alignments.clear();
-            // Reclaim capacity after a large buffer goes underused. Shrink
-            // while empty so no live transcripts need to be moved.
-            if alignments.capacity() > 8 && len <= alignments.capacity() / 4 {
-                alignments.shrink_to(len.max(8));
-            }
+        self.transcriptome.clear();
+        let len = self.genomic.len();
+        self.genomic.clear();
+        // Reclaim capacity after a large buffer goes underused. Shrink
+        // while empty so no live transcripts need to be moved.
+        if self.genomic.capacity() > 8 && len <= self.genomic.capacity() / 4 {
+            self.genomic.shrink_to(len.max(8));
         }
     }
 }
@@ -90,7 +90,8 @@ impl AlignmentOutput {
 }
 
 /// Destination for genomic and transcriptome alignments produced by `bmb-star`.
-pub trait AlignOutputSink {
+/// Batches arrive on their own thread while the next one is mapped.
+pub trait AlignOutputSink: Send {
     /// Select records to prepare for this run. The selection is read before
     /// `on_start` and should stay fixed for the run. `None` skips `on_batch`.
     fn alignment_output(&self) -> AlignmentOutput {
@@ -256,7 +257,7 @@ impl AlignOutputSink for DiskBamSink {
                 if do_tr && !m.transcriptome.is_empty() {
                     encode_mapped_read_transcriptome_bam(
                         read,
-                        &m.transcriptome,
+                        &m.transcriptome.to_transcripts(),
                         index,
                         params,
                         &mut tr_bytes,
@@ -370,7 +371,7 @@ impl AlignOutputSink for CollectingAlignSink {
                 if transcriptome.is_some() && !m.transcriptome.is_empty() {
                     encode_mapped_read_transcriptome_bam(
                         read,
-                        &m.transcriptome,
+                        &m.transcriptome.to_transcripts(),
                         index,
                         params,
                         &mut self.transcriptome_bam_records,
@@ -381,7 +382,7 @@ impl AlignOutputSink for CollectingAlignSink {
                 read: read.clone(),
                 outcome: m.outcome,
                 genomic: m.genomic.clone(),
-                transcriptome: m.transcriptome.clone(),
+                transcriptome: m.transcriptome.to_transcripts(),
             });
         }
         Ok(())

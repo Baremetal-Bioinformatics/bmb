@@ -15,13 +15,14 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use bmb_mem::HostBuf;
 use rayon::prelude::*;
 
 use crate::gtf::GtfTables;
 use crate::index::StarIndex;
-use crate::packed_array::PackedArray;
+use crate::packed_array::{PackedArray, PackedRun};
 use crate::params::{GENOME_GUARD_LEN, GENOME_SPACING_CHAR, StarParams};
 use crate::sj::SjEntry;
 
@@ -173,6 +174,10 @@ pub struct SjdbInsertReport {
     pub new_junctions: usize,
     pub old_junctions: usize,
     pub new_sa_entries: u64,
+    pub prepare: Duration,
+    pub search: Duration,
+    pub merge: Duration,
+    pub sa_index: Duration,
 }
 
 /// Output of `sjdb_prepare`, ready for `sjdb_build_index`.
@@ -241,10 +246,13 @@ pub fn sjdb_insert_loci(
             new_junctions: 0,
             old_junctions: index.sjdb_n,
             new_sa_entries: 0,
+            ..SjdbInsertReport::default()
         });
     }
 
+    let start = Instant::now();
     let prepared = sjdb_prepare(sjdb_loci, index, params, out_dir)?;
+    let prepare = start.elapsed();
     if prepared.sjdb_n > params.limit_sjdb_insert_nsj {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -254,7 +262,8 @@ pub fn sjdb_insert_loci(
             ),
         ));
     }
-    let report = sjdb_build_index(index, prepared, params, is_pass2)?;
+    let mut report = sjdb_build_index(index, prepared, params, is_pass2)?;
+    report.prepare = prepare;
     params.win_bin_n = (index.n_genome / (1u64 << params.win_bin_nbits) + 1) as usize;
     Ok(report)
 }
@@ -567,6 +576,7 @@ fn sjdb_build_index(
             new_junctions: 0,
             old_junctions: 0,
             new_sa_entries: 0,
+            ..SjdbInsertReport::default()
         });
     }
 
@@ -588,12 +598,15 @@ fn sjdb_build_index(
             new_junctions: 0,
             old_junctions: prep.sjdb_n,
             new_sa_entries: 0,
+            ..SjdbInsertReport::default()
         });
     }
 
     let sjdb_n = prep.sjdb_n;
     let sjdb_length = prep.sjdb_length as usize;
     let n_gsj = sjdb_n * sjdb_length;
+
+    let start = Instant::now();
 
     // Populate reverse-complement half of `Gsj` (`sjdbBuildIndex.cpp` L30–39).
     let gsj = prep.gsj.as_mut_slice();
@@ -693,6 +706,8 @@ fn sjdb_build_index(
         });
     });
 
+    let searched = Instant::now();
+
     let chr_start_end = index.chr_start[index.n_chr_real];
     let old_n_genome = index.n_genome;
     let old_n_sa = index.n_sa;
@@ -746,8 +761,10 @@ fn sjdb_build_index(
         index.sa = new_sa;
     }
 
+    let merged = Instant::now();
+
     // Update `SAindex` in place (`sjdbBuildIndex.cpp` L213–284).
-    update_sai_in_place(index, gsj_ref, ind_array, new_n_sa);
+    pool.install(|| update_sai_in_place(index, gsj_ref, ind_array, new_n_sa, SAI_BLOCK_ENTRIES));
 
     // Install new SJDB sequence into `Genome` and update index metadata.
     index.install_sjdb_genome(&gsj_ref[..n_gsj])?;
@@ -763,12 +780,17 @@ fn sjdb_build_index(
     index.sjdb_shift_left = prep.sjdb_shift_left;
     index.sjdb_shift_right = prep.sjdb_shift_right;
     index.sjdb_strand = prep.sjdb_strand;
+    index.sjdb_changed();
 
     Ok(SjdbInsertReport {
         total_junctions: sjdb_n,
         new_junctions: sj_new,
         old_junctions: sjdb_n - sj_new,
         new_sa_entries: n_ind,
+        prepare: Duration::ZERO,
+        search: searched - start,
+        merge: merged - searched,
+        sa_index: merged.elapsed(),
     })
 }
 
@@ -784,8 +806,8 @@ fn suffix_insertion_buffer(novel_strands: usize, junction_length: usize) -> io::
 
 // A block of eight entries always ends on a byte boundary. Choose blocks
 // large enough to amortize partitioning, with multiple blocks per worker.
-const SA_BLOCK_ENTRIES: u64 = 16 * 1024;
-const SA_WINDOW_ENTRIES: u64 = 128 * SA_BLOCK_ENTRIES;
+const SA_BLOCK_ENTRIES: u64 = if cfg!(test) { 4 * 1024 } else { 64 * 1024 };
+const SA_WINDOW_ENTRIES: u64 = 512 * SA_BLOCK_ENTRIES;
 
 struct SaMerge<'a> {
     word_len: u64,
@@ -803,7 +825,7 @@ struct SaMerge<'a> {
 
 impl SaMerge<'_> {
     fn in_place(&self, raw: &mut [u8], old_offset: usize, new_offset: usize, n_out: u64) {
-        let mut snapshot = Vec::new();
+        let mut buffer = Vec::new();
         let stride = SA_WINDOW_ENTRIES as usize;
         for start in (0..n_out).step_by(stride) {
             let end = (start + SA_WINDOW_ENTRIES).min(n_out);
@@ -812,15 +834,23 @@ impl SaMerge<'_> {
             // Round down to a byte-aligned old entry, then include enough
             // padding for the final eight-byte packed load.
             let old_base = old_start / 8 * 8;
-            snapshot.clear();
-            if old_end > old_start {
-                let src = old_offset + self.byte_at(old_base);
-                let src_len = PackedArray::byte_len(self.word_len, old_end - old_base);
-                snapshot.extend_from_slice(&raw[src..src + src_len]);
+            let src = old_offset + self.byte_at(old_base);
+            let src_len = if old_end > old_start {
+                PackedArray::byte_len(self.word_len, old_end - old_base)
+            } else {
+                0
+            };
+            if buffer.len() < src_len {
+                buffer.resize(src_len, 0);
             }
+            let snapshot = &mut buffer[..src_len];
+            snapshot
+                .par_chunks_mut(1 << 20)
+                .zip(raw[src..src + src_len].par_chunks(1 << 20))
+                .for_each(|(to, from)| to.copy_from_slice(from));
             let dst = new_offset + self.byte_at(start);
             let len = ((end - start) * self.word_len).div_ceil(8) as usize;
-            self.write_blocks(&snapshot, old_base, &mut raw[dst..dst + len], start, end);
+            self.write_blocks(snapshot, old_base, &mut raw[dst..dst + len], start, end);
         }
         self.clear_padding(&mut raw[new_offset..], n_out);
     }
@@ -898,7 +928,12 @@ impl SaMerge<'_> {
             }
             used = total % 64;
         }
-        tail.copy_from_slice(&word.to_le_bytes()[..tail.len()]);
+        // Leftover bits that need eight bytes fill a whole word, not the tail.
+        let bytes = word.to_le_bytes();
+        match words.next() {
+            Some(last) => *last = bytes,
+            None => tail.copy_from_slice(&bytes[..tail.len()]),
+        }
     }
 
     #[inline]
@@ -932,113 +967,178 @@ impl SaMerge<'_> {
     }
 }
 
+/// Entries one task updates at a time in [`SaiUpdate`].
+const SAI_BLOCK_ENTRIES: u64 = 128 * 1024;
+
 /// Exact port of `sjdbBuildIndex.cpp` L213–284 (`SAi` shift, insertion of newly-present k-mers,
 /// and `SAiMarkNmaskC` flagging).
-fn update_sai_in_place(index: &mut StarIndex, gsj: &[u8], ind_array: &[[u64; 2]], new_n_sa: u64) {
-    let n_ind = ind_array.len();
-    let mark_n_mask = index.sa_i_mark_n_mask;
-    let mark_n_mask_c = index.sa_i_mark_n_mask_c;
-    let mark_absent_mask = index.sa_i_mark_absent_mask;
-    let mark_absent_mask_c = index.sa_i_mark_absent_mask_c;
+///
+/// STAR scans each level from its first k-mer to its last. After a k-mer that is present in the
+/// old genome, that scan depends only on the k-mer itself, so the level is cut at present k-mers
+/// and the blocks are updated side by side. Runs on the current Rayon pool.
+fn update_sai_in_place(
+    index: &mut StarIndex,
+    gsj: &[u8],
+    ind_array: &[[u64; 2]],
+    new_n_sa: u64,
+    block_entries: u64,
+) {
     let nbases = index.g_sa_index_nbases as usize;
-
+    let blocks_at_once = 4 * rayon::current_num_threads();
     for i_l in 0..nbases {
-        let level_start = index.sa_index_start[i_l];
-        let level_end = index.sa_index_start[i_l + 1];
-        let mut i_sj = 0usize;
-        let mut ind0 = level_start.wrapping_sub(1);
-
-        for ii in level_start..level_end {
-            let i_sa1 = index.sa_i.get(ii);
-            let i_sa2 = i_sa1 & mark_n_mask & mark_absent_mask;
-
-            if i_sj < n_ind && (i_sa1 & mark_absent_mask_c) != 0 {
-                if ind_array[i_sj][0] > i_sa2 {
-                    continue;
-                }
-                let i_sj1 = i_sj;
-                let mut ind1 = fun_calc_sai(&gsj[ind_array[i_sj][1] as usize..], i_l);
-                let target = (ii - level_start) as i64;
-                while ind1 < target && ind_array[i_sj][0] <= i_sa2 {
-                    i_sj += 1;
-                    if i_sj >= n_ind {
-                        ind1 = i64::MIN;
-                        break;
-                    }
-                    ind1 = fun_calc_sai(&gsj[ind_array[i_sj][1] as usize..], i_l);
-                }
-                if i_sj < n_ind && ind1 == target && ind_array[i_sj][0] <= i_sa2 {
-                    let new_pos = ind_array[i_sj][0] + i_sj as u64;
-                    index.sa_i.set(ii, new_pos);
-                    let mut ii0 = ind0.wrapping_add(1);
-                    while ii0 < ii {
-                        index.sa_i.set(ii0, new_pos | mark_absent_mask_c);
-                        ii0 += 1;
-                    }
-                    i_sj += 1;
-                    ind0 = ii;
-                } else {
-                    i_sj = i_sj1;
-                }
-            } else {
-                while i_sj < n_ind && ind_array[i_sj][0] < i_sa2 {
-                    i_sj += 1;
-                }
-                let target = (ii - level_start) as i64;
-                while i_sj < n_ind && ind_array[i_sj][0] == i_sa2 {
-                    if fun_calc_sai(&gsj[ind_array[i_sj][1] as usize..], i_l) >= target {
-                        break;
-                    }
-                    i_sj += 1;
-                }
-                index.sa_i.set(ii, i_sa1 + i_sj as u64);
-                let mut ii0 = ind0.wrapping_add(1);
-                while ii0 < ii {
-                    index
-                        .sa_i
-                        .set(ii0, (i_sa2 + i_sj as u64) | mark_absent_mask_c);
-                    ii0 += 1;
-                }
-                ind0 = ii;
+        let level = index.sa_index_start[i_l]..index.sa_index_start[i_l + 1];
+        // Find every cut before the first write, since a cut reads the entry in front of it.
+        let mut cuts: Vec<_> = (level.start..level.end)
+            .step_by(block_entries as usize)
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|at| SaiUpdate::new(index, gsj, ind_array, new_n_sa, i_l).cut(at))
+            .collect();
+        cuts.push((level.end, 0));
+        cuts.dedup_by_key(|&mut (at, _)| at);
+        let blocks: Vec<_> = cuts.windows(2).map(|w| (w[0].0..w[1].0, w[0].1)).collect();
+        for blocks in blocks.chunks(blocks_at_once) {
+            let update = SaiUpdate::new(index, gsj, ind_array, new_n_sa, i_l);
+            let runs: Vec<_> = blocks
+                .par_iter()
+                .map(|(entries, i_sj)| update.block(entries.clone(), *i_sj))
+                .collect();
+            for run in runs {
+                index.sa_i.copy_packed(&run);
             }
-        }
-
-        // Handle any trailing absent k-mers at the end of a sparse/tiny synthetic level.
-        let mut ii0 = ind0.wrapping_add(1);
-        while ii0 < level_end {
-            index.sa_i.set(ii0, new_n_sa | mark_absent_mask_c);
-            ii0 += 1;
         }
     }
 
     // Mark `SAiMarkNmaskC` on preceding present k-mer for new suffixes containing N/spacer (`L262–284`).
-    for &[_, g_off] in ind_array {
-        let off = g_off as usize;
-        let mut ind1 = 0i64;
-        for i_l in 0..nbases {
-            let g = gsj[off + i_l] as i64;
-            ind1 <<= 2;
-            if g > 3 {
-                for i_l1 in i_l..nbases {
-                    ind1 += 3;
-                    let mut ind2 = index.sa_index_start[i_l1] as i64 + ind1;
-                    while ind2 >= 0 {
-                        if (index.sa_i.get(ind2 as u64) & mark_absent_mask_c) == 0 {
-                            break;
-                        }
-                        ind2 -= 1;
-                    }
-                    if ind2 >= 0 {
-                        let cur = index.sa_i.get(ind2 as u64);
-                        index.sa_i.set(ind2 as u64, cur | mark_n_mask_c);
-                    }
-                    ind1 <<= 2;
+    let (sa_i, level_start) = (&index.sa_i, &index.sa_index_start);
+    let absent_flag = index.sa_i_mark_absent_mask_c;
+    let marked: Vec<u64> = ind_array
+        .par_iter()
+        .with_min_len(4096)
+        .flat_map_iter(|&[_, g_off]| {
+            let seq = &gsj[g_off as usize..];
+            let n_at = seq.iter().take(nbases).position(|&g| g > 3).unwrap_or(nbases);
+            let prefix = seq[..n_at].iter().fold(0, |ind, &g| (ind << 2) + g as i64);
+            (n_at..nbases)
+                .scan(prefix, |ind1, i_l1| {
+                    *ind1 = (*ind1 << 2) + 3;
+                    Some(level_start[i_l1] as i64 + *ind1)
+                })
+                .filter_map(|last| {
+                    (0..=last as u64).rev().find(|&ii| sa_i.get(ii) & absent_flag == 0)
+                })
+        })
+        .collect();
+    for ii in marked {
+        let cur = index.sa_i.get(ii);
+        index.sa_i.set(ii, cur | index.sa_i_mark_n_mask_c);
+    }
+}
+
+/// One level of the `SAi` update, reading the old entries.
+struct SaiUpdate<'a> {
+    sa_i: &'a PackedArray,
+    absent_flag: u64,
+    position_mask: u64,
+    gsj: &'a [u8],
+    insertions: &'a [[u64; 2]],
+    new_n_sa: u64,
+    i_l: usize,
+    level: std::ops::Range<u64>,
+}
+
+impl<'a> SaiUpdate<'a> {
+    fn new(
+        index: &'a StarIndex,
+        gsj: &'a [u8],
+        insertions: &'a [[u64; 2]],
+        new_n_sa: u64,
+        i_l: usize,
+    ) -> Self {
+        Self {
+            sa_i: &index.sa_i,
+            absent_flag: index.sa_i_mark_absent_mask_c,
+            position_mask: index.sa_i_mark_n_mask & index.sa_i_mark_absent_mask,
+            gsj,
+            insertions,
+            new_n_sa,
+            i_l,
+            level: index.sa_index_start[i_l]..index.sa_index_start[i_l + 1],
+        }
+    }
+
+    fn kmer(&self, i_sj: usize) -> i64 {
+        fun_calc_sai(&self.gsj[self.insertions[i_sj][1] as usize..], self.i_l)
+    }
+
+    /// The first entry at or after `at` that follows a present k-mer, and the insertions that
+    /// sort before it. Otherwise a level boundary.
+    fn cut(&self, at: u64) -> (u64, usize) {
+        if at == self.level.start {
+            return (at, 0);
+        }
+        let Some(present) =
+            (at - 1..self.level.end).find(|&ii| self.sa_i.get(ii) & self.absent_flag == 0)
+        else {
+            return (self.level.end, 0);
+        };
+        let rank = self.sa_i.get(present) & self.position_mask;
+        let before = self.insertions.partition_point(|&[r, _]| r < rank);
+        (present + 1, self.insertions_before(present, before))
+    }
+
+    /// Insertions that sort before the present k-mer at `ii`, starting from `i_sj` of them.
+    fn insertions_before(&self, ii: u64, mut i_sj: usize) -> usize {
+        let rank = self.sa_i.get(ii) & self.position_mask;
+        let target = (ii - self.level.start) as i64;
+        let ind = self.insertions;
+        while i_sj < ind.len() && ind[i_sj][0] < rank {
+            i_sj += 1;
+        }
+        while i_sj < ind.len() && ind[i_sj][0] == rank && self.kmer(i_sj) < target {
+            i_sj += 1;
+        }
+        i_sj
+    }
+
+    /// New values of the entries between two cuts, with `i_sj` insertions before them.
+    fn block(&self, entries: std::ops::Range<u64>, mut i_sj: usize) -> PackedRun {
+        let ind = self.insertions;
+        let mut out = self.sa_i.packed_run(entries.start, entries.end - entries.start);
+        // Absent k-mers waiting for the next present one, whose position they carry.
+        let mut absent = 0;
+        for ii in entries {
+            let i_sa1 = self.sa_i.get(ii);
+            let i_sa2 = i_sa1 & self.position_mask;
+            if i_sj < ind.len() && (i_sa1 & self.absent_flag) != 0 {
+                let target = (ii - self.level.start) as i64;
+                let mut next = i_sj;
+                // STAR compares `rank - 1 < iSA2` unsigned, so the scan never steps past rank 0.
+                while next < ind.len()
+                    && ind[next][0].wrapping_sub(1) < i_sa2
+                    && self.kmer(next) < target
+                {
+                    next += 1;
                 }
-                break;
+                if next < ind.len() && ind[next][0] <= i_sa2 && self.kmer(next) == target {
+                    let new_pos = ind[next][0] + next as u64;
+                    out.push(new_pos | self.absent_flag, absent);
+                    out.push(new_pos, 1);
+                    absent = 0;
+                    i_sj = next + 1;
+                } else {
+                    absent += 1;
+                }
             } else {
-                ind1 += g;
+                i_sj = self.insertions_before(ii, i_sj);
+                out.push((i_sa2 + i_sj as u64) | self.absent_flag, absent);
+                out.push(i_sa1 + i_sj as u64, 1);
+                absent = 0;
             }
         }
+        // Only the end of a level can leave absent k-mers with no present one after them.
+        out.push(self.new_n_sa | self.absent_flag, absent);
+        out.finish()
     }
 }
 
@@ -1187,6 +1287,77 @@ mod tests {
         assert_eq!(prepared.gsj.as_ptr() as usize % bmb_mem::HUGE_PAGE, 0);
     }
 
+    /// Junction suffixes AA, AA and AC all sort before the genome's first suffix, AG. STAR's scan
+    /// stops at the second AA, so AC stays absent although a suffix starts with it.
+    #[test]
+    fn prefix_index_scan_stops_at_rank_zero_like_star() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../bmb/tests/fixtures/rnaseq-spill/index");
+        let mut index = StarIndex::load(&path, &mut StarParams::rnaseq_preset()).unwrap();
+        let absent = index.sa_i_mark_absent_mask_c;
+        index.g_sa_index_nbases = 2;
+        index.sa_index_start = vec![0, 4, 20];
+        index.sa_i = PackedArray::allocate(index.sa_i.word_length(), 20).unwrap();
+        for ii in 0..4 {
+            index.sa_i.set(ii, ii);
+        }
+        // AA and AC are absent and carry the position of AG, the first suffix.
+        for ii in 0..16 {
+            index.sa_i.set(4 + ii, if ii < 2 { absent } else { ii - 2 });
+        }
+        let insertions = [[0, 0], [0, 2], [0, 4]];
+        update_sai_in_place(&mut index, &[0, 0, 0, 0, 0, 1], &insertions, 17, SAI_BLOCK_ENTRIES);
+        assert_eq!([4, 5, 6, 7].map(|ii| index.sa_i.get(ii)), [0, 3 | absent, 3, 4]);
+    }
+
+    /// The last entries must be written for every length of the final 64-bit word, over a buffer
+    /// that holds other data: the search takes its upper bound from the last entry.
+    #[test]
+    fn packed_sa_merge_writes_the_last_entries_at_every_length() {
+        let word_len = 33;
+        let bit_mask = (1u64 << word_len) - 1;
+        for old_count in SA_BLOCK_ENTRIES - 2..SA_BLOCK_ENTRIES + 64 {
+            let insertions = [[0, 3], [old_count / 2, 12]];
+            let new_count = old_count + 2;
+            let merge = SaMerge {
+                word_len,
+                bit_mask,
+                old_n_genome: 4_000_000,
+                new_n_genome: 4_000_010,
+                chr_start_end: 4_000_000,
+                n_gsj: 10,
+                n_gsj_new: 10,
+                sjdb_length: 10,
+                strand_bit: 1 << 32,
+                old_sj_ind: &[],
+                insertions: &insertions,
+            };
+            let headroom = 64;
+            let mut raw = vec![0xa5; headroom + PackedArray::byte_len(word_len, old_count)];
+            let mut expected = Vec::new();
+            for i in 0..old_count {
+                if i == 0 {
+                    expected.push(4_000_003);
+                }
+                if i == old_count / 2 {
+                    expected.push((1 << 32) | 2);
+                }
+                let val = i | ((i & 1) << 32);
+                PackedArray::set_at(&mut raw, headroom, word_len, bit_mask, i, val);
+                expected.push(val + (i & 1) * 10);
+            }
+            let mut allocated = vec![0x5a; PackedArray::byte_len(word_len, new_count)];
+            merge.to_new(&raw[headroom..], &mut allocated, new_count);
+            merge.in_place(&mut raw, headroom, 0, new_count);
+            for (i, &want) in expected.iter().enumerate() {
+                for (name, bytes) in [("new", &allocated), ("in place", &raw)] {
+                    let got = PackedArray::get_at(bytes, 0, word_len, bit_mask, i as u64);
+                    assert_eq!(got, want, "{name}: entry {i} of {new_count}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn packed_sa_merge_matches_scalar_across_block_and_window_boundaries() {
         let word_len = 33;
@@ -1256,6 +1427,208 @@ mod tests {
             &raw[..expected.length_byte()] == expected.as_bytes(),
             "tail-aligned packed SA differs"
         );
+    }
+
+    /// STAR's own order, one entry at a time.
+    fn update_sai_serial(index: &mut StarIndex, gsj: &[u8], ind_array: &[[u64; 2]], new_n_sa: u64) {
+        let n_ind = ind_array.len();
+        let mark_n_mask = index.sa_i_mark_n_mask;
+        let mark_n_mask_c = index.sa_i_mark_n_mask_c;
+        let mark_absent_mask = index.sa_i_mark_absent_mask;
+        let mark_absent_mask_c = index.sa_i_mark_absent_mask_c;
+        let nbases = index.g_sa_index_nbases as usize;
+
+        for i_l in 0..nbases {
+            let level_start = index.sa_index_start[i_l];
+            let level_end = index.sa_index_start[i_l + 1];
+            let mut i_sj = 0usize;
+            let mut ind0 = level_start.wrapping_sub(1);
+
+            for ii in level_start..level_end {
+                let i_sa1 = index.sa_i.get(ii);
+                let i_sa2 = i_sa1 & mark_n_mask & mark_absent_mask;
+
+                if i_sj < n_ind && (i_sa1 & mark_absent_mask_c) != 0 {
+                    if ind_array[i_sj][0] > i_sa2 {
+                        continue;
+                    }
+                    let i_sj1 = i_sj;
+                    let mut ind1 = fun_calc_sai(&gsj[ind_array[i_sj][1] as usize..], i_l);
+                    let target = (ii - level_start) as i64;
+                    while ind1 < target && ind_array[i_sj][0].wrapping_sub(1) < i_sa2 {
+                        i_sj += 1;
+                        if i_sj >= n_ind {
+                            ind1 = i64::MIN;
+                            break;
+                        }
+                        ind1 = fun_calc_sai(&gsj[ind_array[i_sj][1] as usize..], i_l);
+                    }
+                    if i_sj < n_ind && ind1 == target && ind_array[i_sj][0] <= i_sa2 {
+                        let new_pos = ind_array[i_sj][0] + i_sj as u64;
+                        index.sa_i.set(ii, new_pos);
+                        let mut ii0 = ind0.wrapping_add(1);
+                        while ii0 < ii {
+                            index.sa_i.set(ii0, new_pos | mark_absent_mask_c);
+                            ii0 += 1;
+                        }
+                        i_sj += 1;
+                        ind0 = ii;
+                    } else {
+                        i_sj = i_sj1;
+                    }
+                } else {
+                    while i_sj < n_ind && ind_array[i_sj][0] < i_sa2 {
+                        i_sj += 1;
+                    }
+                    let target = (ii - level_start) as i64;
+                    while i_sj < n_ind && ind_array[i_sj][0] == i_sa2 {
+                        if fun_calc_sai(&gsj[ind_array[i_sj][1] as usize..], i_l) >= target {
+                            break;
+                        }
+                        i_sj += 1;
+                    }
+                    index.sa_i.set(ii, i_sa1 + i_sj as u64);
+                    let mut ii0 = ind0.wrapping_add(1);
+                    while ii0 < ii {
+                        index
+                            .sa_i
+                            .set(ii0, (i_sa2 + i_sj as u64) | mark_absent_mask_c);
+                        ii0 += 1;
+                    }
+                    ind0 = ii;
+                }
+            }
+
+            // Handle any trailing absent k-mers at the end of a sparse/tiny synthetic level.
+            let mut ii0 = ind0.wrapping_add(1);
+            while ii0 < level_end {
+                index.sa_i.set(ii0, new_n_sa | mark_absent_mask_c);
+                ii0 += 1;
+            }
+        }
+
+        // Mark `SAiMarkNmaskC` on preceding present k-mer for new suffixes containing N/spacer (`L262–284`).
+        for &[_, g_off] in ind_array {
+            let off = g_off as usize;
+            let mut ind1 = 0i64;
+            for i_l in 0..nbases {
+                let g = gsj[off + i_l] as i64;
+                ind1 <<= 2;
+                if g > 3 {
+                    for i_l1 in i_l..nbases {
+                        ind1 += 3;
+                        let mut ind2 = index.sa_index_start[i_l1] as i64 + ind1;
+                        while ind2 >= 0 {
+                            if (index.sa_i.get(ind2 as u64) & mark_absent_mask_c) == 0 {
+                                break;
+                            }
+                            ind2 -= 1;
+                        }
+                        if ind2 >= 0 {
+                            let cur = index.sa_i.get(ind2 as u64);
+                            index.sa_i.set(ind2 as u64, cur | mark_n_mask_c);
+                        }
+                        ind1 <<= 2;
+                    }
+                    break;
+                } else {
+                    ind1 += g;
+                }
+            }
+        }
+    }
+
+    /// Set `index`'s `SAi` to that of the suffixes in `genome` (both strands left out), and
+    /// return the sorted suffixes. Absent k-mers carry the next present position.
+    fn brute_force_sai(index: &mut StarIndex, genome: &[u8], nbases: usize) -> Vec<usize> {
+        let mut suffixes: Vec<usize> = (0..genome.len()).filter(|&i| genome[i] < 4).collect();
+        suffixes.sort_by(|&a, &b| genome[a..].cmp(&genome[b..]));
+        index.g_sa_index_nbases = nbases as u64;
+        index.sa_index_start = std::iter::once(0)
+            .chain((1..=nbases as u32).scan(0, |sum, l| {
+                *sum += 4u64.pow(l);
+                Some(*sum)
+            }))
+            .collect();
+        let n_entries = index.sa_index_start[nbases];
+        let mut sa_i = PackedArray::allocate(index.sa_i.word_length(), n_entries).unwrap();
+        for i_l in 0..nbases {
+            let start = index.sa_index_start[i_l];
+            for kmer in 0..4u64.pow(i_l as u32 + 1) {
+                let prefix: Vec<u8> =
+                    (0..=i_l).rev().map(|i| (kmer >> (2 * i) & 3) as u8).collect();
+                let at = suffixes.partition_point(|&s| genome[s..] < prefix[..]);
+                let present = suffixes.get(at).is_some_and(|&s| genome[s..].starts_with(&prefix));
+                let flag = if present { 0 } else { index.sa_i_mark_absent_mask_c };
+                sa_i.set(start + kmer, at as u64 | flag);
+            }
+        }
+        index.sa_i = sa_i;
+        suffixes
+    }
+
+    #[test]
+    fn sai_blocks_match_the_serial_scan() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../bmb/tests/fixtures/rnaseq-spill/index");
+        let mut params = StarParams::rnaseq_preset();
+        let mut parallel = StarIndex::load(&path, &mut params).unwrap();
+        let mut serial = StarIndex::load(&path, &mut params).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let mut state = 7u64;
+        let mut draw = |n: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        for round in 0..200 {
+            let nbases = 2 + round % 5;
+            // Few distinct bases leave long absent runs; N and spacers end suffixes early.
+            let bases = 1 + draw(4);
+            let mut random = |len: u64| -> Vec<u8> {
+                (0..len).map(|_| if draw(25) == 0 { 4 } else { draw(bases) as u8 }).collect()
+            };
+            let sizes = [40, 3_000];
+            let mut genome = random(sizes[round % 2]);
+            genome.extend([GENOME_SPACING_CHAR; 16]);
+            let mut gsj = random([12, 400][round / 2 % 2]);
+            gsj.extend([GENOME_SPACING_CHAR; 16]);
+            let mut inputs = None;
+            for index in [&mut parallel, &mut serial] {
+                let suffixes = brute_force_sai(index, &genome, nbases);
+                let mut inserts: Vec<_> = (0..gsj.len())
+                    .filter(|&i| gsj[i] < 4)
+                    .map(|i| [suffixes.partition_point(|&s| genome[s..] < gsj[i..]) as u64, i as u64])
+                    .collect();
+                inserts.sort_by(|a, b| {
+                    let seq = |x: &[u64; 2]| &gsj[x[1] as usize..];
+                    a[0].cmp(&b[0]).then_with(|| seq(a).cmp(seq(b))).then(a[1].cmp(&b[1]))
+                });
+                if round % 3 == 0 {
+                    // The second pass sees an index that already carries N marks.
+                    for ii in (0..index.sa_i.len()).step_by(3) {
+                        let cur = index.sa_i.get(ii);
+                        if cur & index.sa_i_mark_absent_mask_c == 0 {
+                            index.sa_i.set(ii, cur | index.sa_i_mark_n_mask_c);
+                        }
+                    }
+                }
+                let n_sa = (suffixes.len() + inserts.len()) as u64;
+                inputs = Some((inserts, n_sa));
+            }
+            let (inserts, n_sa) = inputs.unwrap();
+            update_sai_serial(&mut serial, &gsj, &inserts, n_sa);
+            for block_entries in [1, 5, 64, SAI_BLOCK_ENTRIES] {
+                let before = parallel.sa_i.as_bytes().to_vec();
+                pool.install(|| {
+                    update_sai_in_place(&mut parallel, &gsj, &inserts, n_sa, block_entries);
+                });
+                assert!(
+                    parallel.sa_i.as_bytes() == serial.sa_i.as_bytes(),
+                    "round {round}, blocks of {block_entries}"
+                );
+                parallel.sa_i.as_bytes_mut().copy_from_slice(&before);
+            }
+        }
     }
 
     #[test]

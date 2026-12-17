@@ -9,6 +9,7 @@ publish.workspace = true
 
 [features]
 cuda = ["bmb-gpu/cuda"]
+metal = ["bmb-gpu/metal"]
 
 [dependencies]
 bmb-solo = { path = "../bmb-solo" }

@@ -88,11 +88,12 @@ impl Encoder {
                 raw_start: 0,
                 raw_end: 0,
                 score: a.score.unwrap_or(0),
+                has_score: a.score.is_some(),
                 hi: a.hi,
             });
         }
         placements(&self.records, None, &mut self.consumed, &mut self.hits);
-        tally.add(&self.hits);
+        tally.add(&self.hits, &self.records);
         encode(&mut self.hits, words);
         Ok(())
     }
@@ -246,6 +247,13 @@ impl FragmentSink {
     /// or orphan-only input stays unresolved (`None`).
     pub fn detected_library_type(&self) -> Option<LibraryType> {
         crate::library::detect(&self.tally.detection)
+    }
+
+    /// Salmon's `strand_mapping_bias` for `--libType A`: the sense share of the
+    /// unique proper pairs in the detected orientation. `None` without any.
+    pub fn strand_mapping_bias(&self) -> Option<f64> {
+        let detected = self.detected_library_type()?;
+        Some(detected.summary(&self.tally.detection).2)
     }
 
     pub(crate) fn into_parts(self) -> (Fragments, Tally) {

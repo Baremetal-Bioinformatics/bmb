@@ -1,0 +1,4 @@
+sample,fastq_1,fastq_2,strandedness,cohort,flag,unused
+2,"z,1.fastq.gz",z2.fastq.gz,auto,09,TRUE,NA
+10,c1.fastq.gz,c2.fastq.gz,reverse,08,FALSE,NA
+2,a1.fastq.gz,a2.fastq.gz,auto,09,T,NA

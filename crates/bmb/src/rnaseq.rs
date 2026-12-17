@@ -500,7 +500,9 @@ impl Args {
                 },
             ])
         };
-        summarized_experiment::write_all(&root, sheet)?;
+        for reason in summarized_experiment::write_all(&root, sheet)? {
+            eprintln!("warning: not written: {reason}");
+        }
         timing.lap("SummarizedExperiment");
 
         timing.print();

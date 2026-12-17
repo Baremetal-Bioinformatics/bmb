@@ -101,8 +101,8 @@ The Salmon reports record the staged filenames, fragment-length distribution, al
 and quantification counts, and run timing and peak memory. The two RDS files contain the
 merged assays and sample and feature metadata. In single-sample mode, sample metadata
 uses the read paths as given and keeps the requested strandedness, including `auto`.
-RDS writing supports ASCII tables and reports an error if it encounters an unsupported
-table or cannot match the assay IDs to the metadata.
+The RDS files need plain ASCII tables and text gene IDs. If yours differ, `bmb` prints a
+warning and leaves those files out. All other outputs are still written.
 
 Trimmed FASTQs stay in memory and are not published. StringTie and the MultiQC report are not
 produced, nor are FastQC's HTML and zip files.

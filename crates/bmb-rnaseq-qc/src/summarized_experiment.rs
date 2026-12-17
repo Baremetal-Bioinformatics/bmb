@@ -489,38 +489,64 @@ impl SampleSheet<'_> {
 }
 
 /// Write each RDS from the merged tables. Gene and transcript work overlap,
-/// and a failed serialization leaves no completed file at that destination.
-pub fn write_all(dir: &Path, sheet: SampleSheet<'_>) -> io::Result<()> {
-    let samples = sheet.table()?;
+/// and a failed serialization leaves no file at that destination. Returns the
+/// reasons for files left out because their tables are outside the verified format.
+pub fn write_all(dir: &Path, sheet: SampleSheet<'_>) -> io::Result<Vec<io::Error>> {
+    let samples = sheet.table();
     let write = |kind: &str, assays: &[&str], map| {
         let name = format!("{PREFIX}{kind}.SummarizedExperiment.rds");
         let path = dir.join(&name);
         let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
         let file = File::options().create_new(true).write(true).open(&temp)?;
         let result = (|| {
+            let samples = samples.as_ref().map_err(|e| invalid(&e.to_string()))?;
             let writer = GzipWriter::new(BufWriter::with_capacity(128 * 1024, file))?;
-            let mut xdr = write_xdr(BufWriter::with_capacity(64 * 1024, writer), dir, &samples, kind, assays, map)?;
+            let mut xdr = write_xdr(BufWriter::with_capacity(64 * 1024, writer), dir, samples, kind, assays, map)?;
             xdr.flush()?;
             xdr.into_inner().map_err(|e| e.into_error())?.finish()?;
-            fs::rename(&temp, path)
+            fs::rename(&temp, &path)
         })();
         if result.is_err() {
             let _ = fs::remove_file(temp);
+            let _ = fs::remove_file(path);
         }
         result.map_err(|error: io::Error| io::Error::new(error.kind(), format!("{name}: {error}")))
     };
-    std::thread::scope(|scope| {
+    let results = std::thread::scope(|scope| {
         let gene = scope.spawn(|| write(
             "gene", &["counts", "counts_length_scaled", "counts_scaled", "lengths", "tpm"], "tx2gene",
         ));
         let transcript = write("transcript", &["counts", "lengths", "tpm"], "tx2gene_augmented");
-        gene.join().expect("gene RDS writer panicked").and(transcript)
-    })
+        [gene.join().expect("gene RDS writer panicked"), transcript]
+    });
+    let mut skipped = Vec::new();
+    for result in results {
+        match result {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => skipped.push(e),
+            other => other?,
+        }
+    }
+    Ok(skipped)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_tables_are_skipped_and_io_failures_are_not() {
+        let dir = std::env::temp_dir().join(format!("bmb-se-skip-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = |kind: &str| dir.join(format!("{PREFIX}{kind}.SummarizedExperiment.rds"));
+        fs::write(path("gene"), "from an earlier run").unwrap();
+        let skipped = write_all(&dir, SampleSheet::Single(["s", "/r\u{e9}ads/1.fq", "2.fq", "auto"])).unwrap();
+        assert_eq!(skipped.len(), 2);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        // The merged tables are missing.
+        assert!(write_all(&dir, SampleSheet::Single(["s", "1.fq", "2.fq", "auto"])).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn metadata_aggregates_lanes_and_reorders_numeric_sample_ids() {

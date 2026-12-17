@@ -236,30 +236,22 @@ impl Drop for GpuHostBuf {
     }
 }
 
-/// A registration of a borrowed [`HostBuf`](bmb_mem::HostBuf), for a buffer its
-/// owner cannot hand over ([`GpuHostBuf`] owns its buffer). The borrow keeps
-/// the buffer mapped and unmodified until the registration is dropped.
-pub struct HostRegistration<'a> {
-    buf: &'a bmb_mem::HostBuf,
-    registered: bool,
-}
+/// Run `work` while the backend holds registrations for borrowed buffers, for an owner that
+/// cannot hand them over ([`GpuHostBuf`] owns its buffer). The fallback and warning are those of
+/// [`GpuHostBuf::register`]. No caller gets a guard that it could forget, so a registration
+/// cannot outlive its buffer.
+pub fn with_registered<R>(bufs: &[&bmb_mem::HostBuf], work: impl FnOnce() -> R) -> R {
+    struct Registered<'a>(&'a bmb_mem::HostBuf);
 
-impl<'a> HostRegistration<'a> {
-    /// Register `buf`, with [`GpuHostBuf::register`]'s fallback and warning.
-    pub fn new(buf: &'a bmb_mem::HostBuf) -> Self {
-        Self {
-            buf,
-            registered: register_or_warn(buf),
+    impl Drop for Registered<'_> {
+        fn drop(&mut self) {
+            host_unregister(self.0);
         }
     }
-}
 
-impl Drop for HostRegistration<'_> {
-    fn drop(&mut self) {
-        if self.registered {
-            host_unregister(self.buf);
-        }
-    }
+    let _registered: Vec<_> =
+        bufs.iter().filter(|buf| register_or_warn(buf)).map(|buf| Registered(buf)).collect();
+    work()
 }
 
 fn register_or_warn(buf: &bmb_mem::HostBuf) -> bool {

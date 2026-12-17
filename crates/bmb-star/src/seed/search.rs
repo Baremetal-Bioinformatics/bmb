@@ -92,8 +92,13 @@ impl Search {
         let mut code = 0u64;
         let bases = &read1[0];
         for i in 0..len.min(index.g_sa_index_nbases as usize) {
-            let base = if dir_r { bases[start + i] } else { 3 - bases[start - i] };
-            code = (code << 2) + base as u64;
+            // An N, which only a capped search can meet, makes this -1 in STAR's 64 bits.
+            let base = if dir_r {
+                u64::from(bases[start + i])
+            } else {
+                3u64.wrapping_sub(u64::from(bases[start - i]))
+            };
+            code = (code << 2).wrapping_add(base);
         }
         Self {
             start,
@@ -401,7 +406,7 @@ mod tests {
             }
         } else {
             for ii in 0..l_max {
-                ind1 = (ind1 << 2) + (3 - r0[piece_start - ii]) as u64;
+                ind1 = (ind1 << 2).wrapping_add(3u64.wrapping_sub(r0[piece_start - ii] as u64));
             }
         }
 

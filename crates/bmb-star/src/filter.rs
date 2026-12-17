@@ -69,7 +69,7 @@ pub fn select_and_filter(
         let w_str = w_tr[0].strand;
         let w_ro_str = w_tr[0].ro_str;
         for (i_tr, tr) in w_tr.iter().enumerate() {
-            if tr.max_score + params.out_filter_multimap_score_range >= max_score {
+            if tr.max_score.wrapping_add(params.out_filter_multimap_score_range) >= max_score {
                 assert!(
                     out.n_tr < MAX_N_MULTMAP,
                     "number of alignments exceeds MAX_N_MULTMAP ({MAX_N_MULTMAP})"

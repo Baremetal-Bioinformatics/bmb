@@ -86,14 +86,15 @@ fn assert_gpu_seeds(index: &StarIndex, params: &StarParams, reads: &[EncodedRead
     let gpu = VerifyingGpuSeedBatcher(GpuSeedBatcher::new().unwrap());
     let mut workspace = WaveSeedWorkspace::default();
     // Once wrapping the index per launch and once with it registered.
-    for registered in [false, true] {
-        let _index = registered.then(|| gpu.register_index(index));
-        let (seeds, _) = workspace.seed_batch(&gpu, index, params, reads).unwrap();
-        for (read, seed) in reads.iter().zip(seeds) {
-            let mut cpu = SeedResult::default();
-            seed_read(index, read, params, &mut cpu);
-            assert_eq!(*seed, cpu, "{:?}", String::from_utf8_lossy(&read.name));
-        }
+    for shared in [Vec::new(), gpu.index_buffers(index)] {
+        bmb_gpu::with_registered(&shared, || {
+            let (seeds, _) = workspace.seed_batch(&gpu, index, params, reads).unwrap();
+            for (read, seed) in reads.iter().zip(seeds) {
+                let mut cpu = SeedResult::default();
+                seed_read(index, read, params, &mut cpu);
+                assert_eq!(*seed, cpu, "{:?}", String::from_utf8_lossy(&read.name));
+            }
+        });
     }
 }
 
@@ -1531,6 +1532,56 @@ fn reverse_prefix_reaching_read_pos_zero_does_not_underflow() {
     assert_eq!(timing.queries, 2);
     assert_eq!(seeds, &[cpu]);
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// A backend that must not be asked for anything.
+struct NoDevice;
+
+impl WaveSeedBatcher for NoDevice {
+    fn search_wave(
+        &self,
+        _: &StarIndex,
+        _: &StarParams,
+        _: &WaveReadBatch<'_>,
+        _: &[bmb_gpu::StarSeedQuery],
+        _: &mut [bmb_gpu::StarSeedHit],
+    ) -> Result<f32, bmb_gpu::GpuError> {
+        panic!("the mapper finds these seeds itself");
+    }
+}
+
+#[test]
+fn reads_the_device_cannot_take_are_seeded_on_the_cpu() {
+    let tmp = std::env::temp_dir().join(format!("bmb_star_cpu_seeds_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    build_mini_star_index(&tmp);
+    // With capped searches a piece can have an N in it. The device has 16-bit lengths.
+    for (bases, seed_search_lmax) in [(b"NAAAT".to_vec(), 5), (vec![b'N'; 65_536], 0)] {
+        let logs = [None, Some(&NoDevice as &dyn WaveSeedBatcher)].map(|wavefront| {
+            let mut params = StarParams::default();
+            params.seed_split_min = 4;
+            params.seed_search_lmax = seed_search_lmax;
+            let mut index = StarIndex::load(&tmp, &mut params).unwrap();
+            let quality = vec![b'I'; bases.len()];
+            let read =
+                EncodedRead::encode(b"r".to_vec(), b'N', true, bases.clone(), quality, None, &params);
+            let mut source = InMemoryEncodedSource::new(vec![read]);
+            let mut sink = CollectingAlignSink::with_raw_bam();
+            let options = MappingOptions { wavefront, ..MappingOptions::default() };
+            let summary = run_alignment_with_options(
+                &mut index,
+                &mut params,
+                &mut source,
+                &mut sink,
+                false,
+                options,
+            )
+            .unwrap();
+            summary.stats.format_log_final(0.0)
+        });
+        assert_eq!(logs[0], logs[1]);
+    }
     let _ = fs::remove_dir_all(&tmp);
 }
 

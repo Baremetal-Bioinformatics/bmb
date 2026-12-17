@@ -4,7 +4,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use bmb_gpu::{
-    GpuError, HostRegistration, StarIndexGpuView, StarSeedHit, StarSeedQuery, device_info, star_seed_search_batch,
+    GpuError, StarIndexGpuView, StarSeedHit, StarSeedQuery, device_info, star_seed_search_batch,
 };
 use bmb_mem::HostBuf;
 
@@ -48,9 +48,8 @@ pub trait WaveSeedBatcher: Send + Sync {
         hits: &mut [StarSeedHit],
     ) -> Result<f32, GpuError>;
 
-    /// Register the index storage the device reads, for a whole mapping pass.
-    /// The index cannot change while the result is held.
-    fn register_index<'a>(&self, _index: &'a StarIndex) -> Vec<HostRegistration<'a>> {
+    /// The index storage the device reads, to register for a whole mapping pass.
+    fn index_buffers<'a>(&self, _index: &'a StarIndex) -> Vec<&'a HostBuf> {
         Vec::new()
     }
 
@@ -170,10 +169,8 @@ impl WaveSeedBatcher for GpuSeedBatcher {
         Ok(elapsed)
     }
 
-    fn register_index<'a>(&self, index: &'a StarIndex) -> Vec<HostRegistration<'a>> {
-        [index.genome_host_buf(), index.sa.host_buf(), index.sa_i.host_buf()]
-            .map(HostRegistration::new)
-            .into()
+    fn index_buffers<'a>(&self, index: &'a StarIndex) -> Vec<&'a HostBuf> {
+        vec![index.genome_host_buf(), index.sa.host_buf(), index.sa_i.host_buf()]
     }
 
     fn workers(&self) -> usize {
@@ -208,8 +205,8 @@ impl WaveSeedBatcher for VerifyingGpuSeedBatcher {
         Ok(kernel_ms)
     }
 
-    fn register_index<'a>(&self, index: &'a StarIndex) -> Vec<HostRegistration<'a>> {
-        self.0.register_index(index)
+    fn index_buffers<'a>(&self, index: &'a StarIndex) -> Vec<&'a HostBuf> {
+        self.0.index_buffers(index)
     }
 
     fn workers(&self) -> usize {

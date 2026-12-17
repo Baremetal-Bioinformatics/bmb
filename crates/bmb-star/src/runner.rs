@@ -275,6 +275,13 @@ impl MappingBatch {
         index: &StarIndex,
         params: &StarParams,
     ) -> io::Result<()> {
+        // The device takes 16-bit lengths, and no piece with an N in it, which only a limit on
+        // the search length can cut. The mapper finds the seeds of such batches itself.
+        let too_long = |read: &EncodedRead| read.l_read > usize::from(u16::MAX);
+        if params.seed_search_lmax > 0 || self.reads.iter().any(too_long) {
+            self.wave_time = None;
+            return Ok(());
+        }
         let (_, timing) = workspace.seed_batch(backend, index, params, &self.reads)?;
         workspace.swap_results(&mut self.seeds);
         self.wave_time = Some(timing);
@@ -610,10 +617,8 @@ fn execute_mapping_pass(
         batch_size,
         remaining: max_reads,
     };
-    let _registered = options
-        .wavefront
-        .map(|backend| backend.register_index(index));
-    let result = match source.as_sendable() {
+    let shared = options.wavefront.map_or(Vec::new(), |backend| backend.index_buffers(index));
+    bmb_gpu::with_registered(&shared, || match source.as_sendable() {
         Some(source) => {
             map_pipelined_batches(source, reader, index, params, options.wavefront, consume)
         }
@@ -629,8 +634,7 @@ fn execute_mapping_pass(
                 Ok(true)
             })
         }
-    };
-    result?;
+    })?;
     timing.wall = start.elapsed();
     Ok((total_stats, total_sj, timing))
 }

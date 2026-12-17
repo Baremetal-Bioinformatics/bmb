@@ -275,7 +275,8 @@ fn highest_window_score(wa: &[WindowAlign], read: &EncodedRead, params: &StarPar
         let aligned = wa.iter().any(|seed| seed.i_frag == mate);
         if aligned { read.read_length[mate as usize] } else { 0 }
     };
-    (bases(0) + bases(1)) as i32 + params.sjdb_score.max(0) * (wa.len() as i32 - 1)
+    let junctions = params.sjdb_score.max(0).saturating_mul(wa.len() as i32 - 1);
+    junctions.saturating_add((bases(0) + bases(1)) as i32)
 }
 
 /// Stitch the windows that `skip` does not reject.
@@ -600,7 +601,8 @@ fn stitch_window_aligns(
         let last = tr_a.n_exons - 1;
         let (first_mate, last_mate) = (tr_a.exons[0].i_frag, tr_a.exons[last].i_frag);
         let mate = (first_mate == last_mate).then_some(first_mate);
-        !in_score_range(highest, mate, w_tr, max_score_mate, params)
+        let reach = highest.saturating_add(params.out_filter_multimap_score_range);
+        !in_score_range(reach, mate, w_tr, max_score_mate)
     };
     if hopeless && !cfg!(debug_assertions) {
         return;
@@ -874,7 +876,9 @@ fn stitch_window_aligns(
     }
 
     // Per-window deduplication & insertion (`L245–304`).
-    let in_range = in_score_range(score, mate, w_tr, max_score_mate, params);
+    // This wraps for a huge range, as in STAR and in `select_and_filter`.
+    let reach = score.wrapping_add(params.out_filter_multimap_score_range);
+    let in_range = in_score_range(reach, mate, w_tr, max_score_mate);
     debug_assert!(!(hopeless && in_range), "skipped an alignment that is in range");
 
     if in_range {
@@ -911,18 +915,16 @@ fn stitch_window_aligns(
     }
 }
 
-/// Whether an alignment scores close enough to the best of its window, or to the best of its
-/// mate when it has only one (`stitchWindowAligns.cpp` L245–249).
+/// Whether an alignment's score plus the multimapper range, `reach`, gets to the best of its
+/// window, or to the best of its mate when it has only one (`stitchWindowAligns.cpp` L245–249).
 fn in_score_range(
-    score: i32,
+    reach: i32,
     mate: Option<u8>,
     w_tr: &[Transcript],
     max_score_mate: &[i32; 2],
-    params: &StarParams,
 ) -> bool {
-    let score = score.saturating_add(params.out_filter_multimap_score_range);
-    score >= w_tr.first().map_or(0, |t| t.max_score)
-        || mate.is_some_and(|mate| score >= max_score_mate[mate as usize])
+    reach >= w_tr.first().map_or(0, |t| t.max_score)
+        || mate.is_some_and(|mate| reach >= max_score_mate[mate as usize])
 }
 
 /// What an alignment scores if every base outside its ends, up to the ends of the mates,
@@ -1671,6 +1673,8 @@ pub fn blocks_overlap(t1: &Transcript, t2: &Transcript) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::{AlignResult, MapOutcome, select_and_filter};
+    use crate::seed::{SeedResult, seed_read};
     use std::path::Path;
 
     /// `extendAlign.cpp` one base at a time.
@@ -1827,10 +1831,42 @@ mod tests {
     }
 
     #[test]
-    fn a_huge_score_range_keeps_every_alignment() {
-        let mut params = StarParams::rnaseq_preset();
+    fn bounds_hold_for_huge_scores() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../bmb/tests/fixtures/rnaseq-spill/index");
+        let mut defaults = StarParams::default();
+        let index = StarIndex::load(&path, &mut defaults).unwrap();
+        // Bases 300 to 450 of the only chromosome, which STAR leaves unmapped with a range so
+        // large that a score plus the range wraps.
+        let genome = &index.genome_raw()[crate::params::GENOME_GUARD_LEN + 300..][..150];
+        let sequence: Vec<u8> = genome.iter().map(|&b| b"ACGT"[b as usize]).collect();
+        let map = |params: &StarParams, sequence: &[u8]| {
+            let qualities = vec![b'I'; sequence.len()];
+            let read =
+                EncodedRead::encode(vec![b'r'], b'N', true, sequence.to_vec(), qualities, None, params);
+            let mut seeds = SeedResult::default();
+            seed_read(&index, &read, params, &mut seeds);
+            let mut windows = WindowWorkspace::new(params.win_bin_n);
+            windows.build_windows(&index, &seeds.pieces, read.l_read, params);
+            let mut stitched = StitchResult::default();
+            let buffers = &mut Vec::new();
+            stitch_windows_that_matter(&windows, &read, &index, params, &mut stitched, buffers);
+            let mut found = AlignResult::default();
+            let outcome = select_and_filter(&stitched, &read, &index, params, &mut found);
+            (outcome, found.n_tr)
+        };
+        assert_eq!(map(&defaults, &sequence), (MapOutcome::Mapped, 1));
+        let mut params = defaults.clone();
         params.out_filter_multimap_score_range = i32::MAX - 100;
-        assert!(in_score_range(150, None, &[], &[0; 2], &params));
+        assert_eq!(map(&params, &sequence), (MapOutcome::UnmappedOther, 0));
+
+        // Two junction bonuses overflow, but neither alignment of this read has a junction.
+        let mut params = defaults;
+        params.seed_search_start_lmax = 0;
+        let sequence = b"GGCAAATACCTGTCTACAGATGCGCCGTTCGTACAAGAGCACCGCTCTCAAGAACCCGACCGAAACGGAAGCTAACCCGT";
+        assert_eq!(map(&params, sequence), (MapOutcome::Mapped, 2));
+        params.sjdb_score = 1 << 30;
+        assert_eq!(map(&params, sequence), (MapOutcome::Mapped, 2));
     }
 
     #[test]

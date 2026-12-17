@@ -37,9 +37,11 @@ use crate::stitch::{StitchResult, Transcript, stitch_all_windows_reusing};
 use crate::transcriptome::{
     Mt19937, Transcriptome, assign_transcriptome_primary, project_read_to_transcriptome,
 };
-use crate::window::WindowWorkspace;
+use crate::window::{WindowWorkspace, warm_index};
 
 pub const DEFAULT_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(8192).unwrap();
+/// Reads whose index entries are loaded together, few enough to stay in the cache.
+const WARM_READS: usize = 32;
 pub const DEFAULT_GPU_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(16384).unwrap();
 
 /// Mapping execution settings. The default uses the per-worker CPU seed loop.
@@ -106,6 +108,8 @@ struct WorkerScratch {
     /// Seeds of the chunk's reads, unless a wavefront found them.
     seeds: Vec<SeedResult>,
     splits: Vec<SplitPiece>,
+    /// Genome positions to load ahead of stitching.
+    starts: Vec<usize>,
 }
 
 impl WorkerScratch {
@@ -117,6 +121,7 @@ impl WorkerScratch {
             align_res: AlignResult::default(),
             seeds: Vec::new(),
             splits: Vec::new(),
+            starts: Vec::new(),
         }
     }
 }
@@ -521,6 +526,11 @@ fn execute_mapping_pass(
                             chunk.sj.entries.clear();
                             chunk.stats = StarStats::default();
                             for (local_i, (read, seed)) in slice.iter().zip(seeds).enumerate() {
+                                if local_i.is_multiple_of(WARM_READS) {
+                                    let ahead = seeds[local_i..].iter().take(WARM_READS);
+                                    let pieces = ahead.flat_map(|seed| &seed.pieces);
+                                    warm_index(index, pieces, &mut scratch.starts);
+                                }
                                 align_one_read_into(
                                     base_idx + local_i,
                                     read,

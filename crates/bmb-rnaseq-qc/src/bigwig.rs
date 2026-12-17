@@ -438,7 +438,8 @@ fn build_zoom0(contigs: &[(String, u32, Vec<BedGraphItem>)], reduction: u32) -> 
                     c.max_val = val;
                 }
                 let nf = n as f32;
-                // GCC on arm64 fuses these two additions, as in the reference build.
+                // The reference's arm64 build (bioconda 482) adds both products with one `fmla`,
+                // so neither is rounded on its own.
                 c.sum_data = nf.mul_add(val, c.sum_data);
                 c.sum_squares = nf.mul_add(val * val, c.sum_squares);
                 s = seg_end;
@@ -1139,6 +1140,14 @@ mod tests {
         assert_eq!(zoom.len(), 1);
         assert_eq!(zoom[0].sum_data, 382_126.0);
         assert_eq!(zoom[0].sum_squares, 931_748_224.0);
+    }
+
+    /// Rounding the second product on its own gives 16777220.
+    #[test]
+    fn zoom_sums_are_added_with_one_rounding() {
+        let item = |start, end, value| BedGraphItem { start, end, value };
+        let contigs = [("chr1".to_owned(), 4, vec![item(0, 1, 1), item(1, 4, 5_592_407)])];
+        assert_eq!(build_zoom0(&contigs, 4)[0].sum_data, 16_777_222.0);
     }
 
     #[test]

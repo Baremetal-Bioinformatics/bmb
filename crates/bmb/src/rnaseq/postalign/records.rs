@@ -35,20 +35,38 @@ pub(in crate::rnaseq) struct Chunks {
 }
 
 impl Chunks {
-    pub(in crate::rnaseq) fn push(&mut self, chunk: Vec<u8>) {
-        if !chunk.is_empty() {
-            self.bytes += chunk.len();
-            self.chunks.push(chunk);
+    pub(in crate::rnaseq) fn push(&mut self, chunk: Vec<u8>) -> io::Result<()> {
+        self.push_limited(chunk, u32::MAX as usize)
+    }
+
+    /// Add a chunk, in parts of at most `limit` bytes if it is longer: [`Sorted`] has 32-bit
+    /// offsets.
+    fn push_limited(&mut self, chunk: Vec<u8>, limit: usize) -> io::Result<()> {
+        self.bytes += chunk.len();
+        if chunk.len() <= limit {
+            if !chunk.is_empty() {
+                self.chunks.push(chunk);
+            }
+            return Ok(());
         }
+        let (mut part, mut rest) = (chunk.as_slice(), chunk.as_slice());
+        while !rest.is_empty() {
+            let (_, after) = bam::split_record(rest)?;
+            if part.len() - after.len() > limit && part.len() > rest.len() {
+                let (full, left) = part.split_at(part.len() - rest.len());
+                self.chunks.push(full.to_vec());
+                part = left;
+            }
+            rest = after;
+        }
+        self.chunks.push(part.to_vec());
+        Ok(())
     }
 
     /// The order samtools sorts the records in. It keeps equal ones in their original order.
     fn sort(&self, pool: &rayon::ThreadPool) -> io::Result<Vec<Sorted>> {
         pool.install(|| {
             let keys = |(chunk, bytes): (usize, &Vec<u8>)| {
-                if u32::try_from(bytes.len()).is_err() {
-                    return Err(io::Error::other("more than 4 GiB of records in one chunk"));
-                }
                 let (mut keys, mut rest) = (Vec::new(), bytes.as_slice());
                 while !rest.is_empty() {
                     let at = (bytes.len() - rest.len()) as u32;
@@ -128,7 +146,7 @@ impl Shards {
     /// Add the next records, and queue a shard of those so far once they reach the limit.
     /// An error from an earlier shard's writer can surface here or in [`Self::finish`].
     fn push(&mut self, chunk: Vec<u8>, pool: &Arc<rayon::ThreadPool>) -> io::Result<()> {
-        self.pending.push(chunk);
+        self.pending.push(chunk)?;
         if self.pending.bytes >= self.limit { self.flush(pool) } else { Ok(()) }
     }
 
@@ -257,9 +275,8 @@ impl Records {
     ) -> io::Result<()> {
         match self {
             Self::Memory(chunks) => chunks.push(chunk),
-            Self::Spill(shards) => shards.push(chunk, pool)?,
+            Self::Spill(shards) => shards.push(chunk, pool),
         }
-        Ok(())
     }
 
     /// All records are in.
@@ -471,6 +488,14 @@ mod tests {
                 shards.push(bytes, &pool).unwrap();
                 shards.flush(&pool).unwrap();
             }
+            // A long chunk goes in as several, cut between records.
+            let mut whole = Vec::new();
+            all.iter().try_for_each(|raw| bam::write_raw_record(&mut whole, raw)).unwrap();
+            let mut cut = Chunks::default();
+            cut.push_limited(whole.clone(), 1_000).unwrap();
+            assert!(cut.chunks.iter().all(|part| !part.is_empty() && part.len() <= 1_000));
+            assert!(cut.chunks.concat() == whole && cut.bytes == whole.len());
+
             let records = all.len();
             all.sort_by_key(|raw| coordinate_key(RecordView::new(raw).unwrap()));
             let range_bytes = [1, 9_000, 40_000, u64::MAX][case % 4];
@@ -482,7 +507,8 @@ mod tests {
                 u64::MAX => assert!(ranges.cuts.len() <= 1),
                 _ => assert!(ranges.cuts.len() > 1),
             }
-            for sorted in [SortedRecords::Spill(ranges), memory.sort(&pool).unwrap()] {
+            let cut = Records::Memory(cut).sort(&pool).unwrap();
+            for sorted in [SortedRecords::Spill(ranges), memory.sort(&pool).unwrap(), cut] {
                 let (mut merged, mut buffer) = (Vec::new(), Vec::new());
                 for range in 0..sorted.ranges() {
                     let before = merged.len();

@@ -143,7 +143,7 @@ impl Projections {
             let tlens = match params.out_sam_tlen {
                 _ if !paired => [0, 0],
                 1 => {
-                    let tlen = (blocks[last].end() - blocks[0].g_start) as i32;
+                    let tlen = blocks[last].end().wrapping_sub(blocks[0].g_start) as i32;
                     [tlen, -tlen]
                 }
                 2 => {

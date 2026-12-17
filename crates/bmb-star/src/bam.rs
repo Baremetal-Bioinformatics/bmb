@@ -394,8 +394,9 @@ pub fn encode_transcript_bam(
         let tlen: i32 = if n_mates > 1 {
             if params.out_sam_tlen == 1 {
                 let last = tr.n_exons - 1;
-                let t = (tr.exons[last].g_start + tr.exons[last].len as u64 - tr.exons[0].g_start)
-                    as i32;
+                let end = tr.exons[last].g_start + tr.exons[last].len as u64;
+                // Negative if the second mate ends before the first one starts.
+                let t = end.wrapping_sub(tr.exons[0].g_start) as i32;
                 if imate == 0 { t } else { -t }
             } else if imate == left_most_mate {
                 t_len_v2

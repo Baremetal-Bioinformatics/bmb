@@ -290,7 +290,9 @@ mod tests {
             let (mut input, mut raw, mut expected) = (bam.as_slice(), Vec::new(), Vec::new());
             while read_raw_record(&mut input, &mut raw).unwrap() {
                 let record = RecordView::new(&raw).unwrap();
-                let hit_index = record.aux(b"HI").map(|(_, value)| value[0] as u32);
+                // NH and HI take a byte each.
+                let aux = record.aux().unwrap();
+                let hit_index = (aux.get(4..6) == Some(b"HI")).then(|| aux[7] as u32);
                 expected.push(MateAlignment {
                     transcript: record.ref_id() as u32,
                     pos: record.pos(),

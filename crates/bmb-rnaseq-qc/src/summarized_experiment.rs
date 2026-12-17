@@ -548,6 +548,34 @@ mod tests {
         fs::remove_dir(&dir).unwrap();
     }
 
+    /// The .rds files come from nf-core's own R scripts and container, run on these tables:
+    /// lanes of one sample, an all-NA column, integer and real assays, and quoted names.
+    #[test]
+    fn two_samples_match_the_r_scripts() {
+        let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/two-samples");
+        let dir = std::env::temp_dir().join(format!("bmb-se-two-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for entry in fs::read_dir(&golden).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "tsv") {
+                fs::copy(&path, dir.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let sheet = fs::read_to_string(golden.join("samples.csv")).unwrap();
+        assert!(write_all(&dir, SampleSheet::Csv(&sheet)).unwrap().is_empty());
+        for kind in ["gene", "transcript"] {
+            let read = |dir: &Path| {
+                let mut data = Vec::new();
+                let path = dir.join(format!("{PREFIX}{kind}.SummarizedExperiment.rds"));
+                let mut file = bmb_io::gzip::GzReader::open(&path).unwrap();
+                io::Read::read_to_end(&mut file, &mut data).unwrap();
+                data
+            };
+            assert!(read(&golden) == read(&dir), "{kind}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn metadata_aggregates_lanes_and_reorders_numeric_sample_ids() {
         let t = Table::read(concat!(

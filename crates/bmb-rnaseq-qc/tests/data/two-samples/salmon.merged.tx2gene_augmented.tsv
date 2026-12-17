@@ -1,0 +1,4 @@
+transcript_id	gene_id	gene_name
+t2	g2	NA
+t3	g1	NA
+t1	g1	"A&B, ""name"""

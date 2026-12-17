@@ -77,8 +77,11 @@ the last 2–3 of 17 digits.
 
 `bmb` does not write FastQC's HTML pages, the PDF plots, STAR's `Log.out` and `Log.progress.out`,
 or Nextflow's `pipeline_info`. The build timed here also lacked Salmon's `meta_info.json`,
-`cmd_info.json`, `flenDist.txt` and log, and the two SummarizedExperiment `.rds` files. They were
-added later, and [GATES.md](../GATES.md) says how each one compares with stock's.
+`cmd_info.json`, `flenDist.txt` and log, the two SummarizedExperiment `.rds` files, and FastQC's
+zip files. They were added later, and take about 1 s. On both samples the R objects and
+`cmd_info.json` are identical to stock's, and `meta_info.json` and the log are identical apart from
+run times and memory. In `flenDist.txt`, 12 of 1,001 probabilities differ, by at most 2 parts in
+10¹⁵.
 
 ## Other pipelines that share this code
 

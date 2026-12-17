@@ -438,8 +438,9 @@ fn build_zoom0(contigs: &[(String, u32, Vec<BedGraphItem>)], reduction: u32) -> 
                     c.max_val = val;
                 }
                 let nf = n as f32;
-                c.sum_data += nf * val;
-                c.sum_squares += nf * (val * val);
+                // GCC on arm64 fuses these two additions, as in the reference build.
+                c.sum_data = nf.mul_add(val, c.sum_data);
+                c.sum_squares = nf.mul_add(val * val, c.sum_squares);
                 s = seg_end;
             }
         }
@@ -1106,6 +1107,38 @@ mod tests {
         )];
         assert_eq!(compute_total_summary(&contigs).sum_squares, 50_356_224.0);
         assert_eq!(build_zoom0(&contigs, 3)[0].sum_squares, 50_356_224.0);
+    }
+
+    /// A window of GM12878 coverage where rounding the product on its own gives 931748288.
+    #[test]
+    fn zoom_squares_are_summed_with_one_rounding() {
+        #[rustfmt::skip]
+        let depths = [
+            2495, 2501, 2496, 2504, 2502, 2481, 2494, 2553, 2547, 2608, 2593, 2594, 2597,
+            2593, 2580, 2545, 2528, 2531, 2540, 2527, 2525, 2469, 2451, 2439, 2453, 2459,
+            2453, 2460, 2442, 2506, 2522, 2559, 2545, 2531, 2519, 2484, 2483, 2273, 1754,
+            1721, 1598, 1554, 1561, 1599, 1603, 1505, 1520, 1526, 1538, 1536, 1555, 1568,
+            1578, 1588, 1590, 1618, 1631, 1678, 1740, 1815, 1854, 1957, 1942, 1956, 2058,
+            2080, 2142, 2156, 2191, 2236, 2308, 2357, 2380, 2412, 2432, 2448, 2457, 2451,
+            2461, 2485, 2491, 2520, 2662, 2696, 2571, 2555, 2514, 2540, 2543, 2544, 2543,
+            2558, 2549, 2529, 2592, 2609, 2595, 2603, 2604, 2585, 2598, 2600, 2632, 2622,
+            2609, 2595, 2591, 2540, 2566, 2572, 2582, 2626, 2640, 2654, 2658, 2676, 2698,
+            2679, 2674, 2681, 2663, 2668, 2677, 2688, 2683, 2680, 2691, 2632, 2662, 2621,
+            2566, 2598, 2621, 2635, 2653, 2657, 2724, 2691, 2694, 2593, 2553, 2529, 2514,
+            2501, 2489, 2474, 2459, 2430, 2437, 2441, 2426, 2429, 2416, 2367, 2348,
+        ];
+        let mut items = Vec::new();
+        let mut start = 0;
+        for (i, value) in depths.into_iter().enumerate() {
+            let span = match i { 12 => 3, 36 => 2, 120 => 2, 146 => 2, _ => 1 };
+            items.push(BedGraphItem { start, end: start + span, value });
+            start += span;
+        }
+        assert_eq!(start, 160);
+        let zoom = build_zoom0(&[("chr1".to_owned(), 160, items)], 160);
+        assert_eq!(zoom.len(), 1);
+        assert_eq!(zoom[0].sum_data, 382_126.0);
+        assert_eq!(zoom[0].sum_squares, 931_748_224.0);
     }
 
     #[test]

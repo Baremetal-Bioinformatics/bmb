@@ -365,7 +365,9 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
   `BMB_DV_DISCRETE_VRAM=1 BMB_DV_FP16=1` (`109,282` `chr20` calls, matching Metal FP16).
 - **Measured on a physical discrete card (2026-12-12):** HG002 30× on one NVIDIA RTX PRO 6000
   Blackwell Server Edition (cloud VM, 16 Xeon Platinum 8559C cores, SMT off, 256 GiB RAM, warm index).
-  Medians of three interleaved runs per row. Every timed run gave the same decompressed VCF.
+  Medians of three interleaved runs per row. Every timed run gave the same decompressed VCF. The
+  timings come from an earlier development build: since then the 8-thread worker split went from six
+  preparation workers and two renderers to seven and one, and the alignment kernels changed.
 
   | Pinned CPU cores | Total | Alignment | Calling | Mean GPU use |
   |---:|---:|---:|---:|---:|
@@ -376,8 +378,9 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
   The GPU mostly waited for the CPU, so core count set the speed. Peak sampled VRAM was 17.3 GiB.
   F1 `0.9960` (SNP `0.9962`, non-SNP `0.9950`), from 7,526 false positives and 23,429 misses.
   Before this test the caller chose each cuBLASLt algorithm by timing it at startup, and two runs on
-  this card gave different VCFs. It now takes the first working plan in a fixed order. No other
-  discrete card has been measured.
+  this card gave different VCFs. It now takes the first plan that runs, in the library's own ranking.
+  Between the two builds the GIAB counts were the same, but each had two `PASS` variants the other
+  lacked and one shared variant had a different genotype. No other discrete card has been measured.
 - **Disclosures:**
   - **Warm index cache:** Reported wall times use a prebuilt `15.83 GiB` versioned dual-scale
     minimizer index cache (`BMBDVIX4`, keyed by FASTA SHA-256 under `$XDG_CACHE_HOME/bmb/index/` or

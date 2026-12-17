@@ -26,8 +26,8 @@ use crate::gtf::{GtfTables, parse_gtf, write_gtf_tables};
 use crate::index::StarIndex;
 use crate::params::{StarParams, TwoPassMode};
 use crate::seed::{
-    EncodedRead, SeedResult, SplitPiece, WaveSeedBatcher, WaveSeedTiming, WaveSeedWorkspace,
-    seed_read_with_splits,
+    EncodedRead, SeedResult, SeedWorkspace, WaveSeedBatcher, WaveSeedTiming, WaveSeedWorkspace,
+    seed_reads,
 };
 use crate::sink::{AlignOutputSink, AlignmentOutput, DiskBamSink, MappedRead, NoopSink};
 use crate::sj::{OutSj, SjEntry, filter_sj, write_sj_out_tab};
@@ -107,7 +107,7 @@ struct WorkerScratch {
     align_res: AlignResult,
     /// Seeds of the chunk's reads, unless a wavefront found them.
     seeds: Vec<SeedResult>,
-    splits: Vec<SplitPiece>,
+    seeding: SeedWorkspace,
     /// Genome positions to load ahead of stitching.
     starts: Vec<usize>,
 }
@@ -120,7 +120,7 @@ impl WorkerScratch {
             stitch_buffers: Vec::new(),
             align_res: AlignResult::default(),
             seeds: Vec::new(),
-            splits: Vec::new(),
+            seeding: SeedWorkspace::default(),
             starts: Vec::new(),
         }
     }
@@ -508,16 +508,9 @@ fn execute_mapping_pass(
                                     if own_seeds.len() < slice.len() {
                                         own_seeds.resize_with(slice.len(), SeedResult::default);
                                     }
-                                    for (read, seed) in slice.iter().zip(&mut own_seeds) {
-                                        seed_read_with_splits(
-                                            index,
-                                            read,
-                                            params,
-                                            seed,
-                                            &mut scratch.splits,
-                                        );
-                                    }
-                                    &own_seeds[..slice.len()]
+                                    let seeds = &mut own_seeds[..slice.len()];
+                                    seed_reads(index, slice, params, seeds, &mut scratch.seeding);
+                                    seeds
                                 }
                             };
                             chunk.seed_time = start.elapsed();

@@ -263,7 +263,7 @@ mod tests {
                                 r_start: r,
                                 g_start: g,
                                 len,
-                                i_frag: (side as u8) ^ strand * !single as u8,
+                                i_frag: (side as u8) ^ (strand * !single as u8),
                                 sj_a: 0,
                             };
                             let insertion = below(2) == 0;

@@ -9,7 +9,7 @@ use bmb_gpu::{
 use bmb_mem::HostBuf;
 
 use super::{
-    CpuSeedBatcher, EncodedRead, SeedResult, SplitPiece, mmp_search_single, quality_split_into,
+    CpuSeedBatcher, EncodedRead, SeedHit, SeedResult, SplitPiece, mmp_search_single, quality_split_into,
     seed_multiplicity,
 };
 use crate::index::StarIndex;
@@ -309,30 +309,11 @@ impl WaveSeedWorkspace {
             self.offsets.push(offset as u64);
             offset = end;
 
-            let result = &mut self.results[i];
             let state = &mut self.states[i];
-            result.clear();
-            result.longest_good_run = quality_split_into(
-                &read.read1[0],
-                params.max_n_split,
-                params.seed_split_min,
-                &mut state.splits,
-            );
-            result.n_split = state.splits.len();
-            let start_lmax = params.seed_search_start_lmax.min(
-                (params.seed_search_start_lmax_over_lread * read.l_read.saturating_sub(1) as f64)
-                    as usize,
-            );
+            state.begin_read(read, params, &mut self.results[i])?;
             if !state.splits.is_empty() {
-                if params.seed_search_start_lmax > 0 && start_lmax == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "STAR seedSearchStartLmax resolves to zero for a read with seed pieces",
-                    ));
-                }
                 self.active.push(i);
             }
-            state.reset(start_lmax);
         }
 
         let batch = WaveReadBatch {
@@ -415,10 +396,10 @@ struct PendingSearch {
 }
 
 #[derive(Clone, Copy)]
-struct ScheduledSearch {
-    shift: usize,
-    len: usize,
-    i_dir: u8,
+pub(super) struct ScheduledSearch {
+    pub(super) shift: usize,
+    pub(super) len: usize,
+    pub(super) i_dir: u8,
     i_frag: u8,
     stride: usize,
     capped: bool,
@@ -435,7 +416,7 @@ impl ScheduledSearch {
 }
 
 #[derive(Default)]
-struct ReadSeedState {
+pub(super) struct ReadSeedState {
     splits: Vec<SplitPiece>,
     start_lmax: usize,
     split_idx: usize,
@@ -448,6 +429,48 @@ struct ReadSeedState {
 }
 
 impl ReadSeedState {
+    /// Split a read and go to its first search. Clears `out`.
+    pub(super) fn begin_read(
+        &mut self,
+        read: &EncodedRead,
+        params: &StarParams,
+        out: &mut SeedResult,
+    ) -> io::Result<()> {
+        out.clear();
+        out.longest_good_run = quality_split_into(
+            &read.read1[0],
+            params.max_n_split,
+            params.seed_split_min,
+            &mut self.splits,
+        );
+        out.n_split = self.splits.len();
+        let start_lmax = params.seed_search_start_lmax.min(
+            (params.seed_search_start_lmax_over_lread * read.l_read.saturating_sub(1) as f64)
+                as usize,
+        );
+        if !self.splits.is_empty() && params.seed_search_start_lmax > 0 && start_lmax == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "STAR seedSearchStartLmax resolves to zero for a read with seed pieces",
+            ));
+        }
+        self.reset(start_lmax);
+        Ok(())
+    }
+
+    /// [`Self::apply_hits`] for an index without gaps between suffixes.
+    pub(super) fn apply_hit(
+        &mut self,
+        search: ScheduledSearch,
+        hit: SeedHit,
+        params: &StarParams,
+        out: &mut SeedResult,
+    ) -> io::Result<()> {
+        let SeedHit { sa_start, sa_end, max_len } = hit;
+        let hit = StarSeedHit { sa_start, sa_end, max_len, mult_overflow: 0 };
+        self.apply_hits(search, &[hit], params, out)
+    }
+
     fn reset(&mut self, start_lmax: usize) {
         self.start_lmax = start_lmax;
         self.split_idx = 0;
@@ -469,7 +492,7 @@ impl ReadSeedState {
         }
     }
 
-    fn next_search(&mut self, params: &StarParams) -> Option<ScheduledSearch> {
+    pub(super) fn next_search(&mut self, params: &StarParams) -> Option<ScheduledSearch> {
         while let Some(sp) = self.splits.get(self.split_idx) {
             let stride = self.stride;
             let start = self.i_start * stride;

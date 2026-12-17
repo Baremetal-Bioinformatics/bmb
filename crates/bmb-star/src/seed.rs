@@ -5,6 +5,9 @@
 use crate::index::StarIndex;
 use crate::params::{GENOME_GUARD_LEN, MARK_FRAG_SPACER_BASE, StarParams};
 
+mod search;
+use search::Search;
+pub(crate) use search::{SeedWorkspace, seed_reads};
 mod wavefront;
 pub use wavefront::{
     GpuSeedBatcher, VerifyingGpuSeedBatcher, WaveReadBatch, WaveSeedBatcher, WaveSeedTiming,
@@ -532,80 +535,10 @@ pub fn mmp_search_single(
     piece_length: usize,
     dir_r: bool,
 ) -> SeedHit {
-    let g_sa_idx_nbases = index.g_sa_index_nbases as usize;
-    let l_max = g_sa_idx_nbases.min(piece_length);
-    let mut ind1 = 0u64;
-    let r0 = &read1[0];
-    if dir_r {
-        for ii in 0..l_max {
-            ind1 = (ind1 << 2) + r0[piece_start + ii] as u64;
-        }
-    } else {
-        for ii in 0..l_max {
-            ind1 = (ind1 << 2) + (3 - r0[piece_start - ii]) as u64;
-        }
-    }
-
-    // Shrink prefix until present in SAi (`L40–49`).
-    let mut lind = l_max;
-    let mut i_sa1 = 0u64;
-    while lind > 0 {
-        i_sa1 = index.sa_i.get(index.sa_index_start[lind - 1] + ind1);
-        if (i_sa1 & index.sa_i_mark_absent_mask_c) == 0 {
-            break;
-        }
-        lind -= 1;
-        ind1 >>= 2;
-    }
-
-    // Upper bound `iSA2` (`L52–64`).
-    let (i_sa2, i_sa2_good) =
-        if lind > 0 && index.sa_index_start[lind - 1] + ind1 + 1 < index.sa_index_start[lind] {
-            let v = index.sa_i.get(index.sa_index_start[lind - 1] + ind1 + 1);
-            if (v & index.sa_i_mark_absent_mask_c) == 0 {
-                ((v & index.sa_i_mark_n_mask) - 1, true)
-            } else {
-                (index.n_sa - 1, false)
-            }
-        } else {
-            (index.n_sa - 1, false)
-        };
-
-    let i_sa1_no_n = (i_sa1 & index.sa_i_mark_n_mask_c) == 0;
-
-    if lind < g_sa_idx_nbases && i_sa1_no_n && i_sa2_good {
-        // Path A: k+1-mer absent and k-mer range has no N/spacer suffixes.
-        SeedHit {
-            sa_start: i_sa1,
-            sa_end: i_sa2,
-            max_len: lind as u16,
-        }
-    } else if i_sa1 == i_sa2 && i_sa1_no_n && i_sa2_good {
-        // Path B: unique hit already; extend via direct genome comparison.
-        let (max_l, _) =
-            compare_seq_to_genome(index, read1, piece_start, piece_length, lind, i_sa1, dir_r);
-        SeedHit {
-            sa_start: i_sa1,
-            sa_end: i_sa1,
-            max_len: max_l as u16,
-        }
-    } else {
-        // Path C: general binary search in SA.
-        let init_l = if i_sa2_good && i_sa1_no_n { lind } else { 0 };
-        let (sa_start, sa_end, max_l) = max_mappable_length(
-            index,
-            read1,
-            piece_start,
-            piece_length,
-            i_sa1 & index.sa_i_mark_n_mask,
-            i_sa2,
-            dir_r,
-            init_l,
-        );
-        SeedHit {
-            sa_start,
-            sa_end,
-            max_len: max_l as u16,
+    let mut search = Search::new(index, read1, piece_start, piece_length, dir_r);
+    loop {
+        if let Some(hit) = search.advance(index, read1) {
+            return hit;
         }
     }
 }
@@ -688,110 +621,6 @@ pub fn compare_seq_to_genome(
         }
         (n, false)
     }
-}
-
-/// Exact port of `findMultRange` (`SuffixArrayFuns.cpp` L106–131).
-#[allow(clippy::too_many_arguments)]
-fn find_mult_range(
-    index: &StarIndex,
-    i3: u64,
-    l3: usize,
-    i1: u64,
-    l1: usize,
-    mut i1a: u64,
-    l1a: usize,
-    mut i1b: u64,
-    mut l1b: usize,
-    read1: &[Vec<u8>; 3],
-    dir_r: bool,
-    s: usize,
-) -> u64 {
-    if l1 < l3 {
-        l1b = l1;
-        i1b = i1;
-        i1a = i3;
-    } else if l1a < l1 {
-        l1b = l1a;
-        i1b = i1a;
-        i1a = i1;
-    }
-
-    while i1b.abs_diff(i1a) > 1 {
-        let i1c = median_u64(i1a, i1b);
-        let (l1c, _) = compare_seq_to_genome(index, read1, s, l3, l1b, i1c, dir_r);
-        if l1c == l3 {
-            i1a = i1c;
-        } else {
-            i1b = i1c;
-            l1b = l1c;
-        }
-    }
-    i1a
-}
-
-/// Exact port of `maxMappableLength` (`SuffixArrayFuns.cpp` L133–207).
-#[allow(clippy::too_many_arguments)]
-fn max_mappable_length(
-    index: &StarIndex,
-    read1: &[Vec<u8>; 3],
-    s: usize,
-    n: usize,
-    mut i1: u64,
-    mut i2: u64,
-    dir_r: bool,
-    mut l: usize,
-) -> (u64, u64, usize) {
-    let (mut l1, _) = compare_seq_to_genome(index, read1, s, n, l, i1, dir_r);
-    let (mut l2, _) = compare_seq_to_genome(index, read1, s, n, l, i2, dir_r);
-    l = l1.min(l2);
-
-    let (mut l1a, mut l1b, mut i1a, mut i1b) = (l1, l1, i1, i1);
-    let (mut l2a, mut l2b, mut i2a, mut i2b) = (l2, l2, i2, i2);
-
-    let mut i3 = i1;
-    let mut l3 = l1;
-    while i1 + 1 < i2 {
-        i3 = median_u64(i1, i2);
-        let (l3_cur, comp_res) = compare_seq_to_genome(index, read1, s, n, l, i3, dir_r);
-        l3 = l3_cur;
-        if l3 == n {
-            break;
-        }
-        if comp_res {
-            if l3 > l1 {
-                l1b = l1a;
-                l1a = l1;
-                i1b = i1a;
-                i1a = i1;
-            }
-            i1 = i3;
-            l1 = l3;
-        } else {
-            if l3 > l2 {
-                l2b = l2a;
-                l2a = l2;
-                i2b = i2a;
-                i2a = i2;
-            }
-            i2 = i3;
-            l2 = l3;
-        }
-        l = l1.min(l2);
-    }
-
-    if l3 < n {
-        if l1 > l2 {
-            i3 = i1;
-            l3 = l1;
-        } else {
-            i3 = i2;
-            l3 = l2;
-        }
-    }
-
-    let r1 = find_mult_range(index, i3, l3, i1, l1, i1a, l1a, i1b, l1b, read1, dir_r, s);
-    let r2 = find_mult_range(index, i3, l3, i2, l2, i2a, l2a, i2b, l2b, read1, dir_r, s);
-    (r1, r2, l3)
 }
 
 #[cfg(test)]

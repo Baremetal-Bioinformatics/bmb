@@ -680,7 +680,7 @@ fn run_alignment_impl(
     let mut sjdb_loci = SjdbLoci::default();
     let write_sjdb_dir = params.write_sjdb_dir.clone();
     let gtf_tables: Option<GtfTables> = if let Some(gtf_path) = params.sjdb_gtf_file.clone() {
-        let tables = parse_gtf(&gtf_path, index, params)?;
+        let tables = pool.install(|| parse_gtf(&gtf_path, index, params))?;
         if let Some(dir) = write_sjdb_dir.as_deref() {
             write_gtf_tables(&tables, dir)?;
         }
@@ -854,7 +854,7 @@ pub fn run_single_pass(
     let mut source = DiskFastxSource::new(params.read_files_in.clone())?;
     let transcriptome = if params.quant_tr_sam {
         if let Some(gtf_path) = params.sjdb_gtf_file.as_deref() {
-            let tables = parse_gtf(gtf_path, index, params)?;
+            let tables = pool.install(|| parse_gtf(gtf_path, index, params))?;
             Some(Transcriptome::from_gtf_tables(&tables))
         } else {
             Some(Transcriptome::load_from_dir(&index.genome_dir)?)

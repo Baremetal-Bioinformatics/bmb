@@ -9,8 +9,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
+
+use rayon::prelude::*;
 
 use crate::index::StarIndex;
 use crate::params::StarParams;
@@ -93,46 +95,34 @@ impl GtfTables {
     }
 }
 
-/// Parse `gtf_path` against `index` using STAR's exact rules (`GTF.cpp` + `GTF_transcriptGeneSJ.cpp`).
-pub fn parse_gtf(gtf_path: &Path, index: &StarIndex, params: &StarParams) -> io::Result<GtfTables> {
-    let file = File::open(gtf_path)?;
-    let reader = BufReader::with_capacity(1 << 20, file);
+/// A transcript first seen in one chunk of the GTF.
+struct ChunkTranscript {
+    id: String,
+    /// For exons without a transcript: the exon's position in the chunk. STAR ends the made-up
+    /// name with the exon's number in the whole file.
+    unnamed_exon: Option<usize>,
+    strand: u8,
+}
 
-    let mut transcript_id_num: HashMap<String, u64> = HashMap::new();
-    let mut gene_id_num: HashMap<String, u64> = HashMap::new();
-    let mut transcript_id: Vec<String> = Vec::new();
-    let mut transcript_strand: Vec<u8> = Vec::new();
-    let mut genes: Vec<GeneRecord> = Vec::new();
-
+/// Exons of one chunk, with transcripts and genes numbered in the order the chunk names them.
+#[derive(Default)]
+struct ExonChunk {
+    transcripts: Vec<ChunkTranscript>,
+    genes: Vec<GeneRecord>,
     // [exT, exS, exE, exG] matching `enum {exT, exS, exE, exG, exL}` in GTF.h.
-    let mut exon_loci: Vec<[u64; 4]> = Vec::new();
+    exons: Vec<[u64; 4]>,
+}
 
+/// Parse whole GTF lines with the rules of `GTF.cpp`.
+fn parse_exons(text: &str, index: &StarIndex, params: &StarParams) -> ExonChunk {
     let tr_tag = params.sjdb_gtf_tag_exon_parent_transcript.as_str();
     let ge_tag = params.sjdb_gtf_tag_exon_parent_gene.as_str();
-    let ge_name_tags: Vec<&str> = params
-        .sjdb_gtf_tag_exon_parent_gene_name
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let ge_type_tags: Vec<&str> = params
-        .sjdb_gtf_tag_exon_parent_gene_type
-        .iter()
-        .map(String::as_str)
-        .collect();
-
-    let mut line = String::new();
+    let mut chunk = ExonChunk::default();
+    let mut transcript_id_num: HashMap<String, u64> = HashMap::new();
+    let mut gene_id_num: HashMap<String, u64> = HashMap::new();
     let mut buf_attr = String::new();
-    let mut reader = reader;
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        // Strip trailing \n / \r to match C++ getline behavior.
-        if line.ends_with('\n') {
-            line.pop();
-        }
 
+    for line in text.split('\n') {
         // Parse the first 8 whitespace-separated tokens, retaining the exact remainder of the line
         // (`GTF.cpp` L71–93).
         let bytes = line.as_bytes();
@@ -198,73 +188,139 @@ pub fn parse_gtf(gtf_path: &Path, index: &StarIndex, params: &StarParams) -> io:
             buf_attr.push(c);
         }
 
-        let mut ex_tr = String::new();
-        let mut ex_ge = String::new();
-        let mut ex_gn = String::new();
-        let mut ex_gt = String::new();
-
-        if let Some(v) = find_gtf_attr(&buf_attr, tr_tag) {
-            ex_tr.push_str(v);
-        }
-        if let Some(v) = find_gtf_attr(&buf_attr, ge_tag) {
-            ex_ge.push_str(v);
-        }
-        for &tag in &ge_name_tags {
-            if let Some(v) = find_gtf_attr(&buf_attr, tag) {
-                ex_gn.clear();
-                ex_gn.push_str(v);
-            }
-        }
-        for &tag in &ge_type_tags {
-            if let Some(v) = find_gtf_attr(&buf_attr, tag) {
-                ex_gt.clear();
-                ex_gt.push_str(v);
-            }
-        }
-
-        let exon_n = exon_loci.len();
-        if ex_tr.is_empty() {
-            ex_tr = format!("tr_{chr1}_{ex1}_{ex2}_{exon_n}");
-        }
-        if ex_ge.is_empty() {
-            ex_ge.push_str("MissingGeneID");
-        }
-        if ex_gn.is_empty() {
-            ex_gn = ex_ge.clone();
-        }
-        if ex_gt.is_empty() {
-            ex_gt.push_str("MissingGeneType");
-        }
-
-        let tr_idx = if let Some(&existing) = transcript_id_num.get(&ex_tr) {
-            existing
-        } else {
-            let idx = transcript_id.len() as u64;
-            transcript_id_num.insert(ex_tr.clone(), idx);
-            transcript_id.push(ex_tr);
-            transcript_strand.push(match str1 {
-                b'+' => 1,
-                b'-' => 2,
-                _ => 0,
+        let last_attr = |tags: &[String]| {
+            tags.iter()
+                .rev()
+                .find_map(|tag| find_gtf_attr(&buf_attr, tag))
+        };
+        let add_transcript = |transcripts: &mut Vec<ChunkTranscript>, id, unnamed_exon| {
+            transcripts.push(ChunkTranscript {
+                id,
+                unnamed_exon,
+                strand: match str1 {
+                    b'+' => 1,
+                    b'-' => 2,
+                    _ => 0,
+                },
             });
-            idx
+            transcripts.len() as u64 - 1
+        };
+        let tr_idx = match find_gtf_attr(&buf_attr, tr_tag) {
+            Some(id) => match transcript_id_num.get(id) {
+                Some(&existing) => existing,
+                None => {
+                    let idx = add_transcript(&mut chunk.transcripts, id.to_owned(), None);
+                    transcript_id_num.insert(id.to_owned(), idx);
+                    idx
+                }
+            },
+            None => add_transcript(
+                &mut chunk.transcripts,
+                format!("tr_{chr1}_{ex1}_{ex2}_"),
+                Some(chunk.exons.len()),
+            ),
         };
 
-        let ge_idx = if let Some(&existing) = gene_id_num.get(&ex_ge) {
-            existing
-        } else {
-            let idx = genes.len() as u64;
-            gene_id_num.insert(ex_ge.clone(), idx);
-            genes.push(GeneRecord {
-                id: ex_ge,
-                name: ex_gn,
-                biotype: ex_gt,
-            });
-            idx
+        let ge_id = find_gtf_attr(&buf_attr, ge_tag).unwrap_or("MissingGeneID");
+        let ge_idx = match gene_id_num.get(ge_id) {
+            Some(&existing) => existing,
+            None => {
+                let idx = chunk.genes.len() as u64;
+                gene_id_num.insert(ge_id.to_owned(), idx);
+                chunk.genes.push(GeneRecord {
+                    id: ge_id.to_owned(),
+                    name: last_attr(&params.sjdb_gtf_tag_exon_parent_gene_name)
+                        .unwrap_or(ge_id)
+                        .to_owned(),
+                    biotype: last_attr(&params.sjdb_gtf_tag_exon_parent_gene_type)
+                        .unwrap_or("MissingGeneType")
+                        .to_owned(),
+                });
+                idx
+            }
         };
 
         let chr_off = index.chr_start[chr_idx];
-        exon_loci.push([tr_idx, ex1 + chr_off - 1, ex2 + chr_off - 1, ge_idx]);
+        chunk
+            .exons
+            .push([tr_idx, ex1 + chr_off - 1, ex2 + chr_off - 1, ge_idx]);
+    }
+    chunk
+}
+
+/// Split `bytes` after line ends, into pieces of about `size`.
+fn line_chunks(mut bytes: &[u8], size: usize) -> Vec<&[u8]> {
+    let mut chunks = Vec::new();
+    while bytes.len() > size {
+        let Some(end) = bytes[size - 1..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let (chunk, rest) = bytes.split_at(size + end);
+        chunks.push(chunk);
+        bytes = rest;
+    }
+    chunks.push(bytes);
+    chunks
+}
+
+/// Parse `gtf_path` against `index` using STAR's exact rules (`GTF.cpp` + `GTF_transcriptGeneSJ.cpp`).
+pub fn parse_gtf(gtf_path: &Path, index: &StarIndex, params: &StarParams) -> io::Result<GtfTables> {
+    parse_gtf_in_chunks(gtf_path, index, params, 1 << 20)
+}
+
+fn parse_gtf_in_chunks(
+    gtf_path: &Path,
+    index: &StarIndex,
+    params: &StarParams,
+    chunk_size: usize,
+) -> io::Result<GtfTables> {
+    let gtf = fs::read(gtf_path)?;
+    let chunks: Vec<ExonChunk> = line_chunks(&gtf, chunk_size)
+        .into_par_iter()
+        .map(|chunk| {
+            let text = std::str::from_utf8(chunk)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            Ok(parse_exons(text, index, params))
+        })
+        .collect::<io::Result<_>>()?;
+    drop(gtf);
+
+    // Number transcripts and genes in the order the whole file names them.
+    let mut transcript_id_num: HashMap<String, u64> = HashMap::new();
+    let mut gene_id_num: HashMap<String, u64> = HashMap::new();
+    let mut transcript_id: Vec<String> = Vec::new();
+    let mut transcript_strand: Vec<u8> = Vec::new();
+    let mut genes: Vec<GeneRecord> = Vec::new();
+    let mut exon_loci: Vec<[u64; 4]> = Vec::with_capacity(chunks.iter().map(|c| c.exons.len()).sum());
+    for chunk in chunks {
+        let transcript_nums: Vec<u64> = chunk
+            .transcripts
+            .into_iter()
+            .map(|transcript| {
+                let id = match transcript.unnamed_exon {
+                    Some(exon) => format!("{}{}", transcript.id, exon_loci.len() + exon),
+                    None => transcript.id,
+                };
+                *transcript_id_num.entry(id).or_insert_with_key(|id| {
+                    transcript_id.push(id.clone());
+                    transcript_strand.push(transcript.strand);
+                    transcript_id.len() as u64 - 1
+                })
+            })
+            .collect();
+        let gene_nums: Vec<u64> = chunk
+            .genes
+            .into_iter()
+            .map(|gene| {
+                *gene_id_num.entry(gene.id.clone()).or_insert_with(|| {
+                    genes.push(gene);
+                    genes.len() as u64 - 1
+                })
+            })
+            .collect();
+        exon_loci.extend(chunk.exons.iter().map(|&[tr, start, end, gene]| {
+            [transcript_nums[tr as usize], start, end, gene_nums[gene as usize]]
+        }));
     }
 
     if exon_loci.is_empty() {
@@ -277,7 +333,7 @@ pub fn parse_gtf(gtf_path: &Path, index: &StarIndex, params: &StarParams) -> io:
     let exon_n = exon_loci.len();
 
     // Sort exon_loci by (exT, exS) (`GTF_transcriptGeneSJ.cpp` L31: funCompareUint2).
-    exon_loci.sort_by_key(|e| (e[0], e[1]));
+    exon_loci.par_sort_by_key(|e| (e[0], e[1]));
 
     // 1. exonGeTrInfo.tab: sorted by (exS, exE, strand, geneIdx, origTrIdx) (`L35–53`).
     let mut exon_ge_tr: Vec<ExonGeTrRecord> = exon_loci
@@ -290,7 +346,7 @@ pub fn parse_gtf(gtf_path: &Path, index: &StarIndex, params: &StarParams) -> io:
             orig_tr_idx: e[0],
         })
         .collect();
-    exon_ge_tr.sort_by_key(|r| (r.start, r.end, r.strand, r.gene_idx, r.orig_tr_idx));
+    exon_ge_tr.par_sort_by_key(|r| (r.start, r.end, r.strand, r.gene_idx, r.orig_tr_idx));
 
     // 2. transcriptInfo.tab + exonInfo.tab (`L64–113`).
     // Each entry: [trS, trE, trID, exS, exE, geID]
@@ -314,7 +370,7 @@ pub fn parse_gtf(gtf_path: &Path, index: &StarIndex, params: &StarParams) -> io:
         extr_loci[iex][5] = exon_loci[iex][3];
     }
     // `funCompareArrays<uint64, 5>`: sort by first 5 elements (trS, trE, trID, exS, exE).
-    extr_loci.sort_by_key(|r| (r[0], r[1], r[2], r[3], r[4]));
+    extr_loci.par_sort_by_key(|r| (r[0], r[1], r[2], r[3], r[4]));
 
     let mut transcripts = Vec::with_capacity(transcript_id.len());
     let mut exons = Vec::with_capacity(exon_n);
@@ -372,7 +428,7 @@ pub fn parse_gtf(gtf_path: &Path, index: &StarIndex, params: &StarParams) -> io:
         }
     }
     // `GTF_transcriptGeneSJ.cpp` L140: qsort with `funCompareUint2` -> sort by (sjStart, sjEnd).
-    sj_loci.sort_by_key(|s| (s[0], s[1]));
+    sj_loci.par_sort_by_key(|s| (s[0], s[1]));
 
     const STRAND_CHARS: [char; 3] = ['.', '+', '-'];
     let mut junctions: Vec<GtfJunction> = Vec::new();
@@ -530,5 +586,55 @@ mod tests {
         assert_eq!(find_gtf_attr(s, "gene_type"), Some("protein_coding"));
         assert_eq!(find_gtf_attr(s, "gene_name"), Some("ABC1"));
         assert_eq!(find_gtf_attr(s, "gene_biotype"), None);
+    }
+
+    #[test]
+    fn chunk_size_does_not_change_the_tables() {
+        let genome_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../bmb/tests/fixtures/rnaseq-spill/index");
+        let mut params = StarParams::rnaseq_preset();
+        let index = StarIndex::load(&genome_dir, &mut params).unwrap();
+        let path = std::env::temp_dir().join(format!("bmb-gtf-chunks-{}.gtf", std::process::id()));
+        // Transcripts and genes that span chunks, exons without either, and skipped lines. The
+        // fifth exon gives a name that STAR also makes up for the fourth.
+        fs::write(
+            &path,
+            "#!comment\n\
+             chr1\tT\tgene\t1\t900\t.\t+\t.\tgene_id \"G1\";\n\
+             chr1\tT\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_type \"a\";\n\
+             chr1\tT\texon\t301\t400\t.\t-\t.\tgene_id \"G2\"; transcript_id \"T2\"; gene_name \"two\";\n\
+             chr1\tT\texon\t401\t500\t.\t-\t.\tgene_id \"G1\"; transcript_id \"T1\"; gene_type \"b\";\n\
+             chr1\tT\texon\t501\t550\t.\t+\t.\tgene_id \"G3\";\n\
+             chr1\tT\texon\t601\t650\t.\t-\t.\ttranscript_id \"tr_chr1_501_550_3\";\n\
+             chrUn\tT\texon\t1\t50\t.\t+\t.\tgene_id \"G9\"; transcript_id \"T9\";\n\
+             chr1\tT\texon\t701\t750\t.\t.\t.\tnote \"caf\u{e9}\";",
+        )
+        .unwrap();
+        let tables =
+            |size| format!("{:?}", parse_gtf_in_chunks(&path, &index, &params, size).unwrap());
+        let whole = parse_gtf(&path, &index, &params).unwrap();
+        let ids: Vec<_> = whole.transcripts.iter().map(|t| (t.id.as_str(), t.strand)).collect();
+        assert_eq!(
+            ids,
+            [("T1", 1), ("T2", 2), ("tr_chr1_501_550_3", 1), ("tr_chr1_701_750_5", 0)]
+        );
+        let genes: Vec<_> = whole
+            .genes
+            .iter()
+            .map(|g| [g.id.as_str(), &g.name, &g.biotype])
+            .collect();
+        assert_eq!(
+            genes,
+            [
+                ["G1", "G1", "a"],
+                ["G2", "two", "MissingGeneType"],
+                ["G3", "G3", "MissingGeneType"],
+                ["MissingGeneID", "MissingGeneID", "MissingGeneType"],
+            ]
+        );
+        for size in [1, 100, 200, 400] {
+            assert_eq!(tables(size), format!("{whole:?}"), "chunks of {size} bytes");
+        }
+        fs::remove_file(path).unwrap();
     }
 }

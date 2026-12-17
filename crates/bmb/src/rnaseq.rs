@@ -7,6 +7,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread;
 use std::time::Instant;
 
@@ -215,9 +216,17 @@ impl Args {
         let annotation_stem = gtf_name.strip_suffix(".gtf").unwrap_or(gtf_name);
         let filtered = scratch.0.join(format!("{annotation_stem}.filtered.gtf"));
         let bed = filtered.with_extension("bed");
-        let prepare = || {
+        let prepare = |filtered_ready: SyncSender<()>| {
             let start = Instant::now();
-            let bed_records = pool.install(|| self.prepare_annotation(&filtered, &bed))?;
+            pool.install(|| {
+                ref_prep::filter_gtf(
+                    open_reference(&self.gtf)?,
+                    open_reference(&self.fasta)?,
+                    File::create(&filtered)?,
+                )
+            })?;
+            let filter = start.elapsed();
+            let _ = filtered_ready.send(());
             let ((tx2gene, gene_map), qc_ref) = pool.install(|| {
                 rayon::join(
                     || {
@@ -228,148 +237,193 @@ impl Args {
                     },
                     || {
                         (!self.skip_qc)
-                            .then(|| postalign::QcReference::load(&filtered, &bed, bed_records))
+                            .then(|| postalign::QcReference::load(&filtered, &bed))
                             .transpose()
                     },
                 )
             });
             let (tx2gene, gene_map, qc_ref) = (tx2gene?, gene_map?, qc_ref?);
-            eprintln!("Reference preparation {:.3}s", start.elapsed().as_secs_f64());
+            eprintln!(
+                "Reference preparation {:.3}s, annotation filtered in {:.3}s",
+                start.elapsed().as_secs_f64(),
+                filter.as_secs_f64(),
+            );
             Ok::<_, io::Error>((tx2gene, gene_map, qc_ref))
         };
         let label = |sample: &samplesheet::SampleInput, stage: &str| {
             if multi_sample { format!("[{}] {stage}", sample.name) } else { stage.to_owned() }
         };
-        let prefix = |sample: &samplesheet::SampleInput| log_dir.join(format!("{}.", sample.name));
-        let load = |sample: &samplesheet::SampleInput, timing: &mut Timing<'_>| {
-            timing.begin(label(sample, "Trim Galore + FastQC"));
-            let spill = self.use_spill(sample)?;
-            let reads =
-                trim::run(sample, &self.outdir, self.skip_qc, threads, &scratch.0, spill)?;
-            timing.lap(label(sample, "Trim Galore + FastQC"));
-
-            timing.begin(label(sample, "STAR index load"));
-            let mut params = StarParams {
-                genome_dir: self.genome_dir.clone(),
-                sjdb_gtf_file: Some(filtered.clone()),
-                out_file_name_prefix: path_str(&prefix(sample))?.to_owned(),
-                run_thread_n: threads,
-                twopass_mode: TwoPassMode::Basic,
-                quant_tr_sam: true,
-                ..StarParams::rnaseq_preset()
-            };
-            params.set_rg_line(&[format!("ID:{}", sample.name), format!("SM:{}", sample.name)]);
-            params.finalize_sam_attributes();
-            let index = StarIndex::load(&self.genome_dir, &mut params)?;
-            timing.lap(label(sample, "STAR index load"));
-            Ok::<_, CliError>((spill, reads, params, index))
-        };
-        // The first sample's reads and index do not need the prepared annotation.
-        let (prepared, first) = thread::scope(|scope| {
-            let preparing = scope.spawn(prepare);
-            let first = load(&samples[0], &mut timing);
-            timing.begin("waiting for reference preparation");
-            (preparing.join().expect("reference preparation panicked"), first)
-        });
-        let (tx2gene, gene_map, qc_ref) = prepared?;
-        let mut first = Some(first?);
-        timing.lap("waiting for reference preparation");
-
-        for (idx, sample) in samples.iter().enumerate() {
-            if multi_sample {
-                eprintln!(
-                    "=== [{}/{}] sample {} ({} lane{}) ===",
-                    idx + 1,
-                    samples.len(),
-                    sample.name,
-                    sample.r1.len(),
-                    if sample.r1.len() == 1 { "" } else { "s" },
-                );
-            }
-            let lap_label = |stage: &str| label(sample, stage);
-            let (spill, mut reads, mut params, mut index) = match first.take() {
-                Some(loaded) => loaded,
-                None => load(sample, &mut timing)?,
-            };
-
-            timing.begin(lap_label("STAR two-pass alignment"));
-            let mut sink = align::Sink::new(&pool, &root, &sample.name, self.emit_star_bams);
-            if spill {
-                sink = sink.with_spill(postalign::Shards::new(&scratch.0, shard_limit));
-            }
-            let alignment = run_alignment_with_options(
-                &mut index,
-                &mut params,
-                &mut reads,
-                &mut sink,
-                true,
-                options,
-            )?;
-            timing.lap(lap_label("STAR two-pass alignment"));
-            drop(index);
-            drop(reads);
-            if let Some(pass) = alignment.pass1_timing {
-                eprintln!(
-                    "STAR pass 1 {:.3}s, junction insertion {:.3}s, pass 2 {:.3}s",
-                    pass.wall.as_secs_f64(),
-                    alignment.sjdb_insert_time.as_secs_f64(),
-                    alignment.final_pass_timing.wall.as_secs_f64()
-                );
-                for (name, pass) in [("pass 1", pass), ("pass 2", alignment.final_pass_timing)] {
+        // STAR needs only the filtered annotation, and the steps after it the rest.
+        let (filtered_ready, filtered_wait) = sync_channel(1);
+        let (tx2gene, gene_map, qc_ref) = thread::scope(|scope| {
+            let mut preparing = Some(scope.spawn(move || prepare(filtered_ready)));
+            let mut prepared = None;
+            for (idx, sample) in samples.iter().enumerate() {
+                if multi_sample {
                     eprintln!(
-                        "STAR {name} stage totals: read {:.3}s, seed {:.3}s, stitch and project {:.3}s, commit {:.3}s",
-                        pass.read.as_secs_f64(),
-                        pass.seed.as_secs_f64(),
-                        pass.stitch_tx.as_secs_f64(),
-                        pass.commit_and_sink.as_secs_f64(),
+                        "=== [{}/{}] sample {} ({} lane{}) ===",
+                        idx + 1,
+                        samples.len(),
+                        sample.name,
+                        sample.r1.len(),
+                        if sample.r1.len() == 1 { "" } else { "s" },
                     );
-                    if let Some(seed) = pass.wavefront {
+                }
+                let lap_label = |stage: &str| label(sample, stage);
+
+                let spill = self.use_spill(sample)?;
+                let spill_path = scratch.0.join(format!("trimmed.{}.bin", sample.name));
+                let (trimmed, reads) = trim::channel(spill.then_some(spill_path))?;
+                let aligned = thread::scope(|scope| {
+                    let trimming = scope.spawn(|| {
+                        trim::run(sample, &self.outdir, self.skip_qc, threads, &scratch.0, trimmed)
+                    });
+                    // Taking the reads stops the trimmer when alignment fails.
+                    let align = || {
+                        let reads = &mut { reads };
+                        timing.begin(lap_label("STAR index load"));
+                        let prefix = log_dir.join(format!("{}.", sample.name));
+                        let mut params = StarParams {
+                            genome_dir: self.genome_dir.clone(),
+                            sjdb_gtf_file: Some(filtered.clone()),
+                            out_file_name_prefix: path_str(&prefix)?.to_owned(),
+                            run_thread_n: threads,
+                            twopass_mode: TwoPassMode::Basic,
+                            quant_tr_sam: true,
+                            ..StarParams::rnaseq_preset()
+                        };
+                        params.set_rg_line(&[
+                            format!("ID:{}", sample.name),
+                            format!("SM:{}", sample.name),
+                        ]);
+                        params.finalize_sam_attributes();
+                        let mut index = StarIndex::load(&self.genome_dir, &mut params)?;
+                        timing.lap(lap_label("STAR index load"));
+
+                        if preparing.is_some() {
+                            timing.begin("waiting for the filtered annotation");
+                            filtered_wait.recv().map_err(io::Error::other)?;
+                            timing.lap("waiting for the filtered annotation");
+                        }
+
+                        timing.begin(lap_label("STAR two-pass alignment"));
+                        let mut sink = align::Sink::new(&pool, &root, &sample.name, self.emit_star_bams);
+                        if spill {
+                            sink = sink.with_spill(postalign::Shards::new(&scratch.0, shard_limit));
+                        }
+                        let alignment = run_alignment_with_options(
+                            &mut index,
+                            &mut params,
+                            reads,
+                            &mut sink,
+                            true,
+                            options,
+                        )?;
+                        Ok::<_, io::Error>((alignment, sink))
+                    };
+                    let aligned = align();
+                    let trimmed = trimming.join().expect("trimming panicked");
+                    match (aligned, trimmed) {
+                        (Ok(aligned), Ok(())) => Ok(aligned),
+                        // The trimmer reports a broken pipe when STAR stopped first.
+                        (Err(error), Err(trim)) if trim.kind() == io::ErrorKind::BrokenPipe => Err(error),
+                        (_, Err(trim)) => {
+                            timing.begin(lap_label("Trim Galore + FastQC"));
+                            Err(trim)
+                        }
+                        (Err(error), Ok(())) => Err(error),
+                    }
+                });
+                if aligned.is_ok() {
+                    timing.lap(lap_label("STAR two-pass alignment"));
+                }
+                if let Some(preparing) = preparing.take() {
+                    if aligned.is_ok() {
+                        timing.begin("waiting for reference preparation");
+                    }
+                    // STAR also fails when the annotation does, so report that error first.
+                    prepared = Some(preparing.join().expect("reference preparation panicked")?);
+                    timing.lap("waiting for reference preparation");
+                }
+                let (alignment, sink) = aligned?;
+                let (_, gene_map, qc_ref) = prepared.as_ref().unwrap();
+                if let Some(pass) = alignment.pass1_timing {
+                    eprintln!(
+                        "STAR pass 1 {:.3}s, junction insertion {:.3}s, pass 2 {:.3}s",
+                        pass.wall.as_secs_f64(),
+                        alignment.sjdb_insert_time.as_secs_f64(),
+                        alignment.final_pass_timing.wall.as_secs_f64()
+                    );
+                    for (name, insert) in
+                        [("startup", alignment.startup_insert), ("pass 1", alignment.pass2_insert)]
+                    {
+                        let Some(insert) = insert else { continue };
                         eprintln!(
-                            "STAR {name} GPU seeding {:.3}s: kernel {:.3}s, launch to results {:.3}s, prepare {:.3}s, schedule {:.3}s, apply {:.3}s; {} queries in {} waves",
-                            seed.wall.as_secs_f64(),
-                            seed.kernel_ms / 1e3,
-                            seed.backend_wall.as_secs_f64(),
-                            seed.prepare.as_secs_f64(),
-                            seed.schedule.as_secs_f64(),
-                            seed.apply_hits.as_secs_f64(),
-                            seed.queries,
-                            seed.waves,
+                            "STAR {name} junctions: {} inserted, prepare {:.3}s, search {:.3}s, merge {:.3}s, SAindex {:.3}s",
+                            insert.new_junctions,
+                            insert.prepare.as_secs_f64(),
+                            insert.search.as_secs_f64(),
+                            insert.merge.as_secs_f64(),
+                            insert.sa_index.as_secs_f64(),
                         );
                     }
+                    for (name, pass) in [("pass 1", pass), ("pass 2", alignment.final_pass_timing)] {
+                        eprintln!(
+                            "STAR {name} stage totals: read {:.3}s, seed {:.3}s, stitch and project {:.3}s, commit {:.3}s",
+                            pass.read.as_secs_f64(),
+                            pass.seed.as_secs_f64(),
+                            pass.stitch_tx.as_secs_f64(),
+                            pass.commit_and_sink.as_secs_f64(),
+                        );
+                        if let Some(seed) = pass.wavefront {
+                            eprintln!(
+                                "STAR {name} GPU seeding {:.3}s: kernel {:.3}s, launch to results {:.3}s, prepare {:.3}s, schedule {:.3}s, apply {:.3}s; {} queries in {} waves",
+                                seed.wall.as_secs_f64(),
+                                seed.kernel_ms / 1e3,
+                                seed.backend_wall.as_secs_f64(),
+                                seed.prepare.as_secs_f64(),
+                                seed.schedule.as_secs_f64(),
+                                seed.apply_hits.as_secs_f64(),
+                                seed.queries,
+                                seed.waves,
+                            );
+                        }
+                    }
                 }
-            }
 
-            timing.begin(lap_label("coordinate sort"));
-            let (transcripts, fragments, genomic) = sink.into_parts()?;
-            let postalign = postalign::Pipeline::new(&root, &sample.name, &self.fasta, threads)?;
-            thread::scope(|scope| {
-                // Only the QC after duplicate marking needs Salmon's strandedness.
-                let salmon = scope.spawn(|| {
-                    pool.install(|| {
-                        run_salmon(sample, threads, &gene_map, &root, &transcripts, fragments)
-                    })
-                });
-                let strand = || salmon.join().expect("Salmon panicked");
-                let qc_ref = qc_ref.as_ref();
-                let outputs = lap_label("Picard MarkDuplicates + BAM and QC outputs");
-                match genomic {
-                    align::Genomic::Memory(genomic) => {
-                        let sorted = postalign.sort(genomic, &pool)?;
-                        timing.lap(lap_label("coordinate sort"));
-                        timing.begin(&outputs);
-                        postalign.mark_and_write(sorted, qc_ref, strand, &pool)?;
+                timing.begin(lap_label("coordinate sort"));
+                let (transcripts, fragments, genomic) = sink.into_parts()?;
+                let postalign = postalign::Pipeline::new(&root, &sample.name, &self.fasta, threads)?;
+                thread::scope(|scope| {
+                    // Only the QC after duplicate marking needs Salmon's strandedness.
+                    let salmon = scope.spawn(|| {
+                        pool.install(|| {
+                            run_salmon(sample, threads, gene_map, &root, &transcripts, fragments)
+                        })
+                    });
+                    let strand = || salmon.join().expect("Salmon panicked");
+                    let qc_ref = qc_ref.as_ref();
+                    let outputs = lap_label("Picard MarkDuplicates + BAM and QC outputs");
+                    match genomic {
+                        align::Genomic::Memory(genomic) => {
+                            let sorted = postalign.sort(genomic, &pool)?;
+                            timing.lap(lap_label("coordinate sort"));
+                            timing.begin(&outputs);
+                            postalign.mark_and_write(sorted, qc_ref, strand, &pool)?;
+                        }
+                        align::Genomic::Spill(header, shards) => {
+                            let sorted = postalign.sort_spill(header, shards)?;
+                            timing.lap(lap_label("coordinate sort"));
+                            timing.begin(&outputs);
+                            postalign.mark_and_write_spill(sorted, qc_ref, strand()?, &pool)?;
+                        }
                     }
-                    align::Genomic::Spill(header, shards) => {
-                        let sorted = postalign.sort_spill(header, shards)?;
-                        timing.lap(lap_label("coordinate sort"));
-                        timing.begin(&outputs);
-                        postalign.mark_and_write_spill(sorted, qc_ref, strand()?, &pool)?;
-                    }
-                }
-                timing.lap(outputs);
-                Ok::<_, CliError>(())
-            })?;
-        }
+                    timing.lap(outputs);
+                    Ok::<_, CliError>(())
+                })?;
+            }
+            Ok::<_, CliError>(prepared.expect("at least one sample"))
+        })?;
 
         drop(scratch);
         drop(qc_ref);
@@ -391,31 +445,6 @@ impl Args {
 
         timing.print();
         Ok(())
-    }
-
-    fn prepare_annotation(&self, filtered: &Path, bed: &Path) -> io::Result<Option<usize>> {
-        if !self.skip_qc {
-            let result = ref_prep::prepare_reference_parallel(
-                open_reference(&self.gtf)?,
-                open_reference(&self.fasta)?,
-                File::create(filtered)?,
-                File::create(bed)?,
-                io::sink(),
-            );
-            match result {
-                Ok(counts) => return Ok(Some(counts.filtered_bed)),
-                // The combined helper also validates transcript FASTA input.
-                // Keep the GTF/BED-only path for inputs it accepted previously.
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {}
-                Err(error) => return Err(error),
-            }
-        }
-        ref_prep::filter_gtf(
-            open_reference(&self.gtf)?,
-            open_reference(&self.fasta)?,
-            File::create(filtered)?,
-        )?;
-        Ok(None)
     }
 }
 

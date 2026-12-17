@@ -19,7 +19,7 @@ use bmb_qc::samtools_idxstats::Idxstats;
 use bmb_qc::samtools_stats::{Record, Stats};
 use bmb_rnaseq_qc::bigwig::{CoverageAccumulator, write_bigwig};
 use bmb_rnaseq_qc::dupradar::{DupRadarAnnotation, DupRadarConfig};
-use bmb_rnaseq_qc::ref_prep::{extract_quoted_attr, gtf_to_bed12_records, parse_bed12};
+use bmb_rnaseq_qc::ref_prep::{extract_quoted_attr, gtf_to_bed12_records};
 use bmb_rnaseq_qc::rseqc::{DEFAULT_SATURATION_SEED, RseqcBedModel, RseqcConfig};
 use bmb_rnaseq_qc::{RnaseqBamQc, RnaseqBamQcConfig};
 use rayon::prelude::*;
@@ -39,20 +39,8 @@ pub(super) struct QcReference {
 }
 
 impl QcReference {
-    pub(super) fn load(
-        filtered: &Path,
-        bed_path: &Path,
-        bed_records: Option<usize>,
-    ) -> io::Result<Self> {
-        let records = bed_records
-            .map(|_| parse_bed12(BufReader::new(File::open(bed_path)?)))
-            .transpose()?;
-        let records = match records {
-            // The BED parser treats names starting with "track" or "browser"
-            // as directives. Preserve actual contigs with such names.
-            Some(records) if Some(records.len()) == bed_records => records,
-            _ => gtf_to_bed12_records(BufReader::new(File::open(filtered)?))?,
-        };
+    pub(super) fn load(filtered: &Path, bed_path: &Path) -> io::Result<Self> {
+        let records = gtf_to_bed12_records(BufReader::new(File::open(filtered)?))?;
         let attribute = biotype_attribute(filtered)?;
         let (bed, (dup, features)) = rayon::join(
             || RseqcBedModel::from_bed12(&records),

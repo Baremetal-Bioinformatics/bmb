@@ -15,6 +15,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use bmb_mem::HostBuf;
 use rayon::prelude::*;
@@ -173,6 +174,10 @@ pub struct SjdbInsertReport {
     pub new_junctions: usize,
     pub old_junctions: usize,
     pub new_sa_entries: u64,
+    pub prepare: Duration,
+    pub search: Duration,
+    pub merge: Duration,
+    pub sa_index: Duration,
 }
 
 /// Output of `sjdb_prepare`, ready for `sjdb_build_index`.
@@ -241,10 +246,13 @@ pub fn sjdb_insert_loci(
             new_junctions: 0,
             old_junctions: index.sjdb_n,
             new_sa_entries: 0,
+            ..SjdbInsertReport::default()
         });
     }
 
+    let start = Instant::now();
     let prepared = sjdb_prepare(sjdb_loci, index, params, out_dir)?;
+    let prepare = start.elapsed();
     if prepared.sjdb_n > params.limit_sjdb_insert_nsj {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -254,7 +262,8 @@ pub fn sjdb_insert_loci(
             ),
         ));
     }
-    let report = sjdb_build_index(index, prepared, params, is_pass2)?;
+    let mut report = sjdb_build_index(index, prepared, params, is_pass2)?;
+    report.prepare = prepare;
     params.win_bin_n = (index.n_genome / (1u64 << params.win_bin_nbits) + 1) as usize;
     Ok(report)
 }
@@ -567,6 +576,7 @@ fn sjdb_build_index(
             new_junctions: 0,
             old_junctions: 0,
             new_sa_entries: 0,
+            ..SjdbInsertReport::default()
         });
     }
 
@@ -588,12 +598,15 @@ fn sjdb_build_index(
             new_junctions: 0,
             old_junctions: prep.sjdb_n,
             new_sa_entries: 0,
+            ..SjdbInsertReport::default()
         });
     }
 
     let sjdb_n = prep.sjdb_n;
     let sjdb_length = prep.sjdb_length as usize;
     let n_gsj = sjdb_n * sjdb_length;
+
+    let start = Instant::now();
 
     // Populate reverse-complement half of `Gsj` (`sjdbBuildIndex.cpp` L30–39).
     let gsj = prep.gsj.as_mut_slice();
@@ -693,6 +706,8 @@ fn sjdb_build_index(
         });
     });
 
+    let searched = Instant::now();
+
     let chr_start_end = index.chr_start[index.n_chr_real];
     let old_n_genome = index.n_genome;
     let old_n_sa = index.n_sa;
@@ -746,6 +761,8 @@ fn sjdb_build_index(
         index.sa = new_sa;
     }
 
+    let merged = Instant::now();
+
     // Update `SAindex` in place (`sjdbBuildIndex.cpp` L213–284).
     update_sai_in_place(index, gsj_ref, ind_array, new_n_sa);
 
@@ -769,6 +786,10 @@ fn sjdb_build_index(
         new_junctions: sj_new,
         old_junctions: sjdb_n - sj_new,
         new_sa_entries: n_ind,
+        prepare: Duration::ZERO,
+        search: searched - start,
+        merge: merged - searched,
+        sa_index: merged.elapsed(),
     })
 }
 

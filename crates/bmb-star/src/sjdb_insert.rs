@@ -780,6 +780,7 @@ fn sjdb_build_index(
     index.sjdb_shift_left = prep.sjdb_shift_left;
     index.sjdb_shift_right = prep.sjdb_shift_right;
     index.sjdb_strand = prep.sjdb_strand;
+    index.sjdb_changed();
 
     Ok(SjdbInsertReport {
         total_junctions: sjdb_n,

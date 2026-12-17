@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import gzip
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -6,7 +8,7 @@ import tempfile
 import unittest
 import zipfile
 
-from rnaseq_val_compare import bam_header_norm, compare_bam_headers, saturation_endpoint
+from rnaseq_val_compare import bam_header_norm, compare_bam_headers, compare, saturation_endpoint
 
 
 class BamHeaderTests(unittest.TestCase):
@@ -31,6 +33,33 @@ class BamHeaderTests(unittest.TestCase):
         for g, o in [(base, base), (base + star * 2, base), (base + star, base + star)]:
             with self.assertRaises(ValueError):
                 compare_bam_headers(g, o, False)
+
+
+class SalmonTests(unittest.TestCase):
+    def test_masks_only_run_fields_and_compares_decoded_rds(self):
+        meta = {"num_mapped": 12, "start_time": "start", "end_time": "end",
+                "peak_rss_kb": 9, "total_time_seconds": 1.2}
+        log = b"start: one\nend:   two\ncompatible rate: 85.0000%\n"
+        with tempfile.TemporaryDirectory() as temp:
+            golden, ours = Path(temp) / "golden", Path(temp) / "ours"
+            golden.write_text(json.dumps(meta, indent=2))
+            ours.write_text(json.dumps(dict(meta, total_time_seconds=2.3, peak_rss_kb=10), indent=2))
+            rel = "star_salmon/S/aux_info/meta_info.json"
+            self.assertEqual(compare(rel, golden, ours, "samtools")[0], "norm:salmon-meta")
+            ours.write_text(json.dumps(dict(meta, total_time_seconds=2.3, num_mapped=13), indent=2))
+            self.assertEqual(compare(rel, golden, ours, "samtools")[0], "DIFF")
+            rel = "star_salmon/S/logs/salmon_quant.log"
+            golden.write_bytes(log)
+            ours.write_bytes(log.replace(b"one", b"three"))
+            self.assertEqual(compare(rel, golden, ours, "samtools")[0], "norm:salmon-log")
+            ours.write_bytes(log.replace(b"85.", b"86."))
+            self.assertEqual(compare(rel, golden, ours, "samtools")[0], "DIFF")
+            rel = "star_salmon/salmon.merged.gene.SummarizedExperiment.rds"
+            golden.write_bytes(gzip.compress(b"X\n" * 50_000, mtime=1))
+            ours.write_bytes(gzip.compress(b"X\n" * 50_000, mtime=2))
+            self.assertEqual(compare(rel, golden, ours, "samtools")[0], "gz-bytes")
+            ours.write_bytes(gzip.compress(b"X\n" * 50_000 + b"0", mtime=2))
+            self.assertEqual(compare(rel, golden, ours, "samtools"), ("DIFF", "decoded XDR differs at byte 100000"))
 
 
 class ResidualGateTests(unittest.TestCase):

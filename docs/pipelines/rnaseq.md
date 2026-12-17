@@ -87,12 +87,22 @@ rnaseq-out/
   star_salmon/
     log/<sample>.Log.final.out, <sample>.SJ.out.tab
     <sample>/quant.sf, quant.genes.sf, lib_format_counts.json, aux_info/
+    <sample>/cmd_info.json, aux_info/meta_info.json
+    <sample>/libParams/flenDist.txt, logs/salmon_quant.log
     salmon.merged.*.tsv           all ten gene and transcript tables (tximport)
+    salmon.merged.{gene,transcript}.SummarizedExperiment.rds
     <sample>.markdup.sorted.bam, .bai
     picard_metrics/               MarkDuplicates metrics
     samtools_stats/               stats, flagstat, idxstats
     bigwig/, rseqc/, dupradar/, featurecounts/
 ```
+
+The Salmon reports record the staged filenames, fragment-length distribution, alignment
+and quantification counts, and run timing and peak memory. The two RDS files contain the
+merged assays and sample and feature metadata. In single-sample mode, sample metadata
+uses the read paths as given and keeps the requested strandedness, including `auto`.
+RDS writing supports ASCII tables and reports an error if it encounters an unsupported
+table or cannot match the assay IDs to the metadata.
 
 Trimmed FASTQs stay in memory and are not published. StringTie and the MultiQC report are not
 produced, nor are FastQC's HTML and zip files.

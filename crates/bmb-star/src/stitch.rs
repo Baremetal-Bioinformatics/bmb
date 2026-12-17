@@ -954,16 +954,21 @@ fn highest_score(
 /// of seed A with the best score, its motif, and the motif's penalty.
 ///
 /// `read`, `donor` and `acceptor` give the base at a shift: the read's, and the genome's on
-/// the side of A and of B. The read matches `acceptor` at every shift past `r_gap`, which is
-/// inside seed B. An intron has a motif, with penalties from its parameters.
+/// the side of A and of B. An intron has a motif, with penalties from its parameters.
+///
+/// Shifts past `r_gap` are inside seed B. Where that matches the genome, they can only lower the
+/// score, and need no look. `b_matches` tells whether it does: the places of a short seed include
+/// some where the genome has an N or ends after fewer bases.
 fn best_break(
     read: impl Fn(i64) -> u8,
     donor: impl Fn(i64) -> u8,
     acceptor: impl Fn(i64) -> u8,
     shifts: Range<i64>,
     r_gap: i64,
+    b_matches: impl FnOnce() -> bool,
     intron: Option<&StarParams>,
 ) -> (i64, i32, i32) {
+    let mut b_matches = Some(b_matches);
     let least = |params: &StarParams| {
         params.score_gap_gcag.max(params.score_gap_atac).max(params.score_gap_noncan).max(0)
     };
@@ -973,7 +978,6 @@ fn best_break(
     let mut shift = shifts.start;
     loop {
         let (rb, ga, gb) = (read(shift), donor(shift), acceptor(shift));
-        debug_assert!(shift <= r_gap || rb == gb, "seed B does not match the genome");
         if rb == ga && rb != gb {
             score += SCORE_MATCH;
         }
@@ -997,8 +1001,7 @@ fn best_break(
                 best_score = score + penalty;
                 best = (shift, motif, penalty);
             }
-        } else if shift >= r_gap {
-            // From here the score only falls, so no later shift can win.
+        } else if shift >= r_gap && b_matches.take().is_some_and(|b_matches| b_matches()) {
             break;
         }
 
@@ -1149,6 +1152,10 @@ fn stitch_align_to_transcript(
                     |shift| index.g_at(g_b_start1 + shift),
                     j_r1..r_b_end as i64 - r_a_end as i64,
                     r_gap,
+                    || {
+                        let genome = GENOME_GUARD_LEN + g_b_start as usize;
+                        r_seq[r_b_start..][..l] == index.genome_raw()[genome..][..l]
+                    },
                     (del >= params.align_intron_min).then_some(params),
                 );
 
@@ -1794,6 +1801,9 @@ mod tests {
                 if shift > r_gap || below(3) > 0 {
                     acceptor[at] = read[at];
                 }
+                if round % 5 == 0 && shift > r_gap && below(8) == 0 {
+                    acceptor[at] = below(6) as u8;
+                }
                 if shift <= 0 || below(2) > 0 {
                     donor[at] = read[at];
                 }
@@ -1806,6 +1816,7 @@ mod tests {
                 |shift| at(&acceptor, shift),
                 first..end,
                 r_gap,
+                || (r_gap + 1..end).all(|shift| at(&read, shift) == at(&acceptor, shift)),
                 is_intron.then_some(&params),
             );
             let sides = (&read[..], &donor[..], &acceptor[..]);

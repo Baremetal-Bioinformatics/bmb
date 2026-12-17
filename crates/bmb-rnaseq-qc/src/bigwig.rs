@@ -9,6 +9,7 @@ use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use bmb_io::bam::RecordView;
 use bmb_io::deflate::ZlibDeflater;
 use bmb_io::inflate::inflate;
+use rayon::prelude::*;
 
 const BIG_WIG_MAGIC: u32 = 0x888F_FC26;
 const BPT_MAGIC: u32 = 0x78CA_8C91;
@@ -277,6 +278,53 @@ fn zlib_compress_level6(deflater: &mut ZlibDeflater, input: &[u8], out: &mut Vec
     deflater.compress(input, out);
     let checksum = adler32(input);
     out.extend_from_slice(&checksum.to_be_bytes());
+}
+
+/// Compress every block on the current rayon pool, in order. `encode` fills the
+/// block's bytes and returns its extent. Also returns the longest block.
+fn compress_blocks<T: Send>(
+    blocks: impl IndexedParallelIterator<Item = T>,
+    encode: impl Fn(T, &mut Vec<u8>) -> RTreeBounds + Sync,
+) -> (Vec<(RTreeBounds, Vec<u8>)>, usize) {
+    let blocks: Vec<_> = blocks
+        .map_init(
+            || (ZlibDeflater::new(6), Vec::new()),
+            |(deflater, raw), block| {
+                raw.clear();
+                let bounds = encode(block, raw);
+                let mut compressed = Vec::new();
+                zlib_compress_level6(deflater, raw, &mut compressed);
+                (bounds, compressed, raw.len())
+            },
+        )
+        .collect();
+    let longest = blocks.iter().map(|b| b.2).max().unwrap_or(0);
+    let blocks = blocks.into_iter().map(|(b, data, _)| (b, data)).collect();
+    (blocks, longest)
+}
+
+/// Write compressed blocks one after another and return their index entries.
+fn write_blocks<W: Write + Seek>(
+    w: &mut W,
+    blocks: Vec<(RTreeBounds, Vec<u8>)>,
+) -> io::Result<Vec<RTreeLeaf>> {
+    let mut data_offset = w.stream_position()?;
+    blocks
+        .into_iter()
+        .map(|(b, data)| {
+            w.write_all(&data)?;
+            let leaf = RTreeLeaf {
+                start_chrom: b.start_chrom,
+                start_base: b.start_base,
+                end_chrom: b.end_chrom,
+                end_base: b.end_base,
+                data_offset,
+                data_size: data.len() as u64,
+            };
+            data_offset += leaf.data_size;
+            Ok(leaf)
+        })
+        .collect()
 }
 
 /// Compute `totalSummary` over sorted non-empty contigs.
@@ -695,8 +743,8 @@ fn write_cir_tree<W: Write>(
 /// Count exact number of zoom records that `build_zoom0(contigs, reduction)` produces,
 /// matching Kent `bedGraphToBigWig.c::writeSections` (`resSizes[resTry]`).
 fn count_zoom_records(contigs: &[(String, u32, Vec<BedGraphItem>)], reduction: u32) -> u64 {
-    let mut count: u64 = 0;
-    for (_, chrom_size, items) in contigs {
+    contigs.par_iter().map(|(_, chrom_size, items)| {
+        let mut count: u64 = 0;
         let mut have_end = false;
         let mut end_pos: u32 = 0;
         for it in items {
@@ -713,11 +761,13 @@ fn count_zoom_records(contigs: &[(String, u32, Vec<BedGraphItem>)], reduction: u
                 end_pos = s.saturating_add(reduction).min(*chrom_size);
             }
         }
-    }
-    count
+        count
+    })
+    .sum()
 }
 
 /// Write a UCSC bigWig v4 file from C-locale sorted non-empty `(chrom_name, chrom_size, items)`.
+/// Blocks are compressed on the current rayon pool.
 pub fn write_bigwig<W: Write + Seek>(
     contigs: &[(String, u32, Vec<BedGraphItem>)],
     out: W,
@@ -744,46 +794,38 @@ pub fn write_bigwig<W: Write + Seek>(
     }
     w.write_all(&section_count.to_le_bytes())?;
 
-    let mut deflater = ZlibDeflater::new(6);
-    let mut raw_buf = Vec::with_capacity(24 + ITEMS_PER_SLOT * 12);
-    let mut cmp_buf = Vec::with_capacity(24 + ITEMS_PER_SLOT * 12);
-    let mut full_leaves = Vec::with_capacity(section_count as usize);
-    let mut max_uncomp_size: u32 = (ITEMS_PER_SLOT * 32) as u32;
-
-    for (cid, (_, _, items)) in contigs.iter().enumerate() {
-        let chrom_id = cid as u32;
-        for chunk in items.chunks(ITEMS_PER_SLOT) {
-            let chrom_start = chunk.first().unwrap().start;
-            let chrom_end = chunk.last().unwrap().end;
-            raw_buf.clear();
-            raw_buf.extend_from_slice(&chrom_id.to_le_bytes());
-            raw_buf.extend_from_slice(&chrom_start.to_le_bytes());
-            raw_buf.extend_from_slice(&chrom_end.to_le_bytes());
-            raw_buf.extend_from_slice(&0u32.to_le_bytes()); // itemStep
-            raw_buf.extend_from_slice(&0u32.to_le_bytes()); // itemSpan
-            raw_buf.push(1u8); // type = bedGraph
-            raw_buf.push(0u8); // reserved
-            raw_buf.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
-            for it in chunk {
-                raw_buf.extend_from_slice(&it.start.to_le_bytes());
-                raw_buf.extend_from_slice(&it.end.to_le_bytes());
-                raw_buf.extend_from_slice(&(it.value as f32).to_le_bytes());
-            }
-            max_uncomp_size = max_uncomp_size.max(raw_buf.len() as u32);
-            zlib_compress_level6(&mut deflater, &raw_buf, &mut cmp_buf);
-
-            let data_offset = w.stream_position()?;
-            w.write_all(&cmp_buf)?;
-            full_leaves.push(RTreeLeaf {
-                start_chrom: chrom_id,
-                start_base: chrom_start,
-                end_chrom: chrom_id,
-                end_base: chrom_end,
-                data_offset,
-                data_size: cmp_buf.len() as u64,
-            });
+    let sections: Vec<(u32, &[BedGraphItem])> = contigs
+        .iter()
+        .enumerate()
+        .flat_map(|(cid, (_, _, items))| {
+            items.chunks(ITEMS_PER_SLOT).map(move |chunk| (cid as u32, chunk))
+        })
+        .collect();
+    let (blocks, longest) = compress_blocks(sections.into_par_iter(), |(chrom_id, chunk), raw| {
+        let start_base = chunk.first().unwrap().start;
+        let end_base = chunk.last().unwrap().end;
+        raw.extend_from_slice(&chrom_id.to_le_bytes());
+        raw.extend_from_slice(&start_base.to_le_bytes());
+        raw.extend_from_slice(&end_base.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes()); // itemStep
+        raw.extend_from_slice(&0u32.to_le_bytes()); // itemSpan
+        raw.push(1u8); // type = bedGraph
+        raw.push(0u8); // reserved
+        raw.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        for it in chunk {
+            raw.extend_from_slice(&it.start.to_le_bytes());
+            raw.extend_from_slice(&it.end.to_le_bytes());
+            raw.extend_from_slice(&(it.value as f32).to_le_bytes());
         }
-    }
+        RTreeBounds {
+            start_chrom: chrom_id,
+            start_base,
+            end_chrom: chrom_id,
+            end_base,
+        }
+    });
+    let mut max_uncomp_size = ((ITEMS_PER_SLOT * 32) as u32).max(longest as u32);
+    let full_leaves = write_blocks(&mut w, blocks)?;
 
     // 3. Write full-resolution R-tree.
     let full_index_offset = w.stream_position()?;
@@ -814,7 +856,6 @@ pub fn write_bigwig<W: Write + Seek>(
         }
 
         let mut prev_zoom: Vec<ZoomRecord> = Vec::new();
-        let mut z_raw_buf = Vec::with_capacity(ITEMS_PER_SLOT * 32);
         let mut cur_red = initial_reduction;
 
         for z_idx in 0..MAX_ZOOM_LEVELS {
@@ -832,35 +873,29 @@ pub fn write_bigwig<W: Write + Seek>(
             let zoom_count = cur_zoom.len() as u32;
             w.write_all(&zoom_count.to_le_bytes())?;
 
-            let mut zoom_leaves = Vec::with_capacity(cur_zoom.len().div_ceil(ITEMS_PER_SLOT));
-            for chunk in cur_zoom.chunks(ITEMS_PER_SLOT) {
-                z_raw_buf.clear();
-                for r in chunk {
-                    z_raw_buf.extend_from_slice(&r.chrom_id.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.start.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.end.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.valid_count.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.min_val.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.max_val.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.sum_data.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.sum_squares.to_le_bytes());
-                }
-                max_uncomp_size = max_uncomp_size.max(z_raw_buf.len() as u32);
-                zlib_compress_level6(&mut deflater, &z_raw_buf, &mut cmp_buf);
-
-                let data_offset = w.stream_position()?;
-                w.write_all(&cmp_buf)?;
-                let first = chunk.first().unwrap();
-                let last = chunk.last().unwrap();
-                zoom_leaves.push(RTreeLeaf {
-                    start_chrom: first.chrom_id,
-                    start_base: first.start,
-                    end_chrom: last.chrom_id,
-                    end_base: last.end,
-                    data_offset,
-                    data_size: cmp_buf.len() as u64,
+            let (blocks, longest) =
+                compress_blocks(cur_zoom.par_chunks(ITEMS_PER_SLOT), |chunk, raw| {
+                    for r in chunk {
+                        raw.extend_from_slice(&r.chrom_id.to_le_bytes());
+                        raw.extend_from_slice(&r.start.to_le_bytes());
+                        raw.extend_from_slice(&r.end.to_le_bytes());
+                        raw.extend_from_slice(&r.valid_count.to_le_bytes());
+                        raw.extend_from_slice(&r.min_val.to_le_bytes());
+                        raw.extend_from_slice(&r.max_val.to_le_bytes());
+                        raw.extend_from_slice(&r.sum_data.to_le_bytes());
+                        raw.extend_from_slice(&r.sum_squares.to_le_bytes());
+                    }
+                    let first = chunk.first().unwrap();
+                    let last = chunk.last().unwrap();
+                    RTreeBounds {
+                        start_chrom: first.chrom_id,
+                        start_base: first.start,
+                        end_chrom: last.chrom_id,
+                        end_base: last.end,
+                    }
                 });
-            }
+            max_uncomp_size = max_uncomp_size.max(longest as u32);
+            let zoom_leaves = write_blocks(&mut w, blocks)?;
 
             let zoom_index_offset = w.stream_position()?;
             write_cir_tree(

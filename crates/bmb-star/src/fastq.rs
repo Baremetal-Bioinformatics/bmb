@@ -368,6 +368,7 @@ impl ReadBatchSource for InMemoryReadPairSource {
 }
 
 /// In-memory source of pre-encoded [`EncodedRead`] records (zero re-encoding between Pass 1 and Pass 2).
+#[derive(Clone)]
 pub struct InMemoryEncodedSource {
     reads: Vec<EncodedRead>,
     cursor: usize,

@@ -25,12 +25,32 @@ use bmb_star::runner::{
     run_star_to_disk_with_options,
 };
 use bmb_star::seed::{
-    CpuSeedBatcher, EncodedRead, SeedResult, WaveSeedWorkspace, compare_seq_to_genome,
+    CpuSeedBatcher, EncodedRead, SeedResult, WaveReadBatch, WaveSeedBatcher, WaveSeedWorkspace, compare_seq_to_genome,
     mmp_search_single, seed_read,
 };
 use bmb_star::sink::CollectingAlignSink;
 use bmb_star::sjdb_insert::{SjdbLoci, sjdb_insert_loci};
 use bmb_star::transcriptome::Mt19937;
+
+/// CPU seeding with batches spread over several wavefront threads.
+struct SeveralWorkers;
+
+impl WaveSeedBatcher for SeveralWorkers {
+    fn search_wave(
+        &self,
+        index: &StarIndex,
+        params: &StarParams,
+        batch: &WaveReadBatch<'_>,
+        queries: &[bmb_gpu::StarSeedQuery],
+        hits: &mut [bmb_gpu::StarSeedHit],
+    ) -> Result<f32, bmb_gpu::GpuError> {
+        CpuSeedBatcher.search_wave(index, params, batch, queries, hits)
+    }
+
+    fn workers(&self) -> usize {
+        3
+    }
+}
 
 fn assert_wave_seeds_for_fastq(index: &StarIndex, params: &StarParams) {
     let mut source = DiskFastxSource::new(params.read_files_in.clone()).unwrap();
@@ -1246,12 +1266,15 @@ fn transcriptome_sam_plus_minus_strands_ban_single_end_and_sink_parity() {
         .unwrap();
     let mut encoded_source = InMemoryEncodedSource::new(encoded);
     mem_source.rewind().unwrap();
-    for source in [
-        &mut mem_source as &mut dyn ReadBatchSource,
-        &mut encoded_source,
+    let mut again = encoded_source.clone();
+    for (source, backend) in [
+        (&mut mem_source as &mut dyn ReadBatchSource, &CpuSeedBatcher as &dyn WaveSeedBatcher),
+        (&mut encoded_source, &CpuSeedBatcher),
+        (&mut again, &SeveralWorkers),
     ] {
         assert!(source.as_sendable().is_some());
         let mut wave_params = cpu_params.clone();
+        wave_params.run_thread_n = 3;
         let mut wave_index = StarIndex::load(&idx_dir, &mut wave_params).unwrap();
         let mut wave_sink = CollectingAlignSink::with_raw_bam();
         let summary = run_alignment_with_options(
@@ -1262,7 +1285,7 @@ fn transcriptome_sam_plus_minus_strands_ban_single_end_and_sink_parity() {
             false,
             MappingOptions {
                 batch_size: NonZeroUsize::MIN,
-                wavefront: Some(&CpuSeedBatcher),
+                wavefront: Some(backend),
             },
         )
         .unwrap();

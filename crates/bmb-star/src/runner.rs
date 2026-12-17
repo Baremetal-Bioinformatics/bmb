@@ -260,8 +260,10 @@ impl MappingBatch {
 }
 
 /// Prefetched input, wavefront seeding, and ordered mapping/sink each own their batch.
-/// Rendezvous channels bound work ahead to one batch per stage and propagate
-/// downstream cancellation when the receiver is dropped.
+/// The backend's workers take batches in turn and the mapper collects them in
+/// the same turn, so batches stay in input order. Rendezvous channels bound work
+/// ahead to one batch per thread and propagate downstream cancellation when
+/// the receivers are dropped.
 fn map_pipelined_batches<R>(
     source: &mut (dyn ReadBatchSource + Send),
     mut reader: BatchReader,
@@ -270,13 +272,17 @@ fn map_pipelined_batches<R>(
     backend: Option<&dyn WaveSeedBatcher>,
     consume: impl FnOnce(&mut dyn FnMut(&mut MappingBatch) -> io::Result<bool>) -> io::Result<R>,
 ) -> io::Result<R> {
+    let workers = backend.map_or(1, |backend| {
+        backend.workers().clamp(1, params.run_thread_n.max(1))
+    });
     thread::scope(|scope| {
-        let (read_tx, read_rx) = mpsc::sync_channel(0);
-        let (reads_return, reads_reuse) = mpsc::sync_channel(2);
+        let (read_tx, read_rx): (Vec<_>, Vec<_>) =
+            (0..workers).map(|_| mpsc::sync_channel(0)).unzip();
+        let (reads_return, reads_reuse) = mpsc::sync_channel(workers + 1);
         thread::Builder::new()
             .name("star-read".into())
             .spawn_scoped(scope, move || {
-                loop {
+                for read_tx in read_tx.iter().cycle() {
                     let mut batch = MappingBatch {
                         reads: reads_reuse.try_recv().unwrap_or_default(),
                         ..MappingBatch::default()
@@ -296,36 +302,45 @@ fn map_pipelined_batches<R>(
                 }
             })?;
 
-        let (seeds_return, seeds_reuse) = mpsc::sync_channel(2);
+        let mut seeds_return = Vec::new();
         let ready = if let Some(backend) = backend {
-            let (seed_tx, seed_rx) = mpsc::sync_channel(0);
-            thread::Builder::new()
-                .name("star-wavefront".into())
-                .spawn_scoped(scope, move || {
-                    let mut workspace = WaveSeedWorkspace::default();
-                    for batch in read_rx {
-                        let prepared = batch.and_then(|mut batch| {
-                            batch.seeds = seeds_reuse.try_recv().unwrap_or_default();
-                            batch.seed_wavefront(backend, &mut workspace, index, params)?;
-                            Ok(batch)
-                        });
-                        let failed = prepared.is_err();
-                        if seed_tx.send(prepared).is_err() || failed {
-                            break;
+            let mut ready = Vec::with_capacity(workers);
+            for read_rx in read_rx {
+                let (seed_tx, seed_rx) = mpsc::sync_channel(0);
+                let (seeds_tx, seeds_reuse) = mpsc::sync_channel(1);
+                ready.push(seed_rx);
+                seeds_return.push(seeds_tx);
+                thread::Builder::new()
+                    .name("star-wavefront".into())
+                    .spawn_scoped(scope, move || {
+                        let mut workspace = WaveSeedWorkspace::default();
+                        for batch in read_rx {
+                            let prepared = batch.and_then(|mut batch| {
+                                batch.seeds = seeds_reuse.try_recv().unwrap_or_default();
+                                batch.seed_wavefront(backend, &mut workspace, index, params)?;
+                                Ok(batch)
+                            });
+                            let failed = prepared.is_err();
+                            if seed_tx.send(prepared).is_err() || failed {
+                                break;
+                            }
                         }
-                    }
-                })?;
-            seed_rx
+                    })?;
+            }
+            ready
         } else {
             read_rx
         };
 
+        let mut turn = 0;
         consume(&mut |batch| {
             let _ = reads_return.try_send(std::mem::take(&mut batch.reads));
-            if backend.is_some() {
+            if let Some(seeds_return) = seeds_return.get(turn) {
                 let _ = seeds_return.try_send(std::mem::take(&mut batch.seeds));
             }
-            match ready.recv() {
+            let next = ready[turn].recv();
+            turn = (turn + 1) % workers;
+            match next {
                 Ok(prepared) => {
                     *batch = prepared?;
                     Ok(true)

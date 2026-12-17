@@ -27,7 +27,7 @@ impl Record<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Barcode {
     pub bases: Vec<[u64; 6]>,
     pub quals: Vec<[u64; 257]>,
@@ -80,6 +80,7 @@ impl Barcode {
 
 /// Streaming default-mode accumulator. No region, flag, read-group or length
 /// filters are applied by the pinned command.
+#[derive(Clone)]
 pub struct Stats {
     pub(super) chk: [u32; 3],
     pub(super) nbases: usize,
@@ -110,6 +111,8 @@ pub struct Stats {
     pub(super) cigar_bases: u64,
     pub(super) nm: u64,
     pub(super) mapq: [u64; 256],
+    /// Reads left out of `mapq` only because they are marked duplicate.
+    dup_mapq: [u64; 256],
     pub(super) isize: Vec<[u64; 3]>,
     pub(super) indels: [[u64; 2]; 300],
     pub(super) cycles: Vec<[u64; 4]>,
@@ -159,6 +162,7 @@ impl Stats {
             cigar_bases: 0,
             nm: 0,
             mapq: [0; 256],
+            dup_mapq: [0; 256],
             isize: vec![[0; 3]; 8001],
             indels: [[0; 2]; 300],
             cycles: vec![[0; 4]; 301],
@@ -171,6 +175,17 @@ impl Stats {
             cigar: Vec::new(),
             packed_scratch: Vec::new(),
         }
+    }
+    /// What the same records would have given with no duplicate flag set, as
+    /// before duplicate marking.
+    pub fn without_duplicates(&self) -> Self {
+        let mut stats = self.clone();
+        stats.dup = 0;
+        stats.duplen = 0;
+        for (all, dup) in stats.mapq.iter_mut().zip(&mut stats.dup_mapq) {
+            *all += std::mem::take(dup);
+        }
+        stats
     }
     /// Account for one record, preserving upstream's counter/filter ordering.
     pub fn add(&mut self, r: &Record<'_>) -> io::Result<()> {
@@ -231,8 +246,9 @@ impl Stats {
         if let Some(g) = group {
             self.maxlen[g + 1] = self.maxlen[g + 1].max(readlen);
         }
-        if f & (4 | 0x100 | 0x800 | 0x200 | 0x400) == 0 {
-            self.mapq[r.mapq as usize] += 1;
+        if f & (4 | 0x100 | 0x800 | 0x200) == 0 {
+            let mapq = if f & 0x400 == 0 { &mut self.mapq } else { &mut self.dup_mapq };
+            mapq[r.mapq as usize] += 1;
         }
         let paired_mapped = f & 1 != 0 && f & (4 | 8) == 0;
         let mut gc = 0;

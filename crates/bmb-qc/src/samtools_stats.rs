@@ -318,6 +318,46 @@ mod tests {
     };
     use std::io::Write;
     #[test]
+    fn without_duplicates_matches_the_records_before_marking() {
+        let flags = [0x43, 0x93, 0x443, 0x493, 0x543, 0xc43, 0x643, 0x445, 0x400, 0];
+        let stats = |clear: u16| {
+            let mut stats = Stats::new();
+            let mut flagstat = crate::samtools_flagstat::Flagstat::new();
+            for (i, flag) in flags.into_iter().enumerate() {
+                let flag = flag & !clear;
+                let mapq = [60, 3][i % 2];
+                flagstat.add(flag, 0, 0, mapq);
+                stats
+                    .add(&Record {
+                        name: b"read",
+                        packed: &[0x12, 0x48],
+                        quals: &[30; 4],
+                        cigar: &[4 << 4],
+                        tid: 0,
+                        pos: i as i64,
+                        mate_tid: 0,
+                        mate_pos: 20,
+                        tlen: 24,
+                        flag,
+                        mapq,
+                        nm: Some(0),
+                        barcode: [None; 4],
+                        barqual: [None; 4],
+                    })
+                    .unwrap();
+            }
+            (stats, flagstat)
+        };
+        let render = |stats: Stats| stats.render("in.bam", "ref.fa").unwrap();
+        let (marked, marked_flagstat) = stats(0);
+        let (before, before_flagstat) = stats(0x400);
+        assert_eq!(marked_flagstat.without_duplicates(), before_flagstat);
+        assert_eq!(render(marked.without_duplicates()), render(before.clone()));
+        assert_eq!(render(before.without_duplicates()), render(before.clone()));
+        assert_ne!(render(marked), render(before));
+    }
+
+    #[test]
     fn bam_adapter_promotes_cg_and_keeps_packed_padding_without_loading_reference() {
         let dir = std::env::temp_dir().join(format!("bmb-bam-adapter-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

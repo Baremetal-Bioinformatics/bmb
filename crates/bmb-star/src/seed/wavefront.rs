@@ -53,6 +53,13 @@ pub trait WaveSeedBatcher: Send + Sync {
     fn register_index<'a>(&self, _index: &'a StarIndex) -> Vec<HostRegistration<'a>> {
         Vec::new()
     }
+
+    /// Batches worth seeding at once, each on its own thread. Scheduling and
+    /// applying a wave is single-threaded, so one thread can leave the device
+    /// idle between waves.
+    fn workers(&self) -> usize {
+        1
+    }
 }
 
 impl WaveSeedBatcher for CpuSeedBatcher {
@@ -160,6 +167,11 @@ impl WaveSeedBatcher for GpuSeedBatcher {
             .map(HostRegistration::new)
             .into()
     }
+
+    fn workers(&self) -> usize {
+        // Measured on an M5 Ultra only.
+        if cfg!(feature = "metal") { 4 } else { 1 }
+    }
 }
 
 /// Compare every GPU hit to the CPU before allowing the wavefront to advance.
@@ -190,6 +202,10 @@ impl WaveSeedBatcher for VerifyingGpuSeedBatcher {
 
     fn register_index<'a>(&self, index: &'a StarIndex) -> Vec<HostRegistration<'a>> {
         self.0.register_index(index)
+    }
+
+    fn workers(&self) -> usize {
+        self.0.workers()
     }
 }
 

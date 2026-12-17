@@ -5,6 +5,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use bmb_count::{Annotation, CountOptions, FeatureCountsAccumulator};
 use bmb_io::bam::{self, Header, RecordSet, RecordView};
@@ -119,25 +120,9 @@ impl<'a> Pipeline<'a> {
         let order = sort_order(&genomic, pool)?;
         let header = sorted_header(genomic.header.clone())?;
 
-        let mut stats = SamtoolsStats::new(&header);
-        let encoded = thread::scope(|scope| {
-            let stats = scope.spawn(|| {
-                order.iter().try_for_each(|&(_, i)| {
-                    let raw = genomic.record(i);
-                    stats.add(raw, RecordView::new(raw)?)
-                })
-            });
-            let encoded = pool.install(|| encode_in_order(&header, &genomic, &order));
-            stats.join().expect("samtools stats thread panicked")?;
-            encoded
-        })?;
+        let encoded = pool.install(|| encode_in_order(&header, &genomic, &order))?;
         drop(order);
         drop(genomic);
-        stats.write(
-            &self.root.join("samtools_stats"),
-            &format!("{}.sorted.bam", self.sample),
-            self.reference_name,
-        )?;
         RecordSet::from_stream(encoded)
     }
 
@@ -146,10 +131,8 @@ impl<'a> Pipeline<'a> {
         let sorted = shards.dir.join(format!("{}.sorted.nspill", self.sample));
         let mut writer = StreamWriter::create(&sorted, self.threads)?;
         header.write(&mut writer)?;
-        let mut stats = SamtoolsStats::new(&header);
         let mut fanout = Fanout::new(self.threads);
         fanout.add("sorted spill", Encoded(&mut writer));
-        fanout.add("samtools stats", Each(|raw: &[u8], rec: RecordView<'_>| stats.add(raw, rec)));
         fanout.run_stream(|emit| {
             let mut batch = Vec::new();
             shards.merge(|raw| {
@@ -162,11 +145,6 @@ impl<'a> Pipeline<'a> {
             emit(&mut batch)
         })?;
         writer.finish()?;
-        stats.write(
-            &self.root.join("samtools_stats"),
-            &format!("{}.sorted.bam", self.sample),
-            self.reference_name,
-        )?;
         Ok(sorted)
     }
 
@@ -196,11 +174,12 @@ impl<'a> Pipeline<'a> {
         sorted: PathBuf,
         reference: Option<&QcReference>,
         strand: u8,
+        pool: &rayon::ThreadPool,
     ) -> io::Result<()> {
         let options = self.mark_options(vec![sorted]);
         let compat = MarkdupCompat::Picard350;
         let header = files_header_with_compat(&options, compat)?;
-        self.write_records(&header, reference, strand, |fanout| {
+        self.write_records(&header, reference, strand, pool, |fanout| {
             fanout.run_stream(|emit| {
                 mark_files_stream_only_with_compat(&options, compat, emit).map(|_| ())
             })?;
@@ -213,9 +192,10 @@ impl<'a> Pipeline<'a> {
         marked: RecordSet,
         reference: Option<&QcReference>,
         strand: u8,
+        pool: &rayon::ThreadPool,
     ) -> io::Result<()> {
         let header = marked.header.clone();
-        self.write_records(&header, reference, strand, move |fanout| {
+        self.write_records(&header, reference, strand, pool, move |fanout| {
             fanout.run_set(&marked)
         })
     }
@@ -225,6 +205,7 @@ impl<'a> Pipeline<'a> {
         header: &Header,
         reference: Option<&QcReference>,
         strand: u8,
+        pool: &rayon::ThreadPool,
         feed: impl FnOnce(Fanout<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut bam = IndexedBam::create(&self.root.join(&self.bam_name), self.threads)?;
@@ -293,36 +274,44 @@ impl<'a> Pipeline<'a> {
             }));
         }
         feed(fanout)?;
-        bam.finish(&self.root.join(format!("{}.bai", self.bam_name)))?;
-        stats.write(
-            &self.root.join("samtools_stats"),
-            &self.bam_name,
-            self.reference_name,
-        )?;
+
+        let stats_dir = self.root.join("samtools_stats");
+        let unmarked_name = format!("{}.sorted.bam", self.sample);
+        let mut outputs = Outputs::default();
+        outputs.add("BAM index", || {
+            bam.finish(&self.root.join(format!("{}.bai", self.bam_name)))
+        });
+        // nf-core also runs samtools on the BAM from before duplicate marking.
+        // It holds the same records in the same order, without the flag.
+        let unmarked = stats.without_duplicates();
+        for (stats, bam) in [(unmarked, unmarked_name.as_str()), (stats, self.bam_name.as_str())] {
+            let dir = &stats_dir;
+            outputs.add("samtools stats", move || stats.write(dir, bam, self.reference_name));
+        }
         if let Some(qc) = qc {
-            let qc = qc.finish()?;
             let bigwig_dir = self.root.join("bigwig");
             fs::create_dir_all(&bigwig_dir)?;
-            write_bigwig(
-                &qc.coverage,
-                File::create(bigwig_dir.join(format!("{}.bigWig", self.sample)))?,
-            )?;
-            if let Some(stranded) = stranded {
-                for (accumulator, suffix) in stranded.into_iter().zip(["forward", "reverse"]) {
-                    write_bigwig(
-                        &accumulator.finish(),
-                        File::create(bigwig_dir.join(format!("{}.{suffix}.bigWig", self.sample)))?,
-                    )?;
-                }
+            let (coverage, rseqc, dupradar) = qc.into_consumers();
+            let stranded = stranded.into_iter().flatten().zip([".forward", ".reverse"]);
+            for (coverage, suffix) in std::iter::once((coverage, "")).chain(stranded) {
+                let path = bigwig_dir.join(format!("{}{suffix}.bigWig", self.sample));
+                outputs.add("bigWig", move || {
+                    write_bigwig(&coverage.finish(), File::create(path)?).map(|_| ())
+                });
             }
-            let rseqc_dir = self.root.join("rseqc");
-            qc.rseqc.write_nfcore_tree(&rseqc_dir, self.sample)?;
-            qc.dupradar.write_nfcore_tree(&self.root.join("dupradar"))?;
+            outputs.add("RSeQC", || {
+                rseqc.finish()?.write_nfcore_tree(&self.root.join("rseqc"), self.sample)
+            });
+            outputs.add("dupRadar", || {
+                dupradar.finish().write_nfcore_tree(&self.root.join("dupradar"))
+            });
         }
         if let Some((counts, reference)) = counts.zip(reference) {
-            self.write_featurecounts(counts, reference, strand)?;
+            outputs.add("featureCounts", move || {
+                self.write_featurecounts(counts, reference, strand)
+            });
         }
-        Ok(())
+        outputs.write(pool)
     }
 
     fn write_featurecounts(
@@ -362,6 +351,35 @@ impl<'a> Pipeline<'a> {
             self.sample,
             &dir.join(self.sample),
         )?;
+        Ok(())
+    }
+}
+
+type Output<'a> = Box<dyn FnOnce() -> io::Result<()> + Send + 'a>;
+
+/// Output files that depend on the finished record stream but not on each other.
+#[derive(Default)]
+struct Outputs<'a>(Vec<(&'static str, Output<'a>)>);
+
+impl<'a> Outputs<'a> {
+    fn add(&mut self, name: &'static str, output: impl FnOnce() -> io::Result<()> + Send + 'a) {
+        self.0.push((name, Box::new(output)));
+    }
+
+    fn write(self, pool: &rayon::ThreadPool) -> io::Result<()> {
+        let times: Vec<(&str, Duration)> = pool.install(|| {
+            self.0
+                .into_par_iter()
+                .with_max_len(1)
+                .map(|(name, output)| {
+                    let start = Instant::now();
+                    output().map(|()| (name, start.elapsed()))
+                })
+                .collect::<io::Result<_>>()
+        })?;
+        let times: Vec<_> =
+            times.iter().map(|(name, time)| format!("{name} {:.1}s", time.as_secs_f64())).collect();
+        eprintln!("QC outputs written in: {}", times.join(", "));
         Ok(())
     }
 }
@@ -650,6 +668,15 @@ impl SamtoolsStats {
             barcode: [None; 4],
             barqual: [None; 4],
         })
+    }
+
+    fn without_duplicates(&self) -> Self {
+        Self {
+            stats: self.stats.without_duplicates(),
+            flagstat: self.flagstat.without_duplicates(),
+            idxstats: self.idxstats.clone(),
+            cigar: Vec::new(),
+        }
     }
 
     fn write(self, dir: &Path, bam: &str, reference: &str) -> io::Result<()> {

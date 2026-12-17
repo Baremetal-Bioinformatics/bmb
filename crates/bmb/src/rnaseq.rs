@@ -290,6 +290,13 @@ impl Args {
                     alignment.final_pass_timing.wall.as_secs_f64()
                 );
                 for (name, pass) in [("pass 1", pass), ("pass 2", alignment.final_pass_timing)] {
+                    eprintln!(
+                        "STAR {name} stage totals: read {:.3}s, seed {:.3}s, stitch and project {:.3}s, commit {:.3}s",
+                        pass.read.as_secs_f64(),
+                        pass.seed.as_secs_f64(),
+                        pass.stitch_tx.as_secs_f64(),
+                        pass.commit_and_sink.as_secs_f64(),
+                    );
                     if let Some(seed) = pass.wavefront {
                         eprintln!(
                             "STAR {name} GPU seeding {:.3}s: kernel {:.3}s, launch to results {:.3}s, prepare {:.3}s, schedule {:.3}s, apply {:.3}s; {} queries in {} waves",
@@ -313,17 +320,17 @@ impl Args {
             })?;
             timing.lap(lap_label("Salmon"));
 
-            timing.begin(lap_label("coordinate sort + pre-markdup stats"));
+            timing.begin(lap_label("coordinate sort"));
             let postalign = postalign::Pipeline::new(&root, &sample.name, &self.fasta, threads)?;
             match genomic {
                 align::Genomic::Memory(genomic) => {
                     let sorted = postalign.sort(genomic, &pool)?;
-                    timing.lap(lap_label("coordinate sort + pre-markdup stats"));
+                    timing.lap(lap_label("coordinate sort"));
                     timing.begin(lap_label("Picard MarkDuplicates"));
                     let marked = postalign.mark(sorted)?;
                     timing.lap(lap_label("Picard MarkDuplicates"));
                     timing.begin(lap_label("BAM + QC outputs"));
-                    postalign.write(marked, qc_ref.as_ref(), strand)?;
+                    postalign.write(marked, qc_ref.as_ref(), strand, &pool)?;
                     timing.lap(lap_label(if self.skip_qc {
                         "BAM + BAI + samtools stats"
                     } else {
@@ -332,9 +339,9 @@ impl Args {
                 }
                 align::Genomic::Spill(header, shards) => {
                     let sorted = postalign.sort_spill(header, shards)?;
-                    timing.lap(lap_label("coordinate sort + pre-markdup stats"));
+                    timing.lap(lap_label("coordinate sort"));
                     timing.begin(lap_label("streamed Picard MarkDuplicates + BAM outputs"));
-                    postalign.mark_and_write_spill(sorted, qc_ref.as_ref(), strand)?;
+                    postalign.mark_and_write_spill(sorted, qc_ref.as_ref(), strand, &pool)?;
                     timing.lap(lap_label("streamed Picard MarkDuplicates + BAM outputs"));
                 }
             }

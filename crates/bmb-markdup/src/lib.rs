@@ -12,10 +12,11 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use std::io::Write;
 
-use bmb_io::bam::{BinRule, Header, IntType, Record, RecordSet, RecordView, Value};
+use bmb_io::bam::{self, BinRule, Header, IntType, Record, RecordSet, RecordView, Value};
 use bmb_io::bamstream::{BamStream, RecordCursor};
 
 pub use metrics::DuplicationMetrics;
@@ -762,8 +763,88 @@ fn tag_key(t: &[u8; 2]) -> u16 {
     (t[1] as u16) << 8 | t[0] as u16
 }
 
-/// Apply MarkDuplicates' record changes and htsjdk's encoding rules.
+/// Apply MarkDuplicates' record changes and htsjdk's encoding rules, and append the record
+/// with its `block_size`.
 fn rewrite_record(raw: &[u8], duplicate: bool, pg_id: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    let start = out.len();
+    out.extend_from_slice(&[0; 4]);
+    if rewrite_undecoded(raw, duplicate, pg_id, out).is_none() {
+        out.truncate(start + 4);
+        rewrite_decoded(raw, duplicate, pg_id, out)?;
+    }
+    let size = (out.len() - start - 4) as i32;
+    out[start..start + 4].copy_from_slice(&size.to_le_bytes());
+    Ok(())
+}
+
+/// [`rewrite_decoded`] for records that need no more than a flag, a bin and reordered tags.
+/// `None` for any other, with `out` left part-written.
+fn rewrite_undecoded(raw: &[u8], duplicate: bool, pg_id: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    const MAX_TAGS: usize = 24;
+    let rec = RecordView::new(raw).ok()?;
+    let aux_offset = rec.aux_offset();
+    let aux = raw.get(aux_offset..)?;
+    let (bases, name_end) = (rec.len(), 32 + usize::from(raw[8]));
+    // The last half byte of an odd number of bases is padding, which decoding clears, and
+    // missing qualities are filled in.
+    if raw[..name_end].last() != Some(&0)
+        || name_end == 32
+        || bases > 0 && raw[aux_offset - bases] == 0xff
+        || bases % 2 == 1 && raw[aux_offset - bases - 1] & 0xf != 0
+    {
+        return None;
+    }
+
+    // The tags in htsjdk's order; of equal ones the first stays.
+    let mut tags = [(0, 0, 0); MAX_TAGS];
+    tags[0].0 = tag_key(b"PG");
+    let (mut n, mut at) = (1, 0);
+    while at < aux.len() {
+        let tag: &[u8; 2] = aux[at..].first_chunk()?;
+        let ty = *aux.get(at + 2)?;
+        let end = at + 3 + bam::aux_value_len(ty, &aux[at + 3..])?;
+        if end > aux.len() || ty == b'H' {
+            return None;
+        }
+        let key = tag_key(tag);
+        if tag != b"DT" && tag != b"PG" {
+            let place = tags[..n].partition_point(|tag| tag.0 < key);
+            if place == n || tags[place].0 != key {
+                if n == MAX_TAGS {
+                    return None;
+                }
+                tags[n] = (key, at, end);
+                tags[place..=n].rotate_right(1);
+                n += 1;
+            }
+        }
+        at = end;
+    }
+
+    let flag = rec.flag() & !0x400 | if duplicate { 0x400 } else { 0 };
+    let bin = if rec.pos() < 0 {
+        0
+    } else {
+        let start = i64::from(rec.pos());
+        bam::reg2bin(start, start + i64::from(rec.reference_length()).max(1))
+    };
+    let fixed = out.len();
+    out.extend_from_slice(&raw[..aux_offset]);
+    out[fixed + 10..fixed + 12].copy_from_slice(&bin.to_le_bytes());
+    out[fixed + 14..fixed + 16].copy_from_slice(&flag.to_le_bytes());
+    for &(key, start, end) in &tags[..n] {
+        if key == tag_key(b"PG") {
+            out.extend_from_slice(b"PGZ");
+            out.extend_from_slice(pg_id);
+            out.push(0);
+        } else {
+            IntType::write_htsjdk_aux(&aux[start..end], out);
+        }
+    }
+    Some(())
+}
+
+fn rewrite_decoded(raw: &[u8], duplicate: bool, pg_id: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     let mut rec = Record::decode(raw)?;
     rec.flag = if duplicate {
         rec.flag | 0x400
@@ -812,12 +893,8 @@ fn rewrite_set(set: &RecordSet, pg_id: &[u8], threads: usize) -> io::Result<Reco
             .map(|start| {
                 scope.spawn(move || -> io::Result<Vec<u8>> {
                     let mut part = Vec::new();
-                    let mut enc = Vec::new();
                     for i in start..(start + per).min(set.len()) {
-                        enc.clear();
-                        rewrite_record(set.record(i), false, pg_id, &mut enc)?;
-                        part.extend_from_slice(&(enc.len() as i32).to_le_bytes());
-                        part.extend_from_slice(&enc);
+                        rewrite_record(set.record(i), false, pg_id, &mut part)?;
                     }
                     Ok(part)
                 })
@@ -1015,12 +1092,8 @@ fn rewrite_batch<'a>(
                 let (lo, hi) = ((k * per).min(n), ((k + 1) * per).min(n));
                 scope.spawn(move || -> io::Result<()> {
                     buf.clear();
-                    let mut enc = Vec::new();
                     for (i, &d) in (lo..hi).zip(&duplicate[lo..hi]) {
-                        enc.clear();
-                        rewrite_record(record(i), d, pg_id, &mut enc)?;
-                        buf.extend_from_slice(&(enc.len() as i32).to_le_bytes());
-                        buf.extend_from_slice(&enc);
+                        rewrite_record(record(i), d, pg_id, buf)?;
                     }
                     Ok(())
                 })
@@ -1239,7 +1312,8 @@ fn mate_shard_hash(rg: Option<&[u8]>, name: &[u8]) -> u64 {
 #[derive(Default)]
 struct MateShard {
     pending: PendingMates,
-    entries: Vec<(usize, Pass1)>,
+    /// Positions in the batch of the records routed here.
+    entries: Vec<usize>,
     frags: Vec<ReadEnds>,
     pairs: Vec<ReadEnds>,
 }
@@ -1257,9 +1331,11 @@ impl ShardedPendingMates {
         }
     }
 
+    /// Pair the fragment ends of a batch, whose record indices count from `base`.
     fn add_batch<'a>(
         &mut self,
-        classified: Vec<io::Result<Pass1>>,
+        classified: &mut [io::Result<Pass1>],
+        base: usize,
         record: &(dyn Fn(usize) -> &'a [u8] + Sync),
         stopped: &mut bool,
         ends: &mut Ends,
@@ -1269,35 +1345,39 @@ impl ShardedPendingMates {
         // Validate in merged order: errors beyond the first unplaced record
         // are ignored, as in the serial sweep. Queues retain that same order
         // across batches, so each key pairs occurrences 1+2, 3+4, etc.
-        for (i, kind) in classified.into_iter().enumerate() {
+        for (i, kind) in classified.iter_mut().enumerate() {
             if *stopped {
                 break;
             }
-            let kind = kind?;
-            let shard = match &kind {
-                Pass1::Unplaced => {
+            let shard = match kind {
+                Err(e) => return Err(std::mem::replace(e, io::ErrorKind::Other.into())),
+                Ok(Pass1::Unplaced) => {
                     *stopped = true;
                     break;
                 }
-                Pass1::Skip => continue,
-                Pass1::Frag(_) => i & mask,
-                Pass1::Paired(_, _, _, hash) => *hash as usize & mask,
+                Ok(Pass1::Skip) => continue,
+                Ok(Pass1::Frag(_)) => i & mask,
+                Ok(Pass1::Paired(_, _, _, hash)) => *hash as usize & mask,
             };
-            self.shards[shard].entries.push((i, kind));
+            self.shards[shard].entries.push(i);
         }
+        let classified = &*classified;
+        let placed = |frag: &ReadEnds| ReadEnds { r1_index: frag.r1_index + base as i64, ..*frag };
         self.shards.par_iter_mut().for_each(|shard| {
-            for (i, kind) in shard.entries.drain(..) {
-                match kind {
-                    Pass1::Frag(frag) => shard.frags.push(frag),
-                    Pass1::Paired(frag, rg, name, _) => {
+            for i in shard.entries.drain(..) {
+                match &classified[i] {
+                    Ok(Pass1::Frag(frag)) => shard.frags.push(placed(frag)),
+                    Ok(Pass1::Paired(frag, rg, name, _)) => {
+                        let frag = placed(frag);
                         shard.frags.push(frag);
                         let rec = record(i);
-                        let rg = rg.map(|r| &rec[r]);
-                        if let Some(first) = shard.pending.take_or_insert(rg, &rec[name], frag) {
+                        let rg = rg.clone().map(|r| &rec[r]);
+                        let name = &rec[name.clone()];
+                        if let Some(first) = shard.pending.take_or_insert(rg, name, frag) {
                             shard.pairs.push(join_mates(first, &frag));
                         }
                     }
-                    Pass1::Unplaced | Pass1::Skip => unreachable!("only fragment ends are queued"),
+                    _ => unreachable!("only fragment ends are queued"),
                 }
             }
         });
@@ -1483,12 +1563,58 @@ fn mark_files_impl(
     finder.select().rewrite_files(opts, Some(&opts.output), indexed, sink)
 }
 
+/// What the duplicate search needs from consecutive records, gathered on any thread.
+#[derive(Default)]
+pub struct Classified {
+    records: Vec<io::Result<Pass1>>,
+    /// The read group and name of each paired record.
+    keys: Vec<u8>,
+}
+
+impl Classified {
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+        self.keys.clear();
+    }
+}
+
+/// Classifies records for a [`DuplicateFinder`].
+#[derive(Clone)]
+pub struct Classifier {
+    rgs: Arc<ReadGroups>,
+    compat: MarkdupCompat,
+}
+
+impl Classifier {
+    /// Add the next record to `batch`. An invalid one is an error only once the finder
+    /// reaches it.
+    pub fn classify(&self, raw: &[u8], batch: &mut Classified) {
+        let Classified { records, keys } = batch;
+        let mut record = pass1_classify(raw, records.len(), &self.rgs, self.compat);
+        if let Ok(Pass1::Paired(_, rg, name, _)) = &mut record {
+            for range in rg.iter_mut().chain([name]) {
+                let start = keys.len();
+                keys.extend_from_slice(&raw[range.clone()]);
+                *range = start..keys.len();
+            }
+        }
+        records.push(record);
+    }
+}
+
 /// Finds duplicates among coordinate-sorted records as they arrive: the same fragment
 /// ends and mate pairs as `build_read_ends`, with only those in memory.
 pub struct DuplicateFinder {
     header: Header,
-    rgs: ReadGroups,
-    compat: MarkdupCompat,
+    classifier: Classifier,
     ends: Ends,
     pending: ShardedPendingMates,
     records: usize,
@@ -1506,9 +1632,8 @@ impl DuplicateFinder {
 
     fn with_header(header: Header, compat: MarkdupCompat) -> Self {
         Self {
-            rgs: read_group_libraries(&header),
+            classifier: Classifier { rgs: Arc::new(read_group_libraries(&header)), compat },
             header,
-            compat,
             ends: Ends { pairs: Vec::new(), frags: Vec::new() },
             pending: ShardedPendingMates::new(rayon::current_num_threads()),
             records: 0,
@@ -1527,18 +1652,37 @@ impl DuplicateFinder {
         record: impl Fn(usize) -> &'a [u8] + Sync,
     ) -> io::Result<()> {
         use rayon::prelude::*;
+        let (base, Classifier { rgs, compat }) = (self.records, &self.classifier);
+        let mut classified: Vec<io::Result<Pass1>> = (0..n)
+            .into_par_iter()
+            .with_min_len(1024)
+            .map(|i| pass1_classify(record(i), base + i, rgs, *compat))
+            .collect();
+        self.pair(&mut classified, 0, &record)
+    }
+
+    pub fn classifier(&self) -> Classifier {
+        self.classifier.clone()
+    }
+
+    /// [`Self::add`] for records already classified by [`Self::classifier`].
+    pub fn add_classified(&mut self, batch: &mut Classified) -> io::Result<()> {
+        let keys = batch.keys.as_slice();
+        self.pair(&mut batch.records, self.records, &|_| keys)
+    }
+
+    fn pair<'a>(
+        &mut self,
+        classified: &mut [io::Result<Pass1>],
+        base: usize,
+        record: &(dyn Fn(usize) -> &'a [u8] + Sync),
+    ) -> io::Result<()> {
         if self.failed {
             return Err(invalid("duplicate search already failed on an earlier record".into()));
         }
-        let (rgs, base, compat) = (&self.rgs, self.records, self.compat);
-        let classified: Vec<io::Result<Pass1>> = (0..n)
-            .into_par_iter()
-            .with_min_len(1024)
-            .map(|i| pass1_classify(record(i), base + i, rgs, compat))
-            .collect();
-        self.records += n;
-        let added =
-            self.pending.add_batch(classified, &record, &mut self.stopped, &mut self.ends);
+        self.records += classified.len();
+        let Self { pending, stopped, ends, .. } = self;
+        let added = pending.add_batch(classified, base, record, stopped, ends);
         self.failed = added.is_err();
         added
     }
@@ -1561,6 +1705,40 @@ impl DuplicateFinder {
     }
 }
 
+/// Marks records in any order, each by its position among all of them.
+pub struct Marker<'a> {
+    duplicate: &'a [bool],
+    pg_id: Vec<u8>,
+    counts: MarkCounts,
+}
+
+/// The duplicate metrics' counts of some of the records.
+pub struct MarkCounts(metrics::Accumulator);
+
+impl MarkCounts {
+    pub fn merge(&mut self, other: &Self) {
+        self.0.merge(&other.0);
+    }
+}
+
+impl Marker<'_> {
+    /// Append record `index`, marked as Picard writes it and with its `block_size`, to `out`.
+    pub fn mark(&mut self, index: usize, raw: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        let duplicate = *self.duplicate.get(index).ok_or_else(|| {
+            invalid(format!(
+                "record {index} to mark, but duplicates were found among {}",
+                self.duplicate.len()
+            ))
+        })?;
+        rewrite_record(raw, duplicate, &self.pg_id, out)?;
+        self.counts.0.add(raw, duplicate)
+    }
+
+    pub fn into_counts(self) -> MarkCounts {
+        self.counts
+    }
+}
+
 /// The duplicates among the records of a stream, by position. Marking them takes a
 /// second look at the same records.
 pub struct Duplicates {
@@ -1574,48 +1752,32 @@ impl Duplicates {
         &self.header
     }
 
-    /// Hand `sink` every batch of marked records, as [`mark_files_with`] does.
-    pub fn mark_set(
-        self,
-        set: &RecordSet,
-        opts: &Options,
-        mut sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
-    ) -> io::Result<DuplicationMetrics> {
-        if set.len() != self.selected.duplicate.len() {
-            return Err(invalid(format!(
-                "duplicates were found among {} records, not {}",
-                self.selected.duplicate.len(),
-                set.len()
-            )));
+    /// Marks the records. Each thread can use its own; [`Self::write_metrics`] adds them up.
+    pub fn marker(&self) -> Marker<'_> {
+        Marker {
+            duplicate: &self.selected.duplicate,
+            pg_id: pg_id(&self.header),
+            counts: self.counts(),
         }
-        let pg_id = pg_id(&self.header);
-        let mut m = metrics::Accumulator::new(&self.header);
-        let mut bufs = vec![Vec::new(); opts.threads.max(1)];
-        let mut stream = Vec::new();
-        for start in (0..set.len()).step_by(REWRITE_BATCH) {
-            let end = (start + REWRITE_BATCH).min(set.len());
-            rewrite_batch(
-                &|i| set.record(start + i),
-                &self.selected.duplicate[start..end],
-                &pg_id,
-                &mut bufs,
-                &mut m,
-                &mut stream,
-                None,
-            )?;
-            sink(&mut stream)?;
-            stream.clear();
-        }
-        self.finish(m, opts)
     }
 
-    /// [`Self::mark_set`] for records in the sorted files `opts.inputs`.
-    pub fn mark_files(
+    pub fn counts(&self) -> MarkCounts {
+        MarkCounts(metrics::Accumulator::new(&self.header))
+    }
+
+    /// Write the metrics of every record marked.
+    pub fn write_metrics(
         self,
+        counts: MarkCounts,
         opts: &Options,
-        mut sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
     ) -> io::Result<DuplicationMetrics> {
-        self.rewrite_files(opts, None, false, |stream, _| sink(stream))
+        let (marked, searched) = (counts.0.records(), self.selected.duplicate.len());
+        if marked != searched as u64 {
+            return Err(invalid(format!(
+                "duplicates were found among {searched} records, but {marked} were marked"
+            )));
+        }
+        self.finish(counts.0, opts)
     }
 
     /// Merge the inputs, re-encode in parallel batches, compress as we go.
@@ -1977,7 +2139,8 @@ mod tests {
                         }
                         sharded
                             .add_batch(
-                                classified,
+                                &mut classified,
+                                0,
                                 &|i| &batch[offsets[i]..offsets[i + 1]],
                                 &mut stopped,
                                 &mut ends,
@@ -2032,7 +2195,8 @@ mod tests {
         let mut stopped = false;
         sharded
             .add_batch(
-                classified,
+                &mut classified,
+                0,
                 &|i| &batch[offsets[i]..offsets[i + 1]],
                 &mut stopped,
                 &mut ends,
@@ -2045,7 +2209,8 @@ mod tests {
         assert_eq!(ends.pairs, want.pairs);
         sharded
             .add_batch(
-                vec![Err(invalid("also ignored in later batch".into()))],
+                &mut [Err(invalid("also ignored in later batch".into()))],
+                0,
                 &|_| &[],
                 &mut stopped,
                 &mut ends,
@@ -2054,12 +2219,13 @@ mod tests {
         stopped = false;
         let error = sharded
             .add_batch(
-                vec![
+                &mut [
                     Ok(Pass1::Skip),
                     Err(invalid("first error".into())),
                     Ok(Pass1::Unplaced),
                     Err(invalid("later error".into())),
                 ],
+                0,
                 &|_| &[],
                 &mut stopped,
                 &mut ends,
@@ -2135,6 +2301,103 @@ mod tests {
             unclipped_end(1000, &[(3 << 4) | 5, 140 << 4, (8 << 4) | 4]),
             1147
         );
+    }
+
+    /// A record of `bases` bases at `pos`, with `aux` as its tags.
+    fn raw_record(pos: i32, cigar: &[u32], packed: &[u8], quals: &[u8], aux: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend(3i32.to_le_bytes());
+        raw.extend(pos.to_le_bytes());
+        raw.extend([6, 60, 0xaa, 0xbb]);
+        raw.extend((cigar.len() as u16).to_le_bytes());
+        raw.extend((0x400u16 | 0x63).to_le_bytes());
+        raw.extend((quals.len() as u32).to_le_bytes());
+        for field in [3i32, pos + 100, -250] {
+            raw.extend(field.to_le_bytes());
+        }
+        raw.extend(b"read1\0");
+        raw.extend(cigar.iter().flat_map(|op| op.to_le_bytes()));
+        raw.extend(packed);
+        raw.extend(quals);
+        raw.extend(aux);
+        raw
+    }
+
+    #[test]
+    fn records_are_rewritten_the_same_without_decoding() {
+        let mut seed = 7u64;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let names = [
+            b"NH", b"HI", b"AS", b"nM", b"NM", b"MD", b"jM", b"MC", b"RG", b"PG", b"DT", b"XS",
+        ];
+        let mut direct = 0;
+        for round in 0..20_000 {
+            let bases = random(9);
+            let packed: Vec<u8> = (0..bases.div_ceil(2)).map(|_| random(256) as u8).collect();
+            let quals: Vec<u8> =
+                (0..bases).map(|_| if random(40) == 0 { 0xff } else { random(42) as u8 }).collect();
+            let cigar: Vec<u32> =
+                (0..random(4)).map(|_| (random(40_000) << 4 | random(9)) as u32).collect();
+            let mut aux = Vec::new();
+            for _ in 0..random(if round % 50 == 0 { 40 } else { 9 }) {
+                if random(3) == 0 {
+                    aux.extend([b'A' + random(26) as u8, b'A' + random(26) as u8]);
+                } else {
+                    aux.extend(names[random(names.len())]);
+                }
+                let types = if random(30) == 0 { 11 } else { 10 };
+                let (ty, len) = [
+                    (b'c', 1), (b'C', 1), (b's', 2), (b'S', 2), (b'i', 4), (b'I', 4), (b'f', 4),
+                    (b'A', 1), (b'Z', 0), (b'B', 0), (b'H', 0),
+                ][random(types)];
+                aux.push(ty);
+                match ty {
+                    b'Z' | b'H' => {
+                        aux.extend((0..random(6)).map(|_| b'!' + random(90) as u8));
+                        aux.push(0);
+                    }
+                    b'B' => {
+                        let (sub, width) =
+                            [(b'c', 1), (b'S', 2), (b'i', 4), (b'f', 4)][random(4)];
+                        let n = random(4);
+                        aux.push(sub);
+                        aux.extend((n as u32).to_le_bytes());
+                        aux.extend((0..n * width).map(|_| random(256) as u8));
+                    }
+                    // Small values in wide types, and values at either end.
+                    _ => {
+                        let value = random(1 << 31) as u32 >> random(32);
+                        let value = if random(2) == 0 { value } else { !value };
+                        aux.extend(&value.to_le_bytes()[..len]);
+                    }
+                }
+            }
+            if random(50) == 0 {
+                aux.truncate(random(aux.len() + 1));
+            }
+            let pos = if random(20) == 0 { -1 } else { random(1 << 28) as i32 };
+            let raw = raw_record(pos, &cigar, &packed, &quals, &aux);
+            let duplicate = random(2) == 0;
+            let mut want = Vec::new();
+            let decoded = rewrite_decoded(&raw, duplicate, b"MarkDuplicates", &mut want);
+            let mut got = vec![9];
+            if rewrite_undecoded(&raw, duplicate, b"MarkDuplicates", &mut got).is_some() {
+                assert!(decoded.is_ok(), "{raw:?}");
+                assert_eq!(got[1..], want, "{raw:?}");
+                direct += 1;
+            }
+            let mut got = vec![9];
+            let rewritten = rewrite_record(&raw, duplicate, b"MarkDuplicates", &mut got);
+            assert_eq!(rewritten.is_ok(), decoded.is_ok());
+            if decoded.is_ok() {
+                assert_eq!(got[1..5], (want.len() as i32).to_le_bytes());
+                assert_eq!(got[5..], want);
+            }
+        }
+        assert!(direct > 8_000, "{direct}");
     }
 
     #[test]

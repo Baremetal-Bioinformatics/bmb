@@ -21,19 +21,12 @@ pub(super) trait Consumer: Send {
     /// Consecutive records, each with its `block_size`.
     fn batch(&mut self, mut records: &[u8]) -> io::Result<()> {
         while !records.is_empty() {
-            let (raw, rest) = split_record(records)?;
+            let (raw, rest) = bam::split_record(records)?;
             self.record(raw)?;
             records = rest;
         }
         Ok(())
     }
-}
-
-fn split_record(records: &[u8]) -> io::Result<(&[u8], &[u8])> {
-    records
-        .split_first_chunk::<4>()
-        .and_then(|(len, rest)| rest.split_at_checked(u32::from_le_bytes(*len) as usize))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated BAM record batch"))
 }
 
 /// A consumer of parsed records.
@@ -43,31 +36,6 @@ impl<F: FnMut(&[u8], RecordView<'_>) -> io::Result<()> + Send> Consumer for Each
     #[inline]
     fn record(&mut self, raw: &[u8]) -> io::Result<()> {
         (self.0)(raw, RecordView::new(raw)?)
-    }
-}
-
-/// A consumer of all the records of a batch at once.
-pub(super) struct Batches<F>(F);
-
-impl<F: FnMut(&[&[u8]]) -> io::Result<()> + Send> Batches<F> {
-    pub(super) fn new(consumer: F) -> Self {
-        Self(consumer)
-    }
-}
-
-impl<F: FnMut(&[&[u8]]) -> io::Result<()> + Send> Consumer for Batches<F> {
-    fn record(&mut self, raw: &[u8]) -> io::Result<()> {
-        (self.0)(&[raw])
-    }
-
-    fn batch(&mut self, mut records: &[u8]) -> io::Result<()> {
-        let mut split = Vec::new();
-        while !records.is_empty() {
-            let (raw, rest) = split_record(records)?;
-            split.push(raw);
-            records = rest;
-        }
-        (self.0)(&split)
     }
 }
 
@@ -214,6 +182,54 @@ impl<'a> Fanout<'a> {
     }
 }
 
+/// Build batches `0..n` on one thread per worker, and hand them to `emit` in order. What
+/// `emit` leaves in a batch is there for its worker to refill.
+pub(super) fn in_order<W: Send, B: Default + Send>(
+    n: usize,
+    workers: &mut [W],
+    build: impl Fn(&mut W, usize, &mut B) -> io::Result<()> + Sync,
+    mut emit: impl FnMut(&mut B) -> io::Result<()>,
+) -> io::Result<()> {
+    let count = workers.len();
+    thread::scope(|scope| {
+        let (queues, threads): (Vec<_>, Vec<_>) = workers
+            .iter_mut()
+            .enumerate()
+            .map(|(first, worker)| {
+                let (tx, rx) = sync_channel::<io::Result<B>>(1);
+                let (spare, spares) = channel::<B>();
+                let build = &build;
+                let thread = scope.spawn(move || {
+                    for i in (first..n).step_by(count) {
+                        let mut batch = spares.try_recv().unwrap_or_default();
+                        let built = build(worker, i, &mut batch).map(|()| batch);
+                        let failed = built.is_err();
+                        // Nothing receives once an earlier batch has failed.
+                        if tx.send(built).is_err() || failed {
+                            break;
+                        }
+                    }
+                });
+                ((rx, spare), thread)
+            })
+            .unzip();
+        let emitted = (0..n).try_for_each(|i| {
+            let (built, spare) = &queues[i % count];
+            // Only a panic, raised again below, ends a queue early.
+            let Ok(batch) = built.recv() else { return Ok(()) };
+            let mut batch = batch?;
+            emit(&mut batch)?;
+            let _ = spare.send(batch);
+            Ok(())
+        });
+        drop(queues);
+        for thread in threads {
+            thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        }
+        emitted
+    })
+}
+
 fn busy(tasks: &[Task<'_>]) -> Busy {
     tasks.iter().map(|task| (task.name, task.busy)).collect()
 }
@@ -256,6 +272,53 @@ mod tests {
             bam::write_raw_record(&mut out, &raw).unwrap();
         }
         out
+    }
+
+    #[test]
+    fn batches_built_on_many_threads_arrive_in_order() {
+        for count in [1, 3, 8] {
+            for n in [0, 1, 7, 100] {
+                let (mut seen, mut workers) = (Vec::new(), vec![0; count]);
+                let build = |built: &mut usize, i: usize, batch: &mut Vec<usize>| {
+                    *built += 1;
+                    batch.clear();
+                    batch.extend([i, i * i]);
+                    Ok(())
+                };
+                in_order(n, &mut workers, build, |batch| {
+                    seen.append(batch);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(seen, (0..n).flat_map(|i| [i, i * i]).collect::<Vec<_>>());
+                assert_eq!(workers.iter().sum::<usize>(), n);
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_failing_batch_ends_the_stream() {
+        let fail = |i: usize| io::Error::other(format!("batch {i}"));
+        let mut seen = Vec::new();
+        let build = |_: &mut (), i: usize, batch: &mut usize| {
+            *batch = i;
+            if i >= 20 { Err(fail(i)) } else { Ok(()) }
+        };
+        let error = in_order(1000, &mut [(); 8], build, |&mut i| {
+            seen.push(i);
+            Ok(())
+        });
+        assert_eq!(error.unwrap_err().to_string(), "batch 20");
+        assert_eq!(seen, (0..20).collect::<Vec<_>>());
+
+        let build = |_: &mut (), i: usize, batch: &mut usize| {
+            *batch = i;
+            Ok(())
+        };
+        let error = in_order(1000, &mut [(); 8], build, |&mut i| {
+            if i == 5 { Err(fail(i)) } else { Ok(()) }
+        });
+        assert_eq!(error.unwrap_err().to_string(), "batch 5");
     }
 
     #[test]
@@ -316,6 +379,6 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.to_string(), "producer");
-        assert!(split_record(&encoded(&[3])[..20]).is_err());
+        assert!(bam::split_record(&encoded(&[3])[..20]).is_err());
     }
 }

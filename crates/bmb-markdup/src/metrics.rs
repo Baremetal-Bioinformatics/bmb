@@ -71,6 +71,23 @@ impl Accumulator {
         Ok(())
     }
 
+    /// Records added so far.
+    pub fn records(&self) -> u64 {
+        self.records
+    }
+
+    /// Add the counts another accumulator gathered.
+    pub fn merge(&mut self, other: &Self) {
+        let (m, o) = (&mut self.m, &other.m);
+        m.unmapped_reads += o.unmapped_reads;
+        m.secondary_or_supplementary_rds += o.secondary_or_supplementary_rds;
+        m.unpaired_reads_examined += o.unpaired_reads_examined;
+        m.read_pairs_examined += o.read_pairs_examined;
+        m.unpaired_read_duplicates += o.unpaired_read_duplicates;
+        m.read_pair_duplicates += o.read_pair_duplicates;
+        self.records += other.records;
+    }
+
     /// `finalizeAndWriteMetrics` + `calculateDerivedFields`, with the
     /// library's optical duplicate pair count.
     pub fn finish(mut self, optical_pairs: u64) -> DuplicationMetrics {

@@ -1,16 +1,11 @@
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::io::{self, BufRead, BufReader};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bmb_count::{Annotation, CountOptions, FeatureCountsAccumulator};
 use bmb_io::bam::{self, Header, RecordSet, RecordView};
-use bmb_io::bamstream::{SliceBamReader, StreamWriter};
-use bmb_markdup::{DuplicateFinder, Duplicates, MarkdupCompat, Options};
+use bmb_markdup::{Classified, DuplicateFinder, Duplicates, MarkdupCompat, Marker, Options};
 use bmb_qc::samtools_flagstat::Flagstat;
 use bmb_qc::samtools_idxstats::Idxstats;
 use bmb_qc::samtools_stats::{Record, Stats};
@@ -23,8 +18,19 @@ use rayon::prelude::*;
 
 mod fanout;
 mod indexed_bam;
-use fanout::{Batches, Each, Encoded, Fanout, Share};
+mod shards;
+use fanout::{Each, Encoded, Fanout, Share, in_order};
 use indexed_bam::IndexedBam;
+use shards::Ranges;
+pub(super) use shards::Shards;
+
+/// Sorted records on disk, with their duplicates found but not yet marked.
+pub(super) struct SortedSpill {
+    ranges: Ranges,
+    /// The index of each range's first record.
+    firsts: Vec<usize>,
+    duplicates: Duplicates,
+}
 
 pub(super) struct QcReference {
     bed: RseqcBedModel,
@@ -118,48 +124,53 @@ impl<'a> Pipeline<'a> {
         RecordSet::from_stream(encoded)
     }
 
-    /// Merge the shards into one sorted file, and find the duplicates on the way.
+    /// Put the shards in order, and find the duplicates among their records.
     pub(super) fn sort_spill(
         &self,
         header: Header,
         shards: Shards,
         pool: &rayon::ThreadPool,
-    ) -> io::Result<(PathBuf, Duplicates)> {
+    ) -> io::Result<SortedSpill> {
         let header = sorted_header(header)?;
-        let options = self.mark_options(Vec::new());
-        let mut finder =
-            pool.install(|| DuplicateFinder::new(&header, &options, MarkdupCompat::Picard350))?;
-        let sorted = shards.dir.join(format!("{}.sorted.nspill", self.sample));
-        let mut writer = StreamWriter::create(&sorted, self.threads)?;
-        header.write(&mut writer)?;
-        let mut fanout = Fanout::new(self.threads);
-        fanout.add("sorted spill", Encoded(&mut writer));
-        fanout.add("duplicate search", Batches::new(|records: &[&[u8]]| {
-            pool.install(|| finder.add(records.len(), |i| records[i]))
-        }));
-        fanout.run_stream(|emit| {
-            let mut batch = Vec::new();
-            shards.merge(|raw| {
-                bam::write_raw_record(&mut batch, raw)?;
-                if batch.len() >= MERGE_BATCH_BYTES {
-                    emit(&mut batch)?;
-                }
-                Ok(())
-            })?;
-            emit(&mut batch)
+        let mut finder = pool.install(|| {
+            DuplicateFinder::new(&header, &self.mark_options(), MarkdupCompat::Picard350)
         })?;
-        writer.finish()?;
-        Ok((sorted, pool.install(|| finder.select())))
+        let ranges = pool.install(|| shards.into_ranges())?;
+        let classifier = finder.classifier();
+        let mut firsts = vec![0];
+        let mut buffers = vec![Vec::new(); self.record_workers()];
+        in_order(
+            ranges.len(),
+            &mut buffers,
+            |buffer, range, batch: &mut Classified| {
+                batch.clear();
+                ranges.merge(range, buffer, |raw| {
+                    classifier.classify(raw, batch);
+                    Ok(())
+                })
+            },
+            |batch| {
+                firsts.push(firsts[firsts.len() - 1] + batch.len());
+                pool.install(|| finder.add_classified(batch))
+            },
+        )?;
+        let duplicates = pool.install(|| finder.select());
+        Ok(SortedSpill { ranges, firsts, duplicates })
     }
 
-    fn mark_options(&self, inputs: Vec<PathBuf>) -> Options {
+    /// Threads that merge or mark records for the consumers.
+    fn record_workers(&self) -> usize {
+        (self.threads / 4).max(1)
+    }
+
+    fn mark_options(&self) -> Options {
         let compat = MarkdupCompat::Picard350;
         let metrics = self.root.join(format!(
             "picard_metrics/{}.markdup.sorted.metrics.txt",
             self.sample
         ));
         Options {
-            inputs,
+            inputs: Vec::new(),
             output: self.root.join(&self.bam_name),
             metrics,
             pg_version: compat.default_pg_version().to_owned(),
@@ -176,34 +187,70 @@ impl<'a> Pipeline<'a> {
         strand: u8,
         pool: &rayon::ThreadPool,
     ) -> io::Result<()> {
-        let options = self.mark_options(Vec::new());
+        let options = self.mark_options();
         let duplicates = pool.install(|| {
             let mut finder =
                 DuplicateFinder::new(&sorted.header, &options, MarkdupCompat::Picard350)?;
             finder.add_set(&sorted)?;
             Ok::<_, io::Error>(finder.select())
         })?;
-        let header = duplicates.header().clone();
-        self.write_records(&header, reference, strand, pool, |fanout| {
-            fanout.run_stream(|emit| duplicates.mark_set(&sorted, &options, emit).map(|_| ()))
-        })?;
-        drop(sorted);
-        Ok(())
+        let batches = sorted.len().div_ceil(MARK_BATCH);
+        self.write_marked(duplicates, batches, reference, strand, pool, |marker, _, batch, out| {
+            let start = batch * MARK_BATCH;
+            (start..sorted.len().min(start + MARK_BATCH))
+                .try_for_each(|i| marker.mark(i, sorted.record(i), out))
+        })
     }
 
     pub(super) fn mark_and_write_spill(
         &self,
-        (sorted, duplicates): (PathBuf, Duplicates),
+        sorted: SortedSpill,
         reference: Option<&QcReference>,
         strand: u8,
         pool: &rayon::ThreadPool,
     ) -> io::Result<()> {
-        let options = self.mark_options(vec![sorted]);
-        let header = duplicates.header().clone();
-        self.write_records(&header, reference, strand, pool, |fanout| {
-            fanout.run_stream(|emit| duplicates.mark_files(&options, emit).map(|_| ()))?;
-            fs::remove_file(&options.inputs[0])
+        let SortedSpill { ranges, firsts, duplicates } = sorted;
+        let batches = ranges.len();
+        self.write_marked(duplicates, batches, reference, strand, pool, |marker, buffer, range, out| {
+            let mut i = firsts[range];
+            ranges.merge(range, buffer, |raw| {
+                i += 1;
+                marker.mark(i - 1, raw, out)
+            })
         })
+    }
+
+    /// Write every output from `batches` of marked records, which `mark` appends to a
+    /// buffer on one of several threads. It also gets scratch space.
+    fn write_marked(
+        &self,
+        duplicates: Duplicates,
+        batches: usize,
+        reference: Option<&QcReference>,
+        strand: u8,
+        pool: &rayon::ThreadPool,
+        mark: impl Fn(&mut Marker<'_>, &mut Vec<u8>, usize, &mut Vec<u8>) -> io::Result<()> + Sync,
+    ) -> io::Result<()> {
+        let mut workers: Vec<_> =
+            (0..self.record_workers()).map(|_| (duplicates.marker(), Vec::new())).collect();
+        self.write_records(duplicates.header(), reference, strand, pool, |fanout| {
+            fanout.run_stream(|emit| {
+                in_order(
+                    batches,
+                    &mut workers,
+                    |(marker, scratch), batch, out: &mut Vec<u8>| {
+                        out.clear();
+                        mark(marker, scratch, batch, out)
+                    },
+                    emit,
+                )
+            })
+        })?;
+        let mut counts = duplicates.counts();
+        for (marker, _) in workers {
+            counts.merge(&marker.into_counts());
+        }
+        duplicates.write_metrics(counts, &self.mark_options()).map(|_| ())
     }
 
     fn write_records(
@@ -424,127 +471,8 @@ impl<'a> Outputs<'a> {
 /// Threads each of the slowest consumers can be split over.
 const MAX_SHARES: usize = 3;
 
-/// Merged records handed to the sorted spill's consumers at a time. The duplicate search
-/// spreads each batch over every thread, which costs more than the search when batches
-/// are small.
-const MERGE_BATCH_BYTES: usize = 32 << 20;
-
-/// Shards sorted and written behind the aligner. Each holds up to `limit`
-/// bytes of records, so this also bounds the memory they add.
-const SHARD_WRITERS: usize = 3;
-
-pub(super) struct Shards {
-    dir: PathBuf,
-    paths: Vec<PathBuf>,
-    writers: VecDeque<JoinHandle<io::Result<()>>>,
-    pub(super) limit: usize,
-}
-
-impl Shards {
-    pub(super) fn new(dir: &Path, limit: usize) -> Self {
-        Self {
-            dir: dir.to_owned(),
-            paths: Vec::new(),
-            writers: VecDeque::new(),
-            limit,
-        }
-    }
-
-    /// Queue the records in `bytes`, a header and the records after it, as the
-    /// next shard, and leave only the header there. An error from an earlier
-    /// shard's writer can surface here or in [`Self::wait`].
-    pub(super) fn flush(
-        &mut self,
-        header: &Header,
-        bytes: &mut Vec<u8>,
-        pool: &Arc<rayon::ThreadPool>,
-    ) -> io::Result<()> {
-        let data = std::mem::take(bytes);
-        header.write(bytes)?;
-        if data.len() == bytes.len() {
-            return Ok(());
-        }
-        while self.writers.len() >= SHARD_WRITERS {
-            self.wait_oldest()?;
-        }
-        let path = self.dir.join(format!("genomic.{}.bin", self.paths.len()));
-        self.paths.push(path.clone());
-        let pool = Arc::clone(pool);
-        let writer = thread::Builder::new()
-            .name("star-shard".into())
-            .spawn(move || write_shard(&path, data, &pool))?;
-        self.writers.push_back(writer);
-        Ok(())
-    }
-
-    fn wait_oldest(&mut self) -> io::Result<()> {
-        self.writers.pop_front().map_or(Ok(()), |writer| {
-            writer
-                .join()
-                .unwrap_or_else(|_| Err(io::Error::other("a shard writer panicked")))
-        })
-    }
-
-    /// Wait until every queued shard is on disk.
-    pub(super) fn wait(&mut self) -> io::Result<()> {
-        while !self.writers.is_empty() {
-            self.wait_oldest()?;
-        }
-        Ok(())
-    }
-
-    fn merge(mut self, mut visit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
-        self.wait()?;
-        let mut cursors = self
-            .paths
-            .iter()
-            .map(|path| SliceBamReader::new(BufReader::with_capacity(64 << 10, File::open(path)?)))
-            .collect::<io::Result<Vec<_>>>()?;
-        // Each shard is a contiguous range of original ordinals. With one
-        // head per shard, ties need only the shard number.
-        let mut heads = vec![Vec::new(); cursors.len()];
-        let mut heap = BinaryHeap::new();
-        for (shard, cursor) in cursors.iter_mut().enumerate() {
-            if let Some(raw) = cursor.next_record()? {
-                heads[shard].extend_from_slice(raw);
-                heap.push(Reverse((coordinate_key(RecordView::new(raw)?), shard)));
-            }
-        }
-        while let Some(Reverse((_, shard))) = heap.pop() {
-            visit(&heads[shard])?;
-            if let Some(raw) = cursors[shard].next_record()? {
-                heads[shard].clear();
-                heads[shard].extend_from_slice(raw);
-                heap.push(Reverse((coordinate_key(RecordView::new(raw)?), shard)));
-            }
-        }
-        drop(cursors);
-        for path in &self.paths {
-            fs::remove_file(path)?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Shards {
-    /// After an error, let the writers finish before the scratch directory goes.
-    fn drop(&mut self) {
-        for writer in self.writers.drain(..) {
-            let _ = writer.join();
-        }
-    }
-}
-
-fn write_shard(path: &Path, data: Vec<u8>, pool: &rayon::ThreadPool) -> io::Result<()> {
-    let set = RecordSet::from_stream(data)?;
-    let order = sort_order(&set, pool)?;
-    let mut writer = BufWriter::with_capacity(1 << 20, File::create(path)?);
-    set.header.write(&mut writer)?;
-    for (_, i) in order {
-        bam::write_raw_record(&mut writer, set.record(i))?;
-    }
-    writer.flush()
-}
+/// Resident records marked at a time.
+const MARK_BATCH: usize = 1 << 16;
 
 /// `header`, then `set`'s records in `order`, as one uncompressed BAM stream.
 fn encode_in_order(

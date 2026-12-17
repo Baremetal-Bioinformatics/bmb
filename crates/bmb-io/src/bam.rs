@@ -136,6 +136,15 @@ pub fn write_raw_record<W: Write>(w: &mut W, raw: &[u8]) -> io::Result<()> {
     w.write_all(raw)
 }
 
+/// The first of consecutive records, without its `block_size`, and the ones after it.
+#[inline]
+pub fn split_record(records: &[u8]) -> io::Result<(&[u8], &[u8])> {
+    records
+        .split_first_chunk::<4>()
+        .and_then(|(len, rest)| rest.split_at_checked(u32::from_le_bytes(*len) as usize))
+        .ok_or_else(|| invalid("truncated BAM record batch"))
+}
+
 /// Zero-copy view of the fixed fields, name and CIGAR of a raw record (as
 /// returned by [`read_raw_record`]), for scans that do not need full decoding.
 #[derive(Clone, Copy)]

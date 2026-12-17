@@ -513,6 +513,11 @@ mod tests {
     #[test]
     #[cfg(any(feature = "cuda", feature = "metal"))]
     fn tickets_match_synchronous_results() {
+        // These kernels read host memory in place, so the aligner never calls
+        // them on a discrete GPU, where that access is a fault.
+        if !crate::device_info(0).unwrap().pageable_memory_access {
+            return;
+        }
         let mut mat = [0i8; 64];
         for (k, m) in mat[..25].iter_mut().enumerate() {
             *m = if k / 5 == 4 || k % 5 == 4 { -1 } else if k / 5 == k % 5 { 1 } else { -4 };

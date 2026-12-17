@@ -437,6 +437,11 @@ mod tests {
     #[test]
     #[cfg(feature = "cuda")]
     fn concurrent_engines_match_serial_results() {
+        // These kernels read host memory in place, so the aligner never calls
+        // them on a discrete GPU, where that access is a fault.
+        if !crate::device_info(0).unwrap().pageable_memory_access {
+            return;
+        }
         let groups = [
             (0..4000).map(input),
             (0..0).map(input),

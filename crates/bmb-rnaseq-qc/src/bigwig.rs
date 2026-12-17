@@ -280,51 +280,48 @@ fn zlib_compress_level6(deflater: &mut ZlibDeflater, input: &[u8], out: &mut Vec
     out.extend_from_slice(&checksum.to_be_bytes());
 }
 
-/// Compress every block on the current rayon pool, in order. `encode` fills the
-/// block's bytes and returns its extent. Also returns the longest block.
-fn compress_blocks<T: Send>(
-    blocks: impl IndexedParallelIterator<Item = T>,
-    encode: impl Fn(T, &mut Vec<u8>) -> RTreeBounds + Sync,
-) -> (Vec<(RTreeBounds, Vec<u8>)>, usize) {
-    let blocks: Vec<_> = blocks
-        .map_init(
-            || (ZlibDeflater::new(6), Vec::new()),
-            |(deflater, raw), block| {
-                raw.clear();
-                let bounds = encode(block, raw);
-                let mut compressed = Vec::new();
-                zlib_compress_level6(deflater, raw, &mut compressed);
-                (bounds, compressed, raw.len())
-            },
-        )
-        .collect();
-    let longest = blocks.iter().map(|b| b.2).max().unwrap_or(0);
-    let blocks = blocks.into_iter().map(|(b, data, _)| (b, data)).collect();
-    (blocks, longest)
-}
+/// Blocks compressed before they are written. This bounds the memory they take.
+const BLOCKS_AT_ONCE: usize = 4096;
 
-/// Write compressed blocks one after another and return their index entries.
-fn write_blocks<W: Write + Seek>(
+/// Compress the blocks on the current rayon pool and write them in order. `encode` fills a
+/// block's bytes and returns its extent. Returns the index entries and the longest block.
+fn write_blocks<W: Write + Seek, T: Sync>(
     w: &mut W,
-    blocks: Vec<(RTreeBounds, Vec<u8>)>,
-) -> io::Result<Vec<RTreeLeaf>> {
+    blocks: &[T],
+    encode: impl Fn(&T, &mut Vec<u8>) -> RTreeBounds + Sync,
+) -> io::Result<(Vec<RTreeLeaf>, usize)> {
     let mut data_offset = w.stream_position()?;
-    blocks
-        .into_iter()
-        .map(|(b, data)| {
+    let mut leaves = Vec::with_capacity(blocks.len());
+    let mut longest = 0;
+    for blocks in blocks.chunks(BLOCKS_AT_ONCE) {
+        let compressed: Vec<_> = blocks
+            .par_iter()
+            .map_init(
+                || (ZlibDeflater::new(6), Vec::new()),
+                |(deflater, raw), block| {
+                    raw.clear();
+                    let bounds = encode(block, raw);
+                    let mut data = Vec::new();
+                    zlib_compress_level6(deflater, raw, &mut data);
+                    (bounds, data, raw.len())
+                },
+            )
+            .collect();
+        for (b, data, raw_len) in compressed {
             w.write_all(&data)?;
-            let leaf = RTreeLeaf {
+            leaves.push(RTreeLeaf {
                 start_chrom: b.start_chrom,
                 start_base: b.start_base,
                 end_chrom: b.end_chrom,
                 end_base: b.end_base,
                 data_offset,
                 data_size: data.len() as u64,
-            };
-            data_offset += leaf.data_size;
-            Ok(leaf)
-        })
-        .collect()
+            });
+            data_offset += data.len() as u64;
+            longest = longest.max(raw_len);
+        }
+    }
+    Ok((leaves, longest))
 }
 
 /// Compute `totalSummary` over sorted non-empty contigs.
@@ -801,7 +798,7 @@ pub fn write_bigwig<W: Write + Seek>(
             items.chunks(ITEMS_PER_SLOT).map(move |chunk| (cid as u32, chunk))
         })
         .collect();
-    let (blocks, longest) = compress_blocks(sections.into_par_iter(), |(chrom_id, chunk), raw| {
+    let (full_leaves, longest) = write_blocks(&mut w, &sections, |&(chrom_id, chunk), raw| {
         let start_base = chunk.first().unwrap().start;
         let end_base = chunk.last().unwrap().end;
         raw.extend_from_slice(&chrom_id.to_le_bytes());
@@ -823,9 +820,8 @@ pub fn write_bigwig<W: Write + Seek>(
             end_chrom: chrom_id,
             end_base,
         }
-    });
+    })?;
     let mut max_uncomp_size = ((ITEMS_PER_SLOT * 32) as u32).max(longest as u32);
-    let full_leaves = write_blocks(&mut w, blocks)?;
 
     // 3. Write full-resolution R-tree.
     let full_index_offset = w.stream_position()?;
@@ -873,9 +869,10 @@ pub fn write_bigwig<W: Write + Seek>(
             let zoom_count = cur_zoom.len() as u32;
             w.write_all(&zoom_count.to_le_bytes())?;
 
-            let (blocks, longest) =
-                compress_blocks(cur_zoom.par_chunks(ITEMS_PER_SLOT), |chunk, raw| {
-                    for r in chunk {
+            let blocks: Vec<_> = cur_zoom.chunks(ITEMS_PER_SLOT).collect();
+            let (zoom_leaves, longest) =
+                write_blocks(&mut w, &blocks, |chunk, raw| {
+                    for r in *chunk {
                         raw.extend_from_slice(&r.chrom_id.to_le_bytes());
                         raw.extend_from_slice(&r.start.to_le_bytes());
                         raw.extend_from_slice(&r.end.to_le_bytes());
@@ -893,9 +890,8 @@ pub fn write_bigwig<W: Write + Seek>(
                         end_chrom: last.chrom_id,
                         end_base: last.end,
                     }
-                });
+                })?;
             max_uncomp_size = max_uncomp_size.max(longest as u32);
-            let zoom_leaves = write_blocks(&mut w, blocks)?;
 
             let zoom_index_offset = w.stream_position()?;
             write_cir_tree(

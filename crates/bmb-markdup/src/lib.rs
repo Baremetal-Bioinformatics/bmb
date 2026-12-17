@@ -1493,6 +1493,7 @@ pub struct DuplicateFinder {
     pending: ShardedPendingMates,
     records: usize,
     stopped: bool,
+    failed: bool,
 }
 
 impl DuplicateFinder {
@@ -1512,18 +1513,23 @@ impl DuplicateFinder {
             pending: ShardedPendingMates::new(rayon::current_num_threads()),
             records: 0,
             stopped: false,
+            failed: false,
         }
     }
 
     /// Add the next `n` records. They are classified in parallel (fragment ends are
     /// independent per record), then routed in order and paired in parallel shards.
-    /// Errors surface only for records that a serial pass would reach.
+    /// Errors surface only for records that a serial pass would reach. After an error,
+    /// the finder takes no more records.
     pub fn add<'a>(
         &mut self,
         n: usize,
         record: impl Fn(usize) -> &'a [u8] + Sync,
     ) -> io::Result<()> {
         use rayon::prelude::*;
+        if self.failed {
+            return Err(invalid("duplicate search already failed on an earlier record".into()));
+        }
         let (rgs, base, compat) = (&self.rgs, self.records, self.compat);
         let classified: Vec<io::Result<Pass1>> = (0..n)
             .into_par_iter()
@@ -1531,7 +1537,10 @@ impl DuplicateFinder {
             .map(|i| pass1_classify(record(i), base + i, rgs, compat))
             .collect();
         self.records += n;
-        self.pending.add_batch(classified, &record, &mut self.stopped, &mut self.ends)
+        let added =
+            self.pending.add_batch(classified, &record, &mut self.stopped, &mut self.ends);
+        self.failed = added.is_err();
+        added
     }
 
     /// Add every record of a resident set.
@@ -1572,6 +1581,13 @@ impl Duplicates {
         opts: &Options,
         mut sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
     ) -> io::Result<DuplicationMetrics> {
+        if set.len() != self.selected.duplicate.len() {
+            return Err(invalid(format!(
+                "duplicates were found among {} records, not {}",
+                self.selected.duplicate.len(),
+                set.len()
+            )));
+        }
         let pg_id = pg_id(&self.header);
         let mut m = metrics::Accumulator::new(&self.header);
         let mut bufs = vec![Vec::new(); opts.threads.max(1)];

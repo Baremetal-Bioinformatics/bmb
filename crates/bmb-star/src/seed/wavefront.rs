@@ -107,7 +107,9 @@ impl CpuSeedBatcher {
 
 /// Execute STAR MMP queries on the GPU (CUDA or Metal) using the active host index slices.
 #[derive(Debug)]
-pub struct GpuSeedBatcher(());
+pub struct GpuSeedBatcher {
+    max_buffer_bytes: usize,
+}
 
 impl GpuSeedBatcher {
     /// Probe the device before opening input or producing alignment output.
@@ -125,7 +127,7 @@ impl GpuSeedBatcher {
                 "STAR GPU seeding requires CUDA pageable host memory access",
             ));
         }
-        Ok(Self(()))
+        Ok(Self { max_buffer_bytes: device.max_buffer_bytes })
     }
 }
 
@@ -138,6 +140,12 @@ impl WaveSeedBatcher for GpuSeedBatcher {
         queries: &[StarSeedQuery],
         hits: &mut [StarSeedHit],
     ) -> Result<f32, GpuError> {
+        // The device maps the suffix array, the largest part of the index, as one buffer.
+        if index.sa.as_bytes().len() > self.max_buffer_bytes {
+            return Err(GpuError::InvalidInput(
+                "the STAR index is too large for this GPU; use --no-gpu",
+            ));
+        }
         let view = StarIndexGpuView {
             genome: &index.genome_raw()[..index.n_genome as usize + 2 * GENOME_GUARD_LEN],
             n_genome: index.n_genome,

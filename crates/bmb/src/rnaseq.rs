@@ -1,5 +1,6 @@
 use crate::exit_status::Error as CliError;
 use crate::run_summary::{self, Device, Run, Stages};
+use std::cell::Cell;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, BufRead, BufReader};
 use std::num::NonZeroUsize;
@@ -96,10 +97,10 @@ pub struct Args {
     /// Worker threads (defaults to available parallelism).
     #[arg(long)]
     threads: Option<NonZeroUsize>,
-    /// Use CUDA STAR wavefront seeding (also enabled by default in CUDA builds).
+    /// Search STAR seeds on the GPU, in a CUDA or Metal build (the default in CUDA builds).
     #[arg(long, conflicts_with = "no_gpu")]
     gpu: bool,
-    /// Use CPU STAR seeding even in a CUDA build.
+    /// Search STAR seeds on the CPU, even in a CUDA build.
     #[arg(long)]
     no_gpu: bool,
     /// Read pairs per STAR batch (default: 16384 CPU, 65536 GPU).
@@ -401,23 +402,41 @@ impl Args {
                             run_salmon(sample, threads, gene_map, &root, &transcripts, fragments)
                         })
                     });
-                    let strand = || salmon.join().expect("Salmon panicked");
+                    let salmon = Cell::new(Some(salmon));
+                    let salmon_failed = Cell::new(false);
+                    let strand = || {
+                        let salmon = salmon.take().expect("one step takes the strandedness");
+                        let strand = salmon.join().expect("Salmon panicked");
+                        salmon_failed.set(strand.is_err());
+                        strand
+                    };
                     let qc_ref = qc_ref.as_ref();
                     let outputs = lap_label("Picard MarkDuplicates + BAM and QC outputs");
-                    match genomic {
+                    let mut outputs_written = (|| match genomic {
                         align::Genomic::Memory(genomic) => {
                             let sorted = postalign.sort(genomic, &pool)?;
                             timing.lap(lap_label("coordinate sort"));
                             timing.begin(&outputs);
-                            postalign.mark_and_write(sorted, qc_ref, strand, &pool)?;
+                            postalign.mark_and_write(sorted, qc_ref, &strand, &pool)
                         }
                         align::Genomic::Spill(header, shards) => {
                             let sorted = postalign.sort_spill(header, shards, &pool)?;
                             timing.lap(lap_label("coordinate sort"));
                             timing.begin(&outputs);
-                            postalign.mark_and_write_spill(sorted, qc_ref, strand()?, &pool)?;
+                            postalign.mark_and_write_spill(sorted, qc_ref, strand()?, &pool)
+                        }
+                    })();
+                    // Salmon comes first in the pipeline, so its error does too.
+                    if outputs_written.is_err() && let Some(salmon) = salmon.take() {
+                        if let Err(error) = salmon.join().expect("Salmon panicked") {
+                            salmon_failed.set(true);
+                            outputs_written = Err(error);
                         }
                     }
+                    if salmon_failed.get() {
+                        timing.begin(lap_label("Salmon"));
+                    }
+                    outputs_written?;
                     timing.lap(outputs);
                     Ok::<_, CliError>(())
                 })?;

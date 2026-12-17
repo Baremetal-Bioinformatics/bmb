@@ -123,6 +123,7 @@ pub(super) fn run(
         start.elapsed().as_secs_f64(),
         sink.output.feed.lock().pairs
     );
+    sink.output.feed.update(|state| state.end = Some(End::Complete));
     Ok(())
 }
 
@@ -252,7 +253,7 @@ impl PairBatchSink for ReadSink {
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        self.output.feed.update(|state| state.end = Some(End::Complete));
+        self.output.feed.update(|state| state.end = Some(End::Reads));
         Ok(())
     }
 }
@@ -272,7 +273,7 @@ pub(super) fn channel(
     };
     Ok((
         TrimmedWriter { feed: feed.clone(), spill: writer },
-        TrimmedReads { feed, spill, pool, taken: 0, next: 0, current: None },
+        TrimmedReads { feed, spill, pool, rewound: false, taken: 0, next: 0, current: None },
     ))
 }
 
@@ -304,6 +305,8 @@ type Pairs = [RecordSlab; 2];
 
 #[derive(Clone, Copy, PartialEq)]
 enum End {
+    /// STAR can read every pair. FastQC and the reports are still running.
+    Reads,
     Complete,
     Failed,
 }
@@ -402,7 +405,9 @@ impl Drop for TrimmedWriter {
     fn drop(&mut self) {
         // An unfinished writer must not look like the end of the reads.
         self.feed.update(|state| {
-            state.end.get_or_insert(End::Failed);
+            if state.end != Some(End::Complete) {
+                state.end = Some(End::Failed);
+            }
         });
     }
 }
@@ -412,6 +417,7 @@ pub(super) struct TrimmedReads {
     feed: Arc<Feed>,
     spill: Option<Spill>,
     pool: Arc<rayon::ThreadPool>,
+    rewound: bool,
     /// Pairs read since the last rewind.
     taken: usize,
     /// The next batch to fetch.
@@ -426,7 +432,8 @@ struct Spill {
 }
 
 impl TrimmedReads {
-    /// Wait for `wanted` unread pairs or the end of trimming. Returns how many are ready.
+    /// Wait for `wanted` unread pairs or the last one. Returns how many are ready.
+    /// The second pass only ends when all of trimming has succeeded.
     fn wait(&self, wanted: usize) -> io::Result<usize> {
         let state = self
             .feed
@@ -435,10 +442,25 @@ impl TrimmedReads {
                 state.end.is_none() && state.pairs - self.taken < wanted
             })
             .unwrap_or_else(PoisonError::into_inner);
+        Self::check(&state)?;
+        let ready = wanted.min(state.pairs - self.taken);
+        if ready == 0 && self.rewound {
+            // STAR publishes its results after this pass, so trimming must have worked.
+            let state = self
+                .feed
+                .changed
+                .wait_while(state, |state| state.end == Some(End::Reads))
+                .unwrap_or_else(PoisonError::into_inner);
+            return Self::check(&state).map(|()| 0);
+        }
+        Ok(ready)
+    }
+
+    fn check(state: &FeedState) -> io::Result<()> {
         if state.end == Some(End::Failed) {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "trimming stopped early"));
         }
-        Ok(wanted.min(state.pairs - self.taken))
+        Ok(())
     }
 
     /// Take at most `wanted` pairs, all from one batch. They must be ready.
@@ -477,6 +499,7 @@ impl ReadBatchSource for TrimmedReads {
     }
 
     fn rewind(&mut self) -> io::Result<()> {
+        self.rewound = true;
         (self.taken, self.next, self.current) = (0, 0, None);
         match &mut self.spill {
             Some(spill) => spill.reader.rewind(),
@@ -658,11 +681,16 @@ mod tests {
                 assert_eq!(read.join().unwrap(), ["c", "d", "e"]);
             });
             sink.finish().unwrap();
-            drop(sink);
             assert_eq!(names(&mut reads, 3).unwrap(), ["f"]);
             assert!(names(&mut reads, 3).unwrap().is_empty());
             reads.rewind().unwrap();
             assert_eq!(names(&mut reads, 9).unwrap(), ["a", "b", "c", "d", "e", "f"]);
+            // The second pass waits for the reports, and fails without them.
+            thread::scope(|scope| {
+                let end = scope.spawn(|| names(&mut reads, 9));
+                drop(sink);
+                assert_eq!(end.join().unwrap().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            });
         }
     }
 

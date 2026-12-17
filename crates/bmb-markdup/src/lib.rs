@@ -1257,11 +1257,10 @@ impl ShardedPendingMates {
         }
     }
 
-    fn add_batch(
+    fn add_batch<'a>(
         &mut self,
         classified: Vec<io::Result<Pass1>>,
-        batch: &[u8],
-        offsets: &[usize],
+        record: &(dyn Fn(usize) -> &'a [u8] + Sync),
         stopped: &mut bool,
         ends: &mut Ends,
     ) -> io::Result<()> {
@@ -1292,7 +1291,7 @@ impl ShardedPendingMates {
                     Pass1::Frag(frag) => shard.frags.push(frag),
                     Pass1::Paired(frag, rg, name, _) => {
                         shard.frags.push(frag);
-                        let rec = &batch[offsets[i]..offsets[i + 1]];
+                        let rec = record(i);
                         let rg = rg.map(|r| &rec[r]);
                         if let Some(first) = shard.pending.take_or_insert(rg, &rec[name], frag) {
                             shard.pairs.push(join_mates(first, &frag));
@@ -1443,28 +1442,9 @@ pub fn mark_files_with(
 pub fn mark_files_with_compat(
     opts: &Options,
     compat: MarkdupCompat,
-    sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
-) -> io::Result<DuplicationMetrics> {
-    mark_files_stream(opts, compat, Some(&opts.output), sink)
-}
-
-/// Mark coordinate-sorted input files, writing metrics and passing rewritten
-/// length-prefixed BAM records to the caller in order.
-pub fn mark_files_stream_only_with_compat(
-    opts: &Options,
-    compat: MarkdupCompat,
-    sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
-) -> io::Result<DuplicationMetrics> {
-    mark_files_stream(opts, compat, None, sink)
-}
-
-fn mark_files_stream(
-    opts: &Options,
-    compat: MarkdupCompat,
-    output: Option<&std::path::Path>,
     mut sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
 ) -> io::Result<DuplicationMetrics> {
-    mark_files_impl(opts, compat, output, false, |stream, _| sink(stream))
+    mark_files_impl(opts, compat, false, |stream, _| sink(stream))
 }
 
 /// Like [`mark_files_with`], with the offsets of the rewritten records.
@@ -1474,119 +1454,225 @@ pub fn mark_files_indexed(
     opts: &Options,
     sink: impl FnMut(&mut Vec<u8>, &mut Vec<usize>) -> io::Result<()>,
 ) -> io::Result<DuplicationMetrics> {
-    mark_files_impl(opts, MarkdupCompat::Gatk4620, Some(&opts.output), true, sink)
+    mark_files_impl(opts, MarkdupCompat::Gatk4620, true, sink)
 }
 
 fn mark_files_impl(
     opts: &Options,
     compat: MarkdupCompat,
-    output: Option<&std::path::Path>,
     indexed: bool,
-    mut sink: impl FnMut(&mut Vec<u8>, &mut Vec<usize>) -> io::Result<()>,
+    sink: impl FnMut(&mut Vec<u8>, &mut Vec<usize>) -> io::Result<()>,
 ) -> io::Result<DuplicationMetrics> {
-    let header = files_header_with_compat(opts, compat)?;
-    let rgs = read_group_libraries(&header);
-    let mut t = std::time::Instant::now();
-
-    // Pass 1: the same fragment ends and mate pairs as `build_read_ends`,
-    // preserving merged order within each mate key.
-    let mut ends = Ends {
-        pairs: Vec::new(),
-        frags: Vec::new(),
-    };
-    let mut pending = ShardedPendingMates::new(rayon::current_num_threads());
-    let (mut n_records, mut stopped) = (0usize, false);
+    let t = std::time::Instant::now();
+    let mut finder = DuplicateFinder::with_header(files_header_with_compat(opts, compat)?, compat);
     let mut consumer = std::time::Duration::ZERO;
-    // Each batch: records classified in parallel (fragment ends are
-    // independent per record), then routed in merged order and paired in
-    // parallel shards. Errors surface only for records the serial pass reaches.
     merge_files_batched(&opts.inputs, PASS1_BATCH, |batch, offsets| {
-        use rayon::prelude::*;
         let started = std::time::Instant::now();
-        let base = n_records;
-        let n = offsets.len() - 1;
-        let record = |i: usize| &batch[offsets[i]..offsets[i + 1]];
-        let classified: Vec<io::Result<Pass1>> = (0..n)
-            .into_par_iter()
-            .with_min_len(1024)
-            .map(|i| pass1_classify(record(i), base + i, &rgs, compat))
-            .collect();
-        n_records += n;
-        pending.add_batch(classified, batch, offsets, &mut stopped, &mut ends)?;
+        finder.add(offsets.len() - 1, |i| &batch[offsets[i]..offsets[i + 1]])?;
         consumer += started.elapsed();
         Ok(())
     })?;
-    drop(pending);
     eprintln!(
-        "markdup stage stream pass1 ({n_records} records, {} fragment ends, {} pairs): {:.1}s (consumer busy {:.1}s)",
-        ends.frags.len(),
-        ends.pairs.len(),
+        "markdup stage stream pass1 ({} records, {} fragment ends, {} pairs): {:.1}s (consumer busy {:.1}s)",
+        finder.records,
+        finder.ends.frags.len(),
+        finder.ends.pairs.len(),
         t.elapsed().as_secs_f64(),
         consumer.as_secs_f64()
     );
-    t = std::time::Instant::now();
-    let sel = select_duplicates(ends, n_records);
-    eprintln!(
-        "markdup stage stream select: {:.1}s",
-        t.elapsed().as_secs_f64()
-    );
-    t = std::time::Instant::now();
+    finder.select().rewrite_files(opts, Some(&opts.output), indexed, sink)
+}
 
-    // Pass 2: merge again, re-encode in parallel batches, compress as we go.
-    let pg_id = pg_id(&header);
-    let threads = opts.threads.max(1);
-    let mut stream = Vec::new();
-    let mut out = output
-        .map(|path| bmb_io::bamstream::StreamWriter::create(path, threads))
-        .transpose()?;
-    if let Some(out) = &mut out {
-        header.write(out)?;
+/// Finds duplicates among coordinate-sorted records as they arrive: the same fragment
+/// ends and mate pairs as `build_read_ends`, with only those in memory.
+pub struct DuplicateFinder {
+    header: Header,
+    rgs: ReadGroups,
+    compat: MarkdupCompat,
+    ends: Ends,
+    pending: ShardedPendingMates,
+    records: usize,
+    stopped: bool,
+}
+
+impl DuplicateFinder {
+    /// `input` is the header of the records to come.
+    pub fn new(input: &Header, opts: &Options, compat: MarkdupCompat) -> io::Result<Self> {
+        let inputs = std::slice::from_ref(input);
+        let header = header::merged_header(inputs, &opts.pg_version, &opts.pg_command_line)?;
+        Ok(Self::with_header(header, compat))
     }
-    let mut m = metrics::Accumulator::new(&header);
-    let mut bufs: Vec<Vec<u8>> = vec![Vec::new(); threads];
-    let mut rewritten_offsets = Vec::new();
-    let mut done = 0usize;
-    merge_files_batched(&opts.inputs, REWRITE_BATCH, |batch, offsets| {
-        let n = offsets.len() - 1;
-        if done + n > sel.duplicate.len() {
+
+    fn with_header(header: Header, compat: MarkdupCompat) -> Self {
+        Self {
+            rgs: read_group_libraries(&header),
+            header,
+            compat,
+            ends: Ends { pairs: Vec::new(), frags: Vec::new() },
+            pending: ShardedPendingMates::new(rayon::current_num_threads()),
+            records: 0,
+            stopped: false,
+        }
+    }
+
+    /// Add the next `n` records. They are classified in parallel (fragment ends are
+    /// independent per record), then routed in order and paired in parallel shards.
+    /// Errors surface only for records that a serial pass would reach.
+    pub fn add<'a>(
+        &mut self,
+        n: usize,
+        record: impl Fn(usize) -> &'a [u8] + Sync,
+    ) -> io::Result<()> {
+        use rayon::prelude::*;
+        let (rgs, base, compat) = (&self.rgs, self.records, self.compat);
+        let classified: Vec<io::Result<Pass1>> = (0..n)
+            .into_par_iter()
+            .with_min_len(1024)
+            .map(|i| pass1_classify(record(i), base + i, rgs, compat))
+            .collect();
+        self.records += n;
+        self.pending.add_batch(classified, &record, &mut self.stopped, &mut self.ends)
+    }
+
+    /// Add every record of a resident set.
+    pub fn add_set(&mut self, set: &RecordSet) -> io::Result<()> {
+        for start in (0..set.len()).step_by(PASS1_BATCH) {
+            self.add(PASS1_BATCH.min(set.len() - start), |i| set.record(start + i))?;
+        }
+        Ok(())
+    }
+
+    pub fn select(self) -> Duplicates {
+        let Self { header, ends, pending, records, .. } = self;
+        drop(pending);
+        let start = std::time::Instant::now();
+        let selected = select_duplicates(ends, records);
+        eprintln!("markdup stage select: {:.1}s", start.elapsed().as_secs_f64());
+        Duplicates { header, selected }
+    }
+}
+
+/// The duplicates among the records of a stream, by position. Marking them takes a
+/// second look at the same records.
+pub struct Duplicates {
+    header: Header,
+    selected: Selection,
+}
+
+impl Duplicates {
+    /// The header of the marked records.
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// Hand `sink` every batch of marked records, as [`mark_files_with`] does.
+    pub fn mark_set(
+        self,
+        set: &RecordSet,
+        opts: &Options,
+        mut sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<DuplicationMetrics> {
+        let pg_id = pg_id(&self.header);
+        let mut m = metrics::Accumulator::new(&self.header);
+        let mut bufs = vec![Vec::new(); opts.threads.max(1)];
+        let mut stream = Vec::new();
+        for start in (0..set.len()).step_by(REWRITE_BATCH) {
+            let end = (start + REWRITE_BATCH).min(set.len());
+            rewrite_batch(
+                &|i| set.record(start + i),
+                &self.selected.duplicate[start..end],
+                &pg_id,
+                &mut bufs,
+                &mut m,
+                &mut stream,
+                None,
+            )?;
+            sink(&mut stream)?;
+            stream.clear();
+        }
+        self.finish(m, opts)
+    }
+
+    /// [`Self::mark_set`] for records in the sorted files `opts.inputs`.
+    pub fn mark_files(
+        self,
+        opts: &Options,
+        mut sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<DuplicationMetrics> {
+        self.rewrite_files(opts, None, false, |stream, _| sink(stream))
+    }
+
+    /// Merge the inputs, re-encode in parallel batches, compress as we go.
+    fn rewrite_files(
+        self,
+        opts: &Options,
+        output: Option<&std::path::Path>,
+        indexed: bool,
+        mut sink: impl FnMut(&mut Vec<u8>, &mut Vec<usize>) -> io::Result<()>,
+    ) -> io::Result<DuplicationMetrics> {
+        let t = std::time::Instant::now();
+        let pg_id = pg_id(&self.header);
+        let threads = opts.threads.max(1);
+        let duplicate = &self.selected.duplicate;
+        let mut stream = Vec::new();
+        let mut out = output
+            .map(|path| bmb_io::bamstream::StreamWriter::create(path, threads))
+            .transpose()?;
+        if let Some(out) = &mut out {
+            self.header.write(out)?;
+        }
+        let mut m = metrics::Accumulator::new(&self.header);
+        let mut bufs: Vec<Vec<u8>> = vec![Vec::new(); threads];
+        let mut rewritten_offsets = Vec::new();
+        let mut done = 0usize;
+        merge_files_batched(&opts.inputs, REWRITE_BATCH, |batch, offsets| {
+            let n = offsets.len() - 1;
+            if done + n > duplicate.len() {
+                return Err(invalid(format!(
+                    "pass 2 saw more than pass 1's {} records",
+                    duplicate.len()
+                )));
+            }
+            rewrite_batch(
+                &|i| &batch[offsets[i]..offsets[i + 1]],
+                &duplicate[done..done + n],
+                &pg_id,
+                &mut bufs,
+                &mut m,
+                &mut stream,
+                indexed.then_some(&mut rewritten_offsets),
+            )?;
+            if let Some(out) = &mut out {
+                out.write_all(&stream)?;
+            }
+            sink(&mut stream, &mut rewritten_offsets)?;
+            stream.clear();
+            done += n;
+            Ok(())
+        })?;
+        if done != duplicate.len() {
             return Err(invalid(format!(
-                "pass 2 saw more than pass 1's {n_records} records"
+                "pass 2 saw {done} records, pass 1 {}",
+                duplicate.len()
             )));
         }
-        rewrite_batch(
-            &|i| &batch[offsets[i]..offsets[i + 1]],
-            &sel.duplicate[done..done + n],
-            &pg_id,
-            &mut bufs,
-            &mut m,
-            &mut stream,
-            indexed.then_some(&mut rewritten_offsets),
-        )?;
-        if let Some(out) = &mut out {
-            out.write_all(&stream)?;
+        if let Some(out) = out {
+            out.finish()?;
         }
-        sink(&mut stream, &mut rewritten_offsets)?;
-        stream.clear();
-        done += n;
-        Ok(())
-    })?;
-    if done != n_records {
-        return Err(invalid(format!(
-            "pass 2 saw {done} records, pass 1 {n_records}"
-        )));
+        eprintln!(
+            "markdup stage stream pass2 + write ({threads} threads): {:.1}s",
+            t.elapsed().as_secs_f64()
+        );
+        self.finish(m, opts)
     }
-    if let Some(out) = out {
-        out.finish()?;
+
+    fn finish(self, m: metrics::Accumulator, opts: &Options) -> io::Result<DuplicationMetrics> {
+        let result = m.finish(self.selected.optical);
+        if !opts.metrics.as_os_str().is_empty() {
+            metrics::write_file(&opts.metrics, &opts.pg_command_line, &result, &self.selected.hist)?;
+        }
+        Ok(result)
     }
-    eprintln!(
-        "markdup stage stream pass2 + write ({threads} threads): {:.1}s",
-        t.elapsed().as_secs_f64()
-    );
-    let result = m.finish(sel.optical);
-    if !opts.metrics.as_os_str().is_empty() {
-        metrics::write_file(&opts.metrics, &opts.pg_command_line, &result, &sel.hist)?;
-    }
-    Ok(result)
 }
 
 /// MarkDuplicates, then write `opts.output` (GATK 4.6.2.0 default).
@@ -1694,62 +1780,6 @@ pub fn mark_sets_with_compat(
         metrics::write_file(&opts.metrics, &opts.pg_command_line, &result, &sel.hist)?;
     }
     Ok((set, result))
-}
-
-/// Duplicates selected in one resident, coordinate-sorted set. Holding them apart
-/// from the rewrite lets the caller set up the stream's consumers in between.
-pub struct SetMarker<'a> {
-    set: &'a RecordSet,
-    header: Header,
-    selected: Selection,
-}
-
-impl<'a> SetMarker<'a> {
-    pub fn new(set: &'a RecordSet, opts: &Options, compat: MarkdupCompat) -> io::Result<Self> {
-        let inputs = std::slice::from_ref(&set.header);
-        let header = header::merged_header(inputs, &opts.pg_version, &opts.pg_command_line)?;
-        let start = std::time::Instant::now();
-        let ends = build_read_ends(set, &header, opts.threads, compat)?;
-        let selected = select_duplicates(ends, set.len());
-        eprintln!("markdup stage select: {:.1}s", start.elapsed().as_secs_f64());
-        Ok(Self { set, header, selected })
-    }
-
-    /// The header of the marked records.
-    pub fn header(&self) -> &Header {
-        &self.header
-    }
-
-    /// Hand `sink` every batch of marked records, as [`mark_files_with`] does.
-    pub fn stream(
-        self,
-        opts: &Options,
-        mut sink: impl FnMut(&mut Vec<u8>) -> io::Result<()>,
-    ) -> io::Result<DuplicationMetrics> {
-        let pg_id = own_pg_id(&self.header);
-        let mut m = metrics::Accumulator::new(&self.header);
-        let mut bufs = vec![Vec::new(); opts.threads.max(1)];
-        let mut stream = Vec::new();
-        for start in (0..self.set.len()).step_by(REWRITE_BATCH) {
-            let end = (start + REWRITE_BATCH).min(self.set.len());
-            rewrite_batch(
-                &|i| self.set.record(start + i),
-                &self.selected.duplicate[start..end],
-                pg_id.as_bytes(),
-                &mut bufs,
-                &mut m,
-                &mut stream,
-                None,
-            )?;
-            sink(&mut stream)?;
-            stream.clear();
-        }
-        let result = m.finish(self.selected.optical);
-        if !opts.metrics.as_os_str().is_empty() {
-            metrics::write_file(&opts.metrics, &opts.pg_command_line, &result, &self.selected.hist)?;
-        }
-        Ok(result)
-    }
 }
 
 /// ID of the @PG line that marking added, the header's last.
@@ -1930,7 +1960,12 @@ mod tests {
                             }));
                         }
                         sharded
-                            .add_batch(classified, &batch, &offsets, &mut stopped, &mut ends)
+                            .add_batch(
+                                classified,
+                                &|i| &batch[offsets[i]..offsets[i + 1]],
+                                &mut stopped,
+                                &mut ends,
+                            )
                             .unwrap();
                     }
                     assert!(!stopped);
@@ -1980,7 +2015,12 @@ mod tests {
         };
         let mut stopped = false;
         sharded
-            .add_batch(classified, &batch, &offsets, &mut stopped, &mut ends)
+            .add_batch(
+                classified,
+                &|i| &batch[offsets[i]..offsets[i + 1]],
+                &mut stopped,
+                &mut ends,
+            )
             .unwrap();
         assert!(stopped);
         ends.frags.sort_unstable_by(ReadEnds::cmp);
@@ -1990,8 +2030,7 @@ mod tests {
         sharded
             .add_batch(
                 vec![Err(invalid("also ignored in later batch".into()))],
-                &[],
-                &[],
+                &|_| &[],
                 &mut stopped,
                 &mut ends,
             )
@@ -2005,8 +2044,7 @@ mod tests {
                     Ok(Pass1::Unplaced),
                     Err(invalid("later error".into())),
                 ],
-                &[],
-                &[],
+                &|_| &[],
                 &mut stopped,
                 &mut ends,
             )

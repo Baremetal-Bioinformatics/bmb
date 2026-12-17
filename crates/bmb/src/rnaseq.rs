@@ -412,7 +412,7 @@ impl Args {
                             postalign.mark_and_write(sorted, qc_ref, strand, &pool)?;
                         }
                         align::Genomic::Spill(header, shards) => {
-                            let sorted = postalign.sort_spill(header, shards)?;
+                            let sorted = postalign.sort_spill(header, shards, &pool)?;
                             timing.lap(lap_label("coordinate sort"));
                             timing.begin(&outputs);
                             postalign.mark_and_write_spill(sorted, qc_ref, strand()?, &pool)?;

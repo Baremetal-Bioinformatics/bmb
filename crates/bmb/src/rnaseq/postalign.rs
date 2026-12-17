@@ -10,10 +10,7 @@ use std::time::{Duration, Instant};
 use bmb_count::{Annotation, CountOptions, FeatureCountsAccumulator};
 use bmb_io::bam::{self, Header, RecordSet, RecordView};
 use bmb_io::bamstream::{SliceBamReader, StreamWriter};
-use bmb_markdup::{
-    MarkdupCompat, Options, SetMarker, files_header_with_compat,
-    mark_files_stream_only_with_compat,
-};
+use bmb_markdup::{DuplicateFinder, Duplicates, MarkdupCompat, Options};
 use bmb_qc::samtools_flagstat::Flagstat;
 use bmb_qc::samtools_idxstats::Idxstats;
 use bmb_qc::samtools_stats::{Record, Stats};
@@ -26,7 +23,7 @@ use rayon::prelude::*;
 
 mod fanout;
 mod indexed_bam;
-use fanout::{Each, Encoded, Fanout, Share};
+use fanout::{Batches, Each, Encoded, Fanout, Share};
 use indexed_bam::IndexedBam;
 
 pub(super) struct QcReference {
@@ -121,13 +118,25 @@ impl<'a> Pipeline<'a> {
         RecordSet::from_stream(encoded)
     }
 
-    pub(super) fn sort_spill(&self, header: Header, shards: Shards) -> io::Result<PathBuf> {
+    /// Merge the shards into one sorted file, and find the duplicates on the way.
+    pub(super) fn sort_spill(
+        &self,
+        header: Header,
+        shards: Shards,
+        pool: &rayon::ThreadPool,
+    ) -> io::Result<(PathBuf, Duplicates)> {
         let header = sorted_header(header)?;
+        let options = self.mark_options(Vec::new());
+        let mut finder =
+            pool.install(|| DuplicateFinder::new(&header, &options, MarkdupCompat::Picard350))?;
         let sorted = shards.dir.join(format!("{}.sorted.nspill", self.sample));
         let mut writer = StreamWriter::create(&sorted, self.threads)?;
         header.write(&mut writer)?;
         let mut fanout = Fanout::new(self.threads);
         fanout.add("sorted spill", Encoded(&mut writer));
+        fanout.add("duplicate search", Batches::new(|records: &[&[u8]]| {
+            pool.install(|| finder.add(records.len(), |i| records[i]))
+        }));
         fanout.run_stream(|emit| {
             let mut batch = Vec::new();
             shards.merge(|raw| {
@@ -140,7 +149,7 @@ impl<'a> Pipeline<'a> {
             emit(&mut batch)
         })?;
         writer.finish()?;
-        Ok(sorted)
+        Ok((sorted, pool.install(|| finder.select())))
     }
 
     fn mark_options(&self, inputs: Vec<PathBuf>) -> Options {
@@ -169,10 +178,15 @@ impl<'a> Pipeline<'a> {
         pool: &rayon::ThreadPool,
     ) -> io::Result<()> {
         let options = self.mark_options(Vec::new());
-        let marker = SetMarker::new(&sorted, &options, MarkdupCompat::Picard350)?;
-        let header = marker.header().clone();
+        let duplicates = pool.install(|| {
+            let mut finder =
+                DuplicateFinder::new(&sorted.header, &options, MarkdupCompat::Picard350)?;
+            finder.add_set(&sorted)?;
+            Ok::<_, io::Error>(finder.select())
+        })?;
+        let header = duplicates.header().clone();
         self.write_records(&header, reference, strand()?, pool, |fanout| {
-            fanout.run_stream(|emit| marker.stream(&options, emit).map(|_| ()))
+            fanout.run_stream(|emit| duplicates.mark_set(&sorted, &options, emit).map(|_| ()))
         })?;
         drop(sorted);
         Ok(())
@@ -180,18 +194,15 @@ impl<'a> Pipeline<'a> {
 
     pub(super) fn mark_and_write_spill(
         &self,
-        sorted: PathBuf,
+        (sorted, duplicates): (PathBuf, Duplicates),
         reference: Option<&QcReference>,
         strand: u8,
         pool: &rayon::ThreadPool,
     ) -> io::Result<()> {
         let options = self.mark_options(vec![sorted]);
-        let compat = MarkdupCompat::Picard350;
-        let header = files_header_with_compat(&options, compat)?;
+        let header = duplicates.header().clone();
         self.write_records(&header, reference, strand, pool, |fanout| {
-            fanout.run_stream(|emit| {
-                mark_files_stream_only_with_compat(&options, compat, emit).map(|_| ())
-            })?;
+            fanout.run_stream(|emit| duplicates.mark_files(&options, emit).map(|_| ()))?;
             fs::remove_file(&options.inputs[0])
         })
     }
@@ -210,6 +221,7 @@ impl<'a> Pipeline<'a> {
         let mut stats = SamtoolsStats::new(header);
         let mut stat_counts: Vec<_> = (0..shares).map(|_| StatCounts::default()).collect();
         let mut more_dupradar = Vec::new();
+        let mut sequences = Vec::new();
         let mut qc = reference
             .map(|reference| {
                 let cfg = RnaseqBamQcConfig {
@@ -258,7 +270,14 @@ impl<'a> Pipeline<'a> {
         }
         if let Some(qc) = &mut qc {
             let (coverage, rseqc, dupradar) = qc.consumers();
+            sequences = rseqc.split_sequences(shares);
             fanout.add("RSeQC", Each(|_: &[u8], rec: RecordView<'_>| rseqc.push_record(rec)));
+            for sequences in &mut sequences {
+                fanout.add("RSeQC sequences", Each(|_: &[u8], rec: RecordView<'_>| {
+                    sequences.push_record(rec);
+                    Ok(())
+                }));
+            }
             more_dupradar.extend((1..shares).map(|_| dupradar.fresh()));
             for (i, dupradar) in std::iter::once(dupradar).chain(&mut more_dupradar).enumerate() {
                 fanout.add("dupRadar", Each(move |_: &[u8], rec: RecordView<'_>| {
@@ -304,7 +323,7 @@ impl<'a> Pipeline<'a> {
         if let Some(qc) = qc {
             let bigwig_dir = self.root.join("bigwig");
             fs::create_dir_all(&bigwig_dir)?;
-            let (coverage, rseqc, mut dupradar) = qc.into_consumers();
+            let (coverage, mut rseqc, mut dupradar) = qc.into_consumers();
             let stranded = stranded.into_iter().flatten().zip([".forward", ".reverse"]);
             for (coverage, suffix) in std::iter::once((coverage, "")).chain(stranded) {
                 let path = bigwig_dir.join(format!("{}{suffix}.bigWig", self.sample));
@@ -313,6 +332,9 @@ impl<'a> Pipeline<'a> {
                 });
             }
             outputs.add("RSeQC", || {
+                for share in sequences {
+                    rseqc.add_sequences(share);
+                }
                 rseqc.finish()?.write_nfcore_tree(&self.root.join("rseqc"), self.sample)
             });
             outputs.add("dupRadar", move || {
@@ -400,7 +422,7 @@ impl<'a> Outputs<'a> {
     }
 }
 
-/// Threads each of the two slowest consumers can be split over.
+/// Threads each of the slowest consumers can be split over.
 const MAX_SHARES: usize = 3;
 
 /// Merged records handed to the sorted spill's consumers at a time.

@@ -46,6 +46,31 @@ impl<F: FnMut(&[u8], RecordView<'_>) -> io::Result<()> + Send> Consumer for Each
     }
 }
 
+/// A consumer of all the records of a batch at once.
+pub(super) struct Batches<F>(F);
+
+impl<F: FnMut(&[&[u8]]) -> io::Result<()> + Send> Batches<F> {
+    pub(super) fn new(consumer: F) -> Self {
+        Self(consumer)
+    }
+}
+
+impl<F: FnMut(&[&[u8]]) -> io::Result<()> + Send> Consumer for Batches<F> {
+    fn record(&mut self, raw: &[u8]) -> io::Result<()> {
+        (self.0)(&[raw])
+    }
+
+    fn batch(&mut self, mut records: &[u8]) -> io::Result<()> {
+        let mut split = Vec::new();
+        while !records.is_empty() {
+            let (raw, rest) = split_record(records)?;
+            split.push(raw);
+            records = rest;
+        }
+        (self.0)(&split)
+    }
+}
+
 /// Hands `consumer` one batch in every `of`, starting with number `share`.
 /// Together, `of` shares see each record once.
 pub(super) struct Share<C> {

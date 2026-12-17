@@ -235,6 +235,12 @@ impl<'a> RecordView<'a> {
         SEQ_CODES[code as usize]
     }
 
+    /// The bases as stored: 4 bits each, the first in the high half of a byte.
+    pub fn packed_seq(&self) -> &'a [u8] {
+        let start = self.seq_start();
+        &self.0[start..start + self.l_seq().div_ceil(2)]
+    }
+
     fn l_seq(&self) -> usize {
         u32::from_le_bytes(self.0[16..20].try_into().unwrap()) as usize
     }

@@ -99,6 +99,10 @@ zip files. They were added later, and take about 1 s. On both samples the R obje
 run times and memory. In `flenDist.txt`, 12 of 1,001 probabilities differ, by at most 2 parts in
 10¹⁵.
 
+MultiQC 1.35, with nf-core's settings, builds its FastQC sections from those zip files. On both
+samples all of the FastQC data in its report is identical to stock's, apart from the duplication
+percentages of trimmed reads described above.
+
 ## Other pipelines that share this code
 
 The same build was compared with `main` on the same Mac. Each pair of builds wrote identical files.

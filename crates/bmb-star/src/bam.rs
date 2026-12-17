@@ -135,6 +135,39 @@ pub fn encode_mapped_read_bam(
     }
 }
 
+/// FLAG of one mate of an alignment. `both` says whether the alignment has both mates.
+pub(crate) fn sam_flag(
+    read: &EncodedRead,
+    params: &StarParams,
+    strand: u8,
+    primary: bool,
+    mate: u8,
+    both: bool,
+) -> u16 {
+    let paired = read.read_n_mates == 2;
+    let mut flag = match (paired, both) {
+        (true, true) => 0x0001 | 0x0002,
+        (true, false) => 0x0001 | 0x0008,
+        (false, _) => 0,
+    };
+    if read.read_filter == b'Y' {
+        flag |= 0x200;
+    }
+    if !primary {
+        flag |= 0x100;
+    }
+    let strand = strand as u16;
+    let reverse = if mate == 0 { strand } else { 1 - strand };
+    flag |= reverse * 0x10;
+    if both {
+        flag |= (1 - reverse) * 0x20;
+    }
+    if paired {
+        flag |= if mate == 0 { 0x0040 } else { 0x0080 };
+    }
+    (flag & params.out_sam_flag_and) | params.out_sam_flag_or
+}
+
 /// Encode one `Transcript` (1 or 2 mate records) into `out` with 4-byte `block_size` prefixes.
 /// Exact port of `ReadAlign::alignBAM` for mapped alignments (`alignType == -1`).
 #[allow(clippy::too_many_arguments)]
@@ -198,25 +231,6 @@ pub fn encode_transcript_bam(
         sj_motif.clear();
         sj_intron.clear();
 
-        let mut sam_flag: u16 = if flag_paired {
-            let mut f = 0x0001;
-            if i_ex_mate == tr.n_exons - 1 {
-                f |= 0x0008;
-            } else {
-                f |= 0x0002;
-            }
-            f
-        } else {
-            0
-        };
-
-        if read.read_filter == b'Y' {
-            sam_flag |= 0x200;
-        }
-        if !tr.primary_flag {
-            sam_flag |= 0x100;
-        }
-
         let i_ex1 = if imate == 0 { 0 } else { i_ex_mate + 1 };
         let i_ex2 = if imate == 0 {
             i_ex_mate
@@ -224,25 +238,14 @@ pub fn encode_transcript_bam(
             tr.n_exons - 1
         };
         let mate = tr.exons[i_ex1].i_frag as usize;
-        let str_val = tr.strand as u16;
-
-        if mate == 0 {
-            sam_flag |= str_val * 0x10;
-            if n_mates == 2 {
-                sam_flag |= (1 - str_val) * 0x20;
-            }
-        } else {
-            sam_flag |= (1 - str_val) * 0x10;
-            if n_mates == 2 {
-                sam_flag |= str_val * 0x20;
-            }
-        }
-
-        if flag_paired {
-            sam_flag |= if mate == 0 { 0x0040 } else { 0x0080 };
-        }
-
-        sam_flag = (sam_flag & params.out_sam_flag_and) | params.out_sam_flag_or;
+        let sam_flag = sam_flag(
+            read,
+            params,
+            tr.strand,
+            tr.primary_flag,
+            tr.exons[i_ex1].i_frag,
+            n_mates == 2,
+        );
 
         // CIGAR (`ReadAlign_alignBAM.cpp` L235–274, no 5'/3' clipping -> trimL = 0).
         let left_mate_len = read.read_length[left_mate];

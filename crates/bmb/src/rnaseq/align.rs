@@ -2,12 +2,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bmb_io::bam::{self, Header, RecordView};
+use bmb_io::bam::Header;
 
 use bmb_quant::{FragmentBatch, FragmentSink, TranscriptAlignment, TranscriptInfo, fragment_name};
-use bmb_star::bam::{
-    build_genomic_header, encode_mapped_read_bam, encode_mapped_read_transcriptome_bam,
-};
+use bmb_star::bam::{build_genomic_header, encode_mapped_read_bam};
 use bmb_star::filter::MapOutcome;
 use bmb_star::index::StarIndex;
 use bmb_star::params::StarParams;
@@ -199,8 +197,6 @@ fn encode_chunk(
     n_transcripts: usize,
     mut genomic: Vec<u8>,
 ) -> io::Result<(Vec<u8>, ChunkFragments)> {
-    let mut encoded = Vec::new();
-    let mut raw = Vec::new();
     let mut placements = Vec::new();
     let mut batch = ChunkFragments {
         first: None,
@@ -215,13 +211,6 @@ fn encode_chunk(
             continue;
         }
 
-        // Reuse STAR's exact BAM geometry/FLAG/HI rules in per-read scratch,
-        // then discard the scratch bytes as soon as Salmon has the fragment.
-        encoded.clear();
-        encode_mapped_read_transcriptome_bam(read, &m.transcriptome, index, params, &mut encoded);
-        if encoded.is_empty() {
-            continue;
-        }
         let name = fragment_name(&read.name);
         if let Some(previous) = current_name.replace(name)
             && previous != name
@@ -236,22 +225,19 @@ fn encode_chunk(
                 placements.clear();
             }
         }
-        let mut input = encoded.as_slice();
-        while bam::read_raw_record(&mut input, &mut raw)? {
-            let record = RecordView::new(&raw)?;
+        m.transcriptome.visit_mates(read, params, |mate| {
             placements.push(TranscriptAlignment {
-                tid: record.ref_id() as u32,
-                pos: record.pos(),
-                flag: record.flag(),
-                mate_tid: record.mate_ref_id(),
-                mate_pos: record.mate_pos(),
-                tlen: record.tlen(),
-                ref_span: record.reference_length(),
+                tid: mate.transcript,
+                pos: mate.pos,
+                flag: mate.flag,
+                mate_tid: mate.mate_transcript,
+                mate_pos: mate.mate_pos,
+                tlen: mate.tlen,
+                ref_span: mate.ref_span,
                 score: None, // STAR TranscriptomeSAM has NH, HI and RG, no AS.
-                hi: super::postalign::integer_tag(record, b"HI")
-                    .and_then(|n| i32::try_from(n).ok()),
+                hi: mate.hit_index.and_then(|n| i32::try_from(n).ok()),
             });
-        }
+        });
     }
     if let Some(name) = current_name {
         let tail = Some(NamedFragment {
@@ -285,7 +271,7 @@ mod tests {
         let mapped: Vec<_> = names.iter().enumerate().map(|(read_idx, _)| {
             let mut tr = Transcript { n_exons: 1, primary_flag: true, ..Transcript::default() };
             tr.exons[0] = Exon { g_start: (read_idx * 20) as u64, len: 20, ..Exon::default() };
-            MappedRead { read_idx, outcome: MapOutcome::Mapped, genomic: Vec::new(), transcriptome: vec![tr] }
+            MappedRead { read_idx, outcome: MapOutcome::Mapped, genomic: Vec::new(), transcriptome: [&tr].into_iter().collect() }
         }).collect();
 
         let (_, first) = encode_chunk(&reads, &mapped[..5], &index, &params, 1, Vec::new()).unwrap();

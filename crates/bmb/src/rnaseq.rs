@@ -273,7 +273,7 @@ impl Args {
 
                 let spill = self.use_spill(sample)?;
                 let spill_path = scratch.0.join(format!("trimmed.{}.bin", sample.name));
-                let (trimmed, reads) = trim::channel(spill.then_some(spill_path))?;
+                let (trimmed, reads) = trim::channel(spill.then_some(spill_path), pool.clone())?;
                 let aligned = thread::scope(|scope| {
                     let trimming = scope.spawn(|| {
                         trim::run(sample, &self.outdir, self.skip_qc, threads, &scratch.0, trimmed)

@@ -12,7 +12,7 @@ pub use wavefront::{
 };
 
 /// Encoded single-end or paired-end read ready for STAR seeding, stitching, and BAM output.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EncodedRead {
     /// Raw 10x R1 sequence and ASCII qualities, excluded from genomic mapping.
     pub solo_barcode: Option<(Vec<u8>, Vec<u8>)>,
@@ -52,57 +52,55 @@ impl EncodedRead {
         seq1: Option<(Vec<u8>, Vec<u8>)>,
         params: &StarParams,
     ) -> Self {
-        let l0 = seq0.len();
-        let (read_n_mates, l1, l_read, seq_raw, qual_raw, r1_0) = match seq1 {
-            Some((s1, q1)) => {
-                let l1 = s1.len();
-                let l_read = l0 + l1 + 1;
-                let mut r0 = Vec::with_capacity(l_read);
-                for &b in &seq0 {
-                    r0.push(ascii_to_num(b));
-                }
-                r0.push(MARK_FRAG_SPACER_BASE);
-                for &b in s1.iter().rev() {
-                    r0.push(complement_num(ascii_to_num(b)));
-                }
-                (2u8, l1, l_read, [seq0, s1], [qual0, q1], r0)
-            }
-            None => {
-                let mut r0 = Vec::with_capacity(l0);
-                for &b in &seq0 {
-                    r0.push(ascii_to_num(b));
-                }
-                (1u8, 0usize, l0, [seq0, Vec::new()], [qual0, Vec::new()], r0)
-            }
-        };
+        let mut read = Self::default();
+        let mate1 = seq1.as_ref().map(|(seq, qual)| (&seq[..], &qual[..]));
+        read.set(&name, read_filter, is_fastq, (&seq0, &qual0), mate1, params);
+        read
+    }
 
-        let mut r1_1 = Vec::with_capacity(l_read);
-        for &b in &r1_0 {
-            r1_1.push(complement_num(b));
+    /// Replace this read, as [`EncodedRead::encode`] would make it, in the buffers it has.
+    pub fn set(
+        &mut self,
+        name: &[u8],
+        read_filter: u8,
+        is_fastq: bool,
+        mate0: (&[u8], &[u8]),
+        mate1: Option<(&[u8], &[u8])>,
+        params: &StarParams,
+    ) {
+        fn refill(buf: &mut Vec<u8>, bytes: &[u8]) {
+            buf.clear();
+            buf.extend_from_slice(bytes);
         }
-        let mut r1_2 = vec![0u8; l_read];
-        for i in 0..l_read {
-            r1_2[l_read - 1 - i] = r1_1[i];
+        self.solo_barcode = None;
+        refill(&mut self.name, name);
+        self.read_filter = read_filter;
+        self.is_fastq = is_fastq;
+        self.read_n_mates = if mate1.is_some() { 2 } else { 1 };
+        let mates = [mate0, mate1.unwrap_or_default()];
+        for (i, (seq, qual)) in mates.into_iter().enumerate() {
+            self.read_length[i] = seq.len();
+            refill(&mut self.seq_raw[i], seq);
+            refill(&mut self.qual_raw[i], qual);
         }
 
-        let total_bases = l0 + l1;
-        let mm_cap = params
+        let [r0, r1, r2] = &mut self.read1;
+        r0.clear();
+        r0.extend(mate0.0.iter().map(|&b| ascii_to_num(b)));
+        if let Some((seq, _)) = mate1 {
+            r0.push(MARK_FRAG_SPACER_BASE);
+            r0.extend(seq.iter().rev().map(|&b| complement_num(ascii_to_num(b))));
+        }
+        r1.clear();
+        r1.extend(r0.iter().map(|&b| complement_num(b)));
+        r2.clear();
+        r2.extend(r1.iter().rev());
+        self.l_read = r0.len();
+
+        let total_bases = self.read_length[0] + self.read_length[1];
+        self.out_filter_mismatch_nmax_total = params
             .out_filter_mismatch_nmax
             .min((params.out_filter_mismatch_nover_read_lmax * total_bases as f64) as usize);
-
-        Self {
-            solo_barcode: None,
-            name,
-            read_filter,
-            is_fastq,
-            read_n_mates,
-            read_length: [l0, l1],
-            l_read,
-            seq_raw,
-            qual_raw,
-            read1: [r1_0, r1_1, r1_2],
-            out_filter_mismatch_nmax_total: mm_cap,
-        }
     }
 }
 

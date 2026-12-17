@@ -6,7 +6,7 @@
 
 use crate::index::StarIndex;
 use crate::params::{
-    DEF_READ_SEQ_LENGTH_MAX, GENOME_SPACING_CHAR, MARK_FRAG_SPACER_BASE, MAX_N_EXONS,
+    DEF_READ_SEQ_LENGTH_MAX, GENOME_GUARD_LEN, GENOME_SPACING_CHAR, MARK_FRAG_SPACER_BASE, MAX_N_EXONS,
     MAX_SJ_REPEAT_SEARCH, OutFilterIntronMotifs, OutFilterIntronStrands, OutSamStrandField,
     SCORE_MATCH, StarParams,
 };
@@ -1352,51 +1352,100 @@ fn extend_align(
     }
 
     let max_mm_cap = (p_mm_max * (l_prev + l) as f64).min(n_mm_max as f64);
-    for i in 0..l {
-        let r_pos = r_start + d_r * i as i64;
-        let g_pos = g_start + d_g * i as i64;
-        if g_pos <= -1 || g_pos >= index.n_genome as i64 {
+    // Keep only the bases that exist in both sequences.
+    let available = |start: i64, len: usize| {
+        match usize::try_from(start) {
+            Ok(start) if start < len => if d_r > 0 { len - start } else { start + 1 },
+            _ => 0,
+        }
+    };
+    debug_assert_eq!(d_r, d_g);
+    let l = l.min(available(r_start, r_seq.len())).min(available(g_start, index.n_genome as usize));
+    if l == 0 {
+        return None;
+    }
+    let span = |start: usize| if d_r > 0 { start..start + l } else { start + 1 - l..start + 1 };
+    let bases = BasePairs {
+        read: &r_seq[span(r_start as usize)],
+        genome: &index.genome_raw()[span(GENOME_GUARD_LEN + g_start as usize)],
+        forward: d_r > 0,
+    };
+
+    let mut i = 0;
+    while i < l {
+        // The score only rises within a run of matches and the mismatch limit does not fall,
+        // so the end of the run decides whether it gives a new best.
+        let run = bases.matches_from(i);
+        if run > 0 {
+            i += run;
+            n_match += run;
+            score += run as i32 * SCORE_MATCH;
+            let cur_cap = (p_mm_max * (l_prev + i) as f64).min(n_mm_max as f64);
+            if score > best.max_score && (n_mm + n_mm_prev) as f64 <= cur_cap {
+                best = ExtendStep { extend_l: i, max_score: score, n_match, n_mm };
+            }
+            if i == l {
+                break;
+            }
+        }
+        let (rb, gb) = bases.at(i);
+        if gb == GENOME_SPACING_CHAR || rb == MARK_FRAG_SPACER_BASE {
             break;
         }
-        let gb = index.g_at(g_pos);
-        if gb == GENOME_SPACING_CHAR {
-            break;
-        }
-        if r_pos < 0 || r_pos >= r_seq.len() as i64 {
-            break;
-        }
-        let rb = r_seq[r_pos as usize];
-        if rb == MARK_FRAG_SPACER_BASE {
-            break;
-        }
+        i += 1;
         if rb > 3 || gb > 3 {
             continue;
         }
-
-        if gb == rb {
-            n_match += 1;
-            score += SCORE_MATCH;
-            if score > best.max_score {
-                let cur_cap = (p_mm_max * (l_prev + i + 1) as f64).min(n_mm_max as f64);
-                if (n_mm + n_mm_prev) as f64 <= cur_cap {
-                    best = ExtendStep {
-                        extend_l: i + 1,
-                        max_score: score,
-                        n_match,
-                        n_mm,
-                    };
-                }
-            }
-        } else {
-            if (n_mm + n_mm_prev) as f64 >= max_mm_cap {
-                break;
-            }
-            n_mm += 1;
-            score -= SCORE_MATCH;
+        if (n_mm + n_mm_prev) as f64 >= max_mm_cap {
+            break;
         }
+        n_mm += 1;
+        score -= SCORE_MATCH;
     }
 
     if best.extend_l > 0 { Some(best) } else { None }
+}
+
+/// Equally long stretches of a read and the genome, walked from the front or from the back.
+struct BasePairs<'a> {
+    read: &'a [u8],
+    genome: &'a [u8],
+    forward: bool,
+}
+
+impl BasePairs<'_> {
+    fn at(&self, i: usize) -> (u8, u8) {
+        let i = if self.forward { i } else { self.read.len() - 1 - i };
+        (self.read[i], self.genome[i])
+    }
+
+    /// How many bases from `i` on are the same A, C, G or T in both.
+    fn matches_from(&self, i: usize) -> usize {
+        let n = self.read.len();
+        let mut end = i;
+        while end + 8 <= n {
+            let start = if self.forward { end } else { n - end - 8 };
+            let word = |bases: &[u8]| {
+                let bytes = bases[start..start + 8].try_into().unwrap();
+                // The next base to compare goes in the lowest byte.
+                if self.forward { u64::from_le_bytes(bytes) } else { u64::from_be_bytes(bytes) }
+            };
+            let (read, genome) = (word(self.read), word(self.genome));
+            let differ = (read ^ genome) | (genome & 0xfcfc_fcfc_fcfc_fcfc);
+            if differ != 0 {
+                return end - i + differ.trailing_zeros() as usize / 8;
+            }
+            end += 8;
+        }
+        while end < n {
+            let (read, genome) = self.at(end);
+            if read != genome || genome > 3 {
+                break;
+            }
+            end += 1;
+        }
+        end - i
+    }
 }
 
 /// Exact port of `blocksOverlap` (`blocksOverlap.cpp` L3–40).
@@ -1434,4 +1483,128 @@ pub fn blocks_overlap(t1: &Transcript, t2: &Transcript) -> usize {
         }
     }
     n_overlap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// `extendAlign.cpp` one base at a time.
+    #[allow(clippy::too_many_arguments)]
+    fn extend_by_base(
+        r_seq: &[u8],
+        index: &StarIndex,
+        r_start: i64,
+        g_start: i64,
+        d_r: i64,
+        d_g: i64,
+        l: usize,
+        l_prev: usize,
+        n_mm_prev: usize,
+        n_mm_max: usize,
+        p_mm_max: f64,
+    ) -> Option<ExtendStep> {
+        let mut score: i32 = 0;
+        let mut n_match: usize = 0;
+        let mut n_mm: usize = 0;
+        let mut best = ExtendStep::default();
+        let max_mm_cap = (p_mm_max * (l_prev + l) as f64).min(n_mm_max as f64);
+        for i in 0..l {
+            let r_pos = r_start + d_r * i as i64;
+            let g_pos = g_start + d_g * i as i64;
+            if g_pos <= -1 || g_pos >= index.n_genome as i64 {
+                break;
+            }
+            let gb = index.g_at(g_pos);
+            if gb == GENOME_SPACING_CHAR {
+                break;
+            }
+            if r_pos < 0 || r_pos >= r_seq.len() as i64 {
+                break;
+            }
+            let rb = r_seq[r_pos as usize];
+            if rb == MARK_FRAG_SPACER_BASE {
+                break;
+            }
+            if rb > 3 || gb > 3 {
+                continue;
+            }
+
+            if gb == rb {
+                n_match += 1;
+                score += SCORE_MATCH;
+                if score > best.max_score {
+                    let cur_cap = (p_mm_max * (l_prev + i + 1) as f64).min(n_mm_max as f64);
+                    if (n_mm + n_mm_prev) as f64 <= cur_cap {
+                        best = ExtendStep {
+                            extend_l: i + 1,
+                            max_score: score,
+                            n_match,
+                            n_mm,
+                        };
+                    }
+                }
+            } else {
+                if (n_mm + n_mm_prev) as f64 >= max_mm_cap {
+                    break;
+                }
+                n_mm += 1;
+                score -= SCORE_MATCH;
+            }
+        }
+
+        if best.extend_l > 0 { Some(best) } else { None }
+    }
+
+    #[test]
+    fn extension_by_runs_matches_extension_by_base() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../bmb/tests/fixtures/rnaseq-spill/index");
+        let mut params = StarParams::rnaseq_preset();
+        let index = StarIndex::load(&path, &mut params).unwrap();
+        let n_genome = index.n_genome;
+        let mut state = 11u64;
+        let mut draw = |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let mut extended = 0;
+        for round in 0..200_000 {
+            let len = 1 + draw(120);
+            // Include starts before, inside and past the genome, and the spacers in it.
+            let g_first = draw(n_genome + 20) as i64 - 10;
+            let error = [0, 2, 10, 60][round % 4];
+            let mut read: Vec<u8> = (0..len as i64)
+                .map(|i| match g_first + i {
+                    _ if draw(100) < error => draw(5) as u8,
+                    g if g < 0 || g >= n_genome as i64 => draw(4) as u8,
+                    g => index.g_at(g).min(4),
+                })
+                .collect();
+            if draw(3) == 0 {
+                let at = draw(len) as usize;
+                read[at] = MARK_FRAG_SPACER_BASE;
+            }
+            let step = if draw(2) == 0 { 1 } else { -1 };
+            let at = draw(len + 2) as i64 - 1;
+            let l = if draw(4) == 0 { DEF_READ_SEQ_LENGTH_MAX } else { draw(130) as usize };
+            let (l_prev, mm_prev) = (draw(150) as usize, draw(4) as usize);
+            let mm_max = draw(12) as usize;
+            let p_mm = [0.04, 0.1, 0.3, 1.0][draw(4) as usize];
+            let g = g_first + at;
+            let got = extend_align(
+                &read, &index, at, g, step, step, l, l_prev, mm_prev, mm_max, p_mm, false,
+            );
+            let want = extend_by_base(
+                &read, &index, at, g, step, step, l, l_prev, mm_prev, mm_max, p_mm,
+            );
+            let fields = |step: ExtendStep| (step.extend_l, step.max_score, step.n_match, step.n_mm);
+            assert_eq!(got.map(fields), want.map(fields), "round {round}");
+            extended += usize::from(want.is_some());
+        }
+        assert!(extended > 50_000, "{extended} extensions");
+    }
 }

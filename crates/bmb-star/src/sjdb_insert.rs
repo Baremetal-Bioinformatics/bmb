@@ -805,8 +805,8 @@ fn suffix_insertion_buffer(novel_strands: usize, junction_length: usize) -> io::
 
 // A block of eight entries always ends on a byte boundary. Choose blocks
 // large enough to amortize partitioning, with multiple blocks per worker.
-const SA_BLOCK_ENTRIES: u64 = 16 * 1024;
-const SA_WINDOW_ENTRIES: u64 = 128 * SA_BLOCK_ENTRIES;
+const SA_BLOCK_ENTRIES: u64 = if cfg!(test) { 4 * 1024 } else { 64 * 1024 };
+const SA_WINDOW_ENTRIES: u64 = 512 * SA_BLOCK_ENTRIES;
 
 struct SaMerge<'a> {
     word_len: u64,
@@ -824,7 +824,7 @@ struct SaMerge<'a> {
 
 impl SaMerge<'_> {
     fn in_place(&self, raw: &mut [u8], old_offset: usize, new_offset: usize, n_out: u64) {
-        let mut snapshot = Vec::new();
+        let mut buffer = Vec::new();
         let stride = SA_WINDOW_ENTRIES as usize;
         for start in (0..n_out).step_by(stride) {
             let end = (start + SA_WINDOW_ENTRIES).min(n_out);
@@ -833,15 +833,23 @@ impl SaMerge<'_> {
             // Round down to a byte-aligned old entry, then include enough
             // padding for the final eight-byte packed load.
             let old_base = old_start / 8 * 8;
-            snapshot.clear();
-            if old_end > old_start {
-                let src = old_offset + self.byte_at(old_base);
-                let src_len = PackedArray::byte_len(self.word_len, old_end - old_base);
-                snapshot.extend_from_slice(&raw[src..src + src_len]);
+            let src = old_offset + self.byte_at(old_base);
+            let src_len = if old_end > old_start {
+                PackedArray::byte_len(self.word_len, old_end - old_base)
+            } else {
+                0
+            };
+            if buffer.len() < src_len {
+                buffer.resize(src_len, 0);
             }
+            let snapshot = &mut buffer[..src_len];
+            snapshot
+                .par_chunks_mut(1 << 20)
+                .zip(raw[src..src + src_len].par_chunks(1 << 20))
+                .for_each(|(to, from)| to.copy_from_slice(from));
             let dst = new_offset + self.byte_at(start);
             let len = ((end - start) * self.word_len).div_ceil(8) as usize;
-            self.write_blocks(&snapshot, old_base, &mut raw[dst..dst + len], start, end);
+            self.write_blocks(snapshot, old_base, &mut raw[dst..dst + len], start, end);
         }
         self.clear_padding(&mut raw[new_offset..], n_out);
     }

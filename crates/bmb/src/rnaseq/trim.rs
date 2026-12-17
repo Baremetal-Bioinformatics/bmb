@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -7,11 +8,14 @@ use std::thread;
 use std::time::Instant;
 
 use bmb_io::gzip::GzReader;
-use bmb_prep::trimgalore::fastq::{is_gzipped, paired_end_output_names, strip_fastq_extensions};
+use bmb_prep::trimgalore::fastq::{
+    RecordSlab, RecordSpan, is_gzipped, paired_end_output_names, strip_fastq_extensions,
+};
 use bmb_prep::trimgalore::{Config, PairBatchSink, TrimmedBatch, run_paired_streaming};
-use bmb_star::fastq::{RawReadPair, ReadBatchSource};
+use bmb_star::fastq::ReadBatchSource;
 use bmb_star::params::StarParams;
 use bmb_star::seed::EncodedRead;
+use rayon::prelude::*;
 
 use super::basename;
 use super::samplesheet::SampleInput;
@@ -254,19 +258,21 @@ impl PairBatchSink for ReadSink {
 }
 
 /// Connect the trimmer to STAR. Read pairs wait in memory, or in the file at `spill`.
-pub(super) fn channel(spill: Option<PathBuf>) -> io::Result<(TrimmedWriter, TrimmedReads)> {
+/// STAR's reads are encoded on `pool`.
+pub(super) fn channel(
+    spill: Option<PathBuf>,
+    pool: Arc<rayon::ThreadPool>,
+) -> io::Result<(TrimmedWriter, TrimmedReads)> {
     let feed = Arc::new(Feed::default());
-    let (spill, store) = match spill.map(TempFile) {
+    let (writer, spill) = match spill.map(TempFile) {
         Some(path) => {
-            let writer = BufWriter::with_capacity(1 << 20, File::create(&path.0)?);
-            let reader = BufReader::with_capacity(1 << 20, File::open(&path.0)?);
-            (Some(writer), Store::Spill { reader, _path: path })
+            (Some(File::create(&path.0)?), Some(Spill { reader: File::open(&path.0)?, _path: path }))
         }
-        None => (None, Store::Memory { batch: 0, pair: 0 }),
+        None => (None, None),
     };
     Ok((
-        TrimmedWriter { feed: feed.clone(), spill },
-        TrimmedReads { feed, taken: 0, store },
+        TrimmedWriter { feed: feed.clone(), spill: writer },
+        TrimmedReads { feed, spill, pool, taken: 0, next: 0, current: None },
     ))
 }
 
@@ -278,14 +284,23 @@ struct Feed {
 
 #[derive(Default)]
 struct FeedState {
-    /// Empty when the pairs go to a file.
-    batches: Vec<Arc<TrimmedBatch>>,
+    batches: Vec<Stored>,
     /// Pairs that STAR can read now.
     pairs: usize,
     end: Option<End>,
     /// STAR needs no more pairs.
     abandoned: bool,
 }
+
+/// The pairs of one batch, in memory or next in the spill file.
+#[derive(Clone)]
+enum Stored {
+    Memory(Arc<Pairs>),
+    /// Number of pairs, and the size of both slabs.
+    Spill(usize, [usize; 2]),
+}
+
+type Pairs = [RecordSlab; 2];
 
 #[derive(Clone, Copy, PartialEq)]
 enum End {
@@ -306,7 +321,7 @@ impl Feed {
 
 pub(super) struct TrimmedWriter {
     feed: Arc<Feed>,
-    spill: Option<BufWriter<File>>,
+    spill: Option<File>,
 }
 
 impl TrimmedWriter {
@@ -315,28 +330,72 @@ impl TrimmedWriter {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "STAR stopped reading"));
         }
         let pairs = batch.r1.len();
-        if let Some(writer) = &mut self.spill {
-            for ((name, seq1, qual1), (_, seq2, qual2)) in batch.r1.iter().zip(batch.r2.iter()) {
-                for len in [name.len(), seq1.len(), seq2.len()] {
-                    let len = u32::try_from(len).map_err(io::Error::other)?;
-                    writer.write_all(&len.to_le_bytes())?;
-                }
-                for field in [name, seq1, qual1, seq2, qual2] {
-                    writer.write_all(field)?;
+        if pairs == 0 {
+            return Ok(());
+        }
+        let mut mates = [batch.r1, batch.r2];
+        let stored = if let Some(file) = &mut self.spill {
+            write_pairs(file, &mates)?;
+            Stored::Spill(pairs, mates.map(|mate| mate.data.len()))
+        } else {
+            // The trimmer sized these for its input. Give back what trimming left empty.
+            for mate in &mut mates {
+                if mate.data.len() < mate.data.capacity() / 4 * 3 {
+                    mate.data.shrink_to_fit();
+                    mate.spans.shrink_to_fit();
                 }
             }
-            // STAR only reads pairs that have reached the file.
-            writer.flush()?;
-            self.feed.update(|state| state.pairs += pairs);
-        } else {
-            let batch = Arc::new(batch);
-            self.feed.update(|state| {
-                state.batches.push(batch);
-                state.pairs += pairs;
-            });
-        }
+            Stored::Memory(Arc::new(mates))
+        };
+        // STAR only reads pairs that have reached the file.
+        self.feed.update(|state| {
+            state.batches.push(stored);
+            state.pairs += pairs;
+        });
         Ok(())
     }
+}
+
+/// Write the field lengths of every record, then both slabs.
+fn write_pairs(file: &mut File, mates: &Pairs) -> io::Result<()> {
+    let mut lens = Vec::with_capacity(mates[0].len() * 2 * SPAN_BYTES);
+    for (id, seq, _) in mates.iter().flat_map(RecordSlab::iter) {
+        for len in [id.len(), seq.len()] {
+            lens.extend(u32::try_from(len).map_err(io::Error::other)?.to_le_bytes());
+        }
+    }
+    file.write_all(&lens)?;
+    mates.iter().try_for_each(|mate| file.write_all(&mate.data))
+}
+
+const SPAN_BYTES: usize = 2 * size_of::<u32>();
+
+fn read_pairs(file: &mut File, pairs: usize, sizes: [usize; 2]) -> io::Result<Pairs> {
+    let mut lens = vec![0; pairs * 2 * SPAN_BYTES];
+    file.read_exact(&mut lens)?;
+    let mut lens = lens.as_chunks::<4>().0.iter().map(|&len| u32::from_le_bytes(len) as usize);
+    let mut mates = Pairs::default();
+    for (mate, size) in mates.iter_mut().zip(sizes) {
+        let mut at = 0;
+        let mut field = |len| {
+            let start = at;
+            at += len;
+            (start, at)
+        };
+        mate.spans.extend((0..pairs).map(|_| {
+            let (id, seq) = (lens.next().unwrap(), lens.next().unwrap());
+            let (id_start, id_end) = field(id);
+            let (seq_start, seq_end) = field(seq);
+            let (qual_start, qual_end) = field(seq);
+            RecordSpan { id_start, id_end, seq_start, seq_end, qual_start, qual_end }
+        }));
+        mate.data.reserve_exact(size);
+        let read = file.take(size as u64).read_to_end(&mut mate.data)?;
+        if read != size || at != size {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "trimmed read file is damaged"));
+        }
+    }
+    Ok(mates)
 }
 
 impl Drop for TrimmedWriter {
@@ -351,15 +410,19 @@ impl Drop for TrimmedWriter {
 /// Trimmed read pairs for both STAR passes. The first pass can run while trimming does.
 pub(super) struct TrimmedReads {
     feed: Arc<Feed>,
+    spill: Option<Spill>,
+    pool: Arc<rayon::ThreadPool>,
     /// Pairs read since the last rewind.
     taken: usize,
-    store: Store,
+    /// The next batch to fetch.
+    next: usize,
+    /// The last batch fetched, and how many of its pairs were read.
+    current: Option<(Arc<Pairs>, usize)>,
 }
 
-enum Store {
-    /// The next pair's batch and its place there.
-    Memory { batch: usize, pair: usize },
-    Spill { reader: BufReader<File>, _path: TempFile },
+struct Spill {
+    reader: File,
+    _path: TempFile,
 }
 
 impl TrimmedReads {
@@ -377,6 +440,29 @@ impl TrimmedReads {
         }
         Ok(wanted.min(state.pairs - self.taken))
     }
+
+    /// Take at most `wanted` pairs, all from one batch. They must be ready.
+    fn take(&mut self, wanted: usize) -> io::Result<(Arc<Pairs>, Range<usize>)> {
+        let (pairs, start) = match self.current.take() {
+            Some((pairs, start)) if start < pairs[0].len() => (pairs, start),
+            _ => {
+                let stored = self.feed.lock().batches[self.next].clone();
+                self.next += 1;
+                let pairs = match (stored, &mut self.spill) {
+                    (Stored::Memory(pairs), _) => pairs,
+                    (Stored::Spill(pairs, sizes), Some(spill)) => {
+                        Arc::new(read_pairs(&mut spill.reader, pairs, sizes)?)
+                    }
+                    (Stored::Spill(..), None) => unreachable!("only a spill file holds these"),
+                };
+                (pairs, 0)
+            }
+        };
+        let end = pairs[0].len().min(start + wanted);
+        self.current = Some((pairs.clone(), end));
+        self.taken += end - start;
+        Ok((pairs, start..end))
+    }
 }
 
 impl Drop for TrimmedReads {
@@ -391,12 +477,11 @@ impl ReadBatchSource for TrimmedReads {
     }
 
     fn rewind(&mut self) -> io::Result<()> {
-        self.taken = 0;
-        match &mut self.store {
-            Store::Memory { batch, pair } => (*batch, *pair) = (0, 0),
-            Store::Spill { reader, .. } => reader.rewind()?,
+        (self.taken, self.next, self.current) = (0, 0, None);
+        match &mut self.spill {
+            Some(spill) => spill.reader.rewind(),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     fn next_batch(
@@ -405,58 +490,33 @@ impl ReadBatchSource for TrimmedReads {
         params: &StarParams,
         out: &mut Vec<EncodedRead>,
     ) -> io::Result<usize> {
-        out.clear();
         let ready = self.wait(max_reads)?;
-        match &mut self.store {
-            Store::Memory { batch, pair } => {
-                while out.len() < ready {
-                    let reads = self.feed.lock().batches[*batch].clone();
-                    let end = reads.r1.len().min(*pair + ready - out.len());
-                    out.extend((*pair..end).map(|i| {
-                        let (name, seq1, qual1) = reads.r1.get(i);
-                        let (_, seq2, qual2) = reads.r2.get(i);
-                        RawReadPair {
-                            header: name.to_vec(),
-                            seq1: seq1.to_vec(),
-                            qual1: qual1.to_vec(),
-                            mate2: Some((seq2.to_vec(), qual2.to_vec())),
-                            is_fastq: true,
-                        }
-                        .encode(params)
-                    }));
-                    *pair = end;
-                    if end == reads.r1.len() {
-                        (*batch, *pair) = (*batch + 1, 0);
-                    }
-                }
-            }
-            Store::Spill { reader, .. } => {
-                for _ in 0..ready {
-                    let mut len = || {
-                        let mut bytes = [0; 4];
-                        reader.read_exact(&mut bytes)?;
-                        Ok::<_, io::Error>(u32::from_le_bytes(bytes) as usize)
-                    };
-                    let (name, r1, r2) = (len()?, len()?, len()?);
-                    let mut field = |size| {
-                        let mut bytes = vec![0; size];
-                        reader.read_exact(&mut bytes)?;
-                        Ok::<_, io::Error>(bytes)
-                    };
-                    out.push(
-                        RawReadPair {
-                            header: field(name)?,
-                            seq1: field(r1)?,
-                            qual1: field(r1)?,
-                            mate2: Some((field(r2)?, field(r2)?)),
-                            is_fastq: true,
-                        }
-                        .encode(params),
-                    );
-                }
-            }
+        let mut taken = Vec::new();
+        let mut left = ready;
+        while left > 0 {
+            let (pairs, range) = self.take(left)?;
+            left -= range.len();
+            taken.push((pairs, range));
         }
-        self.taken += ready;
+        out.resize_with(ready, EncodedRead::default);
+        let mut rest = &mut out[..];
+        let shares: Vec<_> = taken
+            .iter()
+            .map(|(pairs, range)| {
+                let (reads, after) = std::mem::take(&mut rest).split_at_mut(range.len());
+                rest = after;
+                (pairs, range.start, reads)
+            })
+            .collect();
+        self.pool.install(|| {
+            shares.into_par_iter().for_each(|(pairs, start, reads)| {
+                reads.par_iter_mut().with_min_len(256).enumerate().for_each(|(i, read)| {
+                    let (header, seq1, qual1) = pairs[0].get(start + i);
+                    let (_, seq2, qual2) = pairs[1].get(start + i);
+                    read.set_fastq_pair(header, (seq1, qual1), (seq2, qual2), params);
+                });
+            });
+        });
         Ok(ready)
     }
 }
@@ -571,6 +631,10 @@ mod tests {
         TrimmedBatch { seq: 0, r1, r2, unpaired_r1: None, unpaired_r2: None }
     }
 
+    fn pool() -> Arc<rayon::ThreadPool> {
+        Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap())
+    }
+
     fn names(reads: &mut TrimmedReads, max_reads: usize) -> io::Result<Vec<String>> {
         let mut out = Vec::new();
         reads.next_batch(max_reads, &StarParams::rnaseq_preset(), &mut out)?;
@@ -580,8 +644,9 @@ mod tests {
     #[test]
     fn star_reads_pairs_while_trimming_runs() {
         let scratch = super::super::ScratchDir::new().unwrap();
+        let pool = pool();
         for spill in [None, Some(scratch.0.join("trimmed.bin"))] {
-            let (output, mut reads) = channel(spill).unwrap();
+            let (output, mut reads) = channel(spill, pool.clone()).unwrap();
             let mut sink = ReadSink { output, fastqc: None };
             sink.on_batch(batch(&["@a", "@b", "@c"])).unwrap();
             assert_eq!(names(&mut reads, 2).unwrap(), ["a", "b"]);
@@ -603,12 +668,12 @@ mod tests {
 
     #[test]
     fn unfinished_trimming_is_an_error_for_star() {
-        let (mut output, mut reads) = channel(None).unwrap();
+        let (mut output, mut reads) = channel(None, pool()).unwrap();
         output.push(batch(&["@a"])).unwrap();
         drop(output);
         assert_eq!(names(&mut reads, 1).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 
-        let (mut output, reads) = channel(None).unwrap();
+        let (mut output, reads) = channel(None, pool()).unwrap();
         drop(reads);
         assert_eq!(output.push(batch(&["@a"])).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }

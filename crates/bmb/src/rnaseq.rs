@@ -809,7 +809,7 @@ mod tests {
             fs::remove_dir_all(&out).unwrap();
         }
         let (first, others) = results.split_first().unwrap();
-        assert_eq!(first.len(), 75);
+        assert_eq!(first.len(), 79);
         for other in others {
             assert_eq!(
                 first.keys().collect::<Vec<_>>(),

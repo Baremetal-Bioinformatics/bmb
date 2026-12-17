@@ -493,6 +493,9 @@ fn execute_mapping_pass(
         batch_size,
         remaining: max_reads,
     };
+    let _registered = options
+        .wavefront
+        .map(|backend| backend.register_index(index));
     let result = match source.as_sendable() {
         Some(source) => {
             map_pipelined_batches(source, reader, index, params, options.wavefront, consume)

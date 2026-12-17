@@ -50,7 +50,90 @@ fn assert_wave_seeds_for_fastq(index: &StarIndex, params: &StarParams) {
                 String::from_utf8_lossy(&read.name)
             );
         }
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        assert_gpu_seeds(index, params, &reads);
     }
+}
+
+/// Every GPU hit must equal the CPU's, and so must the seeds built from them.
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn assert_gpu_seeds(index: &StarIndex, params: &StarParams, reads: &[EncodedRead]) {
+    use bmb_star::seed::{GpuSeedBatcher, VerifyingGpuSeedBatcher, WaveSeedBatcher};
+
+    let gpu = VerifyingGpuSeedBatcher(GpuSeedBatcher::new().unwrap());
+    let mut workspace = WaveSeedWorkspace::default();
+    // Once wrapping the index per launch and once with it registered.
+    for registered in [false, true] {
+        let _index = registered.then(|| gpu.register_index(index));
+        let (seeds, _) = workspace.seed_batch(&gpu, index, params, reads).unwrap();
+        for (read, seed) in reads.iter().zip(seeds) {
+            let mut cpu = SeedResult::default();
+            seed_read(index, read, params, &mut cpu);
+            assert_eq!(*seed, cpu, "{:?}", String::from_utf8_lossy(&read.name));
+        }
+    }
+}
+
+/// Random pairs over both strands, with mismatches, N runs, repeats, junction
+/// and chromosome ends, so every kernel path runs on the device.
+#[cfg(any(feature = "cuda", feature = "metal"))]
+#[test]
+fn gpu_seeds_match_cpu_on_random_pairs() {
+    let tmp = std::env::temp_dir().join(format!("bmb_star_gpu_random_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let (chr1, chr2) = build_mini_star_index(&tmp);
+    let mut params = StarParams::rnaseq_preset();
+    let index = StarIndex::load(&tmp, &mut params).unwrap();
+    let spliced = [&chr1[..200], &chr1[400..]].concat();
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 16) as usize % n
+    };
+    let mut reads = Vec::new();
+    for i in 0..4000 {
+        let mut mates = [0, 1].map(|_| {
+            let from = [&chr1, &chr2, &spliced][below(3)];
+            let len = 20 + below(131);
+            // Include windows that touch either end of the sequence.
+            let start = match below(8) {
+                0 => 0,
+                1 => from.len() - len,
+                _ => below(from.len() - len + 1),
+            };
+            let mut mate = to_ascii(&from[start..start + len]).into_bytes();
+            for _ in 0..below(6) {
+                mate[below(len)] = b"ACGTN"[below(5)];
+            }
+            if below(20) == 0 {
+                mate.fill(b"ACGTN"[below(5)]);
+            }
+            if below(2) == 0 {
+                mate = revcomp_ascii(std::str::from_utf8(&mate).unwrap()).into_bytes();
+            }
+            mate
+        });
+        let second = std::mem::take(&mut mates[1]);
+        let first = std::mem::take(&mut mates[0]);
+        let quals = [vec![b'I'; first.len()], vec![b'I'; second.len()]];
+        let [q1, q2] = quals;
+        reads.push(EncodedRead::encode(
+            format!("random_{i}").into_bytes(),
+            b'N',
+            true,
+            first,
+            q1,
+            (i % 4 != 0).then_some((second, q2)),
+            &params,
+        ));
+    }
+    assert_gpu_seeds(&index, &params, &reads);
+    // Repeats now exceed the limit, so the overflow flag is compared too.
+    params.seed_multimap_nmax = 1;
+    assert_gpu_seeds(&index, &params, &reads);
+    fs::remove_dir_all(tmp).unwrap();
 }
 
 fn assert_wave_disk_outputs_match(cpu_params: &StarParams, tmp: &Path) {
@@ -1393,7 +1476,7 @@ fn wavefront_preserves_star_empty_seed_interval() {
         .unwrap();
     assert_eq!(seeds, std::slice::from_ref(&expected));
 
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "metal"))]
     {
         use bmb_star::seed::{GpuSeedBatcher, VerifyingGpuSeedBatcher};
 

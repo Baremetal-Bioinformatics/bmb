@@ -289,6 +289,21 @@ impl Args {
                     alignment.sjdb_insert_time.as_secs_f64(),
                     alignment.final_pass_timing.wall.as_secs_f64()
                 );
+                for (name, pass) in [("pass 1", pass), ("pass 2", alignment.final_pass_timing)] {
+                    if let Some(seed) = pass.wavefront {
+                        eprintln!(
+                            "STAR {name} GPU seeding {:.3}s: kernel {:.3}s, launch to results {:.3}s, prepare {:.3}s, schedule {:.3}s, apply {:.3}s; {} queries in {} waves",
+                            seed.wall.as_secs_f64(),
+                            seed.kernel_ms / 1e3,
+                            seed.backend_wall.as_secs_f64(),
+                            seed.prepare.as_secs_f64(),
+                            seed.schedule.as_secs_f64(),
+                            seed.apply_hits.as_secs_f64(),
+                            seed.queries,
+                            seed.waves,
+                        );
+                    }
+                }
             }
 
             timing.begin(lap_label("Salmon"));

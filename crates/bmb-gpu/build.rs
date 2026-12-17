@@ -155,6 +155,7 @@ const METAL_KERNELS: &[&str] = &[
     "shim/metal/smoke.metal",
     "shim/metal/ksw.metal",
     "shim/metal/seed.metal",
+    "shim/metal/star_seed.metal",
     "shim/metal/fused.metal",
     "shim/metal/dv_minalign.metal",
 ];

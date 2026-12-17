@@ -4,7 +4,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use bmb_gpu::{
-    GpuError, StarIndexGpuView, StarSeedHit, StarSeedQuery, device_info, star_seed_search_batch,
+    GpuError, HostRegistration, StarIndexGpuView, StarSeedHit, StarSeedQuery, device_info, star_seed_search_batch,
 };
 use bmb_mem::HostBuf;
 
@@ -16,7 +16,7 @@ use crate::index::StarIndex;
 use crate::params::{GENOME_GUARD_LEN, StarParams};
 
 /// Batch storage shared by every wave. Each offset points to a read's
-/// `Read1[0]`. The CUDA kernel computes complementary bases on demand.
+/// `Read1[0]`. The GPU kernel computes complementary bases on demand.
 pub struct WaveReadBatch<'a> {
     reads: &'a [EncodedRead],
     offsets: &'a [u64],
@@ -47,6 +47,12 @@ pub trait WaveSeedBatcher: Send + Sync {
         queries: &[StarSeedQuery],
         hits: &mut [StarSeedHit],
     ) -> Result<f32, GpuError>;
+
+    /// Register the index storage the device reads, for a whole mapping pass.
+    /// The index cannot change while the result is held.
+    fn register_index<'a>(&self, _index: &'a StarIndex) -> Vec<HostRegistration<'a>> {
+        Vec::new()
+    }
 }
 
 impl WaveSeedBatcher for CpuSeedBatcher {
@@ -92,17 +98,17 @@ impl CpuSeedBatcher {
     }
 }
 
-/// Execute STAR MMP queries on the CUDA device using the active host index slices.
+/// Execute STAR MMP queries on the GPU (CUDA or Metal) using the active host index slices.
 #[derive(Debug)]
 pub struct GpuSeedBatcher(());
 
 impl GpuSeedBatcher {
-    /// Probe the CUDA device before opening input or producing alignment output.
+    /// Probe the device before opening input or producing alignment output.
     pub fn new() -> io::Result<Self> {
-        if !cfg!(feature = "cuda") {
+        if !cfg!(any(feature = "cuda", feature = "metal")) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "STAR GPU seeding requires a build with --features cuda",
+                "STAR GPU seeding requires a build with --features cuda or --features metal",
             ));
         }
         let device = device_info(0).map_err(seed_backend_error)?;
@@ -148,9 +154,15 @@ impl WaveSeedBatcher for GpuSeedBatcher {
         }
         Ok(elapsed)
     }
+
+    fn register_index<'a>(&self, index: &'a StarIndex) -> Vec<HostRegistration<'a>> {
+        [index.genome_host_buf(), index.sa.host_buf(), index.sa_i.host_buf()]
+            .map(HostRegistration::new)
+            .into()
+    }
 }
 
-/// Compare every CUDA hit to the CPU before allowing the wavefront to advance.
+/// Compare every GPU hit to the CPU before allowing the wavefront to advance.
 #[derive(Debug)]
 pub struct VerifyingGpuSeedBatcher(pub GpuSeedBatcher);
 
@@ -174,6 +186,10 @@ impl WaveSeedBatcher for VerifyingGpuSeedBatcher {
             );
         }
         Ok(kernel_ms)
+    }
+
+    fn register_index<'a>(&self, index: &'a StarIndex) -> Vec<HostRegistration<'a>> {
+        self.0.register_index(index)
     }
 }
 

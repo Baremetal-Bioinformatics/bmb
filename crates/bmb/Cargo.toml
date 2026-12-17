@@ -15,7 +15,7 @@ hip = ["cuda", "bmb-gpu/hip", "bmb-align/hip", "bmb-markdup/hip", "bmb-hc/hip"]
 # Test-only: a deliberately wrong duplicate tie-break, for verify's negative gate.
 verify-fault-tiebreak = ["bmb-markdup/fault-tiebreak"]
 # Apple Silicon: Metal backend in bmb-gpu (Metal sprint; smoke entry points so far).
-metal = ["bmb-gpu/metal", "bmb-align/metal"]
+metal = ["bmb-gpu/metal", "bmb-align/metal", "bmb-star/metal"]
 # mimalloc as the global allocator (S-10: tier1 -5.7%, wgs30s HC -10%; +4-5 GB peak).
 default = ["mimalloc"]
 mimalloc = ["dep:mimalloc"]

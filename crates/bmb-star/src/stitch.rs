@@ -1407,20 +1407,20 @@ fn extend_align(
 }
 
 /// Equally long stretches of a read and the genome, walked from the front or from the back.
-struct BasePairs<'a> {
-    read: &'a [u8],
-    genome: &'a [u8],
-    forward: bool,
+pub(crate) struct BasePairs<'a> {
+    pub(crate) read: &'a [u8],
+    pub(crate) genome: &'a [u8],
+    pub(crate) forward: bool,
 }
 
 impl BasePairs<'_> {
-    fn at(&self, i: usize) -> (u8, u8) {
+    pub(crate) fn at(&self, i: usize) -> (u8, u8) {
         let i = if self.forward { i } else { self.read.len() - 1 - i };
         (self.read[i], self.genome[i])
     }
 
     /// How many bases from `i` on are the same A, C, G or T in both.
-    fn matches_from(&self, i: usize) -> usize {
+    pub(crate) fn matches_from(&self, i: usize) -> usize {
         let n = self.read.len();
         let mut end = i;
         while end + 8 <= n {

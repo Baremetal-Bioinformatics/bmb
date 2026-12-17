@@ -124,7 +124,9 @@ impl<'a> Pipeline<'a> {
         let records = records.sort(pool)?;
         let classifier = finder.classifier();
         let mut firsts = vec![0];
-        let mut buffers = vec![Vec::new(); self.record_workers()];
+        let mut buffers = vec![Vec::new(); self.threads.div_ceil(2)];
+        // Pair a few ranges at a time: the pool spends more on starting than on one range.
+        let (mut waiting, mut spares) = (Vec::new(), Vec::new());
         in_order(
             records.ranges(),
             &mut buffers,
@@ -137,9 +139,16 @@ impl<'a> Pipeline<'a> {
             },
             |batch| {
                 firsts.push(firsts[firsts.len() - 1] + batch.len());
-                pool.install(|| finder.add_classified(batch))
+                waiting.push(std::mem::replace(batch, spares.pop().unwrap_or_default()));
+                if waiting.len() == PAIR_RANGES {
+                    pool.install(|| finder.add_classified(&mut waiting))?;
+                    spares.append(&mut waiting);
+                }
+                Ok(())
             },
         )?;
+        pool.install(|| finder.add_classified(&mut waiting))?;
+        drop((waiting, spares));
         let duplicates = pool.install(|| finder.select());
         Ok(Sorted { records, firsts, duplicates })
     }
@@ -418,6 +427,9 @@ impl<'a> Outputs<'a> {
 
 /// Threads each of the slowest consumers can be split over.
 const MAX_SHARES: usize = 3;
+
+/// Ranges of records whose mates are paired in one go.
+const PAIR_RANGES: usize = 16;
 
 
 fn sorted_header(mut header: Header) -> io::Result<Header> {

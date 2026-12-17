@@ -230,6 +230,11 @@ fn orientation_byte(r1_neg: bool, r2_neg: bool) -> u8 {
     }
 }
 
+/// What fragments that duplicate each other share: library, contig, position, orientation.
+type Place = (i16, i32, i32, u8);
+
+type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReadEnds {
     library: i16,
@@ -276,10 +281,10 @@ impl ReadEnds {
     }
 
     fn same_fragment_key(&self, o: &ReadEnds) -> bool {
-        self.fragment_key() == o.fragment_key()
+        self.place() == o.place()
     }
 
-    fn fragment_key(&self) -> (i16, i32, i32, u8) {
+    fn place(&self) -> Place {
         (self.library, self.r1_ref, self.r1_coord, self.orientation)
     }
 }
@@ -370,9 +375,22 @@ fn duplicate_score(v: &RecordView, flag: u16) -> io::Result<i16> {
     Ok(score)
 }
 
+/// Read ends to select duplicates among, in lists of any length and order.
+#[derive(Default)]
 struct Ends {
-    pairs: Vec<ReadEnds>,
-    frags: Vec<ReadEnds>,
+    pairs: Vec<Vec<ReadEnds>>,
+    /// Fragments without a mapped mate.
+    alone: Vec<Vec<ReadEnds>>,
+    /// Where the other fragments are. They only matter beside one of `alone`.
+    mated: Vec<Vec<Place>>,
+}
+
+impl Ends {
+    fn new(pairs: Vec<ReadEnds>, frags: Vec<ReadEnds>) -> Self {
+        let mated = frags.iter().filter(|e| e.is_paired()).map(ReadEnds::place).collect();
+        let alone = frags.into_iter().filter(|e| !e.is_paired()).collect();
+        Self { pairs: vec![pairs], alone: vec![alone], mated: vec![mated] }
+    }
 }
 
 trait Records: Sync {
@@ -641,7 +659,7 @@ fn build_read_ends(
 ) -> io::Result<Ends> {
     let frags = build_fragments(records, header, threads, compat)?;
     let pairs = pair_fragments(records, &frags)?;
-    Ok(Ends { pairs, frags })
+    Ok(Ends::new(pairs, frags))
 }
 
 // ---------------------------------------------------------------------------
@@ -677,18 +695,23 @@ struct Selection {
 /// Parts that read ends are split into, to sort and search each on its own.
 const END_PARTS: usize = 256;
 
-/// Split read ends so that those with the same fragment key share a part, with each part
+fn part_of(place: Place) -> usize {
+    let mut hash = FxHasher::default();
+    place.hash(&mut hash);
+    (hash.finish() >> 32) as usize % END_PARTS
+}
+
+/// Split read ends so that those in the same place share a part, with each part
 /// in the order of `ReadEnds::cmp`. That order is total (it ends in record indices), so
 /// how the ends arrive does not matter.
-fn sorted_parts(ends: Vec<ReadEnds>) -> Vec<Vec<ReadEnds>> {
+fn sorted_parts(ends: Vec<Vec<ReadEnds>>) -> Vec<Vec<ReadEnds>> {
     let split: Vec<Vec<Vec<ReadEnds>>> = ends
-        .par_chunks(1 << 18)
+        .par_iter()
+        .flat_map(|ends| ends.par_chunks(1 << 18))
         .map(|chunk| {
             let mut parts = vec![Vec::new(); END_PARTS];
             for end in chunk {
-                let mut hash = FxHasher::default();
-                end.fragment_key().hash(&mut hash);
-                parts[(hash.finish() >> 32) as usize % END_PARTS].push(*end);
+                parts[part_of(end.place())].push(*end);
             }
             parts
         })
@@ -740,37 +763,44 @@ fn select_pairs(
     (hist, optical)
 }
 
-/// Report the duplicates among the fragments of one sorted part.
-fn select_fragments(frags: &[ReadEnds], duplicate: impl Fn(i64)) {
-    for chunk in frags.chunk_by(|a, b| a.same_fragment_key(b)) {
-        if chunk.len() == 1 {
-            continue;
-        }
-        // Fragments lose to any pair's end, and otherwise to the best of them.
-        let best = (!chunk.iter().any(ReadEnds::is_paired)).then(|| best_of(chunk));
-        for (i, e) in chunk.iter().enumerate() {
-            if !e.is_paired() && Some(i) != best {
-                duplicate(e.r1_index);
-            }
+/// Report the duplicates among the mateless fragments of one sorted part.
+fn select_fragments(
+    alone: &[ReadEnds],
+    beside_mated: &HashSet<Place, FxBuildHasher>,
+    duplicate: impl Fn(i64),
+) {
+    for chunk in alone.chunk_by(|a, b| a.same_fragment_key(b)) {
+        // They all lose to a pair's end, and otherwise to the best of them.
+        let best = (!beside_mated.contains(&chunk[0].place())).then(|| best_of(chunk));
+        for (_, e) in chunk.iter().enumerate().filter(|(i, _)| Some(*i) != best) {
+            duplicate(e.r1_index);
         }
     }
 }
 
 fn select_duplicates(ends: Ends, n_records: usize) -> Selection {
-    let Ends { pairs, mut frags } = ends;
+    let Ends { pairs, alone, mated } = ends;
     let duplicate: Vec<AtomicBool> =
         (0..n_records).into_par_iter().map(|_| AtomicBool::new(false)).collect();
     let mark = |index: i64| duplicate[index as usize].store(true, Relaxed);
 
-    // Pairs' ends only matter beside a fragment without a mate, and few places have one.
-    let unpaired = frags.par_iter().filter(|e| !e.is_paired()).count();
-    if unpaired < frags.len() / 8 {
-        type Places = HashSet<(i16, i32, i32, u8), std::hash::BuildHasherDefault<FxHasher>>;
-        let places: Places =
-            frags.par_iter().filter(|e| !e.is_paired()).map(ReadEnds::fragment_key).collect();
-        frags = frags.into_par_iter().filter(|e| places.contains(&e.fragment_key())).collect();
-    }
-    sorted_parts(frags).par_iter().for_each(|frags| select_fragments(frags, mark));
+    let alone = sorted_parts(alone);
+    // Single-end data has nothing to look for.
+    let any_mated = mated.iter().any(|places| !places.is_empty());
+    let parts: Vec<HashSet<Place, FxBuildHasher>> = alone
+        .par_iter()
+        .map(|alone| alone.iter().filter(|_| any_mated).map(ReadEnds::place).collect())
+        .collect();
+    let beside_mated: HashSet<Place, FxBuildHasher> = mated
+        .par_iter()
+        .flat_map(|places| places.par_chunks(1 << 16))
+        .flat_map_iter(|places| {
+            let found = |place: &&Place| parts[part_of(**place)].contains(*place);
+            places.iter().filter(found).copied().collect::<HashSet<_, FxBuildHasher>>()
+        })
+        .collect();
+    drop((mated, parts));
+    alone.par_iter().for_each(|alone| select_fragments(alone, &beside_mated, mark));
 
     let (hist, optical) = sorted_parts(pairs)
         .into_par_iter()
@@ -968,7 +998,7 @@ pub struct PreparedSet {
     input: usize,
     set: RecordSet,
     original_flags: Vec<u16>,
-    ends: Ends,
+    frags: Vec<ReadEnds>,
 }
 
 /// A fixed-header plan for incremental MarkDuplicates preparation.
@@ -1021,16 +1051,13 @@ impl OverlapPlan {
         let original_flags = (0..set.len())
             .map(|i| RecordView::new(set.record(i)).map(|v| v.flag()))
             .collect::<io::Result<Vec<_>>>()?;
-        let ends = Ends {
-            pairs: Vec::new(),
-            frags: build_fragments(&set, &self.header, threads, self.compat)?,
-        };
+        let frags = build_fragments(&set, &self.header, threads, self.compat)?;
         let set = rewrite_set(&set, &self.pg_id, threads)?;
         Ok(PreparedSet {
             input,
             set,
             original_flags,
-            ends,
+            frags,
         })
     }
 
@@ -1051,11 +1078,11 @@ impl OverlapPlan {
         let clock = std::time::Instant::now();
         let mut sets = Vec::with_capacity(prepared.len());
         let mut flags = Vec::with_capacity(prepared.len());
-        let mut local_ends = Vec::with_capacity(prepared.len());
+        let mut local_frags = Vec::with_capacity(prepared.len());
         for p in prepared {
             sets.push(p.set);
             flags.push(p.original_flags);
-            local_ends.push(p.ends);
+            local_frags.push(p.frags);
         }
         let mut merged = merge_sets_with_flags(sets, flags)?;
         eprintln!(
@@ -1063,19 +1090,17 @@ impl OverlapPlan {
             clock.elapsed().as_secs_f64()
         );
 
-        let mut ends = Ends {
-            pairs: Vec::new(),
-            frags: Vec::new(),
-        };
-        for (input, mut local) in local_ends.into_iter().enumerate() {
+        let mut frags = Vec::new();
+        for (input, mut local) in local_frags.into_iter().enumerate() {
             let map = &merged.global_indices[input];
-            for end in &mut local.frags {
+            for end in &mut local {
                 end.r1_index = map[end.r1_index as usize] as i64;
             }
-            ends.frags.append(&mut local.frags);
+            frags.append(&mut local);
         }
-        ends.frags.sort_unstable_by_key(|end| end.r1_index);
-        ends.pairs = pair_fragments(&merged, &ends.frags)?;
+        frags.sort_unstable_by_key(|end| end.r1_index);
+        let pairs = pair_fragments(&merged, &frags)?;
+        let ends = Ends::new(pairs, frags);
         let selected_at = std::time::Instant::now();
         let sel = select_duplicates(ends, merged.len());
         eprintln!(
@@ -1363,10 +1388,50 @@ fn mate_shard_hash(rg: Option<&[u8]>, name: &[u8]) -> u64 {
 #[derive(Default)]
 struct MateShard {
     pending: PendingMates,
-    /// Positions in the batch of the records routed here.
-    entries: Vec<usize>,
-    frags: Vec<ReadEnds>,
     pairs: Vec<ReadEnds>,
+    alone: Vec<ReadEnds>,
+    mated: Vec<Place>,
+}
+
+/// The records of a batch that each shard takes, in order.
+#[derive(Default)]
+struct Routes {
+    shards: Vec<Vec<u32>>,
+    /// The first record that a serial pass would stop at: an error, or the first unplaced
+    /// one. Later ones have no route.
+    stop: Option<usize>,
+}
+
+impl Routes {
+    fn clear(&mut self) {
+        self.shards.iter_mut().for_each(Vec::clear);
+        self.stop = None;
+    }
+
+    fn push(&mut self, i: usize, record: &io::Result<Pass1>, shards: usize) {
+        if self.stop.is_some() {
+            return;
+        }
+        self.shards.resize_with(shards, Vec::new);
+        let hash = match record {
+            Err(_) | Ok(Pass1::Unplaced) => {
+                self.stop = Some(i);
+                return;
+            }
+            Ok(Pass1::Skip) => return,
+            Ok(Pass1::Frag(_)) => i,
+            Ok(Pass1::Paired(_, _, _, hash)) => *hash as usize,
+        };
+        self.shards[hash % shards].push(i as u32);
+    }
+}
+
+/// Classified records whose indices count from `base`, with the bytes their ranges refer to.
+struct Routed<'a, 'b> {
+    records: &'a [io::Result<Pass1>],
+    routes: &'a Routes,
+    base: usize,
+    record: &'a (dyn Fn(usize) -> &'b [u8] + Sync),
 }
 
 struct ShardedPendingMates {
@@ -1375,71 +1440,54 @@ struct ShardedPendingMates {
 
 impl ShardedPendingMates {
     fn new(workers: usize) -> Self {
-        Self {
-            shards: (0..workers.max(1).next_power_of_two())
-                .map(|_| MateShard::default())
-                .collect(),
-        }
+        Self { shards: (0..mate_shards(workers)).map(|_| MateShard::default()).collect() }
     }
 
-    /// Pair the fragment ends of a batch, whose record indices count from `base`.
-    fn add_batch<'a>(
-        &mut self,
-        classified: &mut [io::Result<Pass1>],
-        base: usize,
-        record: &(dyn Fn(usize) -> &'a [u8] + Sync),
-        stopped: &mut bool,
-        ends: &mut Ends,
-    ) -> io::Result<()> {
-        let mask = self.shards.len() - 1;
-        // Validate in merged order: errors beyond the first unplaced record
-        // are ignored, as in the serial sweep. Queues retain that same order
-        // across batches, so each key pairs occurrences 1+2, 3+4, etc.
-        for (i, kind) in classified.iter_mut().enumerate() {
-            if *stopped {
-                break;
-            }
-            let shard = match kind {
-                Err(e) => return Err(std::mem::replace(e, io::ErrorKind::Other.into())),
-                Ok(Pass1::Unplaced) => {
-                    *stopped = true;
-                    break;
-                }
-                Ok(Pass1::Skip) => continue,
-                Ok(Pass1::Frag(_)) => i & mask,
-                Ok(Pass1::Paired(_, _, _, hash)) => *hash as usize & mask,
-            };
-            self.shards[shard].entries.push(i);
-        }
-        let classified = &*classified;
-        let placed = |frag: &ReadEnds| ReadEnds { r1_index: frag.r1_index + base as i64, ..*frag };
-        self.shards.par_iter_mut().for_each(|shard| {
-            for i in shard.entries.drain(..) {
-                match &classified[i] {
-                    Ok(Pass1::Frag(frag)) => shard.frags.push(placed(frag)),
-                    Ok(Pass1::Paired(frag, rg, name, _)) => {
-                        let frag = placed(frag);
-                        shard.frags.push(frag);
-                        let rec = record(i);
-                        let rg = rg.clone().map(|r| &rec[r]);
-                        let name = &rec[name.clone()];
-                        if let Some(first) = shard.pending.take_or_insert(rg, name, frag) {
-                            shard.pairs.push(join_mates(first, &frag));
+    /// Pair the fragment ends of consecutive batches. Each shard takes its records in
+    /// their order, so each key pairs occurrences 1+2, 3+4, etc., as in a serial sweep.
+    fn add(&mut self, batches: &[Routed<'_, '_>]) {
+        self.shards.par_iter_mut().enumerate().for_each(|(s, shard)| {
+            for batch in batches {
+                let Some(route) = batch.routes.shards.get(s) else { continue };
+                for &i in route {
+                    let i = i as usize;
+                    let place = |frag: &ReadEnds| ReadEnds {
+                        r1_index: frag.r1_index + batch.base as i64,
+                        ..*frag
+                    };
+                    match &batch.records[i] {
+                        Ok(Pass1::Frag(frag)) => shard.alone.push(place(frag)),
+                        Ok(Pass1::Paired(frag, rg, name, _)) => {
+                            let frag = place(frag);
+                            shard.mated.push(frag.place());
+                            let rec = (batch.record)(i);
+                            let rg = rg.clone().map(|r| &rec[r]);
+                            let name = &rec[name.clone()];
+                            if let Some(first) = shard.pending.take_or_insert(rg, name, frag) {
+                                shard.pairs.push(join_mates(first, &frag));
+                            }
                         }
+                        _ => unreachable!("only fragment ends are routed"),
                     }
-                    _ => unreachable!("only fragment ends are queued"),
                 }
             }
         });
-        // select_duplicates sorts both vectors by the total ReadEnds order;
-        // shard completion/concatenation order cannot change duplicate picks.
-        // Keep the per-shard allocations for the next batch.
-        for shard in &mut self.shards {
-            ends.frags.append(&mut shard.frags);
-            ends.pairs.append(&mut shard.pairs);
-        }
-        Ok(())
     }
+
+    /// The order of shards and of the ends in them does not matter to selection.
+    fn into_ends(self) -> Ends {
+        let mut ends = Ends::default();
+        for shard in self.shards {
+            ends.pairs.push(shard.pairs);
+            ends.alone.push(shard.alone);
+            ends.mated.push(shard.mated);
+        }
+        ends
+    }
+}
+
+fn mate_shards(workers: usize) -> usize {
+    workers.max(1).next_power_of_two()
 }
 
 fn pass1_classify(
@@ -1605,8 +1653,8 @@ fn mark_files_impl(
     eprintln!(
         "markdup stage stream pass1 ({} records, {} fragment ends, {} pairs): {:.1}s (consumer busy {:.1}s)",
         finder.records,
-        finder.ends.frags.len(),
-        finder.ends.pairs.len(),
+        finder.pending.shards.iter().map(|s| s.alone.len() + s.mated.len()).sum::<usize>(),
+        finder.pending.shards.iter().map(|s| s.pairs.len()).sum::<usize>(),
         t.elapsed().as_secs_f64(),
         consumer.as_secs_f64()
     );
@@ -1617,6 +1665,7 @@ fn mark_files_impl(
 #[derive(Default)]
 pub struct Classified {
     records: Vec<io::Result<Pass1>>,
+    routes: Routes,
     /// The read group and name of each paired record.
     keys: Vec<u8>,
     /// Place and bytes of the first invalid record, to report it by its final number.
@@ -1634,6 +1683,7 @@ impl Classified {
 
     pub fn clear(&mut self) {
         self.records.clear();
+        self.routes.clear();
         self.keys.clear();
         self.invalid = None;
     }
@@ -1644,13 +1694,14 @@ impl Classified {
 pub struct Classifier {
     rgs: Arc<ReadGroups>,
     compat: MarkdupCompat,
+    shards: usize,
 }
 
 impl Classifier {
     /// Add the next record to `batch`. An invalid one is an error only once the finder
     /// reaches it.
     pub fn classify(&self, raw: &[u8], batch: &mut Classified) {
-        let Classified { records, keys, invalid } = batch;
+        let Classified { records, routes, keys, invalid } = batch;
         let mut record = pass1_classify(raw, records.len(), &self.rgs, self.compat);
         if let Ok(Pass1::Paired(_, rg, name, _)) = &mut record {
             for range in rg.iter_mut().chain([name]) {
@@ -1662,6 +1713,7 @@ impl Classifier {
         if record.is_err() && invalid.is_none() {
             *invalid = Some((records.len(), raw.to_vec()));
         }
+        routes.push(records.len(), &record, self.shards);
         records.push(record);
     }
 }
@@ -1671,7 +1723,6 @@ impl Classifier {
 pub struct DuplicateFinder {
     header: Header,
     classifier: Classifier,
-    ends: Ends,
     pending: ShardedPendingMates,
     records: usize,
     stopped: bool,
@@ -1687,11 +1738,12 @@ impl DuplicateFinder {
     }
 
     fn with_header(header: Header, compat: MarkdupCompat) -> Self {
+        let workers = rayon::current_num_threads();
+        let rgs = Arc::new(read_group_libraries(&header));
         Self {
-            classifier: Classifier { rgs: Arc::new(read_group_libraries(&header)), compat },
+            classifier: Classifier { rgs, compat, shards: mate_shards(workers) },
             header,
-            ends: Ends { pairs: Vec::new(), frags: Vec::new() },
-            pending: ShardedPendingMates::new(rayon::current_num_threads()),
+            pending: ShardedPendingMates::new(workers),
             records: 0,
             stopped: false,
             failed: false,
@@ -1707,50 +1759,80 @@ impl DuplicateFinder {
         n: usize,
         record: impl Fn(usize) -> &'a [u8] + Sync,
     ) -> io::Result<()> {
-        let (base, Classifier { rgs, compat }) = (self.records, &self.classifier);
-        let mut classified: Vec<io::Result<Pass1>> = (0..n)
+        self.check()?;
+        let (base, Classifier { rgs, compat, shards }) = (self.records, &self.classifier);
+        let mut records: Vec<io::Result<Pass1>> = (0..n)
             .into_par_iter()
             .with_min_len(1024)
             .map(|i| pass1_classify(record(i), base + i, rgs, *compat))
             .collect();
-        self.pair(&mut classified, 0, &record)
+        let mut routes = Routes::default();
+        for (i, record) in records.iter().enumerate() {
+            routes.push(i, record, *shards);
+        }
+        self.records += n;
+        if !self.stopped {
+            self.reach(&mut records, &routes)?;
+            self.pending.add(&[Routed { records: &records, routes: &routes, base: 0, record: &record }]);
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.failed {
+            return Err(invalid("duplicate search already failed on an earlier record".into()));
+        }
+        Ok(())
+    }
+
+    /// Stop at the batch's first unplaced record, or fail at its first error.
+    fn reach(&mut self, records: &mut [io::Result<Pass1>], routes: &Routes) -> io::Result<()> {
+        let Some(stop) = routes.stop else { return Ok(()) };
+        self.stopped = true;
+        if let Err(error) = &mut records[stop] {
+            self.failed = true;
+            return Err(std::mem::replace(error, io::ErrorKind::Other.into()));
+        }
+        Ok(())
     }
 
     pub fn classifier(&self) -> Classifier {
         self.classifier.clone()
     }
 
-    /// [`Self::add`] for records already classified by [`Self::classifier`].
-    pub fn add_classified(&mut self, batch: &mut Classified) -> io::Result<()> {
-        if let Some((i, raw)) = batch.invalid.take() {
-            let Classifier { rgs, compat } = &self.classifier;
-            batch.records[i] = pass1_classify(&raw, self.records + i, rgs, *compat);
+    /// [`Self::add`] for consecutive batches already classified by [`Self::classifier`].
+    pub fn add_classified(&mut self, batches: &mut [Classified]) -> io::Result<()> {
+        self.check()?;
+        let mut reached = Vec::new();
+        for batch in batches {
+            let base = self.records;
+            self.records += batch.len();
+            if self.stopped {
+                continue;
+            }
+            if let Some((i, raw)) = batch.invalid.take() {
+                let Classifier { rgs, compat, .. } = &self.classifier;
+                batch.records[i] = pass1_classify(&raw, base + i, rgs, *compat);
+            }
+            self.reach(&mut batch.records, &batch.routes)?;
+            reached.push((&*batch, base));
         }
-        let keys = batch.keys.as_slice();
-        self.pair(&mut batch.records, self.records, &|_| keys)
-    }
-
-    fn pair<'a>(
-        &mut self,
-        classified: &mut [io::Result<Pass1>],
-        base: usize,
-        record: &(dyn Fn(usize) -> &'a [u8] + Sync),
-    ) -> io::Result<()> {
-        if self.failed {
-            return Err(invalid("duplicate search already failed on an earlier record".into()));
-        }
-        self.records += classified.len();
-        let Self { pending, stopped, ends, .. } = self;
-        let added = pending.add_batch(classified, base, record, stopped, ends);
-        self.failed = added.is_err();
-        added
+        let keys: Vec<_> = reached.iter().map(|(batch, _)| move |_: usize| batch.keys.as_slice()).collect();
+        let routed: Vec<_> = reached
+            .iter()
+            .zip(&keys)
+            .map(|(&(Classified { records, routes, .. }, base), record)| {
+                Routed { records, routes, base, record }
+            })
+            .collect();
+        self.pending.add(&routed);
+        Ok(())
     }
 
     pub fn select(self) -> Duplicates {
-        let Self { header, ends, pending, records, .. } = self;
-        drop(pending);
+        let Self { header, pending, records, .. } = self;
         let start = std::time::Instant::now();
-        let selected = select_duplicates(ends, records);
+        let selected = select_duplicates(pending.into_ends(), records);
         eprintln!("markdup stage select: {:.1}s", start.elapsed().as_secs_f64());
         Duplicates { header, selected }
     }
@@ -2033,7 +2115,11 @@ mod tests {
         assert_eq!(super::quality_sum_selfcheck(), Ok(300));
     }
 
-    fn select_in_one_pass(mut ends: Ends, n_records: usize) -> Selection {
+    fn select_in_one_pass(
+        mut pairs: Vec<ReadEnds>,
+        mut frags: Vec<ReadEnds>,
+        n_records: usize,
+    ) -> Selection {
         let mut sel = Selection {
             duplicate: vec![false; n_records],
             hist: Default::default(),
@@ -2041,9 +2127,9 @@ mod tests {
         };
         // `ReadEnds::cmp` is a total order (it ends in record indices), so any
         // sort gives the same sequence.
-        ends.pairs.par_sort_unstable_by(ReadEnds::cmp);
-        ends.frags.par_sort_unstable_by(ReadEnds::cmp);
-        for chunk in ends.pairs.chunk_by(|a, b| a.same_pair_key(b)) {
+        pairs.par_sort_unstable_by(ReadEnds::cmp);
+        frags.par_sort_unstable_by(ReadEnds::cmp);
+        for chunk in pairs.chunk_by(|a, b| a.same_pair_key(b)) {
             if chunk.len() == 1 {
                 // addSingletonToCount
                 *sel.hist.all.entry(1).or_default() += 1;
@@ -2075,7 +2161,7 @@ mod tests {
                 }
             }
         }
-        for chunk in ends.frags.chunk_by(|a, b| a.same_fragment_key(b)) {
+        for chunk in frags.chunk_by(|a, b| a.same_fragment_key(b)) {
             let contains_pairs = chunk.iter().any(ReadEnds::is_paired);
             let contains_frags = chunk.iter().any(|e| !e.is_paired());
             if chunk.len() <= 1 || !contains_frags {
@@ -2137,9 +2223,8 @@ mod tests {
                     ReadEnds { orientation: (i % 2) as u8, r2_ref, ..frag }
                 })
                 .collect();
-            let ends = || Ends { pairs: pairs.clone(), frags: frags.clone() };
-            let want = select_in_one_pass(ends(), n as usize);
-            let got = select_duplicates(ends(), n as usize);
+            let want = select_in_one_pass(pairs.clone(), frags.clone(), n as usize);
+            let got = select_duplicates(Ends::new(pairs, frags), n as usize);
             assert_eq!(got.duplicate, want.duplicate);
             assert_eq!((got.hist, got.optical), (want.hist, want.optical));
             assert!(want.duplicate.contains(&true) && want.duplicate.contains(&false));
@@ -2162,12 +2247,12 @@ mod tests {
         for _ in 0..3 {
             classifier.classify(&record(0x900), &mut batch);
         }
-        finder.add_classified(&mut batch).unwrap();
+        finder.add_classified(std::slice::from_mut(&mut batch)).unwrap();
         batch.clear();
         for flag in [0x900, 0x1, 0x1] {
             classifier.classify(&record(flag), &mut batch);
         }
-        let error = finder.add_classified(&mut batch).unwrap_err().to_string();
+        let error = finder.add_classified(std::slice::from_mut(&mut batch)).unwrap_err().to_string();
         assert!(error.contains("record 4 "), "{error}");
     }
 
@@ -2289,9 +2374,17 @@ mod tests {
         };
         let want_pending = waiting(&serial);
         assert!(!want_pending.is_empty());
-        want_pairs.sort_unstable_by(ReadEnds::cmp);
-        let mut want_frags = frags.clone();
-        want_frags.sort_unstable_by(ReadEnds::cmp);
+        let want = Ends::new(want_pairs, frags.clone());
+        let sorted = |ends: Ends| {
+            let (mut alone, mut mated) = (ends.alone.concat(), ends.mated.concat());
+            let mut pairs = ends.pairs.concat();
+            alone.sort_unstable_by(ReadEnds::cmp);
+            pairs.sort_unstable_by(ReadEnds::cmp);
+            mated.sort_unstable();
+            (pairs, alone, mated)
+        };
+        let want = sorted(want);
+        assert!(!want.1.is_empty());
 
         for workers in [1, 2, 3, 4] {
             let pool = rayon::ThreadPoolBuilder::new()
@@ -2300,129 +2393,107 @@ mod tests {
                 .unwrap();
             pool.install(|| {
                 for batch_size in [1, 7, 64, keys.len()] {
+                    let batches: Vec<_> = (0..keys.len())
+                        .step_by(batch_size)
+                        .map(|start| {
+                            let (mut records, mut routes) = (Vec::new(), Routes::default());
+                            for i in start..(start + batch_size).min(keys.len()) {
+                                let (rg, name) = &keys[i];
+                                records.push(Ok(if frags[i].is_paired() {
+                                    Pass1::Paired(
+                                        frags[i],
+                                        Some(0..rg.len()),
+                                        rg.len()..rg.len() + name.len(),
+                                        mate_shard_hash(Some(rg), name),
+                                    )
+                                } else {
+                                    Pass1::Frag(frags[i])
+                                }));
+                                let shards = mate_shards(workers);
+                                routes.push(i - start, &records[i - start], shards);
+                            }
+                            assert!(routes.stop.is_none());
+                            (start, records, routes)
+                        })
+                        .collect();
+                    let bytes: Vec<_> =
+                        keys.iter().map(|(rg, name)| [&rg[..], &name[..]].concat()).collect();
                     let mut sharded = ShardedPendingMates::new(workers);
-                    let mut ends = Ends {
-                        pairs: Vec::new(),
-                        frags: Vec::new(),
-                    };
-                    let mut stopped = false;
-                    for start in (0..keys.len()).step_by(batch_size) {
-                        let mut batch = Vec::new();
-                        let mut offsets = vec![0];
-                        let mut classified = Vec::new();
-                        for i in start..(start + batch_size).min(keys.len()) {
-                            let (rg, name) = &keys[i];
-                            batch.extend_from_slice(rg);
-                            batch.extend_from_slice(name);
-                            offsets.push(batch.len());
-                            classified.push(Ok(if frags[i].is_paired() {
-                                Pass1::Paired(
-                                    frags[i],
-                                    Some(0..rg.len()),
-                                    rg.len()..rg.len() + name.len(),
-                                    mate_shard_hash(Some(rg), name),
-                                )
-                            } else {
-                                Pass1::Frag(frags[i])
-                            }));
-                        }
-                        sharded
-                            .add_batch(
-                                &mut classified,
-                                0,
-                                &|i| &batch[offsets[i]..offsets[i + 1]],
-                                &mut stopped,
-                                &mut ends,
-                            )
-                            .unwrap();
+                    for batches in batches.chunks(3) {
+                        let bytes = &bytes;
+                        let record: Vec<_> = batches
+                            .iter()
+                            .map(|&(start, ..)| move |i: usize| bytes[start + i].as_slice())
+                            .collect();
+                        let routed: Vec<_> = batches
+                            .iter()
+                            .zip(&record)
+                            .map(|((_, records, routes), record)| {
+                                Routed { records, routes, base: 0, record }
+                            })
+                            .collect();
+                        sharded.add(&routed);
                     }
-                    assert!(!stopped);
-                    ends.frags.sort_unstable_by(ReadEnds::cmp);
-                    ends.pairs.sort_unstable_by(ReadEnds::cmp);
-                    assert_eq!(ends.frags, want_frags);
-                    assert_eq!(ends.pairs, want_pairs);
                     let got_pending: HashMap<_, _> = sharded
                         .shards
                         .iter()
                         .flat_map(|shard| waiting(&shard.pending))
                         .collect();
                     assert_eq!(got_pending, want_pending);
+                    assert_eq!(sorted(sharded.into_ends()), want);
                 }
             });
         }
     }
 
     #[test]
-    fn sharded_pairing_preserves_stop_and_error_boundary() {
+    fn the_search_stops_at_the_first_unplaced_record_or_error() {
         let set = pair_set(0, b"before-stop", 30);
-        let rgs = read_group_libraries(&set.header);
-        let mut want = build_read_ends(&set, &set.header, 1, MarkdupCompat::Gatk4620).unwrap();
-        let mut batch = Vec::new();
-        let mut offsets = vec![0];
-        let mut classified = Vec::new();
-        for i in 0..set.len() {
-            batch.extend_from_slice(set.record(i));
-            offsets.push(batch.len());
-            classified.push(pass1_classify(
-                set.record(i),
-                i,
-                &rgs,
-                MarkdupCompat::Gatk4620,
-            ));
-        }
-        classified.extend([
-            Ok(Pass1::Skip),
-            Ok(Pass1::Unplaced),
-            Ok(Pass1::Frag(want.frags[0])),
-            Err(invalid("ignored".into())),
-        ]);
-        let mut sharded = ShardedPendingMates::new(2);
-        let mut ends = Ends {
-            pairs: Vec::new(),
-            frags: Vec::new(),
+        let want = build_read_ends(&set, &set.header, 1, MarkdupCompat::Gatk4620).unwrap();
+        let finder = || DuplicateFinder::with_header(set.header.clone(), MarkdupCompat::Gatk4620);
+        let unplaced = {
+            let mut raw = vec![0u8; 32];
+            raw[..4].copy_from_slice(&(-1i32).to_le_bytes());
+            raw[8] = 2;
+            raw.extend(b"u\0");
+            raw
         };
-        let mut stopped = false;
-        sharded
-            .add_batch(
-                &mut classified,
-                0,
-                &|i| &batch[offsets[i]..offsets[i + 1]],
-                &mut stopped,
-                &mut ends,
-            )
-            .unwrap();
-        assert!(stopped);
-        ends.frags.sort_unstable_by(ReadEnds::cmp);
-        want.frags.sort_unstable_by(ReadEnds::cmp);
-        assert_eq!(ends.frags, want.frags);
-        assert_eq!(ends.pairs, want.pairs);
-        sharded
-            .add_batch(
-                &mut [Err(invalid("also ignored in later batch".into()))],
-                0,
-                &|_| &[],
-                &mut stopped,
-                &mut ends,
-            )
-            .unwrap();
-        stopped = false;
-        let error = sharded
-            .add_batch(
-                &mut [
-                    Ok(Pass1::Skip),
-                    Err(invalid("first error".into())),
-                    Ok(Pass1::Unplaced),
-                    Err(invalid("later error".into())),
-                ],
-                0,
-                &|_| &[],
-                &mut stopped,
-                &mut ends,
-            )
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(error.to_string(), "first error");
-        assert!(!stopped);
+        let invalid: &[u8] = &[];
+        let n = set.len();
+        for grouped in [false, true] {
+            let add = |finder: &mut DuplicateFinder, records: &[&[u8]]| {
+                if !grouped {
+                    return finder.add(records.len(), |i| records[i]);
+                }
+                let classifier = finder.classifier();
+                let batch = |records: &[&[u8]]| {
+                    let mut batch = Classified::default();
+                    records.iter().for_each(|raw| classifier.classify(raw, &mut batch));
+                    batch
+                };
+                finder.add_classified(&mut records.chunks(7).map(batch).collect::<Vec<_>>())
+            };
+            let mut records: Vec<&[u8]> = (0..n).map(|i| set.record(i)).collect();
+            records.extend([&unplaced[..], set.record(0), invalid]);
+            let mut stopped = finder();
+            add(&mut stopped, &records).unwrap();
+            add(&mut stopped, &[invalid]).unwrap();
+            assert_eq!(stopped.records, n + 4);
+            let ends = stopped.pending.into_ends();
+            let mut pairs = ends.pairs.concat();
+            pairs.sort_unstable_by(ReadEnds::cmp);
+            let mut want_pairs = want.pairs.concat();
+            want_pairs.sort_unstable_by(ReadEnds::cmp);
+            assert_eq!(pairs, want_pairs);
+            assert_eq!(ends.alone.concat(), want.alone.concat());
+            assert_eq!(ends.mated.concat().len(), want.mated.concat().len());
+
+            records[n..].copy_from_slice(&[invalid, &unplaced, invalid]);
+            let mut failed = finder();
+            assert!(add(&mut failed, &records).is_err());
+            let again = add(&mut failed, &records[..1]).unwrap_err().to_string();
+            assert!(again.contains("already failed"), "{again}");
+        }
     }
 
     use super::*;

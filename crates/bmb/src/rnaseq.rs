@@ -1,6 +1,5 @@
 use crate::exit_status::Error as CliError;
 use crate::run_summary::{self, Device, Run, Stages};
-use std::cell::Cell;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, BufRead, BufReader};
 use std::num::NonZeroUsize;
@@ -395,24 +394,24 @@ impl Args {
                 timing.begin(lap_label("coordinate sort"));
                 let (transcripts, fragments, genomic) = sink.into_parts()?;
                 let postalign = postalign::Pipeline::new(&root, &sample.name, &self.fasta, threads)?;
+                // Salmon resolves the library type from the fragments' orientations alone, so
+                // the QC need not wait for its abundances.
+                let library = match sample.strandedness {
+                    Strandedness::Auto => {
+                        fragments.detected_library_type().unwrap_or(LibraryType::Auto)
+                    }
+                    given => given.salmon_type(),
+                };
+                let strand = Strandedness::qc_strand(library);
                 thread::scope(|scope| {
-                    // Only the QC after duplicate marking needs Salmon's strandedness.
                     let salmon = scope.spawn(|| {
                         pool.install(|| {
                             run_salmon(sample, threads, gene_map, &root, &transcripts, fragments)
                         })
                     });
-                    let salmon = Cell::new(Some(salmon));
-                    let salmon_failed = Cell::new(false);
-                    let strand = || {
-                        let salmon = salmon.take().expect("one step takes the strandedness");
-                        let strand = salmon.join().expect("Salmon panicked");
-                        salmon_failed.set(strand.is_err());
-                        strand
-                    };
                     let qc_ref = qc_ref.as_ref();
                     let outputs = lap_label("Picard MarkDuplicates + BAM and QC outputs");
-                    let mut outputs_written = (|| match genomic {
+                    let written = (|| match genomic {
                         align::Genomic::Memory(genomic) => {
                             let sorted = postalign.sort(genomic, &pool)?;
                             timing.lap(lap_label("coordinate sort"));
@@ -423,22 +422,22 @@ impl Args {
                             let sorted = postalign.sort_spill(header, shards, &pool)?;
                             timing.lap(lap_label("coordinate sort"));
                             timing.begin(&outputs);
-                            postalign.mark_and_write_spill(sorted, qc_ref, strand()?, &pool)
+                            postalign.mark_and_write_spill(sorted, qc_ref, strand, &pool)
                         }
                     })();
-                    // Salmon comes first in the pipeline, so its error does too.
-                    if outputs_written.is_err()
-                        && let Some(salmon) = salmon.take()
-                        && let Err(error) = salmon.join().expect("Salmon panicked")
-                    {
-                        salmon_failed.set(true);
-                        outputs_written = Err(error);
+                    if written.is_ok() {
+                        timing.lap(outputs);
+                        timing.begin(lap_label("waiting for Salmon"));
                     }
-                    if salmon_failed.get() {
+                    // Salmon comes first in the pipeline, so its error does too.
+                    let resolved = salmon.join().expect("Salmon panicked");
+                    if resolved.is_err() {
                         timing.begin(lap_label("Salmon"));
                     }
-                    outputs_written?;
-                    timing.lap(outputs);
+                    let resolved = resolved?;
+                    written?;
+                    assert_eq!(resolved, library, "Salmon resolved another library type");
+                    timing.lap(lap_label("waiting for Salmon"));
                     Ok::<_, CliError>(())
                 })?;
             }
@@ -475,7 +474,7 @@ fn run_salmon(
     root: &Path,
     transcripts: &[bmb_quant::TranscriptInfo],
     fragments: bmb_quant::FragmentSink,
-) -> io::Result<u8> {
+) -> io::Result<LibraryType> {
     let start = Instant::now();
     let quant = bmb_quant::run_in_memory(
         transcripts,
@@ -488,14 +487,14 @@ fn run_salmon(
         },
         Some(GeneMapSource::Loaded(gene_map)),
     )?;
-    let format = quant.expected_format.parse()?;
-    let strand = Strandedness::qc_strand(format);
+    let library = quant.expected_format.parse()?;
     eprintln!(
-        "Salmon library format {} (QC strand {strand}), {:.3}s",
+        "Salmon library format {} (QC strand {}), {:.3}s",
         quant.expected_format,
+        Strandedness::qc_strand(library),
         start.elapsed().as_secs_f64()
     );
-    Ok(strand)
+    Ok(library)
 }
 
 fn open_reference(path: &Path) -> io::Result<Box<dyn BufRead>> {

@@ -168,13 +168,12 @@ impl<'a> Pipeline<'a> {
         }
     }
 
-    /// Mark duplicates in resident records and write every output. `strand` is
-    /// asked for only once the duplicates are known.
+    /// Mark duplicates in resident records and write every output.
     pub(super) fn mark_and_write(
         &self,
         sorted: RecordSet,
         reference: Option<&QcReference>,
-        strand: impl FnOnce() -> io::Result<u8>,
+        strand: u8,
         pool: &rayon::ThreadPool,
     ) -> io::Result<()> {
         let options = self.mark_options(Vec::new());
@@ -185,7 +184,7 @@ impl<'a> Pipeline<'a> {
             Ok::<_, io::Error>(finder.select())
         })?;
         let header = duplicates.header().clone();
-        self.write_records(&header, reference, strand()?, pool, |fanout| {
+        self.write_records(&header, reference, strand, pool, |fanout| {
             fanout.run_stream(|emit| duplicates.mark_set(&sorted, &options, emit).map(|_| ()))
         })?;
         drop(sorted);

@@ -64,12 +64,17 @@ Common variants:
 
 | Flag | Effect |
 |---|---|
-| `--strandedness reverse` | Set the protocol in single-sample mode (default `auto`, inferred by Salmon) |
+| `--strandedness reverse` | Set the protocol in single-sample mode (default `auto`, see below) |
 | `--no-gpu` | CPU STAR seeding in a CUDA build. Output is identical to the GPU path |
 | `--spill` / `--no-spill` | Force disk spill to bound memory, or keep everything in memory |
 | `--skip-qc` | Skip FastQC, featureCounts, bigWig, RSeQC and dupRadar |
 | `--emit-star-bams` | Also publish STAR's unsorted genomic and transcriptome BAMs |
 | `--threads N`, `--batch-size N` | Worker threads; read pairs per STAR batch |
+
+`auto` uses nf-core's rule: forward or reverse when at least 80% of Salmon's uniquely mapped pairs
+point that way, otherwise unstranded. nf-core measures this on a sample of 1 million reads and `bmb`
+on all of them, so a library within sampling error of 80% can come out differently. Set the protocol
+if you know it.
 
 ## Outputs
 

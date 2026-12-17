@@ -46,6 +46,18 @@ impl Strandedness {
         }
     }
 
+    /// nf-core's `calculateStrandedness` for `auto`, from Salmon's sense share:
+    /// stranded from 0.8 (`--stranded_threshold`) and unstranded otherwise,
+    /// `undetermined` included. Salmon's own cut-offs are 0.3 and 0.7.
+    fn from_sense_share(sense: Option<f64>) -> Self {
+        const STRANDED: f64 = 0.8;
+        match sense {
+            Some(sense) if sense >= STRANDED => Self::Forward,
+            Some(sense) if 1.0 - sense >= STRANDED => Self::Reverse,
+            _ => Self::Unstranded,
+        }
+    }
+
     fn salmon_type(self) -> LibraryType {
         match self {
             Self::Auto => LibraryType::Auto,
@@ -394,19 +406,35 @@ impl Args {
                 timing.begin(lap_label("coordinate sort"));
                 let (transcripts, fragments, header, genomic) = sink.into_parts()?;
                 let postalign = postalign::Pipeline::new(&root, &sample.name, &self.fasta, threads)?;
-                // Salmon resolves the library type from the fragments' orientations alone, so
-                // the QC need not wait for its abundances.
-                let library = match sample.strandedness {
+                // nf-core settles `auto` before the main run, which then gets an explicit type.
+                // The fragments' orientations decide it, so the QC need not wait for Salmon.
+                let strandedness = match sample.strandedness {
                     Strandedness::Auto => {
-                        fragments.detected_library_type().unwrap_or(LibraryType::Auto)
+                        let sense = fragments.strand_mapping_bias();
+                        let inferred = Strandedness::from_sense_share(sense);
+                        eprintln!(
+                            "Strandedness {inferred:?} inferred for {} (sense share {})",
+                            sample.name,
+                            sense.map_or("unknown".to_owned(), |sense| format!("{sense:.3}")),
+                        );
+                        inferred
                     }
-                    given => given.salmon_type(),
+                    given => given,
                 };
+                let library = strandedness.salmon_type();
                 let strand = Strandedness::qc_strand(library);
                 thread::scope(|scope| {
                     let salmon = scope.spawn(|| {
                         pool.install(|| {
-                            run_salmon(sample, threads, gene_map, &root, &transcripts, fragments)
+                            run_salmon(
+                                sample,
+                                library,
+                                threads,
+                                gene_map,
+                                &root,
+                                &transcripts,
+                                fragments,
+                            )
                         })
                     });
                     let qc_ref = qc_ref.as_ref();
@@ -461,6 +489,7 @@ impl Args {
 
 fn run_salmon(
     sample: &samplesheet::SampleInput,
+    library: LibraryType,
     threads: usize,
     gene_map: &GeneMap,
     root: &Path,
@@ -473,7 +502,7 @@ fn run_salmon(
         fragments,
         &InMemoryOptions {
             output: root.join(&sample.name),
-            lib_type: sample.strandedness.salmon_type().as_str().to_owned(),
+            lib_type: library.as_str().to_owned(),
             incompat_prior: 0.0,
             threads,
         },
@@ -606,6 +635,24 @@ mod tests {
         ];
         argv.extend_from_slice(extra);
         TestCli::try_parse_from(argv).map(|cli| cli.args)
+    }
+
+    #[test]
+    fn auto_strandedness_follows_nfcore_thresholds() {
+        use Strandedness::{Forward, Reverse, Unstranded};
+        for (sense, expected) in [
+            (Some(1.0), Forward),
+            (Some(0.8), Forward),
+            // Salmon itself would call these two stranded.
+            (Some(0.79), Unstranded),
+            (Some(0.25), Unstranded),
+            (Some(0.5), Unstranded),
+            (Some(0.19), Reverse),
+            (Some(0.0), Reverse),
+            (None, Unstranded),
+        ] {
+            assert_eq!(Strandedness::from_sense_share(sense), expected, "{sense:?}");
+        }
     }
 
     #[test]

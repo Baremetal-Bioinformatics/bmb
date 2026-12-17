@@ -23,9 +23,10 @@ Great science. Less machinery. Full measurements, dates, and platforms: [RESULTS
 
 ## Quick start
 
-[Download v0.1.0](https://github.com/Baremetal-Bioinformatics/bmb/releases/tag/v0.1.0)
+[Download v0.2.0](https://github.com/Baremetal-Bioinformatics/bmb/releases/tag/v0.2.0)
 for Linux x86-64 or arm64 (CPU) or Apple Silicon (experimental Metal).
-[Check the archive and run the smoke test](docs/RELEASE-0.1.md) without a Rust installation.
+[Check the archive and run the smoke test](docs/RELEASE-0.2.md) without a Rust installation.
+Coming from v0.1.0? Read [what changes](docs/RELEASE-0.2.md#upgrading-from-v010): some RNA results do.
 
 The full walkthrough, from build to first VCF, is [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md). Each pipeline has a guide in [docs/pipelines/](docs/README.md#use-bmb), and every page is indexed in [docs/README.md](docs/README.md).
 

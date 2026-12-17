@@ -69,7 +69,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bmb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-align",
  "bmb-bqsr",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-align"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-gpu",
  "bmb-io",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-bqsr"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-io",
  "rayon",
@@ -117,14 +117,14 @@ dependencies = [
 
 [[package]]
 name = "bmb-count"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-io",
 ]
 
 [[package]]
 name = "bmb-dv"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-align",
  "bmb-gate",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-gate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-io",
  "bmb-simd",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-mem",
  "rayon",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-hc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-gpu",
  "bmb-io",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-mem",
  "bmb-simd",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-joint"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-hc",
  "bmb-io",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-markdup"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-gpu",
  "bmb-io",
@@ -187,14 +187,14 @@ dependencies = [
 
 [[package]]
 name = "bmb-mem"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "bmb-prep"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-io",
  "bmb-mem",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-qc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-io",
  "bmb-mem",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-quant"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-io",
  "bmb-mem",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-rnaseq-qc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-io",
  "bmb-mem",
@@ -233,11 +233,11 @@ dependencies = [
 
 [[package]]
 name = "bmb-simd"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "bmb-solo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-io",
  "bmb-mem",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-somatic"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-hc",
  "bmb-io",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-splitncigar"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-io",
  "bmb-mem",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "bmb-star"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bmb-gpu",
  "bmb-io",

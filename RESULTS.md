@@ -386,6 +386,8 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
 - **Same-hardware wall-time comparison (30× HG002, Track 2 DeepVariant vs. Track 1 exact):**
   - **Apple Mac Studio M5 Ultra:** `4 min 48 s` (`288 s`) vs. `25 min 34 s` (`1,534 s`) fused exact
     `bmb germline` (**`5.3×` faster** on the same machine, different caller/index policy).
+    The v0.2.0 code (2026-12-17) takes `265–267 s` over four runs, against `286.2 s` for the build just
+    before its DeepVariant changes, with a byte-identical VCF. Input files were cached in both cases.
   - **NVIDIA DGX Spark:** `12 min 54 s` (`774 s`) vs. `51 min 43 s` (`3,103 s`) fused exact
     `bmb germline` (**`4.0×` faster**) and vs. `11 h 24 min` (`41,044 s`) `nf-core/sarek 3.10.0`
     (**`53×` faster**, different caller/index policy).

@@ -1,6 +1,6 @@
 # bmb roadmap · v0.1 to v1.0
 
-December 2026 · [GitHub milestones](https://github.com/Baremetal-Bioinformatics/bmb/milestones) · [v0.1 installation and scope](RELEASE-0.1.md). For what works today,
+December 2026 · [GitHub milestones](https://github.com/Baremetal-Bioinformatics/bmb/milestones) · [v0.2 installation and changes](RELEASE-0.2.md). For what works today,
 see [STATUS](STATUS.md) and [measured results](../RESULTS.md).
 
 **By 1.0, a lab should be able to pin a release, tell whether its workload fits, run a cohort,

@@ -16,7 +16,7 @@ Then: [other pipelines](#other-pipelines), [native DeepVariant](#native-deepvari
 
 ## 1. Build `bmb`
 
-For Linux x86-64, Linux arm64 and Apple Silicon, you can [install a v0.1.0 archive](RELEASE-0.1.md)
+For Linux x86-64, Linux arm64 and Apple Silicon, you can [install a v0.2.0 archive](RELEASE-0.2.md)
 and put the executable on your PATH. Then continue with [the machine check](#2-check-the-machine).
 The Linux downloads are CPU-only. Build from source for CUDA or HIP.
 

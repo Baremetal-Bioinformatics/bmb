@@ -928,7 +928,12 @@ impl SaMerge<'_> {
             }
             used = total % 64;
         }
-        tail.copy_from_slice(&word.to_le_bytes()[..tail.len()]);
+        // Leftover bits that need eight bytes fill a whole word, not the tail.
+        let bytes = word.to_le_bytes();
+        match words.next() {
+            Some(last) => *last = bytes,
+            None => tail.copy_from_slice(&bytes[..tail.len()]),
+        }
     }
 
     #[inline]
@@ -1276,6 +1281,54 @@ mod tests {
         let prepared = sjdb_prepare(&loci, &index, &params, None).unwrap();
         assert_eq!(prepared.sjdb_n, 1);
         assert_eq!(prepared.gsj.as_ptr() as usize % bmb_mem::HUGE_PAGE, 0);
+    }
+
+    /// The last entries must be written for every length of the final 64-bit word, over a buffer
+    /// that holds other data: the search takes its upper bound from the last entry.
+    #[test]
+    fn packed_sa_merge_writes_the_last_entries_at_every_length() {
+        let word_len = 33;
+        let bit_mask = (1u64 << word_len) - 1;
+        for old_count in SA_BLOCK_ENTRIES - 2..SA_BLOCK_ENTRIES + 64 {
+            let insertions = [[0, 3], [old_count / 2, 12]];
+            let new_count = old_count + 2;
+            let merge = SaMerge {
+                word_len,
+                bit_mask,
+                old_n_genome: 4_000_000,
+                new_n_genome: 4_000_010,
+                chr_start_end: 4_000_000,
+                n_gsj: 10,
+                n_gsj_new: 10,
+                sjdb_length: 10,
+                strand_bit: 1 << 32,
+                old_sj_ind: &[],
+                insertions: &insertions,
+            };
+            let headroom = 64;
+            let mut raw = vec![0xa5; headroom + PackedArray::byte_len(word_len, old_count)];
+            let mut expected = Vec::new();
+            for i in 0..old_count {
+                if i == 0 {
+                    expected.push(4_000_003);
+                }
+                if i == old_count / 2 {
+                    expected.push((1 << 32) | 2);
+                }
+                let val = i | ((i & 1) << 32);
+                PackedArray::set_at(&mut raw, headroom, word_len, bit_mask, i, val);
+                expected.push(val + (i & 1) * 10);
+            }
+            let mut allocated = vec![0x5a; PackedArray::byte_len(word_len, new_count)];
+            merge.to_new(&raw[headroom..], &mut allocated, new_count);
+            merge.in_place(&mut raw, headroom, 0, new_count);
+            for (i, &want) in expected.iter().enumerate() {
+                for (name, bytes) in [("new", &allocated), ("in place", &raw)] {
+                    let got = PackedArray::get_at(bytes, 0, word_len, bit_mask, i as u64);
+                    assert_eq!(got, want, "{name}: entry {i} of {new_count}");
+                }
+            }
+        }
     }
 
     #[test]

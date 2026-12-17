@@ -33,7 +33,7 @@ use crate::sink::{AlignOutputSink, AlignmentOutput, DiskBamSink, MappedRead, Noo
 use crate::sj::{OutSj, SjEntry, filter_sj, write_sj_out_tab};
 use crate::sjdb_insert::{SjdbInsertReport, SjdbLoci, sjdb_insert_pass2, sjdb_insert_startup};
 use crate::stats::StarStats;
-use crate::stitch::{StitchResult, Transcript, stitch_all_windows_reusing};
+use crate::stitch::{StitchResult, Transcript, stitch_windows_that_matter};
 use crate::transcriptome::{
     Mt19937, Transcriptome, assign_transcriptome_primary, project_read_to_transcriptome,
 };
@@ -168,7 +168,7 @@ fn align_one_read_into(
         scratch
             .window_ws
             .build_windows(index, &seed.pieces, read.l_read, params);
-        stitch_all_windows_reusing(
+        stitch_windows_that_matter(
             &scratch.window_ws,
             read,
             index,

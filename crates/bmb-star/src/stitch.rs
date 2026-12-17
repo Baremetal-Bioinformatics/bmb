@@ -149,6 +149,13 @@ impl StitchResult {
         self.best_win_idx.map(|i_w| &self.window_transcripts[i_w][0])
     }
 
+    /// The alignments close enough to the best to be reported, in order.
+    fn reported(&self, params: &StarParams) -> impl Iterator<Item = &Transcript> {
+        let best = self.best().map_or(0, |best| best.max_score);
+        let least = best - params.out_filter_multimap_score_range;
+        self.window_transcripts.iter().flatten().filter(move |t| t.max_score >= least)
+    }
+
     pub(crate) fn recycle_windows(&mut self, buffers: &mut Vec<Vec<Transcript>>) {
         for mut window in self.window_transcripts.drain(..) {
             window.clear();
@@ -159,6 +166,8 @@ impl StitchResult {
 }
 
 /// Stitch all non-empty windows in `ws`, populating `out` (`ReadAlign_stitchPieces.cpp` L265–349).
+///
+/// [`stitch_windows_that_matter`] is faster, and leads to the same reported alignments.
 pub fn stitch_all_windows(
     ws: &WindowWorkspace,
     read: &EncodedRead,
@@ -166,10 +175,13 @@ pub fn stitch_all_windows(
     params: &StarParams,
     out: &mut StitchResult,
 ) {
-    stitch_all_windows_reusing(ws, read, index, params, out, &mut Vec::new());
+    stitch_windows(ws, read, index, params, out, &mut Vec::new(), |_| false);
 }
 
-pub(crate) fn stitch_all_windows_reusing(
+/// Stitch the windows whose alignments can be among those that
+/// [`select_and_filter`](crate::filter::select_and_filter) keeps. Takes alignment buffers from
+/// `buffers` and returns the previous ones there.
+pub fn stitch_windows_that_matter(
     ws: &WindowWorkspace,
     read: &EncodedRead,
     index: &StarIndex,
@@ -177,10 +189,110 @@ pub(crate) fn stitch_all_windows_reusing(
     out: &mut StitchResult,
     buffers: &mut Vec<Vec<Transcript>>,
 ) {
+    if let Some(needed) = score_to_skip_windows(ws, read, params) {
+        // Only a window that can come within the range of `needed` gets stitched.
+        let least = needed - params.out_filter_multimap_score_range;
+        let skip = |wa: &[WindowAlign]| highest_window_score(wa, read, params) < least;
+        stitch_windows(ws, read, index, params, out, buffers, skip);
+        if out.best().is_some_and(|best| best.max_score >= needed) {
+            if cfg!(debug_assertions) {
+                let mut all = StitchResult::default();
+                stitch_all_windows(ws, read, index, params, &mut all);
+                assert!(out.reported(params).eq(all.reported(params)), "a skipped window matters");
+                assert_eq!(out.best(), all.best());
+            }
+            return;
+        }
+    }
+    stitch_windows(ws, read, index, params, out, buffers, |_| false);
+}
+
+/// The best score the read must reach for its poorest windows to be skipped, if any can be.
+///
+/// Most windows of a read pair hold a seed of one mate, and cannot compete with the window
+/// where both mates align. STAR stitches them all and then keeps the alignments whose score is
+/// within `outFilterMultimapScoreRange` of the best. Let a window be skipped when none of its
+/// scores S can be within that range. The alignments that are kept do not change:
+///
+/// - Between windows, stitching shares only the best score of either mate alone and the number
+///   of alignments. The number matters near its limit, where nothing is skipped here.
+/// - In a later window, the score of one mate alone decides whether a worse alignment N of
+///   that mate is looked at. That only matters if N then replaces a kept alignment T, whose
+///   bases it must contain. T is then of the same mate, and its score is higher than S, so S is
+///   not the best score of that mate.
+fn score_to_skip_windows(
+    ws: &WindowWorkspace,
+    read: &EncodedRead,
+    params: &StarParams,
+) -> Option<i32> {
+    /// An alignment can score less than its seeds cover: introns, gaps and length cost.
+    const COST: i32 = 8;
+
+    let windows = || ws.wa[..ws.n_w].iter().filter(|wa| !wa.is_empty());
+    if windows().nth(1).is_none() || !only_bases_score(params) {
+        return None;
+    }
+    let per_window = params.align_transcripts_per_window_nmax;
+    // A window has at most one alignment for every choice of seeds.
+    let alignments = windows().map(|wa| per_window.min(1 << wa.len().min(30))).sum::<usize>();
+    if alignments + per_window >= params.align_transcripts_per_read_nmax {
+        return None;
+    }
+    let covered = |wa: &Vec<WindowAlign>| {
+        let mut end = 0;
+        let mut sum = 0;
+        for seed in wa {
+            let seed_end = seed.r_start + seed.length;
+            sum += seed_end.saturating_sub(end.max(seed.r_start));
+            end = end.max(seed_end);
+        }
+        sum as i32
+    };
+    let needed = windows().map(covered).max()? - COST;
+    let least = needed - params.out_filter_multimap_score_range;
+    windows().any(|wa| highest_window_score(wa, read, params) < least).then_some(needed)
+}
+
+/// Whether a score is at most the number of aligned bases and the bonus for known junctions.
+fn only_bases_score(params: &StarParams) -> bool {
+    let costs = [
+        params.score_gap,
+        params.score_gap + params.score_gap_noncan,
+        params.score_gap + params.score_gap_gcag,
+        params.score_gap + params.score_gap_atac,
+        params.score_del_open,
+        params.score_del_base,
+        params.score_ins_open,
+        params.score_ins_base,
+    ];
+    costs.iter().all(|&cost| cost <= 0) && params.score_genomic_length_log2_scale <= 0.0
+}
+
+/// No alignment in a window scores more: every base of the mates that have seeds, and a known
+/// junction between any two seeds.
+fn highest_window_score(wa: &[WindowAlign], read: &EncodedRead, params: &StarParams) -> i32 {
+    let bases = |mate: u8| {
+        let aligned = wa.iter().any(|seed| seed.i_frag == mate);
+        if aligned { read.read_length[mate as usize] } else { 0 }
+    };
+    (bases(0) + bases(1)) as i32 + params.sjdb_score.max(0) * (wa.len() as i32 - 1)
+}
+
+/// Stitch the windows that `skip` does not reject.
+fn stitch_windows(
+    ws: &WindowWorkspace,
+    read: &EncodedRead,
+    index: &StarIndex,
+    params: &StarParams,
+    out: &mut StitchResult,
+    buffers: &mut Vec<Vec<Transcript>>,
+    skip: impl Fn(&[WindowAlign]) -> bool,
+) {
     out.recycle_windows(buffers);
     if ws.n_w == 0 {
         return;
     }
+    let only_bases_score = only_bases_score(params);
 
     let mut max_score_mate = [0i32; 2];
     let mut tr_n_total = 0usize;
@@ -189,7 +301,7 @@ pub(crate) fn stitch_all_windows_reusing(
 
     for i_w in 0..ws.n_w {
         let wa = &ws.wa[i_w];
-        if wa.is_empty() {
+        if wa.is_empty() || skip(wa) {
             continue;
         }
         if tr_n_total + params.align_transcripts_per_window_nmax
@@ -224,6 +336,11 @@ pub(crate) fn stitch_all_windows_reusing(
             params,
             &mut w_tr,
             &mut max_score_mate,
+            only_bases_score,
+        );
+        debug_assert!(
+            !only_bases_score
+                || w_tr.iter().all(|t| t.max_score <= highest_window_score(wa, read, params))
         );
         debug_assert_eq!(
             out.scratch,
@@ -405,6 +522,7 @@ fn stitch_window_aligns(
     params: &StarParams,
     w_tr: &mut Vec<Transcript>,
     max_score_mate: &mut [i32; 2],
+    only_bases_score: bool,
 ) {
     let n_a = wa.len();
     // At each seed, first try including it, then go on without it (`L311–351`).
@@ -462,6 +580,7 @@ fn stitch_window_aligns(
                 params,
                 w_tr,
                 max_score_mate,
+                only_bases_score,
             );
         }
         undo.restore(tr_a);
@@ -474,8 +593,20 @@ fn stitch_window_aligns(
         return;
     }
 
-    // Leaf: outer end extension (`stitchWindowAligns.cpp` L23–81, EXTEND_ORDER == 1).
     let l_read = read.l_read;
+    // Skip an alignment that would be dropped below however well its ends extend.
+    let hopeless = only_bases_score && {
+        let highest = highest_score(tr_a, score, t_r2, read, params);
+        let last = tr_a.n_exons - 1;
+        let (first_mate, last_mate) = (tr_a.exons[0].i_frag, tr_a.exons[last].i_frag);
+        let mate = (first_mate == last_mate).then_some(first_mate);
+        !in_score_range(highest, mate, w_tr, max_score_mate, params)
+    };
+    if hopeless && !cfg!(debug_assertions) {
+        return;
+    }
+
+    // Leaf: outer end extension (`stitchWindowAligns.cpp` L23–81, EXTEND_ORDER == 1).
     let v_order: [u8; 2] = if tr_a.ro_str == 0 { [0, 1] } else { [1, 0] };
 
     for &ord in &v_order {
@@ -557,7 +688,8 @@ fn stitch_window_aligns(
         r_length += ex.len;
     }
     tr_a.r_length = r_length;
-    tr_a.g_length = t_g2 + 1 - tr_a.g_start;
+    // Wraps as in STAR when the second mate ends before the first. Rejected below.
+    tr_a.g_length = (t_g2 + 1).wrapping_sub(tr_a.g_start);
 
     // Splice overhang filter (`L97–108`).
     for isj in 0..tr_a.n_exons - 1 {
@@ -733,20 +865,17 @@ fn stitch_window_aligns(
     };
     tr_a.max_score = score;
 
-    if tr_a.exons[0].i_frag == tr_a.exons[last].i_frag {
-        tr_a.i_frag = tr_a.exons[0].i_frag as i8;
-        let f = tr_a.i_frag as usize;
-        max_score_mate[f] = max_score_mate[f].max(score);
-    } else {
-        tr_a.i_frag = -1;
+    let mate = (tr_a.exons[0].i_frag == tr_a.exons[last].i_frag).then_some(tr_a.exons[0].i_frag);
+    tr_a.i_frag = mate.map_or(-1, |mate| mate as i8);
+    if let Some(mate) = mate {
+        let best = &mut max_score_mate[mate as usize];
+        debug_assert!(!hopeless || score < *best);
+        *best = score.max(*best);
     }
 
     // Per-window deduplication & insertion (`L245–304`).
-    let w_best_score = w_tr.first().map_or(0, |t| t.max_score);
-    let in_range = score + params.out_filter_multimap_score_range >= w_best_score
-        || (tr_a.i_frag >= 0
-            && score + params.out_filter_multimap_score_range
-                >= max_score_mate[tr_a.i_frag as usize]);
+    let in_range = in_score_range(score, mate, w_tr, max_score_mate, params);
+    debug_assert!(!(hopeless && in_range), "skipped an alignment that is in range");
 
     if in_range {
         tr_a.mapped_length = tr_a.r_length;
@@ -780,6 +909,45 @@ fn stitch_window_aligns(
             }
         }
     }
+}
+
+/// Whether an alignment scores close enough to the best of its window, or to the best of its
+/// mate when it has only one (`stitchWindowAligns.cpp` L245–249).
+fn in_score_range(
+    score: i32,
+    mate: Option<u8>,
+    w_tr: &[Transcript],
+    max_score_mate: &[i32; 2],
+    params: &StarParams,
+) -> bool {
+    let score = score + params.out_filter_multimap_score_range;
+    score >= w_tr.first().map_or(0, |t| t.max_score)
+        || mate.is_some_and(|mate| score >= max_score_mate[mate as usize])
+}
+
+/// What an alignment scores if every base outside its ends, up to the ends of the mates,
+/// matches. `r_end` is its last base in the read.
+fn highest_score(
+    tr: &Transcript,
+    score: i32,
+    r_end: usize,
+    read: &EncodedRead,
+    params: &StarParams,
+) -> i32 {
+    // The mates have one base between them.
+    let first_mate_end = match read.read_n_mates {
+        2 => read.read_length[usize::from(tr.ro_str != 0)],
+        _ => read.l_read,
+    };
+    let start = if tr.r_start > first_mate_end { first_mate_end + 1 } else { 0 };
+    let end = if r_end < first_mate_end { first_mate_end } else { read.l_read };
+    let bases = tr.r_start - start + end - (r_end + 1);
+
+    // The ends only make the alignment longer, which costs more.
+    let last = &tr.exons[tr.n_exons - 1];
+    let span = (last.g_start + last.len as u64).saturating_sub(tr.exons[0].g_start).max(1);
+    let length_cost = (f64::from(span.ilog2()) * params.score_genomic_length_log2_scale - 0.5).ceil();
+    (score + bases as i32 + length_cost as i32).max(0)
 }
 
 /// Where to break between two seeds around a gap in the genome: the first shift from the end

@@ -28,9 +28,12 @@ use bmb_star::seed::{
     CpuSeedBatcher, EncodedRead, SeedResult, WaveReadBatch, WaveSeedBatcher, WaveSeedWorkspace, compare_seq_to_genome,
     mmp_search_single, seed_read,
 };
+use bmb_star::filter::{AlignResult, select_and_filter};
 use bmb_star::sink::CollectingAlignSink;
 use bmb_star::sjdb_insert::{SjdbLoci, sjdb_insert_loci};
+use bmb_star::stitch::{StitchResult, stitch_all_windows, stitch_windows_that_matter};
 use bmb_star::transcriptome::Mt19937;
+use bmb_star::window::WindowWorkspace;
 
 /// CPU seeding with batches spread over several wavefront threads.
 struct SeveralWorkers;
@@ -734,6 +737,139 @@ fn build_reference_sa_and_sai(
     }
 
     (sa_vals, sa_i)
+}
+
+/// Write an index of `chromosomes`, all with a known GT/AG intron at the same place.
+fn write_star_index(dir: &Path, chromosomes: &[Vec<u8>], intron: std::ops::Range<usize>) {
+    const BIN_BITS: u32 = 10;
+    const STRAND_BIT: u8 = 32;
+    const PREFIX: u64 = 5;
+    const OVERHANG: usize = 40;
+
+    fs::create_dir_all(dir).unwrap();
+    let start = |i: usize| i << BIN_BITS;
+    let mut genome = vec![5; start(chromosomes.len())];
+    let mut junctions = Vec::new();
+    for (i, chromosome) in chromosomes.iter().enumerate() {
+        genome[start(i)..][..chromosome.len()].copy_from_slice(chromosome);
+        junctions.extend(&chromosome[intron.start - OVERHANG..intron.start]);
+        junctions.extend(&chromosome[intron.end..intron.end + OVERHANG]);
+        junctions.push(5);
+    }
+    genome.extend(junctions);
+    let (suffixes, prefixes) = build_reference_sa_and_sai(&genome, STRAND_BIT, PREFIX);
+    let mut sa = PackedArray::allocate(u64::from(STRAND_BIT) + 1, suffixes.len() as u64).unwrap();
+    for (i, &suffix) in suffixes.iter().enumerate() {
+        sa.set(i as u64, suffix);
+    }
+    let mut sa_index = PREFIX.to_le_bytes().to_vec();
+    let mut before = 0_u64;
+    for length in 0..=PREFIX {
+        sa_index.extend(before.to_le_bytes());
+        before += 1 << (2 * (length + 1));
+    }
+    sa_index.extend(prefixes.as_bytes());
+
+    let n = chromosomes.len();
+    let lines = |line: &dyn Fn(usize) -> String| (0..n).map(line).collect::<String>();
+    let write = |name: &str, text: String| fs::write(dir.join(name), text).unwrap();
+    write("chrName.txt", lines(&|i| format!("chr{i}\n")));
+    write("chrLength.txt", lines(&|i| format!("{}\n", chromosomes[i].len())));
+    write("chrStart.txt", lines(&|i| format!("{}\n", start(i))) + &format!("{}\n", start(n)));
+    let junction = |i| format!("{}\t{}\t1\t0\t0\t1\n", start(i) + intron.start, start(i) + intron.end - 1);
+    write("sjdbInfo.txt", format!("{n}\t{OVERHANG}\n") + &lines(&junction));
+    write(
+        "genomeParameters.txt",
+        format!(
+            "### GstrandBit {STRAND_BIT}\nversionGenome\t2.7.4a\ngenomeSAindexNbases\t{PREFIX}\n\
+             genomeChrBinNbits\t{BIN_BITS}\ngenomeSAsparseD\t1\nsjdbOverhang\t{OVERHANG}\n\
+             genomeFileSizes\t{} {}\n",
+            genome.len(),
+            sa.length_byte()
+        ),
+    );
+    fs::write(dir.join("Genome"), &genome).unwrap();
+    fs::write(dir.join("SA"), sa.as_bytes()).unwrap();
+    fs::write(dir.join("SAindex"), sa_index).unwrap();
+}
+
+/// Read pairs from a family of similar chromosomes, some of which share only a part. Many
+/// windows of a read then hold one mate, or worse copies of both.
+#[test]
+fn skipping_windows_keeps_the_reported_alignments() {
+    const INTRON: std::ops::Range<usize> = 350..500;
+
+    let tmp = std::env::temp_dir().join(format!("bmb_star_skip_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let mut random = Mt19937::new(11);
+    let mut below = |n: usize| random.next_u32() as usize % n;
+    let ancestor: Vec<u8> = (0..900).map(|_| below(4) as u8).collect();
+    let mut chromosomes = Vec::new();
+    for i in 0..14 {
+        let mut copy = ancestor.clone();
+        for base in &mut copy {
+            if below(100) < i {
+                *base = below(4) as u8;
+            }
+        }
+        if i % 3 == 1 {
+            let from = below(600);
+            copy[from..from + 300].fill_with(|| below(4) as u8);
+        }
+        copy[INTRON.start..INTRON.start + 2].copy_from_slice(&[2, 3]);
+        copy[INTRON.end - 2..INTRON.end].copy_from_slice(&[0, 2]);
+        chromosomes.push(copy);
+    }
+    write_star_index(&tmp, &chromosomes, INTRON);
+
+    let mut params = StarParams::rnaseq_preset();
+    let index = StarIndex::load(&tmp, &mut params).unwrap();
+    let mut windows = WindowWorkspace::new(params.win_bin_n);
+    let (mut all, mut some) = (StitchResult::default(), StitchResult::default());
+    let (mut expected, mut got) = (AlignResult::default(), AlignResult::default());
+    let (mut buffers, mut skipped, mut reported) = (Vec::new(), 0, 0);
+    for i in 0..6_000 {
+        params.out_filter_multimap_score_range = [1, 1, 0, 5][i % 4];
+        let chromosome = &chromosomes[below(14)];
+        let template = match below(2) {
+            0 => chromosome.clone(),
+            _ => [&chromosome[..INTRON.start], &chromosome[INTRON.end..]].concat(),
+        };
+        let length = 120 + below(250);
+        let from = below(template.len() - length);
+        let lengths = [40 + below(61), 40 + below(61)];
+        let mut mate = |from: usize, bases: usize| {
+            let mut mate = template[from..from + bases].to_vec();
+            for _ in 0..below(5) {
+                mate[below(bases)] = below(5) as u8;
+            }
+            to_ascii(&mate)
+        };
+        let first = mate(from, lengths[0]);
+        let second = revcomp_ascii(&mate(from + length - lengths[1], lengths[1]));
+        let (first, second) = if below(2) == 0 { (first, second) } else { (second, first) };
+        let quality = |mate: &str| vec![b'I'; mate.len()];
+        let (quality_1, quality_2) = (quality(&first), quality(&second));
+        let second = (below(10) > 0).then(|| (second.into_bytes(), quality_2));
+        let name = format!("pair_{i}").into_bytes();
+        let read =
+            EncodedRead::encode(name, b'N', true, first.into_bytes(), quality_1, second, &params);
+
+        let mut seeds = SeedResult::default();
+        seed_read(&index, &read, &params, &mut seeds);
+        windows.build_windows(&index, &seeds.pieces, read.l_read, &params);
+        stitch_all_windows(&windows, &read, &index, &params, &mut all);
+        stitch_windows_that_matter(&windows, &read, &index, &params, &mut some, &mut buffers);
+        skipped += usize::from(some.window_transcripts.len() < all.window_transcripts.len());
+        let outcome = select_and_filter(&all, &read, &index, &params, &mut expected);
+        assert_eq!(select_and_filter(&some, &read, &index, &params, &mut got), outcome);
+        assert_eq!(got.n_tr, expected.n_tr);
+        assert_eq!(got.alignments, expected.alignments);
+        assert_eq!(some.best(), all.best());
+        reported += expected.n_tr;
+    }
+    assert!(skipped > 1_000 && reported > 6_000, "{skipped} skipped, {reported} reported");
+    fs::remove_dir_all(tmp).unwrap();
 }
 
 #[test]

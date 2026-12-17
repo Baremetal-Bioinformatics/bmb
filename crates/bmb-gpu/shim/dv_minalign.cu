@@ -220,7 +220,7 @@ __device__ __forceinline__ void dv_seed_cooperative(
     __shared__ uint16_t s_qpos[WARPS_PER_BLK][DV_MAX_MIN];
     __shared__ uint8_t  s_strand[WARPS_PER_BLK][DV_MAX_MIN];
     __shared__ uint8_t  s_ord[WARPS_PER_BLK][DV_MAX_MIN];
-    __shared__ int      s_meta[WARPS_PER_BLK][4]; // [n_min, n_valid, n_rep, n_single]
+    __shared__ int      s_meta[WARPS_PER_BLK];
 
     const int w = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -242,14 +242,14 @@ __device__ __forceinline__ void dv_seed_cooperative(
             table.keys[i] = UINT64_MAX;
         }
         if (lane == 0) {
-            s_meta[w][0] = extracted;
+            s_meta[w] = extracted;
             table.used = 0U;
             table.strong = 0U;
             table.overflow = 0U;
         }
         __syncwarp();
 
-        int n_min = s_meta[w][0];
+        int n_min = s_meta[w];
         // 32-way parallel hash-table probing across all minimizers of this read
         for (int m = lane; m < n_min; m += 32) {
             uint64_t k = s_kmer[w][m], target = K51 ? ((k >> 22) ? (k >> 22) : 1) : k + 1;
@@ -267,29 +267,27 @@ __device__ __forceinline__ void dv_seed_cooperative(
         }
         __syncwarp();
 
-        // Sort valid minimizers by occ ascending (n_valid <= 40)
-        if (lane == 0) {
-            int n_valid = 0, n_rep = 0, n_single = 0;
-            for (int m = 0; m < n_min; ++m) {
-                uint32_t occ = s_occ[w][m];
-                if (occ > max_occ) { n_rep++; continue; }
-                if (occ == 0) continue;
-                n_single += occ == 1;
-                int ins = n_valid++;
-                while (ins > 0 && occ < s_occ[w][s_ord[w][ins - 1]]) {
-                    s_ord[w][ins] = s_ord[w][ins - 1];
-                    ins--;
+        // Stable rank by (occurrence count, original index). All lanes
+        // participate in the ballots, including the partial second tile.
+        int n_valid = 0, n_rep = 0, n_single = 0;
+        for (int first = 0; first < n_min; first += 32) {
+            int m = first + lane;
+            uint32_t occ = m < n_min ? s_occ[w][m] : 0;
+            bool valid = occ && occ <= max_occ;
+            n_valid += seed_popcount(seed_ballot(valid));
+            n_rep += seed_popcount(seed_ballot(occ > max_occ));
+            n_single += seed_popcount(seed_ballot(valid && occ == 1));
+            if (valid) {
+                int rank = 0;
+                #pragma unroll 4
+                for (int j = 0; j < n_min; ++j) {
+                    uint32_t other = s_occ[w][j];
+                    rank += other && (other < occ || (other == occ && j < m));
                 }
-                s_ord[w][ins] = (uint8_t)m;
+                s_ord[w][rank] = uint8_t(m);
             }
-            s_meta[w][1] = n_valid;
-            s_meta[w][2] = n_rep;
-            s_meta[w][3] = n_single;
         }
         __syncwarp();
-
-        int n_valid = s_meta[w][1];
-        int n_rep = s_meta[w][2];
         uint64_t rhash = dv_mix64((n_min > 0 ? s_kmer[w][0] : 0ULL) ^ ((uint64_t)rid * 0x9E3779B97F4A7C15ULL));
 
         for (int oi = 0; oi < n_valid; ++oi) {
@@ -298,7 +296,7 @@ __device__ __forceinline__ void dv_seed_cooperative(
             if (oi >= 16 && table.strong && occ > 256U) break;
             // Singleton postings are inline. One lane per minimizer prepares a
             // contiguous batch while preserving the original seed order.
-            int singles = occ == 1 ? min(32, s_meta[w][3] - oi) : 0;
+            int singles = occ == 1 ? min(32, n_single - oi) : 0;
             if (lane < singles) m = s_ord[w][oi + lane];
             uint64_t val = s_val[w][m];
             uint32_t qpos = s_qpos[w][m], qst = s_strand[w][m];
@@ -349,8 +347,10 @@ __device__ __forceinline__ void dv_seed_cooperative(
                 uint16_t c = (uint16_t)min(250u, uint32_t(table.counts[sl]));
                 uint32_t cu = table.unique_counts[sl];
                 bmb_dv_locus cand{(uint32_t)(bk >> 25), table.positions[sl], c, (uint16_t)((bk >> 24) & 1ULL), cu};
-                if (!locus_better(cand, top[DV_TOPK - 1])) continue;
-                int p = DV_TOPK - 1;
+                // Only the occupied prefix needs to move. Real candidates
+                // always outrank the zero-score sentinels.
+                if (used >= DV_TOPK && !locus_better(cand, top[DV_TOPK - 1])) continue;
+                int p = min(int(used), DV_TOPK - 1);
                 while (p > 0 && locus_better(cand, top[p - 1])) {
                     top[p] = top[p - 1];
                     p--;
@@ -1363,14 +1363,21 @@ extern "C" int bmb_dv_align_session_create_with_mode(
     if ((size_t)cap_pairs > SIZE_MAX / (2ULL * (size_t)DV_TOPK * sizeof(uint16_t))) return (int)cudaErrorInvalidValue;
     if ((size_t)cap_pairs > SIZE_MAX / sizeof(bmb_dv_pair_out)) return (int)cudaErrorInvalidValue;
 
+    // Before the discrete allocation path there is no large VRAM request.
+    // Identify the failed operation even if CUDA context creation itself failed.
+    auto init_failure = [](const char* op, cudaError_t status) {
+        fprintf(stderr, "[bmb-dv] CUDA alignment session %s failed: %s (%d)\n",
+                op, cudaGetErrorString(status), (int)status);
+        return (int)status;
+    };
     int dev = 0;
     cudaError_t e = cudaGetDevice(&dev);
-    if (e != cudaSuccess) return (int)e;
+    if (e != cudaSuccess) return init_failure("cudaGetDevice", e);
     const bool discrete = detect_discrete_mode_for_device(dev, mode_override, &e);
-    if (e != cudaSuccess) return (int)e;
+    if (e != cudaSuccess) return init_failure("device memory mode", e);
 
     bmb_dv_align_session_s* sess = new (std::nothrow) bmb_dv_align_session_s();
-    if (!sess) return (int)cudaErrorMemoryAllocation;
+    if (!sess) return init_failure("host session allocation", cudaErrorMemoryAllocation);
     sess->device = dev;
     sess->discrete = discrete;
     sess->host_idx = *idx;
@@ -1381,7 +1388,7 @@ extern "C" int bmb_dv_align_session_create_with_mode(
     e = cudaStreamCreateWithFlags(&sess->stream, cudaStreamNonBlocking);
     if (e != cudaSuccess) {
         bmb_dv_align_session_destroy(sess);
-        return (int)e;
+        return init_failure("cudaStreamCreateWithFlags", e);
     }
 
     if (!discrete) {

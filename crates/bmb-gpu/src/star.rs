@@ -262,6 +262,11 @@ mod tests {
 
     #[test]
     fn star_seed_preserves_reversed_in_bounds_ranks() {
+        // These kernels read host memory in place, so the aligner never calls
+        // them on a discrete GPU, where that access is a fault.
+        if !crate::device_info(0).unwrap().pageable_memory_access {
+            return;
+        }
         let mut genome = [5; 406];
         genome[200..206].copy_from_slice(&[0, 1, 5, 0, 5, 5]);
         // Two five-bit SA entries at genome offsets 0 (AC) and 3 (A + spacer).

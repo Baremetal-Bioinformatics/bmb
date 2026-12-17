@@ -396,8 +396,39 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
   FP8-E4M3 on `sm_89+` (`357.1 MiB / 512 MiB` budget at `batch=256`) and FP16 on `sm_75..sm_86`
   (`506.8 MiB / 512 MiB` at `batch=256`, with automatic batch halving if needed). Verified on GB10
   via forced `BMB_DV_DISCRETE_VRAM=1` (`chr20` VCF byte-identical to unified FP8) and
-  `BMB_DV_DISCRETE_VRAM=1 BMB_DV_FP16=1` (`109,282` `chr20` calls, matching Metal FP16); physical
-  discrete PCIe card wall times are not yet measured.
+  `BMB_DV_DISCRETE_VRAM=1 BMB_DV_FP16=1` (`109,282` `chr20` calls, matching Metal FP16).
+- **Measured on a physical discrete card (2026-12-12):** HG002 30× on one NVIDIA RTX PRO 6000
+  Blackwell Server Edition (cloud VM, 16 Xeon Platinum 8559C cores, SMT off, 256 GiB RAM, warm index).
+  Medians of three interleaved runs per row. Every timed run gave the same decompressed VCF. The
+  timings come from an earlier development build: since then the 8-thread worker split went from six
+  preparation workers and two renderers to seven and one, and the alignment kernels changed.
+
+  | Pinned CPU cores | Total | Alignment | Calling | Mean GPU use |
+  |---:|---:|---:|---:|---:|
+  | 4 | 2,448.0 s | 1,636.5 s | 773.4 s | 8.5% |
+  | 8 | 1,304.4 s | 845.9 s | 428.8 s | 16.4% |
+  | 16 | **746.8 s** | 452.6 s | 267.8 s | 27.4% |
+
+  The GPU mostly waited for the CPU, so core count set the speed. Peak sampled VRAM was 17.3 GiB.
+  F1 `0.9960` (SNP `0.9962`, non-SNP `0.9950`), from 7,526 false positives and 23,429 misses.
+  Before this test the caller chose each cuBLASLt algorithm by timing it at startup, and two runs on
+  this card gave different VCFs. It now takes the first plan that runs, in the library's own ranking.
+  Between the two builds the GIAB counts were the same, but each had two `PASS` variants the other
+  lacked and one shared variant had a different genotype.
+- **Measured on an NVIDIA L4 (2026-12-17):** HG002 30× on a Colab VM with one 24 GB L4, 12 virtual
+  Xeon cores at 2.2 GHz and 52 GB of RAM, with a ready-made index. One timed run per row.
+
+  | Build | Total | Alignment | Calling | F1 | False positives | Misses |
+  |---|---:|---:|---:|---:|---:|---:|
+  | Before (`52b95d5`) | 3,107 s | 1,969 s | 1,014 s | `0.9960` | 7,513 | 23,428 |
+  | After (`bfafaa1`) | **2,892 s** | 1,785 s | 990 s | `0.9960` | 7,514 | 23,428 |
+  | After, with `--dv-pcr-filter` | 2,911 s | 1,791 s | 999 s | `0.9960` | 7,503 | 23,704 |
+
+  The CPU set the speed here too: the GPU was busy for at most 12 of the 48 minutes. Peak sampled VRAM was
+  17,330 MiB. A second run of the new build, which also built the index, gave the same decompressed
+  VCF. Nine `PASS` variants were unique to the new build and 15 to the old one, and three shared
+  ones had a different genotype. The filter run shows why to leave `--dv-pcr-filter` off for
+  PCR-free libraries like this one: non-SNP F1 fell from `0.9950` to `0.9948`.
 - **Disclosures:**
   - **Warm index cache:** Reported wall times use a prebuilt `15.83 GiB` versioned dual-scale
     minimizer index cache (`BMBDVIX4`, keyed by FASTA SHA-256 under `$XDG_CACHE_HOME/bmb/index/` or

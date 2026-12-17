@@ -212,9 +212,16 @@ bmb germline --caller deepvariant \
 - The output is a primary-contig `.vcf.gz` with a `.tbi`. No BAMs are written.
 - `--targets`, `--bwa-mismatch-penalty` and the alignment output modes are rejected with
   `--caller deepvariant`. Unsupported flags fail loudly; they are never silently ignored.
-- Discrete NVIDIA GPUs with 24 GiB or more VRAM are experimental, for Track 2 only. The
-  code path is checked by forcing discrete mode on the DGX Spark; no physical discrete card
-  has been measured yet. FP8 runs on `sm_89` and newer; older cards from `sm_75` fall back
+- `--dv-pcr-filter` (experimental, off by default) is for PCR-amplified WGS only. It changes `PASS` to
+  `PcrHomopolymer` on heterozygous one-base indels with QUAL below 10 in a reference run of eight or
+  more of the same base. No record or genotype is removed. The rule was set on HG003 (20×), where F1 on
+  Metal went from 0.9838 to 0.9854. On HG004, a held-out but related sample with the same kind of
+  library, it went from 0.9828 to 0.9844: precision rose from 0.9831 to 0.9870 and recall fell from
+  0.9825 to 0.9818. Scores are for `PASS` calls on chromosomes 1 to 22. Leave it off for PCR-free or
+  unknown libraries.
+- Discrete NVIDIA GPUs with 24 GiB or more VRAM are experimental, for Track 2 only. They are
+  measured on one L4 and, with an earlier build, one RTX PRO 6000 Blackwell ([RESULTS](../../RESULTS.md)),
+  and by forcing discrete mode on the DGX Spark. FP8 runs on `sm_89` and newer; older cards from `sm_75` fall back
   to FP16. Track 1 runs on the CPU on those machines.
 
 ## Limits

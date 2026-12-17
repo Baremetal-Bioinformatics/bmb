@@ -578,17 +578,29 @@ impl CigarScratch {
     }
 }
 
-/// One Hillis-Steele vectorized prefix-max step: `dst[d] = max(src[d], src[d - step])`.
-#[inline]
-fn cigar_prefix_max_step(dst: &mut [i16], src: &[i16], step: usize) {
-    let n = src.len();
-    dst[..step].copy_from_slice(&src[..step]);
-    for ((d, &x), &y) in dst[step..]
-        .iter_mut()
-        .zip(&src[step..])
-        .zip(&src[..n - step])
-    {
-        *d = x.max(y);
+/// Inclusive prefix maximum over eight i16 lanes at a time. Only the
+/// maximum of the previous block crosses a block boundary.
+#[inline(always)]
+fn prefix_max(values: &mut [i16]) {
+    let (blocks, tail) = values.as_chunks_mut::<8>();
+    let mut carry = i16::MIN;
+    for block in blocks {
+        let mut v = *block;
+        for shift in [1, 2, 4] {
+            let prev = v;
+            for i in shift..8 {
+                v[i] = prev[i].max(prev[i - shift]);
+            }
+        }
+        for lane in &mut v {
+            *lane = (*lane).max(carry);
+        }
+        carry = v[7];
+        *block = v;
+    }
+    for v in tail {
+        carry = carry.max(*v);
+        *v = carry;
     }
 }
 
@@ -663,14 +675,14 @@ fn align_read_cigar_cpu_banded<const B: i32, const BW: usize, const BWP1: usize>
     let mut i_cur = [NEG; BWP1];
     let mut d_prev = [NEG; BW];
     let mut d_cur = [NEG; BW];
-    let mut d_tmp = [NEG; BW];
     let mut sc_buf = [0i16; BW];
     m_prev[BW] = NEG + 7;
     m_cur[BW] = NEG + 7;
 
     let mut best_sc: i32 = i32::from(NEG);
     let mut best_i: usize = l - 1;
-    let mut best_d: usize = B as usize;
+    let mut best_row = [NEG; BWP1];
+    let mut best_unpenalized = NEG;
 
     let in_bounds = est_pos >= B && (est_pos + l as i32 - 1 + B) < clen;
     let base_ref = (est_pos - B).max(0) as usize;
@@ -741,41 +753,16 @@ fn align_read_cigar_cpu_banded<const B: i32, const BW: usize, const BWP1: usize>
 
         // 3. D recurrence via transformed prefix-max (`z[d] = d_cur[d] + d`).
         d_cur[0] = NEG;
-        if BW <= 64 {
-            let mut dv = NEG;
-            for d in 1..BW {
-                let od = m_cur[d - 1] - 7;
-                let ed = dv - 1;
-                let take_e = ed >= od;
-                dv = if take_e { ed } else { od };
-                d_cur[d] = dv;
-                bt_row[d] |= u8::from(take_e) << 3;
-            }
-        } else {
-            for d in 1..BW {
-                d_cur[d] = m_cur[d - 1] - 7 + d as i16;
-            }
-            let mut step = 1usize;
-            let mut in_dc = true;
-            while step < BW {
-                if in_dc {
-                    cigar_prefix_max_step(&mut d_tmp, &d_cur, step);
-                } else {
-                    cigar_prefix_max_step(&mut d_cur, &d_tmp, step);
-                }
-                in_dc = !in_dc;
-                step *= 2;
-            }
-            if !in_dc {
-                d_cur = d_tmp;
-            }
-            for (d, v) in d_cur.iter_mut().enumerate().skip(1) {
-                *v -= d as i16;
-            }
-            for d in 1..BW {
-                let take_e = (d_cur[d - 1] - 1) >= (m_cur[d - 1] - 7);
-                bt_row[d] |= u8::from(take_e) << 3;
-            }
+        for d in 1..BW {
+            d_cur[d] = m_cur[d - 1] - 7 + d as i16;
+        }
+        prefix_max(&mut d_cur[1..]);
+        for (d, value) in d_cur.iter_mut().enumerate().skip(1) {
+            *value -= d as i16;
+        }
+        for d in 1..BW {
+            let take_e = (d_cur[d - 1] - 1) >= (m_cur[d - 1] - 7);
+            bt_row[d] |= u8::from(take_e) << 3;
         }
 
         // 4. Vectorized row maximum + exact strict-`>` tie-break.
@@ -785,7 +772,8 @@ fn align_read_cigar_cpu_banded<const B: i32, const BW: usize, const BWP1: usize>
         if cand > best_sc {
             best_sc = cand;
             best_i = i;
-            best_d = m_cur[..BW].iter().position(|&v| v == row_max).unwrap();
+            best_row = m_cur;
+            best_unpenalized = row_max;
         }
 
         m_prev = m_cur;
@@ -797,6 +785,11 @@ fn align_read_cigar_cpu_banded<const B: i32, const BW: usize, const BWP1: usize>
         return (0, 0, 0, best_sc, false);
     }
 
+    // Only the winning row needs a leftmost maximum for traceback.
+    let best_d = best_row[..BW]
+        .iter()
+        .position(|&v| v == best_unpenalized)
+        .unwrap();
     let mut rev = [CigOp::default(); MAX_READ_LEN + 160];
     let mut nrev = 0usize;
     if best_i < l - 1 {
@@ -998,13 +991,11 @@ fn pack_disk_read(
     dst.push(mate_idx);
     dst.push(seq_len);
     dst.push(0); // pad
-    for (&b, &q) in seq.iter().zip(qual.iter()) {
-        if b >= 4 {
-            dst.push(0x3F);
-        } else {
-            dst.push((b << 6) | q.min(62));
-        }
-    }
+    // The exact-size iterator lets Vec fill a contiguous span, avoiding a
+    // capacity check per base. An ambiguous base always carries the N sentinel.
+    dst.extend(seq.iter().zip(qual).map(|(&b, &q)| {
+        if b >= 4 { 0x3F } else { (b << 6) | q.min(62) }
+    }));
     for c in cigs {
         let word = (c.len << 4) | u32::from(c.op);
         dst.extend_from_slice(&word.to_le_bytes());
@@ -1256,11 +1247,13 @@ pub fn run_pass1_align(
     let sync_g = Arc::clone(&sync);
     let gpu_handle = std::thread::spawn(move || -> io::Result<f64> {
         let mut abort_guard = AbortOnDrop::new(&sync_g);
-        let mut scratch = DvAlignScratch::new(CHUNK_PAIRS)
-            .map_err(|e| io::Error::other(format!("GPU scratch alloc: {e}")))?;
+        // Reserve the CUDA stream before touching and locking the alignment
+        // scratch on unified-memory systems. Keep both on this worker.
         let idx_view = idx_g.gpu_view(rlen as u32)?;
         let mut session = DvAlignSession::new(&idx_view, CHUNK_PAIRS)
             .map_err(|e| io::Error::other(format!("GPU align session init: {e}")))?;
+        let mut scratch = DvAlignScratch::new(CHUNK_PAIRS)
+            .map_err(|e| io::Error::other(format!("GPU scratch alloc: {e}")))?;
         let mut s = 0usize;
         let mut bootstrap = true;
         let mut gpu_busy_s = 0.0f64;
@@ -1654,6 +1647,23 @@ pub fn run_pass1_align(
 mod tests {
     use super::*;
     use bmb_gpu::dv::{minalign_batch, minalign_bootstrap};
+
+    #[test]
+    fn prefix_matches_serial_across_lane_boundaries() {
+        for len in 0..=129 {
+            for peak in 0..len {
+                let mut values: Vec<i16> = (0..len)
+                    .map(|i| if i == peak { 301 } else { (i * 13 % 71) as i16 - 60 })
+                    .collect();
+                let mut expected = values.clone();
+                for i in 1..len {
+                    expected[i] = expected[i].max(expected[i - 1]);
+                }
+                prefix_max(&mut values);
+                assert_eq!(values, expected);
+            }
+        }
+    }
 
     #[test]
     fn pestat_trims_outliers_and_matches_bwa() {

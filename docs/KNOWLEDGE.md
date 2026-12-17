@@ -57,6 +57,8 @@ The reference tools' source code is the specification, bugs included. Each item 
 - **STARsolo / `nf-core/scrnaseq 4.2.0` pins:** mixes STAR 2.7.11b (`genomeGenerate`) with STAR 2.7.10b (`STAR_ALIGN`, no arm64 bioconda package — built from source on Spark); `Solo.out` count matrices are deterministic across runs, and `.gz` leaves must be compared decompressed (GNU gzip embeds mtime).
 
 ### DeepVariant Native Pipeline (`bmb run --caller deepvariant`, Track 2 / ADR-0001)
+
+- **Never pick a cuBLASLt plan by timing it.** Timing candidates at startup changed HG002 calls between runs on the same RTX PRO 6000. Take the first working plan in heuristic order, and compare the full decompressed VCF digest as well as GIAB counts.
 - **Dual-scale `BMBDVIX4` GPU repeat-rescue alignment (`align.rs`, `dv_minalign.{cu,metal}`):** Tier-1 `k=21/w=11` minimizer lookup (`DV_TOPK=16`, learned & frozen chunk-0 BWA insert-size model, multi-anchor rescue up to 8 competitive anchors/end) queues unresolved/repeat-blind mates for a Tier-2 compacted `k=51/w=7` repeat-rescue probe in shared host memory. CUDA and Metal kernels remain 100% lockstep bit-identical across paired-record digests.
 - **Paired MAPQ calibration invariants:** Never early-exit mate rescue when two weak seeded repeat pairs tie (`sub_p_sc >= best_p_sc && n_p_sub >= 2`) before visiting stronger unpaired anchors (drops proper pairs and adds hundreds of FNs). Keep exact rescued/non-primary/tied `winning_sub` and Stage 1a `n_valid - n_u <= 1`; avoid per-locus `winning_occ`/`unseen_fraction` penalties that suppress REF vs ALT depth asymmetrically on het repeat sites.
 - **Local realigner & caller fidelity (`prep.rs`, `call.rs`):**

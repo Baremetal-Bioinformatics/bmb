@@ -122,6 +122,8 @@ pub struct DvConfig {
     pub sample: String,
     pub threads: usize,
     pub batch_size: usize,
+    /// Opt-in homopolymer filter for PCR-amplified WGS.
+    pub pcr_filter: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -352,6 +354,7 @@ pub fn run_germline_dv_with_models(
         &out_lock,
         &cfg.sample,
         cfg.threads,
+        cfg.pcr_filter,
     )?;
 
     stage("calling", Some(std::time::Duration::from_secs_f64(pass2.wall_s)));
@@ -361,7 +364,7 @@ pub fn run_germline_dv_with_models(
 
     let total_wall_s = t0.elapsed().as_secs_f64();
     eprintln!(
-        "[bmb-dv] TOTAL 30x/E2E WALL: {:.2} s (Pass 1: {:.2} s [GPU {:.1} s], Pass 2: {:.2} s [GPU {:.1} s]) -> {}",
+        "[bmb-dv] TOTAL 30x/E2E WALL: {:.2} s (Pass 1: {:.2} s [GPU {:.1} s], Pass 2: {:.2} s [consumer {:.1} s]) -> {}",
         total_wall_s,
         pass1.wall_s,
         pass1.gpu_busy_s,

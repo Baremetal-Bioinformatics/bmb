@@ -314,7 +314,14 @@ template<int B>
 DV_INLINE int dv_banded_score(DV_GLOBAL const uint8_t* raw, int rlen, uint8_t rev,
                               DV_GLOBAL const uint8_t* ref, int clen, int pos) {
     constexpr int BW = 2 * B + 1, NEG = -15000;
-    int16_t H[BW], E[BW];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // Native-width state lets DPX fuse the three-way maximum without
+    // narrowing and sign-extending the score at each cell.
+    using Score = int;
+#else
+    using Score = int16_t;
+#endif
+    Score H[BW], E[BW];
     uint8_t window[BW];
     const bool interior = pos >= B && pos <= clen - rlen - B;
     #pragma unroll
@@ -331,17 +338,21 @@ DV_INLINE int dv_banded_score(DV_GLOBAL const uint8_t* raw, int rlen, uint8_t re
         int64_t j = int64_t(pos) + i + B;
         window[BW - 1] = interior || (j >= 0 && j < clen) ? min(ref[j], uint8_t(4)) : 5;
         uint8_t qb = oriented_base(raw, rlen, i, rev);
-        int16_t F = NEG;
+        Score F = NEG;
         #pragma unroll
         for (int d = 0; d < BW; ++d) {
             uint8_t rb = window[d];
             if (d + 1 < BW) window[d] = window[d + 1];
             int sub = rb == 5 ? -4 : qb >= 4 || rb == 4 ? -1 : qb == rb ? 1 : -4;
             int ins = d + 1 < BW ? max(H[d + 1] - 7, E[d + 1] - 1) : NEG;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            int h = __vimax3_s32(H[d] + sub, ins, max(-5, F));
+#else
             int h = max(-5, max(H[d] + sub, max(ins, int(F))));
-            H[d] = int16_t(h);
-            E[d] = int16_t(ins);
-            F = int16_t(max(h - 7, F - 1));
+#endif
+            H[d] = Score(h);
+            E[d] = Score(ins);
+            F = Score(max(h - 7, F - 1));
             best_local = max(best_local, h);
         }
     }
@@ -405,8 +416,10 @@ DV_INLINE void dv_wave_step(DV_LOCAL DvHalfBand<N>& curr, DV_LOCAL const DvHalfB
                             uint32_t qbases, uint32_t rbases, int len,
                             int tick, int lane, DV_LOCAL int& best) {
     constexpr int NEG = -15000;
-    int edge_h = Parity ? dv_lane_down(prev.h[0]) : dv_lane_up(prev.h[N-1]);
-    int edge_gap = Parity ? dv_lane_down(prev.e[0]) : dv_lane_up(prev.f[N-1]);
+    // Only the resulting gap crosses the lane boundary. Combine the
+    // open and extend alternatives before the shuffle.
+    int edge = Parity ? dv_lane_down(max(prev.h[0] - 7, prev.e[0] - 1))
+                      : dv_lane_up(max(prev.h[N-1] - 7, prev.f[N-1] - 1));
     #pragma unroll
     for (int k = 0; k < N; ++k) {
         int col = lane * N + k, d = col * 2 + Parity;
@@ -416,16 +429,18 @@ DV_INLINE void dv_wave_step(DV_LOCAL DvHalfBand<N>& curr, DV_LOCAL const DvHalfB
             int qb = (qbases >> (8*k)) & 255, rb = (rbases >> (8*(k + Parity))) & 255;
             int sub = rb == 5 ? -4 : qb >= 4 || rb == 4 ? -1 : qb == rb ? 1 : -4;
             if (d < 2 * B) {
-                int up_h = !Parity ? prev.h[k] : k+1 < N ? prev.h[k+1] : edge_h;
-                int up_e = !Parity ? prev.e[k] : k+1 < N ? prev.e[k+1] : edge_gap;
-                e = max(up_h - 7, up_e - 1);
+                int up = k + Parity;
+                e = up < N ? max(prev.h[up] - 7, prev.e[up] - 1) : edge;
             }
             if (d > 0) {
-                int left_h = Parity ? prev.h[k] : k ? prev.h[k-1] : edge_h;
-                int left_f = Parity ? prev.f[k] : k ? prev.f[k-1] : edge_gap;
-                f = max(left_h - 7, left_f - 1);
+                int left = k + Parity - 1;
+                f = left >= 0 ? max(prev.h[left] - 7, prev.f[left] - 1) : edge;
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            h = __vimax3_s32(curr.h[k] + sub, e, max(-5, f));
+#else
             h = max(-5, max(curr.h[k] + sub, max(e, f)));
+#endif
             best = max(best, i == len - 1 ? h : h - 5);
         } else if (i < 0) h = 0;
         curr.h[k] = h; curr.e[k] = e; curr.f[k] = f;
@@ -438,7 +453,6 @@ DV_INLINE int dv_wave_score(DV_GLOBAL const uint8_t* raw, int len, uint8_t rev,
     constexpr int N = (2 * B + 64) / 64;
     DvHalfBand<N> even = {}, odd = {};
     for (int k = 0; k < N; ++k) even.e[k] = odd.e[k] = even.f[k] = odd.f[k] = -15000;
-    const bool interior = pos >= B && pos <= clen - len - B;
     int64_t start = int64_t(pos) + lane * N - B;
     uint32_t rbases = 0;
     for (int k = 0; k < N; ++k) {
@@ -455,8 +469,7 @@ DV_INLINE int dv_wave_score(DV_GLOBAL const uint8_t* raw, int len, uint8_t rev,
         int64_t j = start + N + tick;
         // Inactive lanes and the last partial anti-diagonals can extend
         // beyond the actual band, including on an otherwise interior alignment.
-        uint32_t rb = (interior && lane*N + N + tick < len + 2*B)
-                         || (j >= 0 && j < clen) ? min(ref[j], uint8_t(4)) : 5;
+        uint32_t rb = (j >= 0 && j < clen) ? min(ref[j], uint8_t(4)) : 5;
         rbases = (rbases >> 8) | (rb << (8 * N));
         dv_wave_step<B,0>(even, odd, qbases, rbases, len, tick, lane, best);
         dv_wave_step<B,1>(odd, even, qbases, rbases, len, tick, lane, best);

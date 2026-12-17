@@ -54,6 +54,12 @@ class SalmonTests(unittest.TestCase):
             self.assertEqual(compare(rel, golden, ours, "samtools")[0], "norm:salmon-log")
             ours.write_bytes(log.replace(b"85.", b"86."))
             self.assertEqual(compare(rel, golden, ours, "samtools")[0], "DIFF")
+            rel = "star_salmon/S/libParams/flenDist.txt"
+            golden.write_bytes(b"0e0\t5e-1\t5e-1\n")
+            ours.write_bytes(b"0e0\t4.9e-1\t5e-1\n")
+            verdict, detail = compare(rel, golden, ours, "samtools")
+            self.assertEqual(verdict, "DIFF")
+            self.assertIn("length bin 1", detail)
             rel = "star_salmon/salmon.merged.gene.SummarizedExperiment.rds"
             golden.write_bytes(gzip.compress(b"X\n" * 50_000, mtime=1))
             ours.write_bytes(gzip.compress(b"X\n" * 50_000, mtime=2))

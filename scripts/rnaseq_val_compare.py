@@ -263,6 +263,10 @@ def compare(rel, g, o, samtools, reference_repeat=False, bmb=None, pins=None, ga
         if gc == oc == 2 and gnorm == onorm:
             return "norm:salmon-log", "start and end timestamps"
         return "DIFF", first_diff(gnorm, onorm)
+    if rel.endswith("/libParams/flenDist.txt"):
+        for i, (a, b) in enumerate(zip_longest(gd.split(b"\t"), od.split(b"\t"))):
+            if a != b:
+                return "DIFF", f"length bin {i}: golden={a!r} ours={b!r}"
     if bmb and rel.endswith(".bam.bai") and bai_two_sided(bmb, g, o):
         return "bai-two-sided", "our indexer reproduced each published index from its own BAM"
     if gate and rel.endswith(".junctionSaturation_plot.r"):

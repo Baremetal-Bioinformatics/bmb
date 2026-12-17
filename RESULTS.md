@@ -220,11 +220,12 @@ byte-identical to stock's on both samples. Files that depend on duplicate markin
 reads, as they do between stock's own runs.
 
 - `bmb` times are medians of three runs. Stock's are one run each with STAR at 12 and 36 cores.
-- Stock ran its containers in a Linux VM with a host file share, which costs it time we have not
-  measured. On a DGX Spark, without a VM, an earlier build was 9–10× faster than stock (below).
+- **The fairest figure is 24×, on NA12716:** stock took 870 s with its reference files ready-made
+  and every file on the disk of the Linux VM it runs in. The table's 1,921–1,956 s includes about
+  860 s of one-off reference preparation and a slow host file share. GM12878 has no such run yet.
+- On a DGX Spark, without a VM, an earlier build was 9–10× faster than stock (below).
 - This is the time for one sample. In processor time `bmb` used 3.7× less on GM12878.
-- dupRadar, which can be skipped, took 42% of stock's time on GM12878. On NA12716, about 860 s of
-  stock's time was one-off reference preparation; without it the gain is about 29×.
+- dupRadar, which can be skipped, took 42% of stock's time on GM12878.
 
 [All runs, the file-by-file comparison and the commands](docs/validation/rnaseq-mac-studio.md)
 

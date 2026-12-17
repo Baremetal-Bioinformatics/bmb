@@ -205,6 +205,20 @@ pub struct SetHistograms {
     pub non_optical: BTreeMap<u64, u64>,
 }
 
+impl SetHistograms {
+    pub fn merge(&mut self, other: &Self) {
+        for (into, from) in [
+            (&mut self.all, &other.all),
+            (&mut self.optical, &other.optical),
+            (&mut self.non_optical, &other.non_optical),
+        ] {
+            for (&size, &sets) in from {
+                *into.entry(size).or_default() += sets;
+            }
+        }
+    }
+}
+
 fn create_temp_sibling(dest: &Path) -> io::Result<(PathBuf, std::fs::File)> {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     loop {

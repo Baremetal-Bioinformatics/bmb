@@ -9,15 +9,18 @@ mod metrics;
 mod optical;
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use std::io::Write;
 
 use bmb_io::bam::{self, BinRule, Header, IntType, Record, RecordSet, RecordView, Value};
 use bmb_io::bamstream::{BamStream, RecordCursor};
+use rayon::prelude::*;
 
 pub use metrics::DuplicationMetrics;
 
@@ -273,10 +276,11 @@ impl ReadEnds {
     }
 
     fn same_fragment_key(&self, o: &ReadEnds) -> bool {
-        self.library == o.library
-            && self.r1_ref == o.r1_ref
-            && self.r1_coord == o.r1_coord
-            && self.orientation == o.orientation
+        self.fragment_key() == o.fragment_key()
+    }
+
+    fn fragment_key(&self) -> (i16, i32, i32, u8) {
+        (self.library, self.r1_ref, self.r1_coord, self.orientation)
     }
 }
 
@@ -670,69 +674,116 @@ struct Selection {
     optical: u64,
 }
 
-fn select_duplicates(mut ends: Ends, n_records: usize) -> Selection {
-    let mut sel = Selection {
-        duplicate: vec![false; n_records],
-        hist: Default::default(),
-        optical: 0,
+/// Parts that read ends are split into, to sort and search each on its own.
+const END_PARTS: usize = 256;
+
+/// Split read ends so that those with the same fragment key share a part, with each part
+/// in the order of `ReadEnds::cmp`. That order is total (it ends in record indices), so
+/// how the ends arrive does not matter.
+fn sorted_parts(ends: Vec<ReadEnds>) -> Vec<Vec<ReadEnds>> {
+    let split: Vec<Vec<Vec<ReadEnds>>> = ends
+        .par_chunks(1 << 18)
+        .map(|chunk| {
+            let mut parts = vec![Vec::new(); END_PARTS];
+            for end in chunk {
+                let mut hash = FxHasher::default();
+                end.fragment_key().hash(&mut hash);
+                parts[(hash.finish() >> 32) as usize % END_PARTS].push(*end);
+            }
+            parts
+        })
+        .collect();
+    drop(ends);
+    let part = |i: usize| {
+        let pieces: Vec<&[ReadEnds]> = split.iter().map(|parts| parts[i].as_slice()).collect();
+        let mut part = pieces.concat();
+        part.par_sort_unstable_by(ReadEnds::cmp);
+        part
     };
-    // `ReadEnds::cmp` is a total order (it ends in record indices), so any
-    // sort gives the same sequence.
-    use rayon::slice::ParallelSliceMut;
-    ends.pairs.par_sort_unstable_by(ReadEnds::cmp);
-    ends.frags.par_sort_unstable_by(ReadEnds::cmp);
-    for chunk in ends.pairs.chunk_by(|a, b| a.same_pair_key(b)) {
+    (0..END_PARTS).into_par_iter().map(part).collect()
+}
+
+/// Count the duplicate sets of pairs in one sorted part, and report each duplicate's records.
+fn select_pairs(
+    pairs: &[ReadEnds],
+    duplicate: impl Fn(i64),
+) -> (metrics::SetHistograms, u64) {
+    let (mut hist, mut optical) = (metrics::SetHistograms::default(), 0);
+    for chunk in pairs.chunk_by(|a, b| a.same_pair_key(b)) {
         if chunk.len() == 1 {
             // addSingletonToCount
-            *sel.hist.all.entry(1).or_default() += 1;
-            *sel.hist.non_optical.entry(1).or_default() += 1;
-        }
-        if chunk.len() > 1 {
-            let best = best_of(chunk);
-            // trackOpticalDuplicates, then trackDuplicateCounts.
-            let locs: Vec<optical::Location> = chunk.iter().map(|e| e.loc).collect();
-            let orients: Vec<u8> = chunk.iter().map(|e| e.orientation_opt).collect();
-            let n_opt =
-                optical::track_optical_duplicates(&locs, &orients, best).unwrap_or_else(|| {
-                    panic!("Picard: unexpected orientation in an FR/RF duplicate set")
-                }) as u64;
-            let len = chunk.len() as u64;
-            sel.optical += n_opt;
-            *sel.hist.all.entry(len).or_default() += 1;
-            if len - n_opt > 0 {
-                *sel.hist.non_optical.entry(len - n_opt).or_default() += 1;
-            }
-            if n_opt > 0 {
-                *sel.hist.optical.entry(n_opt + 1).or_default() += 1;
-            }
-            for (i, e) in chunk.iter().enumerate() {
-                if i != best {
-                    sel.duplicate[e.r1_index as usize] = true;
-                    sel.duplicate[e.r2_index as usize] = true;
-                }
-            }
-        }
-    }
-    for chunk in ends.frags.chunk_by(|a, b| a.same_fragment_key(b)) {
-        let contains_pairs = chunk.iter().any(ReadEnds::is_paired);
-        let contains_frags = chunk.iter().any(|e| !e.is_paired());
-        if chunk.len() <= 1 || !contains_frags {
+            *hist.all.entry(1).or_default() += 1;
+            *hist.non_optical.entry(1).or_default() += 1;
             continue;
         }
-        if contains_pairs {
-            for e in chunk.iter().filter(|e| !e.is_paired()) {
-                sel.duplicate[e.r1_index as usize] = true;
-            }
-        } else {
-            let best = best_of(chunk);
-            for (i, e) in chunk.iter().enumerate() {
-                if i != best {
-                    sel.duplicate[e.r1_index as usize] = true;
-                }
+        let best = best_of(chunk);
+        // trackOpticalDuplicates, then trackDuplicateCounts.
+        let locs: Vec<optical::Location> = chunk.iter().map(|e| e.loc).collect();
+        let orients: Vec<u8> = chunk.iter().map(|e| e.orientation_opt).collect();
+        let n_opt = optical::track_optical_duplicates(&locs, &orients, best)
+            .unwrap_or_else(|| panic!("Picard: unexpected orientation in an FR/RF duplicate set"))
+            as u64;
+        let len = chunk.len() as u64;
+        optical += n_opt;
+        *hist.all.entry(len).or_default() += 1;
+        if len - n_opt > 0 {
+            *hist.non_optical.entry(len - n_opt).or_default() += 1;
+        }
+        if n_opt > 0 {
+            *hist.optical.entry(n_opt + 1).or_default() += 1;
+        }
+        for (_, e) in chunk.iter().enumerate().filter(|(i, _)| *i != best) {
+            duplicate(e.r1_index);
+            duplicate(e.r2_index);
+        }
+    }
+    (hist, optical)
+}
+
+/// Report the duplicates among the fragments of one sorted part.
+fn select_fragments(frags: &[ReadEnds], duplicate: impl Fn(i64)) {
+    for chunk in frags.chunk_by(|a, b| a.same_fragment_key(b)) {
+        if chunk.len() == 1 {
+            continue;
+        }
+        // Fragments lose to any pair's end, and otherwise to the best of them.
+        let best = (!chunk.iter().any(ReadEnds::is_paired)).then(|| best_of(chunk));
+        for (i, e) in chunk.iter().enumerate() {
+            if !e.is_paired() && Some(i) != best {
+                duplicate(e.r1_index);
             }
         }
     }
-    sel
+}
+
+fn select_duplicates(ends: Ends, n_records: usize) -> Selection {
+    let Ends { pairs, mut frags } = ends;
+    let duplicate: Vec<AtomicBool> =
+        (0..n_records).into_par_iter().map(|_| AtomicBool::new(false)).collect();
+    let mark = |index: i64| duplicate[index as usize].store(true, Relaxed);
+
+    // Pairs' ends only matter beside a fragment without a mate, and few places have one.
+    let unpaired = frags.par_iter().filter(|e| !e.is_paired()).count();
+    if unpaired < frags.len() / 8 {
+        type Places = HashSet<(i16, i32, i32, u8), std::hash::BuildHasherDefault<FxHasher>>;
+        let places: Places =
+            frags.par_iter().filter(|e| !e.is_paired()).map(ReadEnds::fragment_key).collect();
+        frags = frags.into_par_iter().filter(|e| places.contains(&e.fragment_key())).collect();
+    }
+    sorted_parts(frags).par_iter().for_each(|frags| select_fragments(frags, mark));
+
+    let (hist, optical) = sorted_parts(pairs)
+        .into_par_iter()
+        .map(|pairs| select_pairs(&pairs, mark))
+        .reduce(Default::default, |(mut hist, optical), (other, more)| {
+            hist.merge(&other);
+            (hist, optical + more)
+        });
+    Selection {
+        duplicate: duplicate.into_iter().map(AtomicBool::into_inner).collect(),
+        hist,
+        optical,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1340,7 +1391,6 @@ impl ShardedPendingMates {
         stopped: &mut bool,
         ends: &mut Ends,
     ) -> io::Result<()> {
-        use rayon::prelude::*;
         let mask = self.shards.len() - 1;
         // Validate in merged order: errors beyond the first unplaced record
         // are ignored, as in the serial sweep. Queues retain that same order
@@ -1657,7 +1707,6 @@ impl DuplicateFinder {
         n: usize,
         record: impl Fn(usize) -> &'a [u8] + Sync,
     ) -> io::Result<()> {
-        use rayon::prelude::*;
         let (base, Classifier { rgs, compat }) = (self.records, &self.classifier);
         let mut classified: Vec<io::Result<Pass1>> = (0..n)
             .into_par_iter()
@@ -1982,6 +2031,119 @@ mod tests {
     #[test]
     fn quality_sum_matches_a_plain_loop() {
         assert_eq!(super::quality_sum_selfcheck(), Ok(300));
+    }
+
+    fn select_in_one_pass(mut ends: Ends, n_records: usize) -> Selection {
+        let mut sel = Selection {
+            duplicate: vec![false; n_records],
+            hist: Default::default(),
+            optical: 0,
+        };
+        // `ReadEnds::cmp` is a total order (it ends in record indices), so any
+        // sort gives the same sequence.
+        ends.pairs.par_sort_unstable_by(ReadEnds::cmp);
+        ends.frags.par_sort_unstable_by(ReadEnds::cmp);
+        for chunk in ends.pairs.chunk_by(|a, b| a.same_pair_key(b)) {
+            if chunk.len() == 1 {
+                // addSingletonToCount
+                *sel.hist.all.entry(1).or_default() += 1;
+                *sel.hist.non_optical.entry(1).or_default() += 1;
+            }
+            if chunk.len() > 1 {
+                let best = best_of(chunk);
+                // trackOpticalDuplicates, then trackDuplicateCounts.
+                let locs: Vec<optical::Location> = chunk.iter().map(|e| e.loc).collect();
+                let orients: Vec<u8> = chunk.iter().map(|e| e.orientation_opt).collect();
+                let n_opt =
+                    optical::track_optical_duplicates(&locs, &orients, best).unwrap_or_else(|| {
+                        panic!("Picard: unexpected orientation in an FR/RF duplicate set")
+                    }) as u64;
+                let len = chunk.len() as u64;
+                sel.optical += n_opt;
+                *sel.hist.all.entry(len).or_default() += 1;
+                if len - n_opt > 0 {
+                    *sel.hist.non_optical.entry(len - n_opt).or_default() += 1;
+                }
+                if n_opt > 0 {
+                    *sel.hist.optical.entry(n_opt + 1).or_default() += 1;
+                }
+                for (i, e) in chunk.iter().enumerate() {
+                    if i != best {
+                        sel.duplicate[e.r1_index as usize] = true;
+                        sel.duplicate[e.r2_index as usize] = true;
+                    }
+                }
+            }
+        }
+        for chunk in ends.frags.chunk_by(|a, b| a.same_fragment_key(b)) {
+            let contains_pairs = chunk.iter().any(ReadEnds::is_paired);
+            let contains_frags = chunk.iter().any(|e| !e.is_paired());
+            if chunk.len() <= 1 || !contains_frags {
+                continue;
+            }
+            if contains_pairs {
+                for e in chunk.iter().filter(|e| !e.is_paired()) {
+                    sel.duplicate[e.r1_index as usize] = true;
+                }
+            } else {
+                let best = best_of(chunk);
+                for (i, e) in chunk.iter().enumerate() {
+                    if i != best {
+                        sel.duplicate[e.r1_index as usize] = true;
+                    }
+                }
+            }
+        }
+        sel
+    }
+
+    #[test]
+    fn selection_in_parts_matches_one_pass() {
+        let mut state = 5u64;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        for round in 0..200 {
+            let places = 1 + below(300);
+            // All fragments without mates, none, or a few.
+            let alone = [0, 1, 20, 100][round % 4];
+            let mut end = |index: u64, paired: bool| ReadEnds {
+                library: 1 + below(2) as i16,
+                r1_ref: below(3) as i32,
+                r1_coord: below(places) as i32,
+                orientation: if paired { [FR, RF][below(2) as usize] } else { below(2) as u8 },
+                r2_ref: if paired { below(2) as i32 } else { -1 },
+                r2_coord: if paired { below(3) as i32 } else { -1 },
+                r1_index: index as i64,
+                r2_index: if paired { index as i64 + 1 } else { -1 },
+                score: below(4) as i16,
+                loc: optical::Location {
+                    read_group: 0,
+                    tile: below(2) as i16,
+                    x: below(300) as i32,
+                    y: below(300) as i32,
+                },
+                first_of_pair: below(2) == 0,
+                orientation_opt: [FR, RF][below(2) as usize],
+            };
+            let n = 2_000;
+            let pairs: Vec<_> = (0..n / 2).map(|i| end(2 * i, true)).collect();
+            let frags: Vec<_> = (0..n)
+                .map(|i| {
+                    let frag = end(i, true);
+                    let alone = i * 37 % 100 < alone;
+                    let r2_ref = if alone { -1 } else { 0 };
+                    ReadEnds { orientation: (i % 2) as u8, r2_ref, ..frag }
+                })
+                .collect();
+            let ends = || Ends { pairs: pairs.clone(), frags: frags.clone() };
+            let want = select_in_one_pass(ends(), n as usize);
+            let got = select_duplicates(ends(), n as usize);
+            assert_eq!(got.duplicate, want.duplicate);
+            assert_eq!((got.hist, got.optical), (want.hist, want.optical));
+            assert!(want.duplicate.contains(&true) && want.duplicate.contains(&false));
+        }
     }
 
     #[test]

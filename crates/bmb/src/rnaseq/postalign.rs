@@ -425,8 +425,10 @@ impl<'a> Outputs<'a> {
 /// Threads each of the slowest consumers can be split over.
 const MAX_SHARES: usize = 3;
 
-/// Merged records handed to the sorted spill's consumers at a time.
-const MERGE_BATCH_BYTES: usize = 4 << 20;
+/// Merged records handed to the sorted spill's consumers at a time. The duplicate search
+/// spreads each batch over every thread, which costs more than the search when batches
+/// are small.
+const MERGE_BATCH_BYTES: usize = 32 << 20;
 
 /// Shards sorted and written behind the aligner. Each holds up to `limit`
 /// bytes of records, so this also bounds the memory they add.

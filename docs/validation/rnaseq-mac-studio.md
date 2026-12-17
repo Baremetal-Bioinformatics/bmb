@@ -22,8 +22,9 @@ pipeline's default) and at 36.
   lab running many samples at once would use more of them. In processor time, `bmb` used
   5,450 s on GM12878 against stock's 19,900 s (3.7× less), and 1,060 s on NA12716 against
   5,700 s (5.4× less).
-- **dupRadar took 42% of stock's time on GM12878.** nf-core can skip it. Without it, stock would
-  have taken about 3,990 s.
+- **dupRadar took 42% of stock's time on GM12878.** nf-core can skip it. Other QC
+  steps run beside it for the first 6 minutes or so, so without it stock would have taken about
+  3,990 s.
 - **Reference preparation is included for NA12716.** Stock spent about 860 s there building a
   transcript FASTA and a Salmon index, which it needs to detect strandedness and which a lab
   would build once. Without that time the gain is about 29×, by subtraction.

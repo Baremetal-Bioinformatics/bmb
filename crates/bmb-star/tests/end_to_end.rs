@@ -829,7 +829,7 @@ fn skipping_windows_keeps_the_reported_alignments() {
     let (mut expected, mut got) = (AlignResult::default(), AlignResult::default());
     let (mut buffers, mut skipped, mut reported) = (Vec::new(), 0, 0);
     for i in 0..6_000 {
-        params.out_filter_multimap_score_range = [1, 1, 0, 5][i % 4];
+        params.out_filter_multimap_score_range = [1, 1, 0, 12][i % 4];
         let chromosome = &chromosomes[below(14)];
         let template = match below(2) {
             0 => chromosome.clone(),
@@ -837,16 +837,29 @@ fn skipping_windows_keeps_the_reported_alignments() {
         };
         let length = 120 + below(250);
         let from = below(template.len() - length);
-        let lengths = [40 + below(61), 40 + below(61)];
+        let mut lengths = [40 + below(61), 40 + below(61)];
+        // A short mate adds little to what the other one scores alone.
+        if below(3) == 0 {
+            lengths[below(2)] = 5 + below(12);
+        }
+        let mut starts = [from, from + length - lengths[1]];
+        // The seeds of mates in the wrong order share a window, but not an alignment.
+        if below(4) == 0 {
+            starts = [from + length - lengths[0], from];
+        }
+        let noise = below(4) == 0;
         let mut mate = |from: usize, bases: usize| {
             let mut mate = template[from..from + bases].to_vec();
             for _ in 0..below(5) {
                 mate[below(bases)] = below(5) as u8;
             }
+            if noise {
+                mate[below(bases)..].fill_with(|| below(4) as u8);
+            }
             to_ascii(&mate)
         };
-        let first = mate(from, lengths[0]);
-        let second = revcomp_ascii(&mate(from + length - lengths[1], lengths[1]));
+        let first = mate(starts[0], lengths[0]);
+        let second = revcomp_ascii(&mate(starts[1], lengths[1]));
         let (first, second) = if below(2) == 0 { (first, second) } else { (second, first) };
         let quality = |mate: &str| vec![b'I'; mate.len()];
         let (quality_1, quality_2) = (quality(&first), quality(&second));

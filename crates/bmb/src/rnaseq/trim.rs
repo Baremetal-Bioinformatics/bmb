@@ -1,8 +1,8 @@
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, Write};
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Instant;
@@ -11,7 +11,8 @@ use bmb_io::gzip::GzReader;
 use bmb_prep::trimgalore::fastq::{
     RecordSlab, RecordSpan, is_gzipped, paired_end_output_names, strip_fastq_extensions,
 };
-use bmb_prep::trimgalore::{Config, PairBatchSink, TrimmedBatch, run_paired_streaming};
+use bmb_prep::trimgalore::{Config, run_paired_prepared};
+use bmb_qc::fastqc::{Accumulator, Counts};
 use bmb_star::fastq::ReadBatchSource;
 use bmb_star::params::StarParams;
 use bmb_star::seed::EncodedRead;
@@ -27,7 +28,7 @@ pub(super) fn run(
     skip_qc: bool,
     threads: usize,
     scratch: &Path,
-    output: TrimmedWriter,
+    mut output: TrimmedWriter,
 ) -> io::Result<()> {
     let start = Instant::now();
     let (r1_input, r2_input) = if sample.r1.len() == 1 && sample.r2.len() == 1 {
@@ -65,39 +66,76 @@ pub(super) fn run(
         format!("trim_galore {fastqc_args}--cores 4 --paired {gzip_arg}{r1_display} {r2_display}");
 
     let [trim1, trim2] = trim_names(&r1_display, &r2_display, r1)?;
-    let mut sink = ReadSink { output, fastqc: None };
-    let trimmed = thread::scope(|scope| {
-        let qc_workers = if skip_qc {
-            None
-        } else {
-            let raw_dir = outdir.join("fastqc/raw");
-            let trim_dir = outdir.join("fastqc/trim");
-            let raw = [(r1, 1), (r2, 2)].map(|(path, mate)| {
-                let raw_prefix = format!("{}_raw_{mate}", sample.name);
-                let dest = raw_dir.join(format!("{raw_prefix}_fastqc"));
-                let raw_name = match path.extension() {
-                    Some(ext) => format!("{raw_prefix}.{}", ext.to_string_lossy()),
-                    None => raw_prefix,
-                };
-                scope.spawn(move || bmb_qc::fastqc::fastqc(path, &dest, Some(&raw_name)))
-            });
-            let post_trim = [trim1, trim2].map(|name| {
-                let (tx, rx) = sync_channel(2);
-                let dest = fastqc_dir(&trim_dir, &name);
-                let worker = scope.spawn(move || write_trimmed_fastqc(rx, &name, &dest));
-                (tx, worker)
-            });
-            let [(tx1, worker1), (tx2, worker2)] = post_trim;
-            sink.fastqc = Some([tx1, tx2]);
-            Some((raw, [worker1, worker2]))
+    let raw_report = |path: &Path, mate| {
+        let prefix = format!("{}_raw_{mate}", sample.name);
+        let dir = outdir.join(format!("fastqc/raw/{prefix}_fastqc"));
+        let name = match path.extension() {
+            Some(ext) => format!("{prefix}.{}", ext.to_string_lossy()),
+            None => prefix,
         };
-
-        let trimmed = run_paired_streaming(r1, r2, &config, &mut sink);
-        drop(sink.fastqc.take());
-        if let Some((raw, post_trim)) = qc_workers {
-            let qc = raw
+        (name, dir)
+    };
+    let trimmed_report = |name: String| {
+        let dir = fastqc_dir(&outdir.join("fastqc/trim"), &name);
+        (name, dir)
+    };
+    let reports = if skip_qc {
+        Vec::new()
+    } else {
+        vec![raw_report(r1, 1), raw_report(r2, 2), trimmed_report(trim1), trimmed_report(trim2)]
+    };
+    let in_memory = output.spill.is_none();
+    let trimmed = thread::scope(|scope| {
+        let (batches, workers): (Vec<_>, Vec<_>) = reports
+            .into_iter()
+            .map(|(name, dir)| {
+                let (tx, rx) = sync_channel(16);
+                (tx, scope.spawn(move || write_fastqc(rx, &name, &dir)))
+            })
+            .unzip();
+        let trimmed = run_paired_prepared(
+            r1,
+            r2,
+            &config,
+            |raw, batch| {
+                let mut trimmed = [batch.r1, batch.r2];
+                if in_memory {
+                    // The trimmer sized these for its input. Give back what trimming left empty.
+                    for mate in &mut trimmed {
+                        if mate.data.len() < mate.data.capacity() / 4 * 3 {
+                            mate.data.shrink_to_fit();
+                            mate.spans.shrink_to_fit();
+                        }
+                    }
+                }
+                let trimmed = Arc::new(trimmed);
+                let checks = if skip_qc {
+                    Vec::new()
+                } else {
+                    let raw = Arc::new(raw);
+                    [&raw, &trimmed]
+                        .into_iter()
+                        .flat_map(|pairs| [0, 1].map(|mate| Batch::new(pairs, mate)))
+                        .collect()
+                };
+                (trimmed, checks)
+            },
+            |(trimmed, checks)| {
+                for (tx, batch) in batches.iter().zip(checks) {
+                    tx.send(batch).map_err(|_| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "FastQC worker stopped")
+                    })?;
+                }
+                output.push(trimmed)
+            },
+        );
+        if trimmed.is_ok() {
+            output.finish();
+        }
+        drop(batches);
+        if !workers.is_empty() {
+            let qc = workers
                 .into_iter()
-                .chain(post_trim)
                 .map(|worker| {
                     worker
                         .join()
@@ -121,9 +159,9 @@ pub(super) fn run(
     eprintln!(
         "Trim Galore + FastQC {:.3}s, retained {} read pairs",
         start.elapsed().as_secs_f64(),
-        sink.output.feed.lock().pairs
+        output.feed.lock().pairs
     );
-    sink.output.feed.update(|state| state.end = Some(End::Complete));
+    output.feed.update(|state| state.end = Some(End::Complete));
     Ok(())
 }
 
@@ -233,29 +271,25 @@ fn fastqc_dir(root: &Path, name: &str) -> std::path::PathBuf {
     ))
 }
 
-struct ReadSink {
-    output: TrimmedWriter,
-    fastqc: Option<[SyncSender<Vec<u8>>; 2]>,
+/// One mate of a batch of pairs, for one FastQC report.
+struct Batch {
+    pairs: Arc<Pairs>,
+    mate: usize,
+    counts: io::Result<Counts>,
 }
 
-impl PairBatchSink for ReadSink {
-    fn on_batch(&mut self, batch: TrimmedBatch) -> io::Result<()> {
-        if let Some(fastqc) = &self.fastqc {
-            for (tx, records) in fastqc.iter().zip([&batch.r1, &batch.r2]) {
-                let mut bytes = Vec::new();
-                records.format_fastq(&mut bytes);
-                tx.send(bytes).map_err(|_| {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "trimmed FastQC worker stopped")
-                })?;
-            }
-        }
-        self.output.push(batch)
+impl Batch {
+    fn new(pairs: &Arc<Pairs>, mate: usize) -> Self {
+        Self { pairs: pairs.clone(), mate, counts: Counts::of(pairs[mate].iter()) }
     }
+}
 
-    fn finish(&mut self) -> io::Result<()> {
-        self.output.feed.update(|state| state.end = Some(End::Reads));
-        Ok(())
+fn write_fastqc(batches: Receiver<Batch>, name: &str, dir: &Path) -> io::Result<()> {
+    let mut report = Accumulator::default();
+    for Batch { pairs, mate, counts } in batches {
+        report.add(pairs[mate].iter(), counts?)?;
     }
+    report.write(name, dir)
 }
 
 /// Connect the trimmer to STAR. Read pairs wait in memory, or in the file at `spill`.
@@ -328,27 +362,19 @@ pub(super) struct TrimmedWriter {
 }
 
 impl TrimmedWriter {
-    fn push(&mut self, batch: TrimmedBatch) -> io::Result<()> {
+    fn push(&mut self, mates: Arc<Pairs>) -> io::Result<()> {
         if self.feed.lock().abandoned {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "STAR stopped reading"));
         }
-        let pairs = batch.r1.len();
+        let pairs = mates[0].len();
         if pairs == 0 {
             return Ok(());
         }
-        let mut mates = [batch.r1, batch.r2];
         let stored = if let Some(file) = &mut self.spill {
             write_pairs(file, &mates)?;
-            Stored::Spill(pairs, mates.map(|mate| mate.data.len()))
+            Stored::Spill(pairs, [0, 1].map(|mate| mates[mate].data.len()))
         } else {
-            // The trimmer sized these for its input. Give back what trimming left empty.
-            for mate in &mut mates {
-                if mate.data.len() < mate.data.capacity() / 4 * 3 {
-                    mate.data.shrink_to_fit();
-                    mate.spans.shrink_to_fit();
-                }
-            }
-            Stored::Memory(Arc::new(mates))
+            Stored::Memory(mates)
         };
         // STAR only reads pairs that have reached the file.
         self.feed.update(|state| {
@@ -356,6 +382,11 @@ impl TrimmedWriter {
             state.pairs += pairs;
         });
         Ok(())
+    }
+
+    /// STAR has every pair now.
+    fn finish(&self) {
+        self.feed.update(|state| state.end = Some(End::Reads));
     }
 }
 
@@ -544,37 +575,6 @@ impl ReadBatchSource for TrimmedReads {
     }
 }
 
-struct BatchReader {
-    current: Cursor<Vec<u8>>,
-    rx: Receiver<Vec<u8>>,
-}
-
-impl Read for BatchReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let n = self.current.read(buf)?;
-            if n != 0 || buf.is_empty() {
-                return Ok(n);
-            }
-            let Ok(next) = self.rx.recv() else {
-                return Ok(0);
-            };
-            self.current = Cursor::new(next);
-        }
-    }
-}
-
-fn write_trimmed_fastqc(rx: Receiver<Vec<u8>>, name: &str, dir: &Path) -> io::Result<()> {
-    let stream = BatchReader {
-        current: Cursor::default(),
-        rx,
-    };
-    let [data, summary] = bmb_qc::fastqc::reports(BufReader::new(stream), name)?;
-    fs::create_dir_all(dir)?;
-    fs::write(dir.join("fastqc_data.txt"), data)?;
-    fs::write(dir.join("summary.txt"), summary)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,14 +644,13 @@ mod tests {
         assert_eq!(fs::read(merged_mixed.path()).unwrap(), expected_mixed);
     }
 
-    fn batch(names: &[&str]) -> TrimmedBatch {
+    fn batch(names: &[&str]) -> Arc<Pairs> {
         let mut slabs = [RecordSlab::new(), RecordSlab::new()];
         for name in names {
             slabs[0].push(name.as_bytes(), b"ACGT", b"IIII");
             slabs[1].push(name.as_bytes(), b"TTG", b"III");
         }
-        let [r1, r2] = slabs;
-        TrimmedBatch { seq: 0, r1, r2, unpaired_r1: None, unpaired_r2: None }
+        Arc::new(slabs)
     }
 
     fn pool() -> Arc<rayon::ThreadPool> {
@@ -669,18 +668,17 @@ mod tests {
         let scratch = super::super::ScratchDir::new().unwrap();
         let pool = pool();
         for spill in [None, Some(scratch.0.join("trimmed.bin"))] {
-            let (output, mut reads) = channel(spill, pool.clone()).unwrap();
-            let mut sink = ReadSink { output, fastqc: None };
-            sink.on_batch(batch(&["@a", "@b", "@c"])).unwrap();
+            let (mut output, mut reads) = channel(spill, pool.clone()).unwrap();
+            output.push(batch(&["@a", "@b", "@c"])).unwrap();
             assert_eq!(names(&mut reads, 2).unwrap(), ["a", "b"]);
             // This batch needs pairs that arrive later, some of them in an empty batch.
             thread::scope(|scope| {
                 let read = scope.spawn(|| names(&mut reads, 3).unwrap());
-                sink.on_batch(batch(&[])).unwrap();
-                sink.on_batch(batch(&["@d", "@e", "@f"])).unwrap();
+                output.push(batch(&[])).unwrap();
+                output.push(batch(&["@d", "@e", "@f"])).unwrap();
                 assert_eq!(read.join().unwrap(), ["c", "d", "e"]);
             });
-            sink.finish().unwrap();
+            output.finish();
             assert_eq!(names(&mut reads, 3).unwrap(), ["f"]);
             assert!(names(&mut reads, 3).unwrap().is_empty());
             reads.rewind().unwrap();
@@ -688,7 +686,7 @@ mod tests {
             // The second pass waits for the reports, and fails without them.
             thread::scope(|scope| {
                 let end = scope.spawn(|| names(&mut reads, 9));
-                drop(sink);
+                drop(output);
                 assert_eq!(end.join().unwrap().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
             });
         }

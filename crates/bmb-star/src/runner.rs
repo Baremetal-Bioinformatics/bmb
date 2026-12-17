@@ -14,7 +14,7 @@ use std::fs;
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ use crate::gtf::{GtfTables, parse_gtf, write_gtf_tables};
 use crate::index::StarIndex;
 use crate::params::{StarParams, TwoPassMode};
 use crate::seed::{
-    EncodedRead, SeedResult, WaveSeedBatcher, WaveSeedTiming, WaveSeedWorkspace,
+    EncodedRead, SeedResult, SplitPiece, WaveSeedBatcher, WaveSeedTiming, WaveSeedWorkspace,
     seed_read_with_splits,
 };
 use crate::sink::{AlignOutputSink, AlignmentOutput, DiskBamSink, MappedRead, NoopSink};
@@ -68,6 +68,7 @@ pub struct MappingPassTiming {
     pub read: Duration,
     pub seed: Duration,
     pub stitch_tx: Duration,
+    /// Statistics, primary draws and the sink, which overlap the next batch's mapping.
     pub commit_and_sink: Duration,
     /// Time within commit spent merging statistics and reducing junctions.
     pub stats_and_junctions: Duration,
@@ -102,6 +103,9 @@ struct WorkerScratch {
     stitch_res: StitchResult,
     stitch_buffers: Vec<Vec<Transcript>>,
     align_res: AlignResult,
+    /// Seeds of the chunk's reads, unless a wavefront found them.
+    seeds: Vec<SeedResult>,
+    splits: Vec<SplitPiece>,
 }
 
 impl WorkerScratch {
@@ -111,6 +115,8 @@ impl WorkerScratch {
             stitch_res: StitchResult::default(),
             stitch_buffers: Vec::new(),
             align_res: AlignResult::default(),
+            seeds: Vec::new(),
+            splits: Vec::new(),
         }
     }
 }
@@ -120,6 +126,18 @@ impl WorkerScratch {
 struct ChunkOutput {
     sj: OutSj,
     stats: StarStats,
+    seed_time: Duration,
+    stitch_time: Duration,
+}
+
+/// A stitched batch on its way to the sink, or its buffers on their way back.
+#[derive(Default)]
+struct StitchedBatch {
+    reads: Vec<EncodedRead>,
+    /// At least one slot per read.
+    mapped: Vec<MappedRead>,
+    /// Mapped reads in each chunk, which is how many primary draws it makes.
+    draws: Vec<usize>,
 }
 
 /// Align one read using reusable thread-local scratch (`ReadAlign_oneRead.cpp` + `mapOneRead` +
@@ -367,122 +385,35 @@ fn execute_mapping_pass(
     let mut total_stats = StarStats::default();
     let mut total_sj = OutSj::new();
     let output = sink.alignment_output();
-    let mut batch_mapped = Vec::new();
     let mut timing = MappingPassTiming {
         wavefront: options.wavefront.map(|_| WaveSeedTiming::default()),
         ..MappingPassTiming::default()
     };
     let batch_size = options.batch_size.get();
     let threads = params.run_thread_n.max(1);
-    let sub_chunk = (batch_size / (threads * 2)).max(64);
-    let mut scratch_slots = Vec::new();
+    // Every batch waits for its last chunk, so keep chunks short.
+    let sub_chunk = (batch_size / (threads * 8)).max(64);
+    let idle_scratch = Mutex::new(Vec::new());
     let mut chunk_outputs = Vec::new();
-    let mut chunk_rngs = Vec::new();
-    let mut cpu_seeds = Vec::new();
-    let mut rng = Mt19937::new(params.run_rng_seed);
 
-    let mut consume = |next: &mut dyn FnMut(&mut MappingBatch) -> io::Result<bool>| {
-        let mut batch = MappingBatch::default();
-        while next(&mut batch)? {
-            timing.read += batch.read_time;
-            let seeds = if let Some(wave) = batch.wave_time {
-                timing.wavefront.as_mut().unwrap().accumulate(wave);
-                timing.seed += wave.wall;
-                &batch.seeds
-            } else {
-                let seed_start = Instant::now();
-                cpu_seeds.resize_with(batch.reads.len(), SeedResult::default);
-                pool.install(|| {
-                    batch
-                        .reads
-                        .par_chunks(sub_chunk)
-                        .zip(cpu_seeds.par_chunks_mut(sub_chunk))
-                        .for_each_init(Vec::new, |splits, (reads, seeds)| {
-                            for (read, seed) in reads.iter().zip(seeds) {
-                                seed_read_with_splits(index, read, params, seed, splits);
-                            }
-                        });
-                });
-                timing.seed += seed_start.elapsed();
-                &cpu_seeds
-            };
-
-            let stitch_start = Instant::now();
-            let read_count = batch.reads.len();
-            let chunk_count = read_count.div_ceil(sub_chunk);
-            if chunk_count > scratch_slots.len() {
-                scratch_slots.resize_with(chunk_count, || None);
-                chunk_outputs.resize_with(chunk_count, ChunkOutput::default);
-            }
-            if output.collect() && read_count > batch_mapped.len() {
-                batch_mapped.resize_with(read_count, MappedRead::empty);
-            }
-            let mapped = if output.collect() {
-                &mut batch_mapped[..read_count]
-            } else {
-                &mut []
-            };
-            pool.install(|| {
-                let mapped_chunks = if output.collect() {
-                    Either::Left(mapped.par_chunks_mut(sub_chunk))
-                } else {
-                    Either::Right((0..chunk_count).into_par_iter().map(|_| &mut [][..]))
-                };
-                batch
-                    .reads
-                    .par_chunks(sub_chunk)
-                    .zip(&mut scratch_slots)
-                    .zip(&mut chunk_outputs)
-                    .zip(mapped_chunks)
-                    .enumerate()
-                    .for_each(|(chunk_idx, (((slice, slot), chunk), mapped))| {
-                        let scratch =
-                            slot.get_or_insert_with(|| WorkerScratch::new(params.win_bin_n));
-                        let base_idx = chunk_idx * sub_chunk;
-                        let mut mapped = mapped.iter_mut();
-                        chunk.sj.entries.clear();
-                        chunk.stats = StarStats::default();
-                        for (local_i, read) in slice.iter().enumerate() {
-                            let i = base_idx + local_i;
-                            align_one_read_into(
-                                i,
-                                read,
-                                index,
-                                transcriptome,
-                                params,
-                                scratch,
-                                &seeds[i],
-                                output,
-                                mapped.next(),
-                                &mut chunk.sj,
-                                &mut chunk.stats,
-                            );
-                        }
-                        chunk.sj.collapse();
-                    });
-            });
-            timing.stitch_tx += stitch_start.elapsed();
-
-            let commit_start = Instant::now();
-            let chunks = &chunk_outputs[..chunk_count];
-            for chunk in chunks {
-                total_stats.add_assign(&chunk.stats);
-                total_sj.extend_from(&chunk.sj);
-            }
-            if total_sj.entries.len() > 2_000_000 {
-                total_sj.collapse();
-            }
-            timing.stats_and_junctions += commit_start.elapsed();
-
+    // Send stitched batches through the sink in order, behind the mapper.
+    let mut commit = |batches: mpsc::Receiver<StitchedBatch>, spare: mpsc::Sender<StitchedBatch>| {
+        let mut rng = Mt19937::new(params.run_rng_seed);
+        let mut busy = Duration::ZERO;
+        for mut batch in batches {
+            let start = Instant::now();
+            let mapped = &mut batch.mapped[..batch.reads.len()];
             if transcriptome.is_some() {
-                chunk_rngs.clear();
-                for chunk in chunks {
-                    // One draw per mapped read, including empty projections.
-                    chunk_rngs.push(rng.clone());
-                    rng.advance_uniform_draws(
-                        (chunk.stats.read_n - chunk.stats.unmapped_all) as usize,
-                    );
-                }
+                // One draw per mapped read, including empty projections.
+                let mut chunk_rngs: Vec<_> = batch
+                    .draws
+                    .iter()
+                    .map(|&draws| {
+                        let chunk_rng = rng.clone();
+                        rng.advance_uniform_draws(draws);
+                        chunk_rng
+                    })
+                    .collect();
                 pool.install(|| {
                     mapped
                         .par_chunks_mut(sub_chunk)
@@ -496,12 +427,176 @@ fn execute_mapping_pass(
                         });
                 });
             }
-            if output.collect() {
-                sink.on_batch(&batch.reads, mapped, index, transcriptome, params)?;
-            }
-            timing.commit_and_sink += commit_start.elapsed();
+            sink.on_batch(&batch.reads, mapped, index, transcriptome, params)?;
+            busy += start.elapsed();
+            let _ = spare.send(batch);
         }
-        Ok(())
+        Ok::<_, io::Error>(busy)
+    };
+
+    let consume = |next: &mut dyn FnMut(&mut MappingBatch) -> io::Result<bool>| {
+        thread::scope(|scope| {
+            let (stitched, batches) = mpsc::sync_channel(0);
+            let (spare_tx, spares) = mpsc::channel();
+            let committer = output
+                .collect()
+                .then(|| {
+                    thread::Builder::new()
+                        .name("star-commit".into())
+                        .spawn_scoped(scope, move || commit(batches, spare_tx))
+                })
+                .transpose()?;
+
+            let mut batch = MappingBatch::default();
+            let mut buffers = StitchedBatch::default();
+            let result = loop {
+                match next(&mut batch) {
+                    Ok(true) => {}
+                    Ok(false) => break Ok(()),
+                    Err(err) => break Err(err),
+                }
+                timing.read += batch.read_time;
+                if let Some(wave) = batch.wave_time {
+                    timing.wavefront.as_mut().unwrap().accumulate(wave);
+                    timing.seed += wave.wall;
+                }
+                let wave_seeds = batch.wave_time.map(|_| batch.seeds.as_slice());
+
+                let map_start = Instant::now();
+                let read_count = batch.reads.len();
+                let chunk_count = read_count.div_ceil(sub_chunk);
+                if chunk_count > chunk_outputs.len() {
+                    chunk_outputs.resize_with(chunk_count, ChunkOutput::default);
+                }
+                if output.collect() && read_count > buffers.mapped.len() {
+                    buffers.mapped.resize_with(read_count, MappedRead::empty);
+                }
+                let mapped = if output.collect() {
+                    &mut buffers.mapped[..read_count]
+                } else {
+                    &mut []
+                };
+                pool.install(|| {
+                    let mapped_chunks = if output.collect() {
+                        Either::Left(mapped.par_chunks_mut(sub_chunk))
+                    } else {
+                        Either::Right((0..chunk_count).into_par_iter().map(|_| &mut [][..]))
+                    };
+                    batch
+                        .reads
+                        .par_chunks(sub_chunk)
+                        .zip(&mut chunk_outputs)
+                        .zip(mapped_chunks)
+                        .enumerate()
+                        .for_each(|(chunk_idx, ((slice, chunk), mapped))| {
+                            let mut scratch = idle_scratch
+                                .lock()
+                                .unwrap()
+                                .pop()
+                                .unwrap_or_else(|| WorkerScratch::new(params.win_bin_n));
+                            let base_idx = chunk_idx * sub_chunk;
+                            let start = Instant::now();
+                            let mut own_seeds = std::mem::take(&mut scratch.seeds);
+                            let seeds = match wave_seeds {
+                                Some(seeds) => &seeds[base_idx..base_idx + slice.len()],
+                                None => {
+                                    if own_seeds.len() < slice.len() {
+                                        own_seeds.resize_with(slice.len(), SeedResult::default);
+                                    }
+                                    for (read, seed) in slice.iter().zip(&mut own_seeds) {
+                                        seed_read_with_splits(
+                                            index,
+                                            read,
+                                            params,
+                                            seed,
+                                            &mut scratch.splits,
+                                        );
+                                    }
+                                    &own_seeds[..slice.len()]
+                                }
+                            };
+                            chunk.seed_time = start.elapsed();
+
+                            let mut mapped = mapped.iter_mut();
+                            chunk.sj.entries.clear();
+                            chunk.stats = StarStats::default();
+                            for (local_i, (read, seed)) in slice.iter().zip(seeds).enumerate() {
+                                align_one_read_into(
+                                    base_idx + local_i,
+                                    read,
+                                    index,
+                                    transcriptome,
+                                    params,
+                                    &mut scratch,
+                                    seed,
+                                    output,
+                                    mapped.next(),
+                                    &mut chunk.sj,
+                                    &mut chunk.stats,
+                                );
+                            }
+                            chunk.sj.collapse();
+                            chunk.stitch_time = start.elapsed() - chunk.seed_time;
+                            scratch.seeds = own_seeds;
+                            idle_scratch.lock().unwrap().push(scratch);
+                        });
+                });
+                let map_time = map_start.elapsed();
+
+                let commit_start = Instant::now();
+                let chunks = &chunk_outputs[..chunk_count];
+                let (mut seed_time, mut chunk_time) = (Duration::ZERO, Duration::ZERO);
+                for chunk in chunks {
+                    total_stats.add_assign(&chunk.stats);
+                    total_sj.extend_from(&chunk.sj);
+                    seed_time += chunk.seed_time;
+                    chunk_time += chunk.seed_time + chunk.stitch_time;
+                }
+                if total_sj.entries.len() > 2_000_000 {
+                    total_sj.collapse();
+                }
+                // Both run in the same tasks. Divide the wall time by the CPU time of each.
+                let seed_wall = if wave_seeds.is_none() && !chunk_time.is_zero() {
+                    map_time.mul_f64(seed_time.as_secs_f64() / chunk_time.as_secs_f64())
+                } else {
+                    Duration::ZERO
+                };
+                timing.seed += seed_wall;
+                timing.stitch_tx += map_time.saturating_sub(seed_wall);
+                timing.stats_and_junctions += commit_start.elapsed();
+
+                if output.collect() {
+                    buffers.reads = std::mem::take(&mut batch.reads);
+                    buffers.draws.clear();
+                    buffers.draws.extend(
+                        chunks.iter().map(|c| (c.stats.read_n - c.stats.unmapped_all) as usize),
+                    );
+                    if stitched.send(std::mem::take(&mut buffers)).is_err() {
+                        break Ok(()); // The committer stopped. Its error is below.
+                    }
+                    // The batch before the one just taken is finished.
+                    buffers = spares.try_recv().unwrap_or_default();
+                    batch.reads = std::mem::take(&mut buffers.reads);
+                }
+            };
+            drop(stitched);
+            let committed = committer.map(|committer| {
+                committer
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            });
+            // Release the retained buffers on the mapping pool as well.
+            let retained: Vec<_> =
+                spares.try_iter().chain([buffers]).flat_map(|b| b.mapped).collect();
+            if !retained.is_empty() {
+                pool.install(|| {
+                    retained.into_par_iter().with_min_len(sub_chunk).for_each(drop)
+                });
+            }
+            timing.commit_and_sink =
+                timing.stats_and_junctions + committed.transpose()?.unwrap_or_default();
+            result
+        })
     };
 
     let mut reader = BatchReader {
@@ -528,15 +623,6 @@ fn execute_mapping_pass(
             })
         }
     };
-    // Release the final retained buffers on the mapping pool as well.
-    if !batch_mapped.is_empty() {
-        pool.install(|| {
-            batch_mapped
-                .into_par_iter()
-                .with_min_len(sub_chunk)
-                .for_each(drop)
-        });
-    }
     result?;
     timing.wall = start.elapsed();
     Ok((total_stats, total_sj, timing))

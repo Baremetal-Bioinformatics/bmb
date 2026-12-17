@@ -130,7 +130,7 @@ impl AlignOutputSink for Sink<'_> {
     ) -> io::Result<()> {
         let fragments = self.fragments.as_mut().ok_or_else(missing_transcriptome)?;
         let n_transcripts = fragments.num_transcripts();
-        let chunk_len = (mapped.len() / self.pool.current_num_threads().saturating_mul(2)).max(64);
+        let chunk_len = (mapped.len() / self.pool.current_num_threads().saturating_mul(8)).max(64);
         // Indexed parallel collection retains STAR's commit order. In particular,
         // Salmon's fragment groups and Picard's sort ties depend on this order.
         let chunks: Vec<_> = self.pool.install(|| {

@@ -90,7 +90,8 @@ impl AlignmentOutput {
 }
 
 /// Destination for genomic and transcriptome alignments produced by `bmb-star`.
-pub trait AlignOutputSink {
+/// Batches arrive on their own thread while the next one is mapped.
+pub trait AlignOutputSink: Send {
     /// Select records to prepare for this run. The selection is read before
     /// `on_start` and should stay fixed for the run. `None` skips `on_batch`.
     fn alignment_output(&self) -> AlignmentOutput {

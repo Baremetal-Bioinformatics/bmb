@@ -193,7 +193,11 @@ impl Args {
         let options = MappingOptions {
             batch_size: self
                 .batch_size
-                .unwrap_or_else(|| NonZeroUsize::new(if use_gpu { 65536 } else { 16384 }).unwrap()),
+                .unwrap_or_else(|| {
+                    // Larger batches keep more threads busy, for more memory.
+                    let reads = if use_gpu { 65536 } else { (threads * 1024).clamp(16384, 65536) };
+                    NonZeroUsize::new(reads).unwrap()
+                }),
             wavefront: backend.as_ref().map(|gpu| gpu as &dyn WaveSeedBatcher),
         };
         let pool = Arc::new(

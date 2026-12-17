@@ -117,6 +117,7 @@ impl AlignOutputSink for Sink<'_> {
         let chunks: Vec<_> = self.pool.install(|| {
             mapped
                 .par_chunks(chunk_len)
+                .with_max_len(1)
                 .map(|chunk| {
                     encode_chunk(reads, chunk, index, params, n_transcripts, records.spare())
                 })

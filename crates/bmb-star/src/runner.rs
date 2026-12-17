@@ -26,7 +26,7 @@ use crate::gtf::{GtfTables, parse_gtf, write_gtf_tables};
 use crate::index::StarIndex;
 use crate::params::{StarParams, TwoPassMode};
 use crate::seed::{
-    EncodedRead, SeedResult, SeedWorkspace, WaveSeedBatcher, WaveSeedTiming, WaveSeedWorkspace,
+    EncodedRead, SEED_GROUP_READS, SeedResult, SeedWorkspace, WaveSeedBatcher, WaveSeedTiming, WaveSeedWorkspace,
     seed_reads,
 };
 use crate::sink::{AlignOutputSink, AlignmentOutput, DiskBamSink, MappedRead, NoopSink};
@@ -396,8 +396,10 @@ fn execute_mapping_pass(
     };
     let batch_size = options.batch_size.get();
     let threads = params.run_thread_n.max(1);
-    // Every batch waits for its last chunk, so keep chunks short.
-    let sub_chunk = (batch_size / (threads * 8)).max(64);
+    // Every batch waits for its last chunk, so keep chunks short, but not below what is searched
+    // or loaded together.
+    let group = if options.wavefront.is_some() { WARM_READS } else { SEED_GROUP_READS };
+    let sub_chunk = (batch_size / (threads * 64)).next_multiple_of(group).max(group);
     let idle_scratch = Mutex::new(Vec::new());
     let mut chunk_outputs = Vec::new();
 
@@ -493,6 +495,8 @@ fn execute_mapping_pass(
                         .zip(&mut chunk_outputs)
                         .zip(mapped_chunks)
                         .enumerate()
+                        // Or a thread keeps several chunks that no other can take from it.
+                        .with_max_len(1)
                         .for_each(|(chunk_idx, ((slice, chunk), mapped))| {
                             let mut scratch = idle_scratch
                                 .lock()

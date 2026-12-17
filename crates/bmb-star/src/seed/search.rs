@@ -13,7 +13,7 @@ use crate::index::StarIndex;
 use crate::params::{GENOME_GUARD_LEN, StarParams};
 
 /// Reads that take turns.
-const GROUP_READS: usize = 64;
+pub(crate) const SEED_GROUP_READS: usize = 64;
 
 /// The longest match of a piece of a read (`ReadAlign_maxMappableLength2strands.cpp` L22–98,
 /// with `maxMappableLength` and `findMultRange` from `SuffixArrayFuns.cpp`).
@@ -313,7 +313,7 @@ pub(crate) fn seed_reads(
     out: &mut [SeedResult],
     workspace: &mut SeedWorkspace,
 ) {
-    for (reads, out) in reads.chunks(GROUP_READS).zip(out.chunks_mut(GROUP_READS)) {
+    for (reads, out) in reads.chunks(SEED_GROUP_READS).zip(out.chunks_mut(SEED_GROUP_READS)) {
         let dense = index.g_sa_sparse_d == 1;
         if !dense || seed_group(index, reads, params, out, workspace).is_none() {
             for (read, out) in reads.iter().zip(out) {

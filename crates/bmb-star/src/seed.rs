@@ -7,7 +7,7 @@ use crate::params::{GENOME_GUARD_LEN, MARK_FRAG_SPACER_BASE, StarParams};
 
 mod search;
 use search::Search;
-pub(crate) use search::{SeedWorkspace, seed_reads};
+pub(crate) use search::{SEED_GROUP_READS, SeedWorkspace, seed_reads};
 mod wavefront;
 pub use wavefront::{
     GpuSeedBatcher, VerifyingGpuSeedBatcher, WaveReadBatch, WaveSeedBatcher, WaveSeedTiming,

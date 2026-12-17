@@ -9,7 +9,7 @@ with **no Xcode, no Rust toolchain, and no `MetalToolchain` download**.
 
 ## Cutting a release
 
-1. Tag the public repo (`git tag v0.1.0 && git push origin v0.1.0`).
+1. Tag the public repo (`git tag -a v0.2.0 -m "bmb v0.2.0" && git push origin v0.2.0`).
 2. `.github/workflows/release.yml` builds and smoke-tests (`bmb doctor` + `bmb bench --tier quick` 41/41 PASS) release tarballs for:
    - `aarch64-apple-darwin-metal` (Apple Silicon + embedded Metal kernels)
    - `x86_64-unknown-linux-gnu`

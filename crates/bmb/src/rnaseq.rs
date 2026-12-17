@@ -392,7 +392,7 @@ impl Args {
                 }
 
                 timing.begin(lap_label("coordinate sort"));
-                let (transcripts, fragments, genomic) = sink.into_parts()?;
+                let (transcripts, fragments, header, genomic) = sink.into_parts()?;
                 let postalign = postalign::Pipeline::new(&root, &sample.name, &self.fasta, threads)?;
                 // Salmon resolves the library type from the fragments' orientations alone, so
                 // the QC need not wait for its abundances.
@@ -411,19 +411,11 @@ impl Args {
                     });
                     let qc_ref = qc_ref.as_ref();
                     let outputs = lap_label("Picard MarkDuplicates + BAM and QC outputs");
-                    let written = (|| match genomic {
-                        align::Genomic::Memory(genomic) => {
-                            let sorted = postalign.sort(genomic, &pool)?;
-                            timing.lap(lap_label("coordinate sort"));
-                            timing.begin(&outputs);
-                            postalign.mark_and_write(sorted, qc_ref, strand, &pool)
-                        }
-                        align::Genomic::Spill(header, shards) => {
-                            let sorted = postalign.sort_spill(header, shards, &pool)?;
-                            timing.lap(lap_label("coordinate sort"));
-                            timing.begin(&outputs);
-                            postalign.mark_and_write_spill(sorted, qc_ref, strand, &pool)
-                        }
+                    let written = (|| {
+                        let sorted = postalign.sort(&header, genomic, &pool)?;
+                        timing.lap(lap_label("coordinate sort"));
+                        timing.begin(&outputs);
+                        postalign.mark_and_write(sorted, qc_ref, strand, &pool)
                     })();
                     if written.is_ok() {
                         timing.lap(outputs);

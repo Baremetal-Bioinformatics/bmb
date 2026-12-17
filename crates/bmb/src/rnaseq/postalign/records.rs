@@ -1,19 +1,17 @@
-//! Sorting more records than fit in memory: shards sorted and written behind the aligner,
-//! then merged in independent ranges.
+//! The aligner's records, sorted by coordinate: in memory, or as shards sorted and written
+//! behind the aligner, then merged in independent ranges.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BinaryHeap, VecDeque, binary_heap::PeekMut};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use bmb_io::bam::{self, Header, RecordSet, RecordView};
+use bmb_io::bam::{self, RecordView};
 use rayon::prelude::*;
-
-use super::{coordinate_key, sort_order};
 
 /// Shards written at a time. Each holds up to `limit` bytes of records, so this also
 /// bounds the memory they add.
@@ -24,6 +22,68 @@ const SAMPLE_RECORDS: usize = 128;
 
 /// Record bytes in a range of the merge, give or take a sample from each shard.
 const RANGE_BYTES: u64 = 32 << 20;
+
+/// Records in a range of those in memory.
+const RANGE_RECORDS: usize = 1 << 16;
+
+/// Records in their original order, each with its `block_size`, in the buffers they were
+/// encoded in.
+#[derive(Default)]
+pub(in crate::rnaseq) struct Chunks {
+    chunks: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+impl Chunks {
+    pub(in crate::rnaseq) fn push(&mut self, chunk: Vec<u8>) {
+        if !chunk.is_empty() {
+            self.bytes += chunk.len();
+            self.chunks.push(chunk);
+        }
+    }
+
+    /// The order samtools sorts the records in. It keeps equal ones in their original order.
+    fn sort(&self, pool: &rayon::ThreadPool) -> io::Result<Vec<Sorted>> {
+        pool.install(|| {
+            let keys = |(chunk, bytes): (usize, &Vec<u8>)| {
+                if u32::try_from(bytes.len()).is_err() {
+                    return Err(io::Error::other("more than 4 GiB of records in one chunk"));
+                }
+                let (mut keys, mut rest) = (Vec::new(), bytes.as_slice());
+                while !rest.is_empty() {
+                    let at = (bytes.len() - rest.len()) as u32;
+                    let (raw, after) = bam::split_record(rest)?;
+                    keys.push((coordinate_key(RecordView::new(raw)?), chunk as u32, at));
+                    rest = after;
+                }
+                Ok(keys)
+            };
+            let keys: Vec<_> =
+                self.chunks.par_iter().enumerate().map(keys).collect::<io::Result<_>>()?;
+            let mut order = keys.concat();
+            order.par_sort_unstable();
+            Ok(order)
+        })
+    }
+
+    /// A record with its `block_size`.
+    fn record(&self, &(_, chunk, at): &Sorted) -> &[u8] {
+        let rest = &self.chunks[chunk as usize][at as usize..];
+        let len = u32::from_le_bytes(*rest.first_chunk().expect("a record starts here"));
+        &rest[..4 + len as usize]
+    }
+}
+
+/// A record's coordinate, its chunk, and its offset there.
+type Sorted = (u64, u32, u32);
+
+fn coordinate_key(view: RecordView<'_>) -> u64 {
+    // samtools 1.24 coordinate sort compares TID, position, then BAM_FREVERSE.
+    // Casting TID takes -1 (no coordinate) after every real contig.
+    (u64::from(view.ref_id() as u32) << 32)
+        | (u64::from(view.pos().wrapping_add(1) as u32) << 1)
+        | u64::from(view.flag() & 0x10 != 0)
+}
 
 /// The place of a record among all of them: its coordinate, then its shard, as shards
 /// hold consecutive runs of the original order, then its offset there.
@@ -38,28 +98,41 @@ struct Shard {
 
 pub(in crate::rnaseq) struct Shards {
     dir: PathBuf,
+    pending: Chunks,
+    limit: usize,
+    /// Buffers of written shards, to encode into again.
+    spares: Arc<Mutex<Vec<Vec<u8>>>>,
     written: Vec<Shard>,
     writers: VecDeque<JoinHandle<io::Result<Shard>>>,
-    pub(in crate::rnaseq) limit: usize,
 }
 
 impl Shards {
     pub(in crate::rnaseq) fn new(dir: &Path, limit: usize) -> Self {
-        Self { dir: dir.to_owned(), written: Vec::new(), writers: VecDeque::new(), limit }
+        Self {
+            dir: dir.to_owned(),
+            pending: Chunks::default(),
+            limit,
+            spares: Arc::default(),
+            written: Vec::new(),
+            writers: VecDeque::new(),
+        }
     }
 
-    /// Queue the records in `bytes`, a header and the records after it, as the
-    /// next shard, and leave only the header there. An error from an earlier
-    /// shard's writer can surface here or in [`Self::wait`].
-    pub(in crate::rnaseq) fn flush(
-        &mut self,
-        header: &Header,
-        bytes: &mut Vec<u8>,
-        pool: &Arc<rayon::ThreadPool>,
-    ) -> io::Result<()> {
-        let data = std::mem::take(bytes);
-        header.write(bytes)?;
-        if data.len() == bytes.len() {
+    /// An empty buffer for the next records.
+    fn spare(&self) -> Vec<u8> {
+        self.spares.lock().unwrap().pop().unwrap_or_default()
+    }
+
+    /// Add the next records, and queue a shard of those so far once they reach the limit.
+    /// An error from an earlier shard's writer can surface here or in [`Self::finish`].
+    fn push(&mut self, chunk: Vec<u8>, pool: &Arc<rayon::ThreadPool>) -> io::Result<()> {
+        self.pending.push(chunk);
+        if self.pending.bytes >= self.limit { self.flush(pool) } else { Ok(()) }
+    }
+
+    fn flush(&mut self, pool: &Arc<rayon::ThreadPool>) -> io::Result<()> {
+        let records = std::mem::take(&mut self.pending);
+        if records.chunks.is_empty() {
             return Ok(());
         }
         while self.writers.len() >= SHARD_WRITERS {
@@ -67,10 +140,16 @@ impl Shards {
         }
         let number = self.written.len() + self.writers.len();
         let path = self.dir.join(format!("genomic.{number}.bin"));
-        let pool = Arc::clone(pool);
+        let (pool, spares) = (Arc::clone(pool), Arc::clone(&self.spares));
         let writer = thread::Builder::new()
             .name("star-shard".into())
-            .spawn(move || Shard::write(&path, data, &pool))?;
+            .spawn(move || {
+                let shard = Shard::write(&path, &records, &pool)?;
+                let mut chunks = records.chunks;
+                chunks.iter_mut().for_each(Vec::clear);
+                spares.lock().unwrap().append(&mut chunks);
+                Ok(shard)
+            })?;
         self.writers.push_back(writer);
         Ok(())
     }
@@ -85,20 +164,18 @@ impl Shards {
         Ok(())
     }
 
-    /// Wait until every queued shard is on disk.
-    pub(in crate::rnaseq) fn wait(&mut self) -> io::Result<()> {
+    /// Write the records left, and wait until every shard is on disk.
+    fn finish(&mut self, pool: &Arc<rayon::ThreadPool>) -> io::Result<()> {
+        self.flush(pool)?;
         while !self.writers.is_empty() {
             self.wait_oldest()?;
         }
+        *self.spares.lock().unwrap() = Vec::new();
         Ok(())
     }
 
-    pub(super) fn into_ranges(self) -> io::Result<Ranges> {
-        self.cut(RANGE_BYTES)
-    }
-
-    fn cut(mut self, range_bytes: u64) -> io::Result<Ranges> {
-        self.wait()?;
+    /// Cut the written shards into ranges.
+    fn into_ranges(mut self, range_bytes: u64) -> Ranges {
         let shards = std::mem::take(&mut self.written);
         let mut samples: Vec<(Place, u64)> = Vec::new();
         for (i, shard) in shards.iter().enumerate() {
@@ -117,7 +194,7 @@ impl Shards {
             }
             bytes += len;
         }
-        Ok(Ranges { shards, cuts })
+        Ranges { shards, cuts }
     }
 }
 
@@ -131,26 +208,108 @@ impl Drop for Shards {
 }
 
 impl Shard {
-    fn write(path: &Path, data: Vec<u8>, pool: &rayon::ThreadPool) -> io::Result<Self> {
-        let set = RecordSet::from_stream(data)?;
-        let order = sort_order(&set, pool)?;
+    fn write(path: &Path, records: &Chunks, pool: &rayon::ThreadPool) -> io::Result<Self> {
+        let order = records.sort(pool)?;
         let file = File::options().read(true).write(true).create_new(true).open(path)?;
         // The open file is all that is needed, and its space is free once that is dropped.
         fs::remove_file(path)?;
         let mut samples = Vec::with_capacity(order.len().div_ceil(SAMPLE_RECORDS));
         let mut len = 0;
         let mut writer = BufWriter::with_capacity(1 << 20, file);
-        for (n, &(key, i)) in order.iter().enumerate() {
+        for (n, place) in order.iter().enumerate() {
             if n % SAMPLE_RECORDS == 0 {
-                samples.push((key, len));
+                samples.push((place.0, len));
             }
-            let record = set.record(i);
-            bam::write_raw_record(&mut writer, record)?;
-            len += 4 + record.len() as u64;
+            let record = records.record(place);
+            writer.write_all(record)?;
+            len += record.len() as u64;
         }
         writer.flush()?;
         let file = writer.into_inner().map_err(io::IntoInnerError::into_error)?;
         Ok(Self { file, len, samples })
+    }
+}
+
+/// Where the aligner's records go.
+pub(in crate::rnaseq) enum Records {
+    Memory(Chunks),
+    Spill(Shards),
+}
+
+impl Records {
+    /// An empty buffer for the next records.
+    pub(in crate::rnaseq) fn spare(&self) -> Vec<u8> {
+        match self {
+            Self::Memory(_) => Vec::new(),
+            Self::Spill(shards) => shards.spare(),
+        }
+    }
+
+    /// Add the next records, each with its `block_size`.
+    pub(in crate::rnaseq) fn push(
+        &mut self,
+        chunk: Vec<u8>,
+        pool: &Arc<rayon::ThreadPool>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Memory(chunks) => chunks.push(chunk),
+            Self::Spill(shards) => shards.push(chunk, pool)?,
+        }
+        Ok(())
+    }
+
+    /// All records are in.
+    pub(in crate::rnaseq) fn finish(&mut self, pool: &Arc<rayon::ThreadPool>) -> io::Result<()> {
+        match self {
+            Self::Memory(_) => Ok(()),
+            Self::Spill(shards) => shards.finish(pool),
+        }
+    }
+
+    pub(super) fn sort(self, pool: &rayon::ThreadPool) -> io::Result<SortedRecords> {
+        Ok(match self {
+            Self::Memory(chunks) => {
+                let order = chunks.sort(pool)?;
+                SortedRecords::Memory(chunks, order)
+            }
+            Self::Spill(shards) => {
+                SortedRecords::Spill(pool.install(|| shards.into_ranges(RANGE_BYTES)))
+            }
+        })
+    }
+}
+
+/// Records in samtools' coordinate order, in ranges that threads can visit on their own.
+pub(super) enum SortedRecords {
+    Memory(Chunks, Vec<Sorted>),
+    Spill(Ranges),
+}
+
+impl SortedRecords {
+    pub(super) fn ranges(&self) -> usize {
+        match self {
+            Self::Memory(_, order) => order.len().div_ceil(RANGE_RECORDS),
+            Self::Spill(ranges) => ranges.cuts.len(),
+        }
+    }
+
+    /// Visit the records of `range` in order, without their `block_size`. `buffer` is
+    /// scratch space.
+    pub(super) fn visit(
+        &self,
+        range: usize,
+        buffer: &mut Vec<u8>,
+        mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Memory(chunks, order) => {
+                let start = range * RANGE_RECORDS;
+                order[start..order.len().min(start + RANGE_RECORDS)]
+                    .iter()
+                    .try_for_each(|place| visit(&chunks.record(place)[4..]))
+            }
+            Self::Spill(ranges) => ranges.merge(range, buffer, visit),
+        }
     }
 }
 
@@ -162,13 +321,8 @@ pub(super) struct Ranges {
 }
 
 impl Ranges {
-    pub(super) fn len(&self) -> usize {
-        self.cuts.len()
-    }
-
-    /// Visit the records of `range` in order, without their `block_size`. `buffer` is
-    /// scratch space.
-    pub(super) fn merge(
+    /// [`SortedRecords::visit`].
+    fn merge(
         &self,
         range: usize,
         buffer: &mut Vec<u8>,
@@ -219,7 +373,7 @@ impl Ranges {
             visit(cursor.head)?;
             match cursor.advance()? {
                 Some(key) if end.is_none_or(|end| (key, i, cursor.at) < end) => top.0.0 = key,
-                _ => drop(std::collections::binary_heap::PeekMut::pop(top)),
+                _ => drop(PeekMut::pop(top)),
             }
         }
         Ok(())
@@ -266,12 +420,8 @@ mod tests {
     }
 
     #[test]
-    fn ranges_merge_to_one_stable_sort_of_all_shards() {
+    fn records_come_back_in_one_stable_sort() {
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
-        let header = Header {
-            text: b"@HD\tVN:1.4\n".to_vec(),
-            refs: (0..3).map(|i| bam::Reference { name: vec![b'a' + i], len: 1000 }).collect(),
-        };
         let dir = std::env::temp_dir().join(format!("bmb-shards-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let mut seed = 1u64;
@@ -291,41 +441,52 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let mut shards = Shards::new(&dir, 0);
+            let mut shards = Shards::new(&dir, usize::MAX);
+            let mut memory = Records::Memory(Chunks::default());
             let mut all: Vec<Vec<u8>> = Vec::new();
             for size in sizes {
-                let mut bytes = Vec::new();
-                header.write(&mut bytes).unwrap();
+                let mut bytes = shards.spare();
+                assert!(bytes.is_empty());
                 for _ in 0..size {
                     let tid = random(4) as i32 - 1;
                     let pos = if tid < 0 { -1 } else { random(positions) as i32 };
                     let raw = record(all.len(), tid, pos, random(2) == 0);
                     bam::write_raw_record(&mut bytes, &raw).unwrap();
                     all.push(raw);
+                    // Several chunks to a shard.
+                    if random(100) == 0 {
+                        memory.push(bytes.clone(), &pool).unwrap();
+                        shards.push(std::mem::take(&mut bytes), &pool).unwrap();
+                    }
                 }
-                shards.flush(&header, &mut bytes, &pool).unwrap();
+                memory.push(bytes.clone(), &pool).unwrap();
+                shards.push(bytes, &pool).unwrap();
+                shards.flush(&pool).unwrap();
             }
             let records = all.len();
             all.sort_by_key(|raw| coordinate_key(RecordView::new(raw).unwrap()));
             let range_bytes = [1, 9_000, 40_000, u64::MAX][case % 4];
-            let ranges = pool.install(|| shards.cut(range_bytes)).unwrap();
+            shards.finish(&pool).unwrap();
+            let ranges = shards.into_ranges(range_bytes);
             assert!(fs::read_dir(&dir).unwrap().next().is_none());
             match range_bytes {
-                1 => assert!(ranges.len() * SAMPLE_RECORDS >= records),
-                u64::MAX => assert!(ranges.len() <= 1),
-                _ => assert!(ranges.len() > 1),
+                1 => assert!(ranges.cuts.len() * SAMPLE_RECORDS >= records),
+                u64::MAX => assert!(ranges.cuts.len() <= 1),
+                _ => assert!(ranges.cuts.len() > 1),
             }
-            let (mut merged, mut buffer) = (Vec::new(), Vec::new());
-            for range in 0..ranges.len() {
-                let before = merged.len();
-                let visit = |raw: &[u8]| {
-                    merged.push(raw.to_vec());
-                    Ok(())
-                };
-                ranges.merge(range, &mut buffer, visit).unwrap();
-                assert!(merged.len() > before);
+            for sorted in [SortedRecords::Spill(ranges), memory.sort(&pool).unwrap()] {
+                let (mut merged, mut buffer) = (Vec::new(), Vec::new());
+                for range in 0..sorted.ranges() {
+                    let before = merged.len();
+                    let visit = |raw: &[u8]| {
+                        merged.push(raw.to_vec());
+                        Ok(())
+                    };
+                    sorted.visit(range, &mut buffer, visit).unwrap();
+                    assert!(merged.len() > before);
+                }
+                assert!(merged == all, "case {case}");
             }
-            assert!(merged == all, "case {case}");
         }
         fs::remove_dir(&dir).unwrap();
     }

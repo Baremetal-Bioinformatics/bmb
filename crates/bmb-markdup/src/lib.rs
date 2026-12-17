@@ -1687,14 +1687,6 @@ impl DuplicateFinder {
         added
     }
 
-    /// Add every record of a resident set.
-    pub fn add_set(&mut self, set: &RecordSet) -> io::Result<()> {
-        for start in (0..set.len()).step_by(PASS1_BATCH) {
-            self.add(PASS1_BATCH.min(set.len() - start), |i| set.record(start + i))?;
-        }
-        Ok(())
-    }
-
     pub fn select(self) -> Duplicates {
         let Self { header, ends, pending, records, .. } = self;
         drop(pending);

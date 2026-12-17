@@ -4,8 +4,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bmb_count::{Annotation, CountOptions, FeatureCountsAccumulator};
-use bmb_io::bam::{self, Header, RecordSet, RecordView};
-use bmb_markdup::{Classified, DuplicateFinder, Duplicates, MarkdupCompat, Marker, Options};
+use bmb_io::bam::{self, Header, RecordView};
+use bmb_markdup::{Classified, DuplicateFinder, Duplicates, MarkdupCompat, Options};
 use bmb_qc::samtools_flagstat::Flagstat;
 use bmb_qc::samtools_idxstats::Idxstats;
 use bmb_qc::samtools_stats::{Record, Stats};
@@ -18,15 +18,15 @@ use rayon::prelude::*;
 
 mod fanout;
 mod indexed_bam;
-mod shards;
+mod records;
 use fanout::{Each, Encoded, Fanout, Share, in_order};
 use indexed_bam::IndexedBam;
-use shards::Ranges;
-pub(super) use shards::Shards;
+use records::SortedRecords;
+pub(super) use records::{Chunks, Records, Shards};
 
-/// Sorted records on disk, with their duplicates found but not yet marked.
-pub(super) struct SortedSpill {
-    ranges: Ranges,
+/// Sorted records, with their duplicates found but not yet marked.
+pub(super) struct Sorted {
+    records: SortedRecords,
     /// The index of each range's first record.
     firsts: Vec<usize>,
     duplicates: Duplicates,
@@ -110,41 +110,27 @@ impl<'a> Pipeline<'a> {
         })
     }
 
+    /// Put the aligner's records in order, and find the duplicates among them.
     pub(super) fn sort(
         &self,
-        genomic: RecordSet,
+        header: &Header,
+        records: Records,
         pool: &rayon::ThreadPool,
-    ) -> io::Result<RecordSet> {
-        let order = sort_order(&genomic, pool)?;
-        let header = sorted_header(genomic.header.clone())?;
-
-        let encoded = pool.install(|| encode_in_order(&header, &genomic, &order))?;
-        drop(order);
-        drop(genomic);
-        RecordSet::from_stream(encoded)
-    }
-
-    /// Put the shards in order, and find the duplicates among their records.
-    pub(super) fn sort_spill(
-        &self,
-        header: Header,
-        shards: Shards,
-        pool: &rayon::ThreadPool,
-    ) -> io::Result<SortedSpill> {
-        let header = sorted_header(header)?;
+    ) -> io::Result<Sorted> {
+        let header = sorted_header(header.clone())?;
         let mut finder = pool.install(|| {
             DuplicateFinder::new(&header, &self.mark_options(), MarkdupCompat::Picard350)
         })?;
-        let ranges = pool.install(|| shards.into_ranges())?;
+        let records = records.sort(pool)?;
         let classifier = finder.classifier();
         let mut firsts = vec![0];
         let mut buffers = vec![Vec::new(); self.record_workers()];
         in_order(
-            ranges.len(),
+            records.ranges(),
             &mut buffers,
             |buffer, range, batch: &mut Classified| {
                 batch.clear();
-                ranges.merge(range, buffer, |raw| {
+                records.visit(range, buffer, |raw| {
                     classifier.classify(raw, batch);
                     Ok(())
                 })
@@ -155,7 +141,7 @@ impl<'a> Pipeline<'a> {
             },
         )?;
         let duplicates = pool.install(|| finder.select());
-        Ok(SortedSpill { ranges, firsts, duplicates })
+        Ok(Sorted { records, firsts, duplicates })
     }
 
     /// Threads that merge or mark records for the consumers.
@@ -179,68 +165,30 @@ impl<'a> Pipeline<'a> {
         }
     }
 
-    /// Mark duplicates in resident records and write every output.
+    /// Mark the duplicates and write every output.
     pub(super) fn mark_and_write(
         &self,
-        sorted: RecordSet,
+        sorted: Sorted,
         reference: Option<&QcReference>,
         strand: u8,
         pool: &rayon::ThreadPool,
     ) -> io::Result<()> {
-        let options = self.mark_options();
-        let duplicates = pool.install(|| {
-            let mut finder =
-                DuplicateFinder::new(&sorted.header, &options, MarkdupCompat::Picard350)?;
-            finder.add_set(&sorted)?;
-            Ok::<_, io::Error>(finder.select())
-        })?;
-        let batches = sorted.len().div_ceil(MARK_BATCH);
-        self.write_marked(duplicates, batches, reference, strand, pool, |marker, _, batch, out| {
-            let start = batch * MARK_BATCH;
-            (start..sorted.len().min(start + MARK_BATCH))
-                .try_for_each(|i| marker.mark(i, sorted.record(i), out))
-        })
-    }
-
-    pub(super) fn mark_and_write_spill(
-        &self,
-        sorted: SortedSpill,
-        reference: Option<&QcReference>,
-        strand: u8,
-        pool: &rayon::ThreadPool,
-    ) -> io::Result<()> {
-        let SortedSpill { ranges, firsts, duplicates } = sorted;
-        let batches = ranges.len();
-        self.write_marked(duplicates, batches, reference, strand, pool, |marker, buffer, range, out| {
-            let mut i = firsts[range];
-            ranges.merge(range, buffer, |raw| {
-                i += 1;
-                marker.mark(i - 1, raw, out)
-            })
-        })
-    }
-
-    /// Write every output from `batches` of marked records, which `mark` appends to a
-    /// buffer on one of several threads. It also gets scratch space.
-    fn write_marked(
-        &self,
-        duplicates: Duplicates,
-        batches: usize,
-        reference: Option<&QcReference>,
-        strand: u8,
-        pool: &rayon::ThreadPool,
-        mark: impl Fn(&mut Marker<'_>, &mut Vec<u8>, usize, &mut Vec<u8>) -> io::Result<()> + Sync,
-    ) -> io::Result<()> {
+        let Sorted { records, firsts, duplicates } = sorted;
         let mut workers: Vec<_> =
             (0..self.record_workers()).map(|_| (duplicates.marker(), Vec::new())).collect();
         self.write_records(duplicates.header(), reference, strand, pool, |fanout| {
             fanout.run_stream(|emit| {
                 in_order(
-                    batches,
+                    records.ranges(),
                     &mut workers,
-                    |(marker, scratch), batch, out: &mut Vec<u8>| {
-                        out.clear();
-                        mark(marker, scratch, batch, out)
+                    |(marker, buffer), range, marked: &mut Vec<u8>| {
+                        marked.clear();
+                        let mut index = firsts[range];
+                        records.visit(range, buffer, |raw| {
+                            marker.mark(index, raw, marked)?;
+                            index += 1;
+                            Ok(())
+                        })
                     },
                     emit,
                 )
@@ -471,53 +419,6 @@ impl<'a> Outputs<'a> {
 /// Threads each of the slowest consumers can be split over.
 const MAX_SHARES: usize = 3;
 
-/// Resident records marked at a time.
-const MARK_BATCH: usize = 1 << 16;
-
-/// `header`, then `set`'s records in `order`, as one uncompressed BAM stream.
-fn encode_in_order(
-    header: &Header,
-    set: &RecordSet,
-    order: &[(u64, usize)],
-) -> io::Result<Vec<u8>> {
-    const CHUNK: usize = 1 << 14;
-    let mut head = Vec::new();
-    header.write(&mut head)?;
-    let sizes: Vec<usize> = order
-        .par_chunks(CHUNK)
-        .map(|chunk| chunk.iter().map(|&(_, i)| 4 + set.record(i).len()).sum())
-        .collect();
-    let mut encoded = vec![0; head.len() + sizes.iter().sum::<usize>()];
-    let (start, mut rest) = encoded.split_at_mut(head.len());
-    start.copy_from_slice(&head);
-    let mut parts = Vec::with_capacity(sizes.len());
-    for size in sizes {
-        let (part, after) = rest.split_at_mut(size);
-        parts.push(part);
-        rest = after;
-    }
-    parts
-        .into_par_iter()
-        .zip(order.par_chunks(CHUNK))
-        .try_for_each(|(mut part, chunk)| {
-            chunk
-                .iter()
-                .try_for_each(|&(_, i)| bam::write_raw_record(&mut part, set.record(i)))
-        })?;
-    Ok(encoded)
-}
-
-fn sort_order(genomic: &RecordSet, pool: &rayon::ThreadPool) -> io::Result<Vec<(u64, usize)>> {
-    let mut order: Vec<_> = pool.install(|| {
-        (0..genomic.len())
-            .into_par_iter()
-            .map(|i| RecordView::new(genomic.record(i)).map(|view| (coordinate_key(view), i)))
-            .collect::<io::Result<_>>()
-    })?;
-    // The original ordinal explicitly breaks ties across parallel partitions.
-    pool.install(|| order.par_sort_unstable());
-    Ok(order)
-}
 
 fn sorted_header(mut header: Header) -> io::Result<Header> {
     let head_end = header
@@ -536,14 +437,6 @@ fn sorted_header(mut header: Header) -> io::Result<Header> {
         .extend_from_slice(b"@PG\tID:samtools.1\tPN:samtools\tPP:samtools\tVN:1.24\n");
 
     Ok(header)
-}
-
-fn coordinate_key(view: RecordView<'_>) -> u64 {
-    // samtools 1.24 coordinate sort compares TID, position, then BAM_FREVERSE.
-    // Casting TID takes -1 (no coordinate) after every real contig.
-    (u64::from(view.ref_id() as u32) << 32)
-        | (u64::from(view.pos().wrapping_add(1) as u32) << 1)
-        | u64::from(view.flag() & 0x10 != 0)
 }
 
 fn strand_coverage(header: &Header) -> io::Result<[CoverageAccumulator; 2]> {

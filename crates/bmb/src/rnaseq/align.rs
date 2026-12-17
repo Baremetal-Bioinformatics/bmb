@@ -2,7 +2,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bmb_io::bam::{self, Header, RecordSet, RecordView};
+use bmb_io::bam::{self, Header, RecordView};
 
 use bmb_quant::{FragmentBatch, FragmentSink, TranscriptAlignment, TranscriptInfo, fragment_name};
 use bmb_star::bam::{
@@ -16,13 +16,12 @@ use bmb_star::sink::{AlignOutputSink, DiskBamSink, MappedRead};
 use bmb_star::transcriptome::Transcriptome;
 use rayon::prelude::*;
 
-use super::postalign::Shards;
+use super::postalign::{Chunks, Records, Shards};
 
 pub(super) struct Sink<'a> {
     pool: &'a Arc<rayon::ThreadPool>,
     debug: Option<(DiskBamSink, PathBuf)>,
-    genomic: Vec<u8>,
-    spill: Option<Shards>,
+    genomic: Records,
     genomic_header: Option<Header>,
     transcripts: Vec<TranscriptInfo>,
     fragments: Option<FragmentSink>,
@@ -44,8 +43,7 @@ impl<'a> Sink<'a> {
                     root.join(format!("{sample}.")),
                 )
             }),
-            genomic: Vec::new(),
-            spill: None,
+            genomic: Records::Memory(Chunks::default()),
             genomic_header: None,
             transcripts: Vec::new(),
             fragments: None,
@@ -54,30 +52,18 @@ impl<'a> Sink<'a> {
     }
 
     pub(super) fn with_spill(mut self, spill: Shards) -> Self {
-        self.spill = Some(spill);
+        self.genomic = Records::Spill(spill);
         self
     }
 
-    pub(super) fn into_parts(self) -> io::Result<(Vec<TranscriptInfo>, FragmentSink, Genomic)> {
+    pub(super) fn into_parts(
+        self,
+    ) -> io::Result<(Vec<TranscriptInfo>, FragmentSink, Header, Records)> {
         let fragments = self.fragments.ok_or_else(missing_transcriptome)?;
-        Ok((
-            self.transcripts,
-            fragments,
-            match self.spill {
-                Some(shards) => Genomic::Spill(
-                    self.genomic_header
-                        .ok_or_else(|| io::Error::other("missing STAR header"))?,
-                    shards,
-                ),
-                None => Genomic::Memory(RecordSet::from_stream(self.genomic)?),
-            },
-        ))
+        let header =
+            self.genomic_header.ok_or_else(|| io::Error::other("missing STAR header"))?;
+        Ok((self.transcripts, fragments, header, self.genomic))
     }
-}
-
-pub(super) enum Genomic {
-    Memory(RecordSet),
-    Spill(Header, Shards),
 }
 
 fn missing_transcriptome() -> io::Error {
@@ -94,11 +80,7 @@ impl AlignOutputSink for Sink<'_> {
         transcriptome: Option<&Transcriptome>,
         params: &StarParams,
     ) -> io::Result<()> {
-        let header = build_genomic_header(index, params);
-        header.write(&mut self.genomic)?;
-        if self.spill.is_some() {
-            self.genomic_header = Some(header);
-        }
+        self.genomic_header = Some(build_genomic_header(index, params));
         let tr = transcriptome.ok_or_else(missing_transcriptome)?;
         // STAR's transcript lengths are the sums of spliced exon lengths
         // from the filtered GTF, in the same order as its transcriptome BAM.
@@ -133,21 +115,18 @@ impl AlignOutputSink for Sink<'_> {
         let chunk_len = (mapped.len() / self.pool.current_num_threads().saturating_mul(8)).max(64);
         // Indexed parallel collection retains STAR's commit order. In particular,
         // Salmon's fragment groups and Picard's sort ties depend on this order.
+        let records = &self.genomic;
         let chunks: Vec<_> = self.pool.install(|| {
             mapped
                 .par_chunks(chunk_len)
-                .map(|chunk| encode_chunk(reads, chunk, index, params, n_transcripts))
+                .map(|chunk| {
+                    encode_chunk(reads, chunk, index, params, n_transcripts, records.spare())
+                })
                 .collect()
         });
         for chunk in chunks {
             let (genomic, batch) = chunk?;
-            self.genomic.extend_from_slice(&genomic);
-            if let (Some(spill), Some(header)) = (&mut self.spill, &self.genomic_header)
-                && !genomic.is_empty()
-                && self.genomic.len() >= spill.limit
-            {
-                spill.flush(header, &mut self.genomic, self.pool)?;
-            }
+            self.genomic.push(genomic, self.pool)?;
             batch.commit(fragments, &mut self.pending_fragment)?;
         }
         if let Some((sink, _)) = &mut self.debug {
@@ -163,11 +142,7 @@ impl AlignOutputSink for Sink<'_> {
                 .ok_or_else(missing_transcriptome)?
                 .push_fragment(&pending.alignments)?;
         }
-        if let (Some(spill), Some(header)) = (&mut self.spill, &self.genomic_header) {
-            spill.flush(header, &mut self.genomic, self.pool)?;
-            spill.wait()?;
-            self.genomic = Vec::new();
-        }
+        self.genomic.finish(self.pool)?;
         if let Some((sink, _)) = &mut self.debug {
             sink.finish()?;
         }
@@ -222,8 +197,8 @@ fn encode_chunk(
     index: &StarIndex,
     params: &StarParams,
     n_transcripts: usize,
+    mut genomic: Vec<u8>,
 ) -> io::Result<(Vec<u8>, ChunkFragments)> {
-    let mut genomic = Vec::new();
     let mut encoded = Vec::new();
     let mut raw = Vec::new();
     let mut placements = Vec::new();
@@ -313,14 +288,14 @@ mod tests {
             MappedRead { read_idx, outcome: MapOutcome::Mapped, genomic: Vec::new(), transcriptome: vec![tr] }
         }).collect();
 
-        let (_, first) = encode_chunk(&reads, &mapped[..5], &index, &params, 1).unwrap();
+        let (_, first) = encode_chunk(&reads, &mapped[..5], &index, &params, 1, Vec::new()).unwrap();
         let same = first.first.as_ref().unwrap();
         assert_eq!(same.name, b"same");
         assert_eq!(same.alignments.iter().map(|a| a.pos).collect::<Vec<_>>(), [0, 20]);
         assert_eq!(first.interior.len(), 1);
 
-        let (_, second) = encode_chunk(&reads, &mapped[5..6], &index, &params, 1).unwrap();
-        let (_, third) = encode_chunk(&reads, &mapped[6..], &index, &params, 1).unwrap();
+        let (_, second) = encode_chunk(&reads, &mapped[5..6], &index, &params, 1, Vec::new()).unwrap();
+        let (_, third) = encode_chunk(&reads, &mapped[6..], &index, &params, 1, Vec::new()).unwrap();
         let (mut sink, mut pending) = (FragmentSink::new(1), None);
         first.commit(&mut sink, &mut pending).unwrap();
         second.commit(&mut sink, &mut pending).unwrap();

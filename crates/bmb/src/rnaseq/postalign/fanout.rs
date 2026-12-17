@@ -50,6 +50,51 @@ impl<F: FnMut(&[u8], RecordView<'_>) -> io::Result<()> + Send> Consumer for Each
     }
 }
 
+/// Hands `consumer` one stretch of records in every `of`, starting with number
+/// `share`. Together, `of` shares see each record once.
+pub(super) struct Share<C> {
+    consumer: C,
+    share: usize,
+    of: usize,
+    seen: usize,
+}
+
+/// Records in one stretch when there are no batches to follow.
+const SHARE_RECORDS: usize = 4096;
+
+impl<C> Share<C> {
+    pub(super) fn new(consumer: C, share: usize, of: usize) -> Self {
+        Self { consumer, share, of, seen: 0 }
+    }
+
+    /// Whether the next stretch belongs to this share.
+    fn turn(&mut self) -> bool {
+        let mine = self.seen % self.of == self.share;
+        self.seen += 1;
+        mine
+    }
+}
+
+impl<C: Consumer> Consumer for Share<C> {
+    fn record(&mut self, raw: &[u8]) -> io::Result<()> {
+        if self.turn() { self.consumer.record(raw) } else { Ok(()) }
+    }
+
+    fn batch(&mut self, records: &[u8]) -> io::Result<()> {
+        if self.turn() { self.consumer.batch(records) } else { Ok(()) }
+    }
+
+    fn set(&mut self, set: &RecordSet) -> io::Result<()> {
+        for start in (0..set.len()).step_by(SHARE_RECORDS) {
+            if self.turn() {
+                let end = set.len().min(start + SHARE_RECORDS);
+                (start..end).try_for_each(|i| self.consumer.record(set.record(i)))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Writes the stream itself: batches are already encoded.
 pub(super) struct Encoded<'a, W>(pub(super) &'a mut W);
 

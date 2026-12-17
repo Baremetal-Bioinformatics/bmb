@@ -405,6 +405,16 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Which of `of` shares a read name belongs to. Names differ mostly at the end.
+#[inline]
+fn share_of(name: &[u8], of: usize) -> usize {
+    let tail = name.last_chunk::<8>().map_or_else(
+        || name.iter().fold(0, |word, &b| word << 8 | u64::from(b)),
+        |tail| u64::from_le_bytes(*tail),
+    );
+    (splitmix64(tail) % of as u64) as usize
+}
+
 #[inline]
 fn hash_bytes_128(data: &[u8]) -> (u64, u64) {
     let mut h1 = splitmix64((data.len() as u64) ^ 0x243f_6a88_85a3_08d3);
@@ -598,6 +608,54 @@ impl<'a> DupRadarAccumulator<'a> {
                 }
             }
         }
+    }
+
+    /// An empty accumulator for the same stream.
+    pub fn fresh(&self) -> Self {
+        let n_genes = self.ann.gene_ids.len();
+        Self {
+            cfg: self.cfg.clone(),
+            ann: self.ann,
+            tid_to_chr: self.tid_to_chr.clone(),
+            all_counts_multi: vec![0; n_genes],
+            filtered_counts_multi: vec![0; n_genes],
+            all_counts: vec![0; n_genes],
+            filtered_counts: vec![0; n_genes],
+            n_mapped_mh: 0,
+            n_mapped_nomh: 0,
+            open_mates: HashMap::new(),
+            open_overflow: HashMap::new(),
+            hits_buf: Vec::new(),
+        }
+    }
+
+    /// [`Self::push_record`] for one of `of` accumulators that share the stream
+    /// by read name, so mates always meet. Give each every record, then join
+    /// them with [`Self::merge`].
+    #[inline]
+    pub fn push_share(&mut self, rec: RecordView<'_>, share: usize, of: usize) {
+        if of == 1 || share_of(rec.read_name(), of) == share {
+            self.push_record(rec);
+        }
+    }
+
+    /// Add what another share of the same stream counted.
+    pub fn merge(&mut self, other: Self) {
+        for (into, from) in [
+            (&mut self.all_counts_multi, &other.all_counts_multi),
+            (&mut self.filtered_counts_multi, &other.filtered_counts_multi),
+            (&mut self.all_counts, &other.all_counts),
+            (&mut self.filtered_counts, &other.filtered_counts),
+        ] {
+            for (into, from) in into.iter_mut().zip(from) {
+                *into += from;
+            }
+        }
+        self.n_mapped_mh += other.n_mapped_mh;
+        self.n_mapped_nomh += other.n_mapped_nomh;
+        // Orphans. Two shares never hold the same read name.
+        self.open_mates.extend(other.open_mates);
+        self.open_overflow.extend(other.open_overflow);
     }
 
     /// Consume one BAM record in a streaming pass.

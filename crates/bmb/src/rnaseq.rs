@@ -629,8 +629,6 @@ mod tests {
             "rnaseq",
             "--sample",
             "TINY",
-            "--threads",
-            "2",
             "--no-gpu",
             "--batch-size",
             "1",
@@ -654,8 +652,11 @@ mod tests {
         assert!(TestCli::try_parse_from(both).is_err());
 
         let mut results = Vec::new();
-        for flag in ["--no-spill", "--spill"] {
-            let args = TestCli::try_parse_from(argv.into_iter().chain([flag]))
+        // With 24 threads the slowest QC consumers also split their work.
+        for (threads, flag) in
+            [("2", "--no-spill"), ("2", "--spill"), ("24", "--no-spill"), ("24", "--spill")]
+        {
+            let args = TestCli::try_parse_from(argv.into_iter().chain(["--threads", threads, flag]))
                 .unwrap()
                 .args;
             // One-pair STAR batches and a 1 KiB limit create multiple shards,
@@ -682,16 +683,16 @@ mod tests {
             results.push(files);
             fs::remove_dir_all(&out).unwrap();
         }
-        let [memory, spill] = results.as_slice() else {
-            unreachable!()
-        };
-        assert_eq!(memory.len(), 69);
-        assert_eq!(
-            memory.keys().collect::<Vec<_>>(),
-            spill.keys().collect::<Vec<_>>()
-        );
-        for (path, bytes) in memory {
-            assert!(bytes == &spill[path], "output differs: {}", path.display());
+        let (first, others) = results.split_first().unwrap();
+        assert_eq!(first.len(), 69);
+        for other in others {
+            assert_eq!(
+                first.keys().collect::<Vec<_>>(),
+                other.keys().collect::<Vec<_>>()
+            );
+            for (path, bytes) in first {
+                assert!(bytes == &other[path], "output differs: {}", path.display());
+            }
         }
     }
 

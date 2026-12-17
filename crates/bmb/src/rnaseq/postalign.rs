@@ -26,7 +26,7 @@ use rayon::prelude::*;
 
 mod fanout;
 mod indexed_bam;
-use fanout::{Each, Encoded, Fanout};
+use fanout::{Each, Encoded, Fanout, Share};
 use indexed_bam::IndexedBam;
 
 pub(super) struct QcReference {
@@ -210,7 +210,10 @@ impl<'a> Pipeline<'a> {
     ) -> io::Result<()> {
         let mut bam = IndexedBam::create(&self.root.join(&self.bam_name), self.threads)?;
         header.write(&mut bam)?;
+        let shares = (self.threads / 8).clamp(1, MAX_SHARES);
         let mut stats = SamtoolsStats::new(header);
+        let mut stat_counts: Vec<_> = (0..shares).map(|_| StatCounts::default()).collect();
+        let mut more_dupradar = Vec::new();
         let mut qc = reference
             .map(|reference| {
                 let cfg = RnaseqBamQcConfig {
@@ -249,14 +252,24 @@ impl<'a> Pipeline<'a> {
             .transpose()?;
         let mut fanout = Fanout::new(self.threads);
         fanout.add("BAM", Encoded(&mut bam));
-        fanout.add("samtools stats", Each(|raw: &[u8], rec: RecordView<'_>| stats.add(raw, rec)));
+        fanout.add(
+            "samtools stats",
+            Each(|raw: &[u8], rec: RecordView<'_>| stats.add_ordered(raw, rec)),
+        );
+        for (i, counts) in stat_counts.iter_mut().enumerate() {
+            let counts = Each(|raw: &[u8], rec: RecordView<'_>| counts.add(raw, rec));
+            fanout.add("samtools stats counts", Share::new(counts, i, shares));
+        }
         if let Some(qc) = &mut qc {
             let (coverage, rseqc, dupradar) = qc.consumers();
             fanout.add("RSeQC", Each(|_: &[u8], rec: RecordView<'_>| rseqc.push_record(rec)));
-            fanout.add("dupRadar", Each(|_: &[u8], rec: RecordView<'_>| {
-                dupradar.push_record(rec);
-                Ok(())
-            }));
+            more_dupradar.extend((1..shares).map(|_| dupradar.fresh()));
+            for (i, dupradar) in std::iter::once(dupradar).chain(&mut more_dupradar).enumerate() {
+                fanout.add("dupRadar", Each(move |_: &[u8], rec: RecordView<'_>| {
+                    dupradar.push_share(rec, i, shares);
+                    Ok(())
+                }));
+            }
             fanout.add("coverage", Each(|_: &[u8], rec: RecordView<'_>| {
                 coverage.push_record(rec);
                 Ok(())
@@ -274,6 +287,10 @@ impl<'a> Pipeline<'a> {
             }));
         }
         feed(fanout)?;
+        for counts in &stat_counts {
+            stats.stats.merge_counts(&counts.stats);
+        }
+        drop(stat_counts);
 
         let stats_dir = self.root.join("samtools_stats");
         let unmarked_name = format!("{}.sorted.bam", self.sample);
@@ -291,7 +308,7 @@ impl<'a> Pipeline<'a> {
         if let Some(qc) = qc {
             let bigwig_dir = self.root.join("bigwig");
             fs::create_dir_all(&bigwig_dir)?;
-            let (coverage, rseqc, dupradar) = qc.into_consumers();
+            let (coverage, rseqc, mut dupradar) = qc.into_consumers();
             let stranded = stranded.into_iter().flatten().zip([".forward", ".reverse"]);
             for (coverage, suffix) in std::iter::once((coverage, "")).chain(stranded) {
                 let path = bigwig_dir.join(format!("{}{suffix}.bigWig", self.sample));
@@ -302,7 +319,10 @@ impl<'a> Pipeline<'a> {
             outputs.add("RSeQC", || {
                 rseqc.finish()?.write_nfcore_tree(&self.root.join("rseqc"), self.sample)
             });
-            outputs.add("dupRadar", || {
+            outputs.add("dupRadar", move || {
+                for share in more_dupradar {
+                    dupradar.merge(share);
+                }
                 dupradar.finish().write_nfcore_tree(&self.root.join("dupradar"))
             });
         }
@@ -383,6 +403,9 @@ impl<'a> Outputs<'a> {
         Ok(())
     }
 }
+
+/// Threads each of the two slowest consumers can be split over.
+const MAX_SHARES: usize = 3;
 
 /// Merged records handed to the sorted spill's consumers at a time.
 const MERGE_BATCH_BYTES: usize = 4 << 20;
@@ -621,6 +644,53 @@ pub(super) fn integer_tag(rec: RecordView<'_>, tag: &[u8; 2]) -> Option<i64> {
     None
 }
 
+/// One share of the samtools stats counts.
+#[derive(Default)]
+struct StatCounts {
+    stats: Stats,
+    cigar: Vec<u32>,
+}
+
+impl StatCounts {
+    fn add(&mut self, raw: &[u8], rec: RecordView<'_>) -> io::Result<()> {
+        self.stats.add_counts(&stats_record(raw, rec, &mut self.cigar)?)
+    }
+}
+
+fn stats_record<'a>(
+    raw: &'a [u8],
+    rec: RecordView<'a>,
+    cigar: &'a mut Vec<u32>,
+) -> io::Result<Record<'a>> {
+    let quals = rec.quals().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated STAR BAM sequence or qualities",
+        )
+    })?;
+    let packed_end = rec.aux_offset() - rec.len();
+    let packed = &raw[packed_end - rec.len().div_ceil(2)..packed_end];
+    cigar.clear();
+    cigar.extend(rec.cigar());
+    // STAR emits short CIGARs and no barcode tags in the RNA-seq preset.
+    Ok(Record {
+        name: rec.read_name(),
+        packed,
+        quals,
+        cigar,
+        tid: rec.ref_id(),
+        pos: i64::from(rec.pos()),
+        mate_tid: rec.mate_ref_id(),
+        mate_pos: i64::from(rec.mate_pos()),
+        tlen: i64::from(rec.tlen()),
+        flag: rec.flag(),
+        mapq: rec.mapq(),
+        nm: integer_tag(rec, b"NM"),
+        barcode: [None; 4],
+        barqual: [None; 4],
+    })
+}
+
 struct SamtoolsStats {
     stats: Stats,
     flagstat: Flagstat,
@@ -638,36 +708,11 @@ impl SamtoolsStats {
         }
     }
 
-    fn add(&mut self, raw: &[u8], rec: RecordView<'_>) -> io::Result<()> {
+    /// Everything but the counts, which [`StatCounts`] gathers.
+    fn add_ordered(&mut self, raw: &[u8], rec: RecordView<'_>) -> io::Result<()> {
         self.flagstat.add_record_view(&rec);
         self.idxstats.add_record_view(&rec)?;
-        let quals = rec.quals().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated STAR BAM sequence or qualities",
-            )
-        })?;
-        let packed_end = rec.aux_offset() - rec.len();
-        let packed = &raw[packed_end - rec.len().div_ceil(2)..packed_end];
-        self.cigar.clear();
-        self.cigar.extend(rec.cigar());
-        // STAR emits short CIGARs and no barcode tags in the RNA-seq preset.
-        self.stats.add(&Record {
-            name: rec.read_name(),
-            packed,
-            quals,
-            cigar: &self.cigar,
-            tid: rec.ref_id(),
-            pos: i64::from(rec.pos()),
-            mate_tid: rec.mate_ref_id(),
-            mate_pos: i64::from(rec.mate_pos()),
-            tlen: i64::from(rec.tlen()),
-            flag: rec.flag(),
-            mapq: rec.mapq(),
-            nm: integer_tag(rec, b"NM"),
-            barcode: [None; 4],
-            barqual: [None; 4],
-        })
+        self.stats.add_ordered(&stats_record(raw, rec, &mut self.cigar)?)
     }
 
     fn without_duplicates(&self) -> Self {

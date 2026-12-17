@@ -380,7 +380,21 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
   Before this test the caller chose each cuBLASLt algorithm by timing it at startup, and two runs on
   this card gave different VCFs. It now takes the first plan that runs, in the library's own ranking.
   Between the two builds the GIAB counts were the same, but each had two `PASS` variants the other
-  lacked and one shared variant had a different genotype. No other discrete card has been measured.
+  lacked and one shared variant had a different genotype.
+- **Measured on an NVIDIA L4 (2026-12-17):** HG002 30× on a Colab VM with one 24 GB L4, 12 virtual
+  Xeon cores at 2.2 GHz and 52 GB of RAM, with a ready-made index. One timed run per row.
+
+  | Build | Total | Alignment | Calling | F1 | False positives | Misses |
+  |---|---:|---:|---:|---:|---:|---:|
+  | Before (`52b95d5`) | 3,107 s | 1,969 s | 1,014 s | `0.9960` | 7,513 | 23,428 |
+  | After (`bfafaa1`) | **2,892 s** | 1,785 s | 990 s | `0.9960` | 7,514 | 23,428 |
+  | After, with `--dv-pcr-filter` | 2,911 s | 1,791 s | 999 s | `0.9960` | 7,503 | 23,704 |
+
+  The CPU set the speed here too: the GPU was busy for at most 12 of the 48 minutes. Peak sampled VRAM was
+  17,330 MiB. A second run of the new build, which also built the index, gave the same decompressed
+  VCF. Nine `PASS` variants were unique to the new build and 15 to the old one, and three shared
+  ones had a different genotype. The filter run shows why to leave `--dv-pcr-filter` off for
+  PCR-free libraries like this one: non-SNP F1 fell from `0.9950` to `0.9948`.
 - **Disclosures:**
   - **Warm index cache:** Reported wall times use a prebuilt `15.83 GiB` versioned dual-scale
     minimizer index cache (`BMBDVIX4`, keyed by FASTA SHA-256 under `$XDG_CACHE_HOME/bmb/index/` or

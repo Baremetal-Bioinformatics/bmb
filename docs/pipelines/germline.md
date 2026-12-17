@@ -220,8 +220,8 @@ bmb germline --caller deepvariant \
   0.9825 to 0.9818. Scores are for `PASS` calls on chromosomes 1 to 22. Leave it off for PCR-free or
   unknown libraries.
 - Discrete NVIDIA GPUs with 24 GiB or more VRAM are experimental, for Track 2 only. They are
-  measured on one RTX PRO 6000 Blackwell with an earlier build ([RESULTS](../../RESULTS.md)) and by forcing discrete mode on
-  the DGX Spark. FP8 runs on `sm_89` and newer; older cards from `sm_75` fall back
+  measured on one L4 and, with an earlier build, one RTX PRO 6000 Blackwell ([RESULTS](../../RESULTS.md)),
+  and by forcing discrete mode on the DGX Spark. FP8 runs on `sm_89` and newer; older cards from `sm_75` fall back
   to FP16. Track 1 runs on the CPU on those machines.
 
 ## Limits

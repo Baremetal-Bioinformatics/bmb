@@ -16,8 +16,9 @@ pipeline's default) and at 36.
 
 - **Stock ran in a virtual machine.** nf-core's tools are Linux containers, so on a Mac they run
   in a Linux VM (Colima, 36 CPUs, 384 GB) and read files through a host share. `bmb` is a native
-  Mac program. We have not yet measured how much of the gap the VM accounts for. On a DGX Spark,
-  where the containers run natively, an earlier `bmb` build was 9–10× faster on NA12716.
+  Mac program. The host share alone cost stock about 200 s on NA12716 (next section); we have not
+  measured it on GM12878, or any other cost of the VM. On a DGX Spark, where the containers run
+  natively, an earlier `bmb` build was 9–10× faster on NA12716.
 - **It is one sample's turnaround.** With one sample, nf-core kept about 3 of 36 cores busy. A
   lab running many samples at once would use more of them. In processor time, `bmb` used
   5,450 s on GM12878 against stock's 19,900 s (3.7× less), and 1,060 s on NA12716 against
@@ -27,11 +28,26 @@ pipeline's default) and at 36.
   3,990 s.
 - **Reference preparation is included for NA12716.** Stock spent about 860 s there building a
   transcript FASTA and a Salmon index, which it needs to detect strandedness and which a lab
-  would build once. Without that time the gain is about 29×, by subtraction.
+  would build once. The next section has runs without it.
 - **Both used a prebuilt STAR index.** Stock skipped BBSplit, StringTie, Qualimap, DESeq2 QC,
   MultiQC and linting, none of which `bmb` runs.
 - **`bmb` uses more memory:** 54.4 GiB at peak on GM12878 and 62.4 GiB on NA12716, against
   38 GB for stock's largest single task.
+
+## Stock at its best on this Mac
+
+The fairest figure we have is **24×** on NA12716. These runs gave stock its transcript FASTA and
+Salmon index ready-made, then also moved Nextflow and every file onto the VM's own disk, so
+nothing crossed the host share. STAR had 12 cores, and no files were cached.
+
+| NA12716_20M, stock nf-core/rnaseq | Wall time | `bmb`, CPU (36.27 s) |
+|---|---:|---:|
+| As in the table above | 1,921–1,956 s | about 53× |
+| Reference files ready-made | 1,072 s | about 30× |
+| The same, all files on the VM's disk | 870.4 / 869.9 s | 24× |
+
+The 16 Salmon and featureCounts tables we compared are byte-identical between the last two rows.
+We have not repeated this on GM12878.
 
 ## All runs
 

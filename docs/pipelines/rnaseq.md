@@ -152,7 +152,8 @@ On one Mac Studio (M5 Ultra), with input files not cached, against stock nf-core
 machine:
 
 - **GM12878, 93 million pairs: 170 s on the CPU, 160 s with the GPU,** against 6,184–6,273 s.
-- **NA12716, 20 million pairs: 36.3 s on the CPU, 34.3 s with the GPU,** against 1,921–1,956 s.
+- **NA12716, 20 million pairs: 36.3 s on the CPU, 34.3 s with the GPU,** against 1,921–1,956 s,
+  or 870 s for stock with its reference files ready-made and no host file share (24×).
 
 Stock ran its containers in a Linux VM, one sample at a time. What that means for the comparison,
 and every output file, is in [rnaseq-mac-studio.md](../validation/rnaseq-mac-studio.md).

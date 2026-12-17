@@ -14,6 +14,7 @@
 //! same block cuts ([`BamCompression`]).
 
 use std::io::{self, BufRead, Read, Write};
+use std::sync::{Arc, Mutex, mpsc};
 
 use crate::crc32::crc32;
 use crate::deflate::{FastDeflater, HtsjdkDeflater};
@@ -681,17 +682,73 @@ impl<W: Write, D: Deflate> Write for BgzfWriter<W, D> {
 /// With [`BamCompression::Fast`] ([`ParallelBgzfWriter::with_compression`])
 /// the block cuts are the same but each block is compressed independently by
 /// a [`FastDeflater`], which has no state to carry.
-type WorkerOutput<W> = io::Result<(W, Option<Vec<u8>>)>;
-
-pub struct ParallelBgzfWriter<W: Write + Send + 'static> {
-    threads: usize,
+pub struct ParallelBgzfWriter<W: BlockOutput> {
     mode: BamCompression,
-    batch: Vec<Vec<u8>>,
-    buf: Vec<u8>,
-    /// Full-block batches to the compressing thread, which owns the inner
-    /// writer: batch N is compressed and written while the caller fills N+1.
-    tx: Option<std::sync::mpsc::SyncSender<Vec<Vec<u8>>>>,
-    worker: Option<std::thread::JoinHandle<WorkerOutput<W>>>,
+    /// Blocks being filled.
+    group: BlockGroup,
+    /// Groups to whichever worker is free, each with the way back.
+    jobs: Option<mpsc::Sender<(BlockGroup, mpsc::SyncSender<BlockGroup>)>>,
+    /// The same groups in their order, to the thread that writes them. Bounds those in flight.
+    order: Option<mpsc::SyncSender<mpsc::Receiver<BlockGroup>>>,
+    /// Written groups, to fill again.
+    spares: mpsc::Receiver<BlockGroup>,
+    writer: Option<std::thread::JoinHandle<io::Result<(W, Vec<u8>)>>>,
+}
+
+/// Where a [`ParallelBgzfWriter`] puts its members, in file order.
+pub trait BlockOutput: Send + 'static {
+    /// One complete member and the bytes it holds. The last member of a file holds none.
+    fn block(&mut self, member: &[u8], payload: &[u8]) -> io::Result<()>;
+    /// Called once, after the last member.
+    fn complete(&mut self) -> io::Result<()>;
+}
+
+impl<W: Write + Send + 'static> BlockOutput for W {
+    fn block(&mut self, member: &[u8], _: &[u8]) -> io::Result<()> {
+        self.write_all(member)
+    }
+
+    fn complete(&mut self) -> io::Result<()> {
+        self.flush()
+    }
+}
+
+/// Blocks a worker compresses at a time.
+const GROUP_BLOCKS: usize = 8;
+
+/// Consecutive blocks. The buffers are kept for later groups.
+#[derive(Default)]
+struct BlockGroup {
+    /// `full` complete blocks, and in the group being filled the start of one more.
+    payloads: Vec<Vec<u8>>,
+    members: Vec<Vec<u8>>,
+    full: usize,
+}
+
+impl BlockGroup {
+    fn clear(&mut self) {
+        self.payloads.iter_mut().for_each(Vec::clear);
+        self.full = 0;
+    }
+
+    /// The block being filled.
+    fn partial(&mut self) -> &mut Vec<u8> {
+        if self.payloads.len() == self.full {
+            self.payloads.push(Vec::with_capacity(Profile::HTSJDK.block_payload));
+        }
+        &mut self.payloads[self.full]
+    }
+
+    fn compress(&mut self, deflater: &mut BlockDeflater) {
+        if self.members.len() < self.full {
+            self.members.resize_with(self.full, Vec::new);
+        }
+        for (payload, member) in self.payloads[..self.full].iter().zip(&mut self.members) {
+            member.clear();
+            deflater.prepare();
+            encode_member(deflater, payload, member);
+        }
+    }
 }
 
 /// One compressing thread's deflater.
@@ -725,7 +782,7 @@ impl Deflate for BlockDeflater {
     }
 }
 
-impl<W: Write + Send + 'static> ParallelBgzfWriter<W> {
+impl<W: BlockOutput> ParallelBgzfWriter<W> {
     /// htsjdk-exact output ([`BamCompression::Htsjdk`]).
     pub fn new(inner: W, threads: usize) -> Self {
         Self::with_compression(inner, threads, BamCompression::Htsjdk)
@@ -736,119 +793,123 @@ impl<W: Write + Send + 'static> ParallelBgzfWriter<W> {
         Self::with_compression(inner, threads, BamCompression::from_env())
     }
 
-    pub fn with_compression(inner: W, threads: usize, mode: BamCompression) -> Self {
+    pub fn with_compression(mut inner: W, threads: usize, mode: BamCompression) -> Self {
         let threads = threads.max(1);
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Vec<u8>>>(1);
-        let worker = std::thread::spawn(move || -> io::Result<(W, Option<Vec<u8>>)> {
-            let mut inner = inner;
-            let mut deflaters: Vec<BlockDeflater> =
-                (0..threads).map(|_| BlockDeflater::new(mode)).collect();
-            let mut members: Vec<Vec<u8>> = (0..threads * 8).map(|_| Vec::new()).collect();
-            let mut last_full = None;
-            for mut blocks in rx {
-                let n = blocks.len();
-                let per = n.div_ceil(threads);
-                std::thread::scope(|scope| {
-                    for ((members, deflater), chunk) in members[..n]
-                        .chunks_mut(per)
-                        .zip(deflaters.iter_mut())
-                        .zip(blocks.chunks(per))
-                    {
-                        scope.spawn(move || {
-                            for (out, payload) in members.iter_mut().zip(chunk) {
-                                out.clear();
-                                deflater.prepare();
-                                encode_member(deflater, payload, out);
-                            }
-                        });
-                    }
-                });
-                for m in &members[..n] {
-                    inner.write_all(m)?;
+        let (jobs, queue) = mpsc::channel::<(BlockGroup, mpsc::SyncSender<BlockGroup>)>();
+        let queue = Arc::new(Mutex::new(queue));
+        for _ in 0..threads {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || {
+                let mut deflater = None;
+                loop {
+                    let job = queue.lock().unwrap().recv();
+                    let Ok((mut group, done)) = job else { break };
+                    group.compress(deflater.get_or_insert_with(|| BlockDeflater::new(mode)));
+                    let _ = done.send(group);
                 }
-                last_full = blocks.pop();
+            });
+        }
+        // Enough to keep every worker busy while the oldest group is still being compressed.
+        let (order, groups) = mpsc::sync_channel::<mpsc::Receiver<BlockGroup>>(2 * threads);
+        let (spare, spares) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut last_full = Vec::new();
+            for group in groups {
+                let panicked = |_| io::Error::other("BGZF compression thread panicked");
+                let mut group = group.recv().map_err(panicked)?;
+                let payloads = &mut group.payloads[..group.full];
+                for (member, payload) in group.members.iter().zip(&*payloads) {
+                    inner.block(member, payload)?;
+                }
+                if let Some(last) = payloads.last_mut() {
+                    std::mem::swap(last, &mut last_full);
+                }
+                let _ = spare.send(group);
             }
             Ok((inner, last_full))
         });
         ParallelBgzfWriter {
-            threads,
             mode,
-            batch: Vec::new(),
-            buf: Vec::with_capacity(Profile::HTSJDK.block_payload),
-            tx: Some(tx),
-            worker: Some(worker),
+            group: BlockGroup::default(),
+            jobs: Some(jobs),
+            order: Some(order),
+            spares,
+            writer: Some(writer),
         }
     }
 
-    fn batch_len(&self) -> usize {
-        self.threads * 8
-    }
-
-    /// Hand the queued full blocks to the compressing thread.
-    fn flush_batch(&mut self) -> io::Result<()> {
-        if self.batch.is_empty() {
+    /// Hand the full blocks to the workers.
+    fn send_group(&mut self) -> io::Result<()> {
+        let mut next = self.spares.try_recv().unwrap_or_default();
+        next.clear();
+        let group = std::mem::replace(&mut self.group, next);
+        let (done, result) = mpsc::sync_channel(1);
+        let sent = self.order.as_ref().is_some_and(|order| order.send(result).is_ok())
+            && self.jobs.as_ref().is_some_and(|jobs| jobs.send((group, done)).is_ok());
+        if sent {
             return Ok(());
         }
-        let blocks = std::mem::take(&mut self.batch);
-        let sent = self.tx.as_ref().map(|tx| tx.send(blocks));
-        if !matches!(sent, Some(Ok(()))) {
-            // The worker stopped on a write error; surface it.
-            return Err(self
-                .join()
-                .err()
-                .unwrap_or_else(|| io::Error::other("BGZF compression thread stopped")));
-        }
-        Ok(())
+        // The writer stopped on an error; surface it.
+        let stopped = || io::Error::other("BGZF compression thread stopped");
+        Err(self.join().err().unwrap_or_else(stopped))
     }
 
-    fn join(&mut self) -> io::Result<(W, Option<Vec<u8>>)> {
-        drop(self.tx.take());
-        match self.worker.take() {
-            Some(w) => w
+    /// The output, and the last full block.
+    fn join(&mut self) -> io::Result<(W, Vec<u8>)> {
+        drop(self.order.take());
+        drop(self.jobs.take());
+        match self.writer.take() {
+            Some(writer) => writer
                 .join()
-                .map_err(|_| io::Error::other("BGZF compression thread panicked"))?,
-            None => Err(io::Error::other("BGZF compression thread already joined")),
+                .map_err(|_| io::Error::other("BGZF writer thread panicked"))?,
+            None => Err(io::Error::other("BGZF writer thread already joined")),
         }
     }
 
     /// Write the final partial block and the EOF member; returns the inner writer.
     pub fn finish(mut self) -> io::Result<W> {
-        self.flush_batch()?;
+        let partial = std::mem::take(self.group.partial());
+        if self.group.full > 0 {
+            self.send_group()?;
+        }
         let (mut inner, last_full) = self.join()?;
-        if !self.buf.is_empty() {
+        if !partial.is_empty() {
             let mut d = BlockDeflater::new(self.mode);
             // htsjdk's last partial block can see the previous block's
             // window bytes: prime a fresh deflater with that block.
-            if let (BlockDeflater::Htsjdk(h), Some(prev)) = (&mut d, &last_full) {
+            if let BlockDeflater::Htsjdk(h) = &mut d
+                && !last_full.is_empty()
+            {
                 let mut scratch = Vec::new();
-                h.deflate(prev, &mut scratch);
+                h.deflate(&last_full, &mut scratch);
             }
             let mut member = Vec::new();
-            encode_member(&mut d, &self.buf, &mut member);
-            inner.write_all(&member)?;
+            encode_member(&mut d, &partial, &mut member);
+            inner.block(&member, &partial)?;
         }
-        inner.write_all(&EOF_BLOCK)?;
-        inner.flush()?;
+        inner.block(&EOF_BLOCK, &[])?;
+        inner.complete()?;
         Ok(inner)
     }
 }
 
-impl<W: Write + Send + 'static> Write for ParallelBgzfWriter<W> {
+impl<W: BlockOutput> Write for ParallelBgzfWriter<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let room = Profile::HTSJDK.block_payload - self.buf.len();
-        let n = data.len().min(room);
-        self.buf.extend_from_slice(&data[..n]);
-        if self.buf.len() == Profile::HTSJDK.block_payload {
-            let full = std::mem::replace(
-                &mut self.buf,
-                Vec::with_capacity(Profile::HTSJDK.block_payload),
-            );
-            self.batch.push(full);
-            if self.batch.len() == self.batch_len() {
-                self.flush_batch()?;
+        let mut rest = data;
+        while !rest.is_empty() {
+            let block = self.group.partial();
+            let (bytes, after) =
+                rest.split_at(rest.len().min(Profile::HTSJDK.block_payload - block.len()));
+            block.extend_from_slice(bytes);
+            rest = after;
+            if block.len() == Profile::HTSJDK.block_payload {
+                self.group.full += 1;
+                if self.group.full == GROUP_BLOCKS {
+                    self.send_group()?;
+                }
             }
         }
-        Ok(n)
+        Ok(data.len())
     }
 
     /// Does not cut a partial block (block boundaries are part of the
@@ -933,6 +994,53 @@ mod tests {
                 assert!(par.finish().unwrap() == seq, "len {len} threads {threads}");
             }
         }
+    }
+
+    #[test]
+    fn parallel_writer_reports_a_failed_output() {
+        struct Full(usize);
+        impl BlockOutput for Full {
+            fn block(&mut self, _: &[u8], _: &[u8]) -> io::Result<()> {
+                self.0 = self.0.checked_sub(1).ok_or(io::ErrorKind::StorageFull)?;
+                Ok(())
+            }
+            fn complete(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        // Full at the first block, in the middle, at the partial block and at the last member.
+        for (room, blocks) in [(0, 1), (50, 400), (3, 3), (4, 3)] {
+            let mut writer = ParallelBgzfWriter::new(Full(room), 3);
+            let data = vec![7; blocks * Profile::HTSJDK.block_payload + 5];
+            let written = data.chunks(9_999).try_for_each(|data| writer.write_all(data));
+            let error = written.and_then(|()| writer.finish().map(|_| ())).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::StorageFull, "{room} of {blocks}");
+        }
+    }
+
+    #[test]
+    fn block_output_gets_the_bytes_of_every_member() {
+        #[derive(Default)]
+        struct Pairs(Vec<u8>, usize);
+        impl BlockOutput for Pairs {
+            fn block(&mut self, member: &[u8], payload: &[u8]) -> io::Result<()> {
+                let mut held = Vec::new();
+                BgzfReader::new(member).read_to_end(&mut held)?;
+                assert!(held == payload);
+                self.0.extend(payload);
+                self.1 += 1;
+                Ok(())
+            }
+            fn complete(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let data: Vec<u8> = (0..3_000_000_u32).map(|i| (i * i >> 7) as u8).collect();
+        let mut writer = ParallelBgzfWriter::new(Pairs::default(), 4);
+        writer.write_all(&data).unwrap();
+        let Pairs(bytes, blocks) = writer.finish().unwrap();
+        assert!(bytes == data);
+        assert_eq!(blocks, data.len().div_ceil(Profile::HTSJDK.block_payload) + 1);
     }
 
     #[test]

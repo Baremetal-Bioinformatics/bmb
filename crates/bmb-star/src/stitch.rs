@@ -4,6 +4,8 @@
 //! Matches `ReadAlign_stitchPieces.cpp` L265–350, `stitchWindowAligns.cpp`,
 //! `stitchAlignToTranscript.cpp`, `extendAlign.cpp`, and `blocksOverlap.cpp`.
 
+use std::ops::Range;
+
 use crate::index::StarIndex;
 use crate::params::{
     DEF_READ_SEQ_LENGTH_MAX, GENOME_GUARD_LEN, GENOME_SPACING_CHAR, MARK_FRAG_SPACER_BASE, MAX_N_EXONS,
@@ -780,6 +782,66 @@ fn stitch_window_aligns(
     }
 }
 
+/// Where to break between two seeds around a gap in the genome: the first shift from the end
+/// of seed A with the best score, its motif, and the motif's penalty.
+///
+/// `read`, `donor` and `acceptor` give the base at a shift: the read's, and the genome's on
+/// the side of A and of B. The read matches `acceptor` at every shift past `r_gap`, which is
+/// inside seed B. An intron has a motif, with penalties from its parameters.
+fn best_break(
+    read: impl Fn(i64) -> u8,
+    donor: impl Fn(i64) -> u8,
+    acceptor: impl Fn(i64) -> u8,
+    shifts: Range<i64>,
+    r_gap: i64,
+    intron: Option<&StarParams>,
+) -> (i64, i32, i32) {
+    let least = |params: &StarParams| {
+        params.score_gap_gcag.max(params.score_gap_atac).max(params.score_gap_noncan).max(0)
+    };
+    let least_penalty = intron.map_or(0, least);
+    let (mut best_score, mut best) = (-999_999, (0, 999, 0));
+    let mut score = 0;
+    let mut shift = shifts.start;
+    loop {
+        let (rb, ga, gb) = (read(shift), donor(shift), acceptor(shift));
+        debug_assert!(shift <= r_gap || rb == gb, "seed B does not match the genome");
+        if rb == ga && rb != gb {
+            score += SCORE_MATCH;
+        }
+        if rb != ga && rb == gb {
+            score -= SCORE_MATCH;
+        }
+
+        if score + least_penalty > best_score {
+            let (motif, penalty) = intron.map_or((-1, 0), |params| {
+                match (donor(shift + 1), donor(shift + 2), acceptor(shift - 1), gb) {
+                    (2, 3, 0, 2) => (1, 0),                     // GTAG
+                    (1, 3, 0, 1) => (2, 0),                     // CTAC
+                    (2, 1, 0, 2) => (3, params.score_gap_gcag), // GCAG
+                    (1, 3, 2, 1) => (4, params.score_gap_gcag), // CTGC
+                    (0, 3, 0, 1) => (5, params.score_gap_atac), // ATAC
+                    (2, 3, 0, 3) => (6, params.score_gap_atac), // GTAT
+                    _ => (0, params.score_gap_noncan),
+                }
+            });
+            if score + penalty > best_score {
+                best_score = score + penalty;
+                best = (shift, motif, penalty);
+            }
+        } else if shift >= r_gap {
+            // From here the score only falls, so no later shift can win.
+            break;
+        }
+
+        shift += 1;
+        if shift >= shifts.end {
+            break;
+        }
+    }
+    best
+}
+
 /// Pairwise seed stitching (`stitchAlignToTranscript.cpp`).
 #[allow(clippy::too_many_arguments)]
 fn stitch_align_to_transcript(
@@ -912,69 +974,15 @@ fn stitch_align_to_transcript(
                 }
 
                 // Step 2: forward scan for optimal splice/del break `jR` (`L111–156`).
-                let mut max_score2: i32 = -999_999;
-                score1 = 0;
-                let mut j_pen: i32 = 0;
-                let max_j_r1 = r_b_end as i64 - r_a_end as i64;
-                loop {
-                    let rb = r_seq[(r_a_end as i64 + j_r1) as usize];
-                    let ga = index.g_at(g_a_end as i64 + j_r1);
-                    let gb = index.g_at(g_b_start1 + j_r1);
-                    if rb == ga && rb != gb {
-                        score1 += SCORE_MATCH;
-                    }
-                    if rb != ga && rb == gb {
-                        score1 -= SCORE_MATCH;
-                    }
-
-                    let mut j_can1: i32 = -1;
-                    let mut j_pen1: i32 = 0;
-                    let mut score2 = score1;
-
-                    if del >= params.align_intron_min {
-                        let d1 = index.g_at(g_a_end as i64 + j_r1 + 1);
-                        let d2 = index.g_at(g_a_end as i64 + j_r1 + 2);
-                        let a1 = index.g_at(g_b_start1 + j_r1 - 1);
-                        let a2 = index.g_at(g_b_start1 + j_r1);
-                        match (d1, d2, a1, a2) {
-                            (2, 3, 0, 2) => j_can1 = 1, // GTAG
-                            (1, 3, 0, 1) => j_can1 = 2, // CTAC
-                            (2, 1, 0, 2) => {
-                                j_can1 = 3; // GCAG
-                                j_pen1 = params.score_gap_gcag;
-                            }
-                            (1, 3, 2, 1) => {
-                                j_can1 = 4; // CTGC
-                                j_pen1 = params.score_gap_gcag;
-                            }
-                            (0, 3, 0, 1) => {
-                                j_can1 = 5; // ATAC
-                                j_pen1 = params.score_gap_atac;
-                            }
-                            (2, 3, 0, 3) => {
-                                j_can1 = 6; // GTAT
-                                j_pen1 = params.score_gap_atac;
-                            }
-                            _ => {
-                                j_can1 = 0;
-                                j_pen1 = params.score_gap_noncan;
-                            }
-                        }
-                        score2 += j_pen1;
-                    }
-
-                    if max_score2 < score2 {
-                        max_score2 = score2;
-                        j_r = j_r1;
-                        j_can = j_can1;
-                        j_pen = j_pen1;
-                    }
-
-                    j_r1 += 1;
-                    if j_r1 >= max_j_r1 {
-                        break;
-                    }
-                }
+                let j_pen;
+                (j_r, j_can, j_pen) = best_break(
+                    |shift| r_seq[(r_a_end as i64 + shift) as usize],
+                    |shift| index.g_at(g_a_end as i64 + shift),
+                    |shift| index.g_at(g_b_start1 + shift),
+                    j_r1..r_b_end as i64 - r_a_end as i64,
+                    r_gap,
+                    (del >= params.align_intron_min).then_some(params),
+                );
 
                 // Step 3: repeat shift calculation & left-flush (`L159–173`).
                 let mut jj_l: usize = 0;
@@ -1555,6 +1563,88 @@ mod tests {
         }
 
         if best.extend_l > 0 { Some(best) } else { None }
+    }
+
+    /// `stitchAlignToTranscript.cpp` L111–156, which looks at every shift.
+    fn break_by_full_scan(
+        (read, donor, acceptor): (&[u8], &[u8], &[u8]),
+        shifts: Range<i64>,
+        params: &StarParams,
+        is_intron: bool,
+    ) -> (i64, i32, i32) {
+        let at = |bases: &[u8], shift: i64| bases[(shift + 60) as usize];
+        let (mut best_score, mut best, mut score) = (-999_999, (0, 999, 0), 0);
+        for shift in shifts {
+            let (rb, ga, gb) = (at(read, shift), at(donor, shift), at(acceptor, shift));
+            if rb == ga && rb != gb {
+                score += 1;
+            }
+            if rb != ga && rb == gb {
+                score -= 1;
+            }
+            let ends = [
+                at(donor, shift + 1), at(donor, shift + 2), at(acceptor, shift - 1), gb,
+            ];
+            let motifs =
+                [[2, 3, 0, 2], [1, 3, 0, 1], [2, 1, 0, 2], [1, 3, 2, 1], [0, 3, 0, 1], [2, 3, 0, 3]];
+            let motif = motifs.iter().position(|m| *m == ends).map_or(0, |i| i as i32 + 1);
+            let (motif, penalty) = match motif {
+                _ if !is_intron => (-1, 0),
+                0 => (0, params.score_gap_noncan),
+                1 | 2 => (motif, 0),
+                3 | 4 => (motif, params.score_gap_gcag),
+                _ => (motif, params.score_gap_atac),
+            };
+            if best_score < score + penalty {
+                best_score = score + penalty;
+                best = (shift, motif, penalty);
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn the_early_break_matches_a_full_scan() {
+        let mut random = crate::transcriptome::Mt19937::new(3);
+        let mut below = |n: u32| random.next_u32() % n;
+        let mut motifs = [0; 8];
+        for round in 0..200_000 {
+            let mut params = StarParams::default();
+            if round % 3 == 0 {
+                params.score_gap_noncan = below(12) as i32 - 9;
+                params.score_gap_gcag = below(8) as i32 - 5;
+                params.score_gap_atac = below(12) as i32 - 9;
+            }
+            let bases = 2 + below(4);
+            let mut draw = || (0..240).map(|_| below(bases).min(4) as u8).collect::<Vec<_>>();
+            let (read, mut donor, mut acceptor) = (draw(), draw(), draw());
+            let r_gap = below(12) as i64;
+            let first = -(below(20) as i64);
+            let end = r_gap + 1 + below(60) as i64;
+            for at in 0..240 {
+                let shift = at as i64 - 60;
+                if shift > r_gap || below(3) > 0 {
+                    acceptor[at] = read[at];
+                }
+                if shift <= 0 || below(2) > 0 {
+                    donor[at] = read[at];
+                }
+            }
+            let is_intron = round % 4 != 0;
+            let at = |bases: &[u8], shift: i64| bases[(shift + 60) as usize];
+            let got = best_break(
+                |shift| at(&read, shift),
+                |shift| at(&donor, shift),
+                |shift| at(&acceptor, shift),
+                first..end,
+                r_gap,
+                is_intron.then_some(&params),
+            );
+            let sides = (&read[..], &donor[..], &acceptor[..]);
+            assert_eq!(got, break_by_full_scan(sides, first..end, &params, is_intron));
+            motifs[(got.1 + 1) as usize] += 1;
+        }
+        assert!(motifs.iter().all(|&n| n > 50), "{motifs:?}");
     }
 
     #[test]

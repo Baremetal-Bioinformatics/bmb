@@ -84,21 +84,31 @@ The layout follows nf-core/rnaseq's `star_salmon` results tree:
 
 ```text
 rnaseq-out/
-  fastqc/raw/, fastqc/trim/       fastqc_data.txt and summary.txt of each FastQC report
+  fastqc/raw/, fastqc/trim/       fastqc_data.txt and summary.txt of each report, in a folder and a zip
   trimgalore/                     *_trimming_report.txt
   star_salmon/
     log/<sample>.Log.final.out, <sample>.SJ.out.tab
     <sample>/quant.sf, quant.genes.sf, lib_format_counts.json, aux_info/
+    <sample>/cmd_info.json, aux_info/meta_info.json
+    <sample>/libParams/flenDist.txt, logs/salmon_quant.log
     salmon.merged.*.tsv           all ten gene and transcript tables (tximport)
+    salmon.merged.{gene,transcript}.SummarizedExperiment.rds
     <sample>.markdup.sorted.bam, .bai
     picard_metrics/               MarkDuplicates metrics
     samtools_stats/               stats, flagstat, idxstats
     bigwig/, rseqc/, dupradar/, featurecounts/
 ```
 
+The Salmon reports record the staged filenames, fragment-length distribution, alignment
+and quantification counts, and run timing and peak memory. The two RDS files contain the
+merged assays and sample and feature metadata. In single-sample mode, sample metadata
+uses the read paths as given and keeps the requested strandedness, including `auto`.
+The RDS files need plain ASCII tables and text gene IDs. If yours differ, `bmb` prints a
+warning and leaves those files out. All other outputs are still written.
+
 Trimmed FASTQs stay in memory and are not published. StringTie and the MultiQC report are not
-produced, nor are FastQC's HTML and zip files, the PDF plots, Salmon's `meta_info.json`,
-`cmd_info.json` and `flenDist.txt`, or the SummarizedExperiment `.rds` files.
+produced, nor are FastQC's HTML pages and images or the PDF plots. To make the MultiQC report
+yourself, run MultiQC on the output folder with nf-core/rnaseq's own `multiqc_config.yml`.
 
 Salmon runs alongside the BAM and QC steps. If it fails, the command fails too, but BAM and QC
 files that were already finished stay in the output folder.

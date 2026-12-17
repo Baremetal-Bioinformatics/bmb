@@ -25,6 +25,7 @@ pub mod samtools_bai;
 pub mod spill;
 pub mod tabix;
 pub mod vcf;
+pub mod zip;
 
 #[cfg(test)]
 mod read_ahead_tests {

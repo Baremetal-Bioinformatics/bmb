@@ -32,6 +32,7 @@ import argparse
 import filecmp
 import gzip
 import hashlib
+import json
 from itertools import zip_longest
 import os
 import re
@@ -187,6 +188,48 @@ def saturation_endpoint(plot):
     return lines
 
 
+SALMON_TIMING = ("start_time", "end_time", "total_time_seconds", "peak_rss_kb")
+SALMON_META_LINE = re.compile(
+    rb'^(  "(?:' + b"|".join(k.encode() for k in SALMON_TIMING) + rb')": )[^\n]+(?=,$|$)',
+    re.MULTILINE,
+)
+SALMON_LOG_LINE = re.compile(rb"^(start: |end:   ).+$", re.MULTILINE)
+NEW_SALMON_OUTPUTS = (
+    "/cmd_info.json", "/aux_info/meta_info.json", "/libParams/flenDist.txt",
+    "/logs/salmon_quant.log", ".SummarizedExperiment.rds",
+)
+
+
+def norm_salmon_meta(data):
+    meta = json.loads(data)
+    for key, types in zip(SALMON_TIMING, (str, str, (int, float), int)):
+        if not isinstance(meta.get(key), types) or isinstance(meta.get(key), bool):
+            raise ValueError(f"missing or invalid Salmon metadata field {key}")
+    # Mask exactly the four top-level values, preserving all deterministic bytes.
+    def mask(match):
+        comma = b"," if match[0].endswith(b",") else b""
+        return match[1] + b"<run>" + comma
+    result, count = SALMON_META_LINE.subn(mask, data)
+    if count != len(SALMON_TIMING):
+        raise ValueError("expected four top-level Salmon timing and memory fields")
+    return result
+
+
+def compare_rds(g, o):
+    if filecmp.cmp(g, o, shallow=False):
+        return "bytes", f"{os.path.getsize(g)} B"
+    offset = 0
+    with gzip.open(g, "rb") as golden, gzip.open(o, "rb") as ours:
+        while True:
+            a, b = golden.read(64 * 1024), ours.read(64 * 1024)
+            if a != b:
+                i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+                return "DIFF", f"decoded XDR differs at byte {offset + i}"
+            if not a:
+                return "gz-bytes", f"{offset} B decoded"
+            offset += len(a)
+
+
 def compare(rel, g, o, samtools, reference_repeat=False, bmb=None, pins=None, gate=False):
     if rel.endswith(".bam"):
         _, _, ghead = bam_stream(samtools, g, True)
@@ -202,11 +245,28 @@ def compare(rel, g, o, samtools, reference_repeat=False, bmb=None, pins=None, ga
             return "records", f"{gn} records; header equal after command-line normalization"
         detail = f"records golden={gn} ours={on} stream {'equal' if gh == oh else 'differs'}; header {'equal' if hdr_same else 'differs'}"
         return "DIFF", detail
+    if rel.endswith(".SummarizedExperiment.rds"):
+        return compare_rds(g, o)
     gd, od = read(g), read(o)
     if pins:
         return compare_lines(gd, od, pins)
     if gd == od:
         return "bytes", f"{len(gd)} B"
+    if rel.endswith("/aux_info/meta_info.json"):
+        gnorm, onorm = norm_salmon_meta(gd), norm_salmon_meta(od)
+        if gnorm == onorm:
+            return "norm:salmon-meta", ", ".join(SALMON_TIMING)
+        return "DIFF", first_diff(gnorm, onorm)
+    if rel.endswith("/logs/salmon_quant.log"):
+        gnorm, gc = SALMON_LOG_LINE.subn(rb"\1<run>", gd)
+        onorm, oc = SALMON_LOG_LINE.subn(rb"\1<run>", od)
+        if gc == oc == 2 and gnorm == onorm:
+            return "norm:salmon-log", "start and end timestamps"
+        return "DIFF", first_diff(gnorm, onorm)
+    if rel.endswith("/libParams/flenDist.txt"):
+        for i, (a, b) in enumerate(zip_longest(gd.split(b"\t"), od.split(b"\t"))):
+            if a != b:
+                return "DIFF", f"length bin {i}: golden={a!r} ours={b!r}"
     if bmb and rel.endswith(".bam.bai") and bai_two_sided(bmb, g, o):
         return "bai-two-sided", "our indexer reproduced each published index from its own BAM"
     if gate and rel.endswith(".junctionSaturation_plot.r"):
@@ -376,16 +436,17 @@ def main():
                                gate=bool(a.accepted_residuals))
             else:
                 v, d = "MISSING", ""
-        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, zipfile.BadZipFile) as e:
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, zipfile.BadZipFile, EOFError) as e:
             v, d = "DIFF", f"error: {e}"
             failed = True
         if a.accepted_residuals:
             # Repeated-reference instability is report-only. All trimmed FastQC bytes,
             # listed pins, and the RSeQC endpoint remain gated regardless of repeats.
             stable = st == "SAME" if a.r1r2 else True
-            must_match = stable or pins or rel.startswith("fastqc/trim/")
+            new_salmon = rel.startswith("star_salmon/") and rel.endswith(NEW_SALMON_OUTPUTS)
+            must_match = stable or pins or rel.startswith("fastqc/trim/") or new_salmon
             gated += int(bool(must_match) and v != "MISSING")
-            failed |= bool(must_match) and v == "DIFF" or bool(pins) and v == "MISSING"
+            failed |= bool(must_match) and v == "DIFF" or bool(pins or new_salmon) and v == "MISSING"
         counts[v] = counts.get(v, 0) + 1
         print(f"{v}\t{st}\t{rel}\t{d}")
     for orel in sorted(ours - used):

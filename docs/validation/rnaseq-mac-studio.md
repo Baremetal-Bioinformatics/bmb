@@ -92,8 +92,16 @@ different reads with the same distances. FastQC's duplication percentages on tri
 the last 2–3 of 17 digits.
 
 `bmb` does not write FastQC's HTML pages, the PDF plots, STAR's `Log.out` and `Log.progress.out`,
-Nextflow's `pipeline_info`, Salmon's `meta_info.json`, `cmd_info.json`, `flenDist.txt` and log, or
-the two SummarizedExperiment `.rds` files.
+or Nextflow's `pipeline_info`. The build timed here also lacked Salmon's `meta_info.json`,
+`cmd_info.json`, `flenDist.txt` and log, the two SummarizedExperiment `.rds` files, and FastQC's
+zip files. They were added later, and take about 1 s. On both samples the R objects and
+`cmd_info.json` are identical to stock's, and `meta_info.json` and the log are identical apart from
+run times and memory. In `flenDist.txt`, 12 of 1,001 probabilities differ, by at most 2 parts in
+10¹⁵.
+
+MultiQC 1.35, with nf-core's settings, builds its FastQC sections from those zip files. On both
+samples all of the FastQC data in its report is identical to stock's, apart from the duplication
+percentages of trimmed reads described above.
 
 ## Other pipelines that share this code
 

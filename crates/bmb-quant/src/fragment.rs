@@ -228,6 +228,7 @@ pub(crate) struct Alignment {
     pub raw_start: usize,
     pub raw_end: usize,
     pub score: i32,
+    pub has_score: bool,
     pub hi: Option<i32>,
 }
 
@@ -378,11 +379,26 @@ fn materialize_spans(records: &mut [Alignment], decoded: &[u8]) {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ScoreTags {
+    pub records: u64,
+    pub tagged: u64,
+    pub min: i32,
+    pub max: i32,
+}
+
+impl Default for ScoreTags {
+    fn default() -> Self {
+        Self { records: 0, tagged: 0, min: i32::MAX, max: i32::MIN }
+    }
+}
+
 /// Per-fragment integer tallies taken from the original (pre-RAD) geometry:
 /// fragment-length observations for both orientations and library detection.
 /// All fields are integer sums, so per-batch tallies merge exactly.
 pub(crate) struct Tally {
     pub num_processed: u64,
+    pub scores: ScoreTags,
     pub opposite: Vec<u64>,
     pub same: Vec<u64>,
     pub detection: [u64; 12],
@@ -392,6 +408,7 @@ impl Default for Tally {
     fn default() -> Self {
         Self {
             num_processed: 0,
+            scores: ScoreTags::default(),
             opposite: vec![0; crate::fld::MAX + 1],
             same: vec![0; crate::fld::MAX + 1],
             detection: [0; 12],
@@ -401,8 +418,16 @@ impl Default for Tally {
 
 impl Tally {
     #[inline]
-    pub(crate) fn add(&mut self, hits: &[Hit]) {
+    pub(crate) fn add(&mut self, hits: &[Hit], records: &[Alignment]) {
         self.num_processed += 1;
+        if !hits.is_empty() {
+            self.scores.records += records.len() as u64;
+            for record in records.iter().filter(|r| r.has_score) {
+                self.scores.tagged += 1;
+                self.scores.min = self.scores.min.min(record.score);
+                self.scores.max = self.scores.max.max(record.score);
+            }
+        }
         if hits.len() == 1 && hits[0].status == Status::Pair && hits[0].length > 0 {
             let h = &hits[0];
             let bins = if h.forward != h.mate_forward {
@@ -417,6 +442,10 @@ impl Tally {
 
     pub(crate) fn merge(&mut self, other: &Tally) {
         self.num_processed += other.num_processed;
+        self.scores.records += other.scores.records;
+        self.scores.tagged += other.scores.tagged;
+        self.scores.min = self.scores.min.min(other.scores.min);
+        self.scores.max = self.scores.max.max(other.scores.max);
         for (a, b) in self.opposite.iter_mut().zip(&other.opposite) {
             *a += b;
         }
@@ -431,6 +460,7 @@ impl Tally {
     /// Zero in place, keeping the histogram allocations for reuse.
     pub(crate) fn clear(&mut self) {
         self.num_processed = 0;
+        self.scores = ScoreTags::default();
         self.opposite.fill(0);
         self.same.fill(0);
         self.detection = [0; 12];
@@ -681,6 +711,7 @@ fn parse_view_into(
             raw_start,
             raw_end,
             score: score.unwrap_or(0),
+            has_score: score.is_some(),
             hi,
         });
     }
@@ -757,7 +788,7 @@ fn speculative_parse(
                 seen_second_group = true;
             } else {
                 placements(&cur_records, Some(&decoded), &mut consumed, &mut hits);
-                middle_tally.add(&hits);
+                middle_tally.add(&hits, &cur_records);
                 encode(&mut hits, &mut middle_words);
                 cur_records.clear();
             }
@@ -891,7 +922,7 @@ impl MergeState {
             &mut self.consumed,
             &mut self.hits,
         );
-        self.tally.add(&self.hits);
+        self.tally.add(&self.hits, &self.carry_records);
         self.scratch_words.clear();
         encode(&mut self.hits, &mut self.scratch_words);
         self.fragments
@@ -1517,6 +1548,7 @@ mod tests {
             raw_start: 0,
             raw_end: 0,
             score: 50,
+            has_score: true,
             hi: Some(hi),
         }
     }

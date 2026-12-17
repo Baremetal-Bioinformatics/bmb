@@ -287,16 +287,29 @@ impl Batch {
     }
 }
 
-/// Write a report once `None` says that every batch has arrived.
+/// Write a report once `None` says that every batch has arrived. nf-core's MultiQC
+/// settings only find FastQC reports in ZIP files, so write one beside the folder.
 fn write_fastqc(batches: Receiver<Option<Batch>>, name: &str, dir: &Path) -> io::Result<()> {
     let mut report = Accumulator::default();
     for batch in batches {
         let Some(Batch { pairs, mate, counts }) = batch else {
-            return report.write(name, dir);
+            report.write(name, dir)?;
+            return zip_report(dir);
         };
         report.add(pairs[mate].iter(), counts?)?;
     }
     Ok(()) // Trimming stopped early, and has the error.
+}
+
+fn zip_report(dir: &Path) -> io::Result<()> {
+    let folder = dir.file_name().and_then(|n| n.to_str()).expect("a UTF-8 report name");
+    // As in FastQC's own ZIP files, the folder comes first: MultiQC takes its name from there.
+    let mut files = vec![(format!("{folder}/"), Vec::new())];
+    for name in ["summary.txt", "fastqc_data.txt"] {
+        files.push((format!("{folder}/{name}"), std::fs::read(dir.join(name))?));
+    }
+    let files: Vec<_> = files.iter().map(|(name, data)| (name.as_str(), &data[..])).collect();
+    std::fs::write(dir.with_file_name(format!("{folder}.zip")), bmb_io::zip::archive(&files)?)
 }
 
 /// Connect the trimmer to STAR. Read pairs wait in memory, or in the file at `spill`.
@@ -713,6 +726,12 @@ mod tests {
             let dir = scratch.0.join(dir);
             write_fastqc(rx, "a.fastq", &dir).unwrap();
             assert_eq!(dir.join("fastqc_data.txt").exists(), complete);
+            let zip = fs::read(dir.with_extension("zip"));
+            assert_eq!(zip.is_ok(), complete);
+            if let Ok(zip) = zip {
+                // The first entry is the empty folder, so the next header follows its name.
+                assert_eq!(&zip[30..43], b"complete/PK\x03\x04");
+            }
         }
     }
 

@@ -88,11 +88,12 @@ impl Encoder {
                 raw_start: 0,
                 raw_end: 0,
                 score: a.score.unwrap_or(0),
+                has_score: a.score.is_some(),
                 hi: a.hi,
             });
         }
         placements(&self.records, None, &mut self.consumed, &mut self.hits);
-        tally.add(&self.hits);
+        tally.add(&self.hits, &self.records);
         encode(&mut self.hits, words);
         Ok(())
     }

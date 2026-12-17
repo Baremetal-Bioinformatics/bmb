@@ -12,6 +12,7 @@ pub mod r_fmt;
 pub mod ref_prep;
 pub mod rseqc;
 pub mod tximport;
+pub mod summarized_experiment;
 
 use std::io;
 use std::path::Path;

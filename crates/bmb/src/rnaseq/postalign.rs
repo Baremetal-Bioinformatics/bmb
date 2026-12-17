@@ -1,8 +1,10 @@
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use bmb_count::{Annotation, CountOptions, FeatureCountsAccumulator};
 use bmb_io::bam::{self, Header, RecordSet, RecordView};
@@ -21,7 +23,9 @@ use bmb_rnaseq_qc::rseqc::{DEFAULT_SATURATION_SEED, RseqcBedModel, RseqcConfig};
 use bmb_rnaseq_qc::{RnaseqBamQc, RnaseqBamQcConfig};
 use rayon::prelude::*;
 
+mod fanout;
 mod indexed_bam;
+use fanout::{Each, Encoded, Fanout};
 use indexed_bam::IndexedBam;
 
 pub(super) struct QcReference {
@@ -115,14 +119,19 @@ impl<'a> Pipeline<'a> {
         let order = sort_order(&genomic, pool)?;
         let header = sorted_header(genomic.header.clone())?;
 
-        let mut encoded = Vec::with_capacity(genomic.bytes() + 256);
-        header.write(&mut encoded)?;
         let mut stats = SamtoolsStats::new(&header);
-        for (_, i) in order {
-            let raw = genomic.record(i);
-            stats.add(raw, RecordView::new(raw)?)?;
-            bam::write_raw_record(&mut encoded, raw)?;
-        }
+        let encoded = thread::scope(|scope| {
+            let stats = scope.spawn(|| {
+                order.iter().try_for_each(|&(_, i)| {
+                    let raw = genomic.record(i);
+                    stats.add(raw, RecordView::new(raw)?)
+                })
+            });
+            let encoded = pool.install(|| encode_in_order(&header, &genomic, &order));
+            stats.join().expect("samtools stats thread panicked")?;
+            encoded
+        })?;
+        drop(order);
         drop(genomic);
         stats.write(
             &self.root.join("samtools_stats"),
@@ -138,9 +147,19 @@ impl<'a> Pipeline<'a> {
         let mut writer = StreamWriter::create(&sorted, self.threads)?;
         header.write(&mut writer)?;
         let mut stats = SamtoolsStats::new(&header);
-        shards.merge(|raw| {
-            stats.add(raw, RecordView::new(raw)?)?;
-            bam::write_raw_record(&mut writer, raw)
+        let mut fanout = Fanout::new(self.threads);
+        fanout.add("sorted spill", Encoded(&mut writer));
+        fanout.add("samtools stats", Each(|raw: &[u8], rec: RecordView<'_>| stats.add(raw, rec)));
+        fanout.run_stream(|emit| {
+            let mut batch = Vec::new();
+            shards.merge(|raw| {
+                bam::write_raw_record(&mut batch, raw)?;
+                if batch.len() >= MERGE_BATCH_BYTES {
+                    emit(&mut batch)?;
+                }
+                Ok(())
+            })?;
+            emit(&mut batch)
         })?;
         writer.finish()?;
         stats.write(
@@ -181,14 +200,9 @@ impl<'a> Pipeline<'a> {
         let options = self.mark_options(vec![sorted]);
         let compat = MarkdupCompat::Picard350;
         let header = files_header_with_compat(&options, compat)?;
-        self.write_records(&header, reference, strand, |consume| {
-            let mut raw = Vec::new();
-            mark_files_stream_only_with_compat(&options, compat, |batch| {
-                let mut input = batch.as_slice();
-                while bam::read_raw_record(&mut input, &mut raw)? {
-                    consume(&raw)?;
-                }
-                Ok(())
+        self.write_records(&header, reference, strand, |fanout| {
+            fanout.run_stream(|emit| {
+                mark_files_stream_only_with_compat(&options, compat, emit).map(|_| ())
             })?;
             fs::remove_file(&options.inputs[0])
         })
@@ -201,11 +215,8 @@ impl<'a> Pipeline<'a> {
         strand: u8,
     ) -> io::Result<()> {
         let header = marked.header.clone();
-        self.write_records(&header, reference, strand, move |consume| {
-            for i in 0..marked.len() {
-                consume(marked.record(i))?;
-            }
-            Ok(())
+        self.write_records(&header, reference, strand, move |fanout| {
+            fanout.run_set(&marked)
         })
     }
 
@@ -214,7 +225,7 @@ impl<'a> Pipeline<'a> {
         header: &Header,
         reference: Option<&QcReference>,
         strand: u8,
-        records: impl FnOnce(&mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()>,
+        feed: impl FnOnce(Fanout<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut bam = IndexedBam::create(&self.root.join(&self.bam_name), self.threads)?;
         header.write(&mut bam)?;
@@ -255,21 +266,33 @@ impl<'a> Pipeline<'a> {
                 )
             })
             .transpose()?;
-        records(&mut |raw| {
-            let rec = RecordView::new(raw)?;
-            bam::write_raw_record(&mut bam, raw)?;
-            stats.add(raw, rec)?;
-            if let Some(qc) = &mut qc {
-                qc.push_record(rec)?;
-            }
-            if let Some(coverage) = &mut stranded {
+        let mut fanout = Fanout::new(self.threads);
+        fanout.add("BAM", Encoded(&mut bam));
+        fanout.add("samtools stats", Each(|raw: &[u8], rec: RecordView<'_>| stats.add(raw, rec)));
+        if let Some(qc) = &mut qc {
+            let (coverage, rseqc, dupradar) = qc.consumers();
+            fanout.add("RSeQC", Each(|_: &[u8], rec: RecordView<'_>| rseqc.push_record(rec)));
+            fanout.add("dupRadar", Each(|_: &[u8], rec: RecordView<'_>| {
+                dupradar.push_record(rec);
+                Ok(())
+            }));
+            fanout.add("coverage", Each(|_: &[u8], rec: RecordView<'_>| {
+                coverage.push_record(rec);
+                Ok(())
+            }));
+        }
+        if let Some(coverage) = &mut stranded {
+            fanout.add("stranded coverage", Each(|_: &[u8], rec: RecordView<'_>| {
                 coverage[coverage_strand(rec.flag(), strand)].push_record(rec);
-            }
-            if let Some(counts) = &mut counts {
-                counts.add_record_view(&rec)?;
-            }
-            Ok(())
-        })?;
+                Ok(())
+            }));
+        }
+        if let Some(counts) = &mut counts {
+            fanout.add("featureCounts", Each(|_: &[u8], rec: RecordView<'_>| {
+                counts.add_record_view(&rec)
+            }));
+        }
+        feed(fanout)?;
         bam.finish(&self.root.join(format!("{}.bai", self.bam_name)))?;
         stats.write(
             &self.root.join("samtools_stats"),
@@ -343,9 +366,17 @@ impl<'a> Pipeline<'a> {
     }
 }
 
+/// Merged records handed to the sorted spill's consumers at a time.
+const MERGE_BATCH_BYTES: usize = 4 << 20;
+
+/// Shards sorted and written behind the aligner. Each holds up to `limit`
+/// bytes of records, so this also bounds the memory they add.
+const SHARD_WRITERS: usize = 3;
+
 pub(super) struct Shards {
     dir: PathBuf,
     paths: Vec<PathBuf>,
+    writers: VecDeque<JoinHandle<io::Result<()>>>,
     pub(super) limit: usize,
 }
 
@@ -354,32 +385,56 @@ impl Shards {
         Self {
             dir: dir.to_owned(),
             paths: Vec::new(),
+            writers: VecDeque::new(),
             limit,
         }
     }
 
+    /// Queue the records in `bytes`, a header and the records after it, as the
+    /// next shard, and leave only the header there. An error from an earlier
+    /// shard's writer can surface here or in [`Self::wait`].
     pub(super) fn flush(
         &mut self,
         header: &Header,
         bytes: &mut Vec<u8>,
-        pool: &rayon::ThreadPool,
+        pool: &Arc<rayon::ThreadPool>,
     ) -> io::Result<()> {
-        let set = RecordSet::from_stream(std::mem::take(bytes))?;
-        if !set.is_empty() {
-            let order = sort_order(&set, pool)?;
-            let path = self.dir.join(format!("genomic.{}.bin", self.paths.len()));
-            let mut writer = BufWriter::with_capacity(1 << 20, File::create(&path)?);
-            header.write(&mut writer)?;
-            for (_, i) in order {
-                bam::write_raw_record(&mut writer, set.record(i))?;
-            }
-            writer.flush()?;
-            self.paths.push(path);
+        let data = std::mem::take(bytes);
+        header.write(bytes)?;
+        if data.len() == bytes.len() {
+            return Ok(());
         }
-        header.write(bytes)
+        while self.writers.len() >= SHARD_WRITERS {
+            self.wait_oldest()?;
+        }
+        let path = self.dir.join(format!("genomic.{}.bin", self.paths.len()));
+        self.paths.push(path.clone());
+        let pool = Arc::clone(pool);
+        let writer = thread::Builder::new()
+            .name("star-shard".into())
+            .spawn(move || write_shard(&path, data, &pool))?;
+        self.writers.push_back(writer);
+        Ok(())
     }
 
-    fn merge(self, mut visit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    fn wait_oldest(&mut self) -> io::Result<()> {
+        self.writers.pop_front().map_or(Ok(()), |writer| {
+            writer
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("a shard writer panicked")))
+        })
+    }
+
+    /// Wait until every queued shard is on disk.
+    pub(super) fn wait(&mut self) -> io::Result<()> {
+        while !self.writers.is_empty() {
+            self.wait_oldest()?;
+        }
+        Ok(())
+    }
+
+    fn merge(mut self, mut visit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        self.wait()?;
         let mut cursors = self
             .paths
             .iter()
@@ -404,11 +459,64 @@ impl Shards {
             }
         }
         drop(cursors);
-        for path in self.paths {
+        for path in &self.paths {
             fs::remove_file(path)?;
         }
         Ok(())
     }
+}
+
+impl Drop for Shards {
+    /// After an error, let the writers finish before the scratch directory goes.
+    fn drop(&mut self) {
+        for writer in self.writers.drain(..) {
+            let _ = writer.join();
+        }
+    }
+}
+
+fn write_shard(path: &Path, data: Vec<u8>, pool: &rayon::ThreadPool) -> io::Result<()> {
+    let set = RecordSet::from_stream(data)?;
+    let order = sort_order(&set, pool)?;
+    let mut writer = BufWriter::with_capacity(1 << 20, File::create(path)?);
+    set.header.write(&mut writer)?;
+    for (_, i) in order {
+        bam::write_raw_record(&mut writer, set.record(i))?;
+    }
+    writer.flush()
+}
+
+/// `header`, then `set`'s records in `order`, as one uncompressed BAM stream.
+fn encode_in_order(
+    header: &Header,
+    set: &RecordSet,
+    order: &[(u64, usize)],
+) -> io::Result<Vec<u8>> {
+    const CHUNK: usize = 1 << 14;
+    let mut head = Vec::new();
+    header.write(&mut head)?;
+    let sizes: Vec<usize> = order
+        .par_chunks(CHUNK)
+        .map(|chunk| chunk.iter().map(|&(_, i)| 4 + set.record(i).len()).sum())
+        .collect();
+    let mut encoded = vec![0; head.len() + sizes.iter().sum::<usize>()];
+    let (start, mut rest) = encoded.split_at_mut(head.len());
+    start.copy_from_slice(&head);
+    let mut parts = Vec::with_capacity(sizes.len());
+    for size in sizes {
+        let (part, after) = rest.split_at_mut(size);
+        parts.push(part);
+        rest = after;
+    }
+    parts
+        .into_par_iter()
+        .zip(order.par_chunks(CHUNK))
+        .try_for_each(|(mut part, chunk)| {
+            chunk
+                .iter()
+                .try_for_each(|&(_, i)| bam::write_raw_record(&mut part, set.record(i)))
+        })?;
+    Ok(encoded)
 }
 
 fn sort_order(genomic: &RecordSet, pool: &rayon::ThreadPool) -> io::Result<Vec<(u64, usize)>> {

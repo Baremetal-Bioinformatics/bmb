@@ -5,6 +5,7 @@ use std::io::{self, BufRead, BufReader};
 use std::num::NonZeroUsize;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -195,10 +196,12 @@ impl Args {
                 .unwrap_or_else(|| NonZeroUsize::new(if use_gpu { 65536 } else { 16384 }).unwrap()),
             wavefront: backend.as_ref().map(|gpu| gpu as &dyn WaveSeedBatcher),
         };
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .map_err(io::Error::other)?;
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .map_err(io::Error::other)?,
+        );
 
         let root = self.outdir.join("star_salmon");
         let log_dir = root.join("log");

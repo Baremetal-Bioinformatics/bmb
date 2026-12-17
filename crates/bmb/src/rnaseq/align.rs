@@ -1,5 +1,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bmb_io::bam::{self, Header, RecordSet, RecordView};
 
@@ -18,7 +19,7 @@ use rayon::prelude::*;
 use super::postalign::Shards;
 
 pub(super) struct Sink<'a> {
-    pool: &'a rayon::ThreadPool,
+    pool: &'a Arc<rayon::ThreadPool>,
     debug: Option<(DiskBamSink, PathBuf)>,
     genomic: Vec<u8>,
     spill: Option<Shards>,
@@ -29,7 +30,12 @@ pub(super) struct Sink<'a> {
 }
 
 impl<'a> Sink<'a> {
-    pub(super) fn new(pool: &'a rayon::ThreadPool, root: &Path, sample: &str, emit: bool) -> Self {
+    pub(super) fn new(
+        pool: &'a Arc<rayon::ThreadPool>,
+        root: &Path,
+        sample: &str,
+        emit: bool,
+    ) -> Self {
         Self {
             pool,
             debug: emit.then(|| {
@@ -159,6 +165,7 @@ impl AlignOutputSink for Sink<'_> {
         }
         if let (Some(spill), Some(header)) = (&mut self.spill, &self.genomic_header) {
             spill.flush(header, &mut self.genomic, self.pool)?;
+            spill.wait()?;
             self.genomic = Vec::new();
         }
         if let Some((sink, _)) = &mut self.debug {

@@ -595,6 +595,12 @@ fn paired_end_libraries_match_the_bam_path_bit_for_bit() {
     let fx = Fixture::new("pe-isr", &records);
     let s = sink(&groups(&records), LENGTHS.len());
     assert_eq!(s.detected_library_type(), Some(LibraryType::Isr));
+    let formats = s.unique_pair_formats();
+    let (sense, antisense) =
+        (formats[LibraryType::Isf as usize], formats[LibraryType::Isr as usize]);
+    let bias = s.strand_mapping_bias().unwrap();
+    assert_eq!(bias, sense as f64 / (sense + antisense) as f64);
+    assert!(bias < 0.5);
     assert!(s.unique_pair_formats()[LibraryType::Isr as usize] > 1000);
     for (lib, prior) in [
         ("ISR", 0.0),
@@ -620,6 +626,12 @@ fn isf_oriented_auto_detection_matches() {
     let fx = Fixture::new("pe-isf", &records);
     let s = sink(&groups(&records), LENGTHS.len());
     assert_eq!(s.detected_library_type(), Some(LibraryType::Isf));
+    let formats = s.unique_pair_formats();
+    let (sense, antisense) =
+        (formats[LibraryType::Isf as usize], formats[LibraryType::Isr as usize]);
+    let bias = s.strand_mapping_bias().unwrap();
+    assert_eq!(bias, sense as f64 / (sense + antisense) as f64);
+    assert!(bias > 0.5);
     for (lib, prior) in [("A", 0.0), ("ISF", 0.0), ("IU", 0.01)] {
         check_library(&fx, &records, lib, prior);
     }

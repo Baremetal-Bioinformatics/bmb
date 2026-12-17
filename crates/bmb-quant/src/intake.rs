@@ -248,6 +248,13 @@ impl FragmentSink {
         crate::library::detect(&self.tally.detection)
     }
 
+    /// Salmon's `strand_mapping_bias` for `--libType A`: the sense share of the
+    /// unique proper pairs in the detected orientation. `None` without any.
+    pub fn strand_mapping_bias(&self) -> Option<f64> {
+        let detected = self.detected_library_type()?;
+        Some(detected.summary(&self.tally.detection).2)
+    }
+
     pub(crate) fn into_parts(self) -> (Fragments, Tally) {
         (self.fragments, self.tally)
     }

@@ -31,6 +31,38 @@ pub struct WindowAlign {
     pub sj_a: u64,
 }
 
+/// Load the index entries that windows and stitching will read for these seeds.
+///
+/// Nearly all of them miss the caches. Stitching would wait for one at a time,
+/// but the processor fetches many at once from a loop that does nothing else.
+pub(crate) fn warm_index<'a>(
+    index: &StarIndex,
+    seeds: impl IntoIterator<Item = &'a SeedPiece>,
+    starts: &mut Vec<usize>,
+) {
+    /// Seeds with more places than this rarely get stitched in all of them.
+    const PLACES: u64 = 4;
+    starts.clear();
+    for piece in seeds {
+        for i_sa in piece.sa_start..=piece.sa_end.min(piece.sa_start + PLACES - 1) {
+            let place = index.sa.get(i_sa);
+            let start = place & index.g_strand_mask;
+            let length = piece.length as u64;
+            starts.push(if place >> index.g_strand_bit == 0 {
+                start as usize
+            } else {
+                index.n_genome.saturating_sub(length + start) as usize
+            });
+        }
+    }
+    let genome = index.genome();
+    let mut bases = 0u8;
+    for &start in &*starts {
+        bases ^= genome.get(start).copied().unwrap_or_default();
+    }
+    std::hint::black_box(bases);
+}
+
 /// Reusable per-thread workspace for window binning and seed assignment.
 pub struct WindowWorkspace {
     /// `win_bin[strand][bin]` -> window index or `WIN_BIN_MAX`.

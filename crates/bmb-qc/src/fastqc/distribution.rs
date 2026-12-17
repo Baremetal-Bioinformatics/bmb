@@ -28,7 +28,7 @@ impl Gc {
         if n == 0 {
             return;
         }
-        let gc = seq[..n].iter().filter(|&&b| b == b'G' || b == b'C').count();
+        let gc = seq[..n].iter().filter(|&&b| matches!(b & !0x20, b'G' | b'C')).count();
         let model = self.models.entry(n).or_insert_with(|| {
             let mut claims = [0u32; 101];
             let bounds = |pos: usize| {

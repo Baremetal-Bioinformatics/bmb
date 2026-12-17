@@ -1,55 +1,26 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
-use std::sync::mpsc::{Receiver, Sender, channel};
 
-use bmb_io::bgzf::{BlockInfo, ParallelBgzfWriter, Profile};
+use bmb_io::bgzf::{BlockInfo, BlockOutput, ParallelBgzfWriter};
 use bmb_io::samtools_bai::StreamBaiBuilder;
 
-/// Pairs the writer's compressed member lengths with the same uncompressed
-/// blocks. ParallelBgzfWriter emits members in input order, so the BAI
-/// builder gets real file offsets without reading the BAM back or inflating it.
-pub(super) struct IndexedBam {
-    bgzf: ParallelBgzfWriter<IndexedOutput>,
-    payloads: Sender<Vec<u8>>,
-    block: Vec<u8>,
-}
-
-const BLOCK_PAYLOAD: usize = Profile::HTSJDK.block_payload;
+/// A BAM file whose index is built from the blocks as they are written, so without reading
+/// the file back or inflating it.
+pub(super) struct IndexedBam(ParallelBgzfWriter<IndexedOutput>);
 
 impl IndexedBam {
     pub(super) fn create(path: &Path, threads: usize) -> io::Result<Self> {
-        let (payloads, rx) = channel();
         let output = IndexedOutput {
             file: BufWriter::with_capacity(1 << 20, File::create(path)?),
-            payloads: rx,
             offset: 0,
             index: StreamBaiBuilder::new(),
         };
-        Ok(Self {
-            bgzf: ParallelBgzfWriter::for_bam(output, threads),
-            payloads,
-            block: Vec::with_capacity(BLOCK_PAYLOAD),
-        })
+        Ok(Self(ParallelBgzfWriter::for_bam(output, threads)))
     }
 
-    fn commit_block(&mut self) -> io::Result<()> {
-        // BGZF's bounded compression queue limits pending payloads. Send
-        // after write_all accepts the bytes, when its compression worker
-        // can already be waiting for the matching payload.
-        self.bgzf.write_all(&self.block)?;
-        let block = std::mem::replace(&mut self.block, Vec::with_capacity(BLOCK_PAYLOAD));
-        self.payloads
-            .send(block)
-            .map_err(|_| io::Error::other("BAM index writer stopped"))
-    }
-
-    pub(super) fn finish(mut self, bai: &Path) -> io::Result<()> {
-        if !self.block.is_empty() {
-            self.commit_block()?;
-        }
-        drop(self.payloads);
-        let output = self.bgzf.finish()?;
+    pub(super) fn finish(self, bai: &Path) -> io::Result<()> {
+        let output = self.0.finish()?;
         let mut file = BufWriter::new(File::create(bai)?);
         output.index.write_finish(&mut file)?;
         file.flush()
@@ -58,63 +29,34 @@ impl IndexedBam {
 
 impl Write for IndexedBam {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let n = bytes.len().min(BLOCK_PAYLOAD - self.block.len());
-        self.block.extend_from_slice(&bytes[..n]);
-        if self.block.len() == BLOCK_PAYLOAD {
-            self.commit_block()?;
-        }
-        Ok(n)
+        self.0.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        // Flush the downstream completed blocks without changing the block
-        // boundaries. The final partial block is submitted only in finish.
-        self.bgzf.flush()
+        self.0.flush()
     }
 }
 
 struct IndexedOutput {
     file: BufWriter<File>,
-    payloads: Receiver<Vec<u8>>,
     offset: u64,
     index: StreamBaiBuilder,
 }
 
-impl Write for IndexedOutput {
-    fn write(&mut self, member: &[u8]) -> io::Result<usize> {
-        // ParallelBgzfWriter supplies one complete member per write_all.
-        let len = member.len();
-        let footer = member
-            .get(len.saturating_sub(4)..)
-            .and_then(|v| v.try_into().ok())
-            .ok_or_else(|| io::Error::other("BGZF writer supplied a truncated member"))?;
-        let isize = u32::from_le_bytes(footer);
-        let payload = if isize == 0 {
-            Vec::new()
-        } else {
-            self.payloads
-                .recv()
-                .map_err(|_| io::Error::other("missing uncompressed BAM block"))?
+impl BlockOutput for IndexedOutput {
+    fn block(&mut self, member: &[u8], payload: &[u8]) -> io::Result<()> {
+        let block = BlockInfo {
+            coffset: self.offset,
+            csize: member.len() as u32,
+            isize: payload.len() as u32,
         };
-        if payload.len() != isize as usize {
-            return Err(io::Error::other(
-                "compressed and uncompressed BAM block lengths differ",
-            ));
-        }
-        self.index.push_block(
-            BlockInfo {
-                coffset: self.offset,
-                csize: len as u32,
-                isize,
-            },
-            &payload,
-        )?;
+        self.index.push_block(block, payload)?;
         self.file.write_all(member)?;
-        self.offset += len as u64;
-        Ok(len)
+        self.offset += member.len() as u64;
+        Ok(())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn complete(&mut self) -> io::Result<()> {
         self.file.flush()
     }
 }

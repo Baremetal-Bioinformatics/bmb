@@ -37,10 +37,10 @@ struct AlignArgs {
     out_prefix: String,
     #[arg(long, default_value_t = 1)]
     threads: usize,
-    /// Use CUDA wavefront seeding.
+    /// Use GPU (CUDA or Metal) wavefront seeding.
     #[arg(long)]
     gpu: bool,
-    /// Use CUDA wavefront seeding and compare every hit with the CPU.
+    /// Use GPU wavefront seeding and compare every hit with the CPU.
     #[arg(long)]
     verify_gpu: bool,
     /// Reads or pairs per batch (defaults to 8192 on CPU and 16384 on GPU).

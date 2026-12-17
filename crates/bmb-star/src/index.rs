@@ -80,6 +80,7 @@ pub struct StarIndex {
     pub sjdb_shift_left: Vec<u8>,
     pub sjdb_shift_right: Vec<u8>,
     pub sjdb_strand: Vec<u8>,
+    sjdb_lookup: JunctionLookup,
 }
 
 impl StarIndex {
@@ -252,6 +253,7 @@ impl StarIndex {
 
         params.derive_window_params(n_genome, gp.g_chr_bin_nbits);
 
+        let sjdb_lookup = JunctionLookup::new(&sjdb_start);
         Ok(Self {
             genome_dir: genome_dir.to_path_buf(),
             version_genome: gp.version_genome,
@@ -291,7 +293,13 @@ impl StarIndex {
             sjdb_shift_left,
             sjdb_shift_right,
             sjdb_strand,
+            sjdb_lookup,
         })
+    }
+
+    /// Update the lookup of junctions after a change to `sjdb_start`.
+    pub(crate) fn sjdb_changed(&mut self) {
+        self.sjdb_lookup = JunctionLookup::new(&self.sjdb_start);
     }
 
     /// Forward genome slice `G[0..n_genome]` (without the 200-byte guards).
@@ -343,52 +351,47 @@ impl StarIndex {
         Ok(())
     }
 
-    /// Binary search `sjdb_start`/`sjdb_end` for exact `(x, y)` (`binarySearch2.cpp`).
-    /// Returns `Some(idx)` if found, `None` otherwise.
-    #[inline]
+    /// The junction with exactly this start and end, if there is one (`binarySearch2.cpp`).
+    /// No two junctions have the same start and end.
     pub fn find_sjdb(&self, x: u64, y: u64) -> Option<usize> {
-        let n = self.sjdb_n;
-        if n == 0 || x > self.sjdb_start[n - 1] || x < self.sjdb_start[0] {
-            return None;
-        }
-        let mut i1 = 0usize;
-        let mut i2 = n - 1;
-        while i2 > i1 + 1 {
-            let i3 = (i1 + i2) / 2;
-            if self.sjdb_start[i3] > x {
-                i2 = i3;
-            } else {
-                i1 = i3;
-            }
-        }
-        let i3 = if x == self.sjdb_start[i1] {
-            i1
-        } else if x == self.sjdb_start[i2] {
-            i2
-        } else {
-            return None;
-        };
+        self.sjdb_lookup.find(&self.sjdb_start, &self.sjdb_end, x, y)
+    }
+}
 
-        let mut jj = i3 as isize;
-        while jj >= 0 {
-            let u = jj as usize;
-            if x != self.sjdb_start[u] {
-                break;
-            }
-            if y == self.sjdb_end[u] {
-                return Some(u);
-            }
-            jj -= 1;
+/// Finds junctions by their start, which ascends: for every stretch of the genome, the number
+/// of junctions that start before it.
+#[derive(Default)]
+struct JunctionLookup {
+    before: Vec<u32>,
+}
+
+impl JunctionLookup {
+    /// Stretches of 4,096 bases hold a few junctions at most in nearly all of the genome.
+    const SHIFT: u32 = 12;
+
+    fn new(starts: &[u64]) -> Self {
+        debug_assert!(starts.is_sorted());
+        let Some(&last) = starts.last() else {
+            return Self::default();
+        };
+        let mut before = vec![0; (last >> Self::SHIFT) as usize + 2];
+        for start in starts {
+            before[(start >> Self::SHIFT) as usize + 1] += 1;
         }
-        for u in i3..n {
-            if x != self.sjdb_start[u] {
-                return None;
-            }
-            if y == self.sjdb_end[u] {
-                return Some(u);
-            }
+        let mut sum = 0;
+        for count in &mut before {
+            sum += *count;
+            *count = sum;
         }
-        None
+        Self { before }
+    }
+
+    fn find(&self, starts: &[u64], ends: &[u64], x: u64, y: u64) -> Option<usize> {
+        let stretch = usize::try_from(x >> Self::SHIFT).ok()?;
+        let &[from, to] = self.before.get(stretch..)?.first_chunk()?;
+        let (from, to) = (from as usize, to as usize);
+        let first = from + starts[from..to].partition_point(|&start| start < x);
+        (first..to).take_while(|&i| starts[i] == x).find(|&i| ends[i] == y)
     }
 }
 
@@ -632,6 +635,14 @@ fn load_sjdb(
         let sl: u8 = cols.next().unwrap().parse().unwrap();
         let sr: u8 = cols.next().unwrap().parse().unwrap();
         let st: u8 = cols.next().unwrap().parse().unwrap();
+        // STAR writes them in this order, and looking them up relies on it.
+        let after_last = sjdb_start.last().zip(sjdb_end.last()).is_none_or(|last| last < (&s, &e));
+        if !after_last || s >= sj_g_start {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sjdbInfo.txt: junction {s}-{e} is out of order, repeated or past the genome"),
+            ));
+        }
 
         let mut d = s - sjdb_overhang;
         let mut a = e + 1;
@@ -662,4 +673,68 @@ fn load_sjdb(
         sjdb_shift_right,
         sjdb_strand,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::JunctionLookup;
+
+    /// `binarySearch2.cpp`.
+    fn binary_search_2(starts: &[u64], ends: &[u64], x: u64, y: u64) -> Option<usize> {
+        let n = starts.len();
+        if n == 0 || x > starts[n - 1] || x < starts[0] {
+            return None;
+        }
+        let (mut i1, mut i2) = (0, n - 1);
+        while i2 > i1 + 1 {
+            let i3 = (i1 + i2) / 2;
+            if starts[i3] > x { i2 = i3 } else { i1 = i3 }
+        }
+        let at = [i1, i2].into_iter().find(|&i| starts[i] == x)?;
+        let down = (0..=at).rev().take_while(|&i| starts[i] == x).find(|&i| ends[i] == y);
+        down.or_else(|| (at..n).take_while(|&i| starts[i] == x).find(|&i| ends[i] == y))
+    }
+
+    #[test]
+    fn junction_tables_out_of_order_are_rejected() {
+        let path = std::env::temp_dir().join(format!("bmb-sjdb-info-{}", std::process::id()));
+        let load = |rows: &[(u64, u64)]| {
+            let rows: String = rows.iter().map(|(s, e)| format!("{s}\t{e}\t1\t0\t0\t1\n")).collect();
+            let n = rows.lines().count();
+            std::fs::write(&path, format!("{n}\t100\n{rows}")).unwrap();
+            super::load_sjdb(&path, 10_000).map(|table| table.0).map_err(|error| error.kind())
+        };
+        let invalid = Err(std::io::ErrorKind::InvalidData);
+        assert_eq!(load(&[(4_096, 5_000), (4_096, 5_001), (8_192, 8_300)]), Ok(3));
+        assert_eq!(load(&[(4_096, 5_000), (8_192, 8_300), (4_097, 5_000)]), invalid);
+        assert_eq!(load(&[(4_096, 5_000), (4_096, 5_000)]), invalid);
+        assert_eq!(load(&[(10_000, 10_100)]), invalid);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn junction_lookup_matches_star_s_search() {
+        let mut random = crate::transcriptome::Mt19937::new(5);
+        let mut below = |n: u64| u64::from(random.next_u32()) % n;
+        for round in 0..300 {
+            let n = [0, 1, 2, 3, 40, 900][round % 6];
+            let genome = [50, 5_000, 4_096 * 40][round / 6 % 3];
+            let mut junction = |_| {
+                let start = below(genome);
+                (start, start + below(6))
+            };
+            let mut junctions: Vec<_> = (0..n).map(&mut junction).collect();
+            junctions.sort_unstable();
+            junctions.dedup();
+            let (starts, ends): (Vec<_>, Vec<_>) = junctions.iter().copied().unzip();
+            let lookup = JunctionLookup::new(&starts);
+            let absent: Vec<_> =
+                (0..500).map(|_| below(genome + 9_000)).map(|x| (x, x + 2)).collect();
+            let far = [(u64::MAX, 0), (0, 0)];
+            for (x, y) in junctions.iter().copied().chain(absent).chain(far) {
+                let found = lookup.find(&starts, &ends, x, y);
+                assert_eq!(found, binary_search_2(&starts, &ends, x, y), "{x}-{y}");
+            }
+        }
+    }
 }

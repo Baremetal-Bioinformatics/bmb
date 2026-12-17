@@ -180,7 +180,7 @@ impl FastxPairReader {
                     let (name, read_filter) =
                         parse_read_header(&hdr0, &params.read_name_separator_char);
                     out.push(EncodedRead::encode(
-                        name,
+                        name.to_vec(),
                         read_filter,
                         is_fastq,
                         seq0,
@@ -203,7 +203,7 @@ impl FastxPairReader {
                     let (name, read_filter) =
                         parse_read_header(&hdr0, &params.read_name_separator_char);
                     out.push(EncodedRead::encode(
-                        name,
+                        name.to_vec(),
                         read_filter,
                         is_fastq,
                         seq0,
@@ -235,7 +235,8 @@ pub trait ReadBatchSource {
     /// Reset to the first read pair (called between Pass 1 and Pass 2 in `--twopassMode Basic`).
     fn rewind(&mut self) -> io::Result<()>;
 
-    /// Populate `out` with up to `max_reads` encoded reads. Returns `0` at EOF.
+    /// Replace `out` with up to `max_reads` encoded reads, which may reuse the buffers of the
+    /// reads it holds. Returns `0` at EOF.
     fn next_batch(
         &mut self,
         max_reads: usize,
@@ -308,7 +309,7 @@ impl RawReadPair {
         }
         let (name, read_filter) = parse_read_header(&self.header, &params.read_name_separator_char);
         EncodedRead::encode(
-            name,
+            name.to_vec(),
             read_filter,
             self.is_fastq,
             self.seq1,
@@ -368,6 +369,7 @@ impl ReadBatchSource for InMemoryReadPairSource {
 }
 
 /// In-memory source of pre-encoded [`EncodedRead`] records (zero re-encoding between Pass 1 and Pass 2).
+#[derive(Clone)]
 pub struct InMemoryEncodedSource {
     reads: Vec<EncodedRead>,
     cursor: usize,
@@ -404,6 +406,24 @@ impl ReadBatchSource for InMemoryEncodedSource {
     }
 }
 
+impl EncodedRead {
+    /// Replace this read with a FASTQ pair, reusing its buffers. Each mate is its sequence and
+    /// qualities.
+    pub fn set_fastq_pair(
+        &mut self,
+        header: &[u8],
+        mate0: (&[u8], &[u8]),
+        mate1: (&[u8], &[u8]),
+        params: &StarParams,
+    ) {
+        let (name, read_filter) = parse_read_header(header, &params.read_name_separator_char);
+        self.set(name, read_filter, true, mate0, Some(mate1), params);
+        for qual in &mut self.qual_raw {
+            apply_qs_conversion(qual, params.out_qs_conversion_add);
+        }
+    }
+}
+
 fn apply_qs_conversion(qual: &mut [u8], add: i32) {
     if add == 0 {
         return;
@@ -416,7 +436,7 @@ fn apply_qs_conversion(qual: &mut [u8], add: i32) {
 
 /// Parse STAR read name (without leading `@`/`>`) and Illumina QC flag (`'Y'` or `'N'`)
 /// (`ReadAlignChunk_processChunks.cpp` L114–127, `readLoad.cpp` L95–98).
-fn parse_read_header(header: &[u8], sep_chars: &[u8]) -> (Vec<u8>, u8) {
+fn parse_read_header<'a>(header: &'a [u8], sep_chars: &[u8]) -> (&'a [u8], u8) {
     // Token 1: up to first ASCII whitespace.
     let mut pos = 0usize;
     while pos < header.len() && header[pos].is_ascii_whitespace() {
@@ -460,7 +480,7 @@ fn parse_read_header(header: &[u8], sep_chars: &[u8]) -> (Vec<u8>, u8) {
         }
     }
 
-    (name.to_vec(), read_filter)
+    (name, read_filter)
 }
 
 /// Rewindable 10x v3 lane pairs, in input order. R2 alone is aligned.
@@ -529,7 +549,7 @@ impl ReadBatchSource for SoloFastqSource {
                         ));
                     }
                     let mut read =
-                        EncodedRead::encode(name, filter, true, cdna.seq, cdna.qual, None, params);
+                        EncodedRead::encode(name.to_vec(), filter, true, cdna.seq, cdna.qual, None, params);
                     read.solo_barcode = Some((barcode.seq, barcode.qual));
                     out.push(read);
                 }

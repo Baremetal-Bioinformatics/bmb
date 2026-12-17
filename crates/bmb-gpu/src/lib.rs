@@ -205,18 +205,7 @@ impl GpuHostBuf {
     /// unregistered: launches then wrap it per call (same results).
     /// The first refusal in a process prints one warning to stderr.
     pub fn register(buf: bmb_mem::HostBuf) -> Self {
-        let registered = match host_register(&buf) {
-            Ok(registered) => registered,
-            Err(err) => {
-                use std::sync::atomic::Ordering::Relaxed;
-                if matches!(err, GpuError::Metal(_)) && buf.accessible_len() > 0
-                    && !REGISTER_WARNED.swap(true, Relaxed)
-                {
-                    eprintln!("{}", register_warning(buf.accessible_len(), &err));
-                }
-                false
-            }
-        };
+        let registered = register_or_warn(&buf);
         Self { buf, registered }
     }
 
@@ -243,6 +232,39 @@ impl Drop for GpuHostBuf {
     fn drop(&mut self) {
         if self.registered {
             host_unregister(&self.buf);
+        }
+    }
+}
+
+/// Run `work` while the backend holds registrations for borrowed buffers, for an owner that
+/// cannot hand them over ([`GpuHostBuf`] owns its buffer). The fallback and warning are those of
+/// [`GpuHostBuf::register`]. No caller gets a guard that it could forget, so a registration
+/// cannot outlive its buffer.
+pub fn with_registered<R>(bufs: &[&bmb_mem::HostBuf], work: impl FnOnce() -> R) -> R {
+    struct Registered<'a>(&'a bmb_mem::HostBuf);
+
+    impl Drop for Registered<'_> {
+        fn drop(&mut self) {
+            host_unregister(self.0);
+        }
+    }
+
+    let _registered: Vec<_> =
+        bufs.iter().filter(|buf| register_or_warn(buf)).map(|buf| Registered(buf)).collect();
+    work()
+}
+
+fn register_or_warn(buf: &bmb_mem::HostBuf) -> bool {
+    match host_register(buf) {
+        Ok(registered) => registered,
+        Err(err) => {
+            use std::sync::atomic::Ordering::Relaxed;
+            if matches!(err, GpuError::Metal(_)) && buf.accessible_len() > 0
+                && !REGISTER_WARNED.swap(true, Relaxed)
+            {
+                eprintln!("{}", register_warning(buf.accessible_len(), &err));
+            }
+            false
         }
     }
 }

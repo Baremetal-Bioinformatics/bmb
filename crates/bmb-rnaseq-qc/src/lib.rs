@@ -113,6 +113,31 @@ impl<'a> RnaseqBamQc<'a> {
         Ok(())
     }
 
+    /// The three consumers, to feed on separate threads instead of through
+    /// [`Self::push_record`]. Each needs every record, in order.
+    /// `records_processed` then stays zero.
+    pub fn consumers(
+        &mut self,
+    ) -> (
+        &mut CoverageAccumulator,
+        &mut RseqcAccumulator<'a>,
+        &mut DupRadarAccumulator<'a>,
+    ) {
+        (&mut self.coverage, &mut self.rseqc, &mut self.dupradar)
+    }
+
+    /// The three consumers, to finish separately instead of through
+    /// [`Self::finish`].
+    pub fn into_consumers(
+        self,
+    ) -> (
+        CoverageAccumulator,
+        RseqcAccumulator<'a>,
+        DupRadarAccumulator<'a>,
+    ) {
+        (self.coverage, self.rseqc, self.dupradar)
+    }
+
     /// Feed a slice of raw BAM record byte buffers (without `block_size` prefix), e.g. from
     /// an in-memory resident alignment buffer.
     pub fn push_raw_records(&mut self, raw_records: &[&[u8]]) -> io::Result<()> {

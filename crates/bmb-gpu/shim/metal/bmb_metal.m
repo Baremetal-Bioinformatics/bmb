@@ -839,3 +839,103 @@ int bmb_fused_extend_launch(bmb_stream stream, const uint8_t* queries, const uin
         return NM_OK;
     }
 }
+
+// ---- STAR MMP seed search (star_seed.metal) ----
+
+enum { NM_STAR_GENOME_GUARD = 200 };
+
+// StarParams in star_seed.metal
+typedef struct {
+    uint64_t n_genome;
+    uint64_t n_sa;
+    uint64_t sa_word_bits;
+    uint64_t sa_bit_mask;
+    uint64_t sai_word_bits;
+    uint64_t sai_bit_mask;
+    uint64_t sai_nbases;
+    uint64_t sai_n_mask;
+    uint64_t g_strand_bit;
+    uint64_t g_strand_mask;
+    uint64_t seed_multimap_nmax;
+    uint64_t reads_len;
+    uint64_t sa_first_bit;
+    uint64_t sai_first_bit;
+} nm_star_params;
+
+// nm_bind for a packed array that may start at any byte: binds from the
+// 8-byte boundary below p, and *first_bit is p's bit offset from there.
+static id<MTLBuffer> nm_bind_packed(nm_context* ctx, const uint8_t* p, size_t n, NSUInteger* offset,
+                                    uint64_t* first_bit) {
+    const size_t skew = (uintptr_t)p & 7;
+    *first_bit = 8 * skew;
+    return nm_bind(ctx, p - skew, n + skew, offset);
+}
+
+int bmb_star_seed_search_launch(bmb_stream stream, const bmb_star_index* index,
+                                  const uint8_t* reads, size_t reads_len,
+                                  const bmb_star_seed_query* queries, uint32_t n,
+                                  bmb_star_seed_hit* out, bmb_ticket* ticket) {
+    if (!ticket || !stream) return NM_INVALID;
+    *ticket = NULL;
+    if (n == 0) return NM_OK;
+    if (!index || !reads || !queries || !out) return NM_INVALID;
+    const size_t start_bytes = (size_t)(index->sai_nbases + 1) * sizeof(uint64_t);
+    if (index->n_sa == 0 || start_bytes > 4096) return NM_INVALID;  // setBytes' limit
+    @autoreleasepool {
+        nm_context* ctx = nm_get();
+        if (ctx->status) return ctx->status;
+        static id<MTLComputePipelineState> pso;
+        static dispatch_once_t once;
+        static int pso_status;
+        dispatch_once(&once, ^{
+            pso = nm_pipeline(ctx, @"star_seed", &pso_status);
+        });
+        if (pso_status) return pso_status;
+
+        nm_star_params params = {
+            .n_genome = index->n_genome,
+            .n_sa = index->n_sa,
+            .sa_word_bits = index->sa_word_bits,
+            .sa_bit_mask = index->sa_bit_mask,
+            .sai_word_bits = index->sai_word_bits,
+            .sai_bit_mask = index->sai_bit_mask,
+            .sai_nbases = index->sai_nbases,
+            .sai_n_mask = index->sai_n_mask,
+            .g_strand_bit = index->g_strand_bit,
+            .g_strand_mask = index->g_strand_mask,
+            .seed_multimap_nmax = index->seed_multimap_nmax,
+            .reads_len = reads_len,
+        };
+        const size_t sa_bytes = (size_t)(((index->n_sa - 1) * index->sa_word_bits) >> 3) + 8;
+        NSUInteger o_genome = 0, o_sa = 0, o_sai = 0, o_reads = 0, o_queries = 0, o_out = 0;
+        id<MTLBuffer> b_genome = nm_bind(
+            ctx, index->genome, (size_t)index->n_genome + 2 * NM_STAR_GENOME_GUARD, &o_genome);
+        id<MTLBuffer> b_sa =
+            nm_bind_packed(ctx, index->sa_data, sa_bytes, &o_sa, &params.sa_first_bit);
+        id<MTLBuffer> b_sai = nm_bind_packed(ctx, index->sai_data, index->sai_length_byte, &o_sai,
+                                             &params.sai_first_bit);
+        id<MTLBuffer> b_reads = nm_bind(ctx, reads, reads_len, &o_reads);
+        id<MTLBuffer> b_queries = nm_bind(ctx, queries, (size_t)n * sizeof(*queries), &o_queries);
+        id<MTLBuffer> b_out = nm_bind(ctx, out, (size_t)n * sizeof(*out), &o_out);
+        if (!b_genome || !b_sa || !b_sai || !b_reads || !b_queries || !b_out) return NM_WRAP;
+
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)stream;
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!cmd || !enc) return NM_COMMAND;
+        [enc setComputePipelineState:pso];
+        [enc setBytes:&params length:sizeof params atIndex:0];
+        [enc setBytes:index->sai_start length:start_bytes atIndex:1];
+        [enc setBuffer:b_genome offset:o_genome atIndex:2];
+        [enc setBuffer:b_sa offset:o_sa atIndex:3];
+        [enc setBuffer:b_sai offset:o_sai atIndex:4];
+        [enc setBuffer:b_reads offset:o_reads atIndex:5];
+        [enc setBuffer:b_queries offset:o_queries atIndex:6];
+        [enc setBuffer:b_out offset:o_out atIndex:7];
+        const NSUInteger width = MIN((NSUInteger)128, pso.maxTotalThreadsPerThreadgroup);
+        [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+        [enc endEncoding];
+        *ticket = nm_commit(cmd);
+        return NM_OK;
+    }
+}

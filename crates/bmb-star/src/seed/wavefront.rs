@@ -9,14 +9,14 @@ use bmb_gpu::{
 use bmb_mem::HostBuf;
 
 use super::{
-    CpuSeedBatcher, EncodedRead, SeedResult, SplitPiece, mmp_search_single, quality_split_into,
+    CpuSeedBatcher, EncodedRead, SeedHit, SeedResult, SplitPiece, mmp_search_single, quality_split_into,
     seed_multiplicity,
 };
 use crate::index::StarIndex;
 use crate::params::{GENOME_GUARD_LEN, StarParams};
 
 /// Batch storage shared by every wave. Each offset points to a read's
-/// `Read1[0]`. The CUDA kernel computes complementary bases on demand.
+/// `Read1[0]`. The GPU kernel computes complementary bases on demand.
 pub struct WaveReadBatch<'a> {
     reads: &'a [EncodedRead],
     offsets: &'a [u64],
@@ -47,6 +47,18 @@ pub trait WaveSeedBatcher: Send + Sync {
         queries: &[StarSeedQuery],
         hits: &mut [StarSeedHit],
     ) -> Result<f32, GpuError>;
+
+    /// The index storage the device reads, to register for a whole mapping pass.
+    fn index_buffers<'a>(&self, _index: &'a StarIndex) -> Vec<&'a HostBuf> {
+        Vec::new()
+    }
+
+    /// Batches worth seeding at once, each on its own thread. Scheduling and
+    /// applying a wave is single-threaded, so one thread can leave the device
+    /// idle between waves.
+    fn workers(&self) -> usize {
+        1
+    }
 }
 
 impl WaveSeedBatcher for CpuSeedBatcher {
@@ -92,17 +104,19 @@ impl CpuSeedBatcher {
     }
 }
 
-/// Execute STAR MMP queries on the CUDA device using the active host index slices.
+/// Execute STAR MMP queries on the GPU (CUDA or Metal) using the active host index slices.
 #[derive(Debug)]
-pub struct GpuSeedBatcher(());
+pub struct GpuSeedBatcher {
+    max_buffer_bytes: usize,
+}
 
 impl GpuSeedBatcher {
-    /// Probe the CUDA device before opening input or producing alignment output.
+    /// Probe the device before opening input or producing alignment output.
     pub fn new() -> io::Result<Self> {
-        if !cfg!(feature = "cuda") {
+        if !cfg!(any(feature = "cuda", feature = "metal")) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "STAR GPU seeding requires a build with --features cuda",
+                "STAR GPU seeding requires a build with --features cuda or --features metal",
             ));
         }
         let device = device_info(0).map_err(seed_backend_error)?;
@@ -112,7 +126,7 @@ impl GpuSeedBatcher {
                 "STAR GPU seeding requires CUDA pageable host memory access",
             ));
         }
-        Ok(Self(()))
+        Ok(Self { max_buffer_bytes: device.max_buffer_bytes })
     }
 }
 
@@ -125,6 +139,12 @@ impl WaveSeedBatcher for GpuSeedBatcher {
         queries: &[StarSeedQuery],
         hits: &mut [StarSeedHit],
     ) -> Result<f32, GpuError> {
+        // The device maps the suffix array, the largest part of the index, as one buffer.
+        if index.sa.as_bytes().len() > self.max_buffer_bytes {
+            return Err(GpuError::InvalidInput(
+                "the STAR index is too large for this GPU; use --no-gpu",
+            ));
+        }
         let view = StarIndexGpuView {
             genome: &index.genome_raw()[..index.n_genome as usize + 2 * GENOME_GUARD_LEN],
             n_genome: index.n_genome,
@@ -148,9 +168,18 @@ impl WaveSeedBatcher for GpuSeedBatcher {
         }
         Ok(elapsed)
     }
+
+    fn index_buffers<'a>(&self, index: &'a StarIndex) -> Vec<&'a HostBuf> {
+        vec![index.genome_host_buf(), index.sa.host_buf(), index.sa_i.host_buf()]
+    }
+
+    fn workers(&self) -> usize {
+        // Measured on an M5 Ultra only.
+        if cfg!(feature = "metal") { 4 } else { 1 }
+    }
 }
 
-/// Compare every CUDA hit to the CPU before allowing the wavefront to advance.
+/// Compare every GPU hit to the CPU before allowing the wavefront to advance.
 #[derive(Debug)]
 pub struct VerifyingGpuSeedBatcher(pub GpuSeedBatcher);
 
@@ -174,6 +203,14 @@ impl WaveSeedBatcher for VerifyingGpuSeedBatcher {
             );
         }
         Ok(kernel_ms)
+    }
+
+    fn index_buffers<'a>(&self, index: &'a StarIndex) -> Vec<&'a HostBuf> {
+        self.0.index_buffers(index)
+    }
+
+    fn workers(&self) -> usize {
+        self.0.workers()
     }
 }
 
@@ -269,30 +306,11 @@ impl WaveSeedWorkspace {
             self.offsets.push(offset as u64);
             offset = end;
 
-            let result = &mut self.results[i];
             let state = &mut self.states[i];
-            result.clear();
-            result.longest_good_run = quality_split_into(
-                &read.read1[0],
-                params.max_n_split,
-                params.seed_split_min,
-                &mut state.splits,
-            );
-            result.n_split = state.splits.len();
-            let start_lmax = params.seed_search_start_lmax.min(
-                (params.seed_search_start_lmax_over_lread * read.l_read.saturating_sub(1) as f64)
-                    as usize,
-            );
+            state.begin_read(read, params, &mut self.results[i])?;
             if !state.splits.is_empty() {
-                if params.seed_search_start_lmax > 0 && start_lmax == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "STAR seedSearchStartLmax resolves to zero for a read with seed pieces",
-                    ));
-                }
                 self.active.push(i);
             }
-            state.reset(start_lmax);
         }
 
         let batch = WaveReadBatch {
@@ -375,10 +393,10 @@ struct PendingSearch {
 }
 
 #[derive(Clone, Copy)]
-struct ScheduledSearch {
-    shift: usize,
-    len: usize,
-    i_dir: u8,
+pub(super) struct ScheduledSearch {
+    pub(super) shift: usize,
+    pub(super) len: usize,
+    pub(super) i_dir: u8,
     i_frag: u8,
     stride: usize,
     capped: bool,
@@ -395,7 +413,7 @@ impl ScheduledSearch {
 }
 
 #[derive(Default)]
-struct ReadSeedState {
+pub(super) struct ReadSeedState {
     splits: Vec<SplitPiece>,
     start_lmax: usize,
     split_idx: usize,
@@ -408,6 +426,48 @@ struct ReadSeedState {
 }
 
 impl ReadSeedState {
+    /// Split a read and go to its first search. Clears `out`.
+    pub(super) fn begin_read(
+        &mut self,
+        read: &EncodedRead,
+        params: &StarParams,
+        out: &mut SeedResult,
+    ) -> io::Result<()> {
+        out.clear();
+        out.longest_good_run = quality_split_into(
+            &read.read1[0],
+            params.max_n_split,
+            params.seed_split_min,
+            &mut self.splits,
+        );
+        out.n_split = self.splits.len();
+        let start_lmax = params.seed_search_start_lmax.min(
+            (params.seed_search_start_lmax_over_lread * read.l_read.saturating_sub(1) as f64)
+                as usize,
+        );
+        if !self.splits.is_empty() && params.seed_search_start_lmax > 0 && start_lmax == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "STAR seedSearchStartLmax resolves to zero for a read with seed pieces",
+            ));
+        }
+        self.reset(start_lmax);
+        Ok(())
+    }
+
+    /// [`Self::apply_hits`] for an index without gaps between suffixes.
+    pub(super) fn apply_hit(
+        &mut self,
+        search: ScheduledSearch,
+        hit: SeedHit,
+        params: &StarParams,
+        out: &mut SeedResult,
+    ) -> io::Result<()> {
+        let SeedHit { sa_start, sa_end, max_len } = hit;
+        let hit = StarSeedHit { sa_start, sa_end, max_len, mult_overflow: 0 };
+        self.apply_hits(search, &[hit], params, out)
+    }
+
     fn reset(&mut self, start_lmax: usize) {
         self.start_lmax = start_lmax;
         self.split_idx = 0;
@@ -429,7 +489,7 @@ impl ReadSeedState {
         }
     }
 
-    fn next_search(&mut self, params: &StarParams) -> Option<ScheduledSearch> {
+    pub(super) fn next_search(&mut self, params: &StarParams) -> Option<ScheduledSearch> {
         while let Some(sp) = self.splits.get(self.split_idx) {
             let stride = self.stride;
             let start = self.i_start * stride;

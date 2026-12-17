@@ -318,6 +318,57 @@ mod tests {
     };
     use std::io::Write;
     #[test]
+    fn without_duplicates_matches_the_records_before_marking() {
+        let flags = [0x43, 0x93, 0x443, 0x493, 0x543, 0xc43, 0x643, 0x445, 0x400, 0];
+        let stats = |clear: u16| {
+            let mut stats = Stats::new();
+            let mut shares = [Stats::new(), Stats::new()];
+            let mut ordered = Stats::new();
+            let mut flagstat = crate::samtools_flagstat::Flagstat::new();
+            for (i, flag) in flags.into_iter().enumerate() {
+                let flag = flag & !clear;
+                let mapq = [60, 3][i % 2];
+                flagstat.add(flag, 0, 0, mapq);
+                let quals = vec![30 + i as u8; 4 + 80 * i];
+                let packed: Vec<u8> = (0..quals.len().div_ceil(2)).map(|j| [0x12, 0x48][j % 2]).collect();
+                let record = Record {
+                    name: b"read",
+                    packed: &packed,
+                    quals: &quals,
+                    cigar: &[(quals.len() as u32) << 4],
+                    tid: 0,
+                    pos: i as i64,
+                    mate_tid: 0,
+                    mate_pos: 20,
+                    tlen: 24,
+                    flag,
+                    mapq,
+                    nm: Some(0),
+                    barcode: [None; 4],
+                    barqual: [None; 4],
+                };
+                stats.add(&record).unwrap();
+                ordered.add_ordered(&record).unwrap();
+                shares[i % 2].add_counts(&record).unwrap();
+            }
+            // Reads longer than 300 bases grow the buffers in both parts.
+            for share in &shares {
+                ordered.merge_counts(share);
+            }
+            let text = |stats: &Stats| stats.clone().render("in.bam", "ref.fa").unwrap();
+            assert_eq!(text(&ordered), text(&stats));
+            (stats, flagstat)
+        };
+        let render = |stats: Stats| stats.render("in.bam", "ref.fa").unwrap();
+        let (marked, marked_flagstat) = stats(0);
+        let (before, before_flagstat) = stats(0x400);
+        assert_eq!(marked_flagstat.without_duplicates(), before_flagstat);
+        assert_eq!(render(marked.without_duplicates()), render(before.clone()));
+        assert_eq!(render(before.without_duplicates()), render(before.clone()));
+        assert_ne!(render(marked), render(before));
+    }
+
+    #[test]
     fn bam_adapter_promotes_cg_and_keeps_packed_padding_without_loading_reference() {
         let dir = std::env::temp_dir().join(format!("bmb-bam-adapter-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
@@ -475,31 +476,74 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Fast 128-bit fingerprint of a read's uppercase BAM sequence (including length).
+/// How often each read sequence occurs, over one share of the sequences. Together,
+/// `of` shares count each sequence once.
+pub struct SequenceCounts {
+    counts: HashMap<(u64, u64), u32, BuildHasherDefault<Prehashed>>,
+    share: u64,
+    of: u64,
+}
+
+/// For keys that are hashes already.
+#[derive(Default)]
+struct Prehashed(u64);
+
+impl Hasher for Prehashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("keys are pairs of u64")
+    }
+
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = self.0.rotate_left(32) ^ hash;
+    }
+}
+
+impl SequenceCounts {
+    fn new(share: usize, of: usize) -> Self {
+        Self { counts: HashMap::default(), share: share as u64, of: of as u64 }
+    }
+
+    /// Count a read that `read_duplication` uses, if its sequence is in this share.
+    #[inline]
+    pub fn push_record(&mut self, rec: RecordView<'_>) {
+        if !in_read_duplication(&rec) {
+            return;
+        }
+        // A 128-bit fingerprint of the length and the packed bases.
+        let n = rec.len();
+        let mut packed = rec.packed_seq();
+        let mut h1 = splitmix64(n as u64 ^ 0x243f_6a88_85a3_08d3);
+        let mut h2 =
+            splitmix64((n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1319_8a2e_0370_7344);
+        let mut first = true;
+        while first || !packed.is_empty() {
+            let (bytes, rest) = packed.split_at(packed.len().min(8));
+            let mut word = [0; 8];
+            word[..bytes.len()].copy_from_slice(bytes);
+            if rest.is_empty() && n % 2 == 1 {
+                // The low half of the last byte is not a base.
+                word[bytes.len() - 1] &= 0xf0;
+            }
+            let word = u64::from_le_bytes(word);
+            h1 = splitmix64(h1 ^ word);
+            if first && h1 % self.of != self.share {
+                return;
+            }
+            h2 = splitmix64(h2.rotate_left(17) ^ word.wrapping_mul(0xd6e8_feb8_6659_fd93));
+            (first, packed) = (false, rest);
+        }
+        *self.counts.entry((h1, h2)).or_insert(0) += 1;
+    }
+}
+
+/// Whether `read_duplication` counts a read. Duplicates and secondary alignments do count.
 #[inline]
-fn hash_read_seq_128(rec: RecordView<'_>) -> (u64, u64) {
-    let n = rec.len();
-    let mut h1 = splitmix64((n as u64) ^ 0x243f_6a88_85a3_08d3);
-    let mut h2 = splitmix64((n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x1319_8a2e_0370_7344);
-    let mut i = 0;
-    while i + 8 <= n {
-        let mut word = 0u64;
-        for k in 0..8 {
-            word |= (rec.base(i + k) as u64) << (k * 8);
-        }
-        h1 = splitmix64(h1 ^ word);
-        h2 = splitmix64(h2.rotate_left(17) ^ word.wrapping_mul(0xd6e8_feb8_6659_fd93));
-        i += 8;
-    }
-    if i < n {
-        let mut word = 0u64;
-        for k in 0..(n - i) {
-            word |= (rec.base(i + k) as u64) << (k * 8);
-        }
-        h1 = splitmix64(h1 ^ word);
-        h2 = splitmix64(h2.rotate_left(17) ^ word.wrapping_mul(0xd6e8_feb8_6659_fd93));
-    }
-    (h1, h2)
+fn in_read_duplication(rec: &RecordView<'_>) -> bool {
+    rec.flag() & 0x204 == 0 && rec.mapq() >= MAPQ_CUT && rec.ref_id() >= 0 && rec.pos() >= 0
 }
 
 // ---------------------------------------------------------------------------
@@ -618,7 +662,9 @@ pub struct RseqcAccumulator<'a> {
     rd_counts: [u64; 10],
 
     // 7. read_duplication
-    seq_dup: HashMap<(u64, u64), u32>,
+    /// `None` when the caller counts sequences in shares.
+    sequences: Option<SequenceCounts>,
+    seq_occ_hist: BTreeMap<u64, u64>,
     /// Coordinate-sorted streaming state for `posDup`.
     pos_cur_key: Option<(u32, u32)>,
     pos_cur_map: HashMap<Vec<(u32, u32)>, u64>,
@@ -689,7 +735,8 @@ impl<'a> RseqcAccumulator<'a> {
             rd_total_tags: 0,
             rd_unassign_tags: 0,
             rd_counts: [0u64; 10],
-            seq_dup: HashMap::new(),
+            sequences: Some(SequenceCounts::new(0, 1)),
+            seq_occ_hist: BTreeMap::new(),
             pos_cur_key: None,
             pos_cur_map: HashMap::new(),
             pos_occ_hist: BTreeMap::new(),
@@ -698,6 +745,19 @@ impl<'a> RseqcAccumulator<'a> {
             introns_buf: Vec::with_capacity(8),
             g1_buf: Vec::with_capacity(16),
             g2_buf: Vec::with_capacity(16),
+        }
+    }
+
+    /// Count read sequences in `of` shares outside this accumulator. Show each share
+    /// every record, then give it back through [`Self::add_sequences`].
+    pub fn split_sequences(&mut self, of: usize) -> Vec<SequenceCounts> {
+        self.sequences = None;
+        (0..of).map(|share| SequenceCounts::new(share, of)).collect()
+    }
+
+    pub fn add_sequences(&mut self, sequences: SequenceCounts) {
+        for &count in sequences.counts.values() {
+            *self.seq_occ_hist.entry(u64::from(count)).or_insert(0) += 1;
         }
     }
 
@@ -762,7 +822,7 @@ impl<'a> RseqcAccumulator<'a> {
 
         // Extract exons/introns lazily only when needed.
         let need_read_dist = !is_qcfail && !is_dup && !is_sec && !is_unmapped && tid >= 0 && pos >= 0;
-        let need_read_dup = !is_unmapped && !is_qcfail && mapq >= MAPQ_CUT && tid >= 0 && pos >= 0;
+        let need_read_dup = in_read_duplication(&rec);
 
         let mut have_exons = false;
         let mut have_introns = false;
@@ -783,8 +843,9 @@ impl<'a> RseqcAccumulator<'a> {
 
         // ---- 7. read_duplication (mapped & !qcfail & mapq >= 30; includes dup & sec!) ----
         if need_read_dup {
-            let seq_hash = hash_read_seq_128(rec);
-            *self.seq_dup.entry(seq_hash).or_insert(0) += 1;
+            if let Some(sequences) = &mut self.sequences {
+                sequences.push_record(rec);
+            }
 
             fetch_exon(pos as u32, rec.cigar(), &mut self.exons_buf);
             have_exons = true;
@@ -1115,10 +1176,8 @@ impl<'a> RseqcAccumulator<'a> {
             self.flush_pos_dup_bucket();
         }
 
-        // Build seq_dup histogram
-        let mut seq_occ_hist: BTreeMap<u64, u64> = BTreeMap::new();
-        for &cnt in self.seq_dup.values() {
-            *seq_occ_hist.entry(cnt as u64).or_insert(0) += 1;
+        if let Some(sequences) = self.sequences.take() {
+            self.add_sequences(sequences);
         }
 
         let bam_stat_txt = self.format_bam_stat();
@@ -1136,8 +1195,8 @@ impl<'a> RseqcAccumulator<'a> {
         let junction_saturation = self.junction_saturation();
         let read_distribution_txt = self.format_read_distribution();
         let pos_dup_rate_xls = format_dup_rate_xls(&self.pos_occ_hist);
-        let seq_dup_rate_xls = format_dup_rate_xls(&seq_occ_hist);
-        let dup_rate_plot_r = format_dup_rate_plot_r(&self.cfg.sample_name, &seq_occ_hist, &self.pos_occ_hist);
+        let seq_dup_rate_xls = format_dup_rate_xls(&self.seq_occ_hist);
+        let dup_rate_plot_r = format_dup_rate_plot_r(&self.cfg.sample_name, &self.seq_occ_hist, &self.pos_occ_hist);
 
         Ok(RseqcOutputs {
             bam_stat_txt,
@@ -1946,5 +2005,53 @@ mod tests {
         let diff = subtract_intervals(&a, &b);
         assert_eq!(diff, vec![(0, 20), (40, 90), (210, 300)]);
         assert_eq!(overlap_bases(&diff, 15, 50), 5 + 10);
+    }
+
+    #[test]
+    fn shares_count_each_sequence_once() {
+        // Every length from 0 to 40, so that each tail and odd half byte occurs. A repeat
+        // has another name and noise in the unused half byte.
+        let record = |len: usize, name: u8, base: u8| {
+            let mut raw = vec![0; 32];
+            raw[8] = 2; // l_read_name
+            raw[9] = 60; // mapq
+            raw[16..20].copy_from_slice(&(len as u32).to_le_bytes());
+            raw.extend([name, 0]);
+            for i in (0..len).step_by(2) {
+                let low = if i + 1 < len { base } else { name };
+                raw.push(base << 4 | low & 15);
+            }
+            raw.extend(vec![30; len]);
+            raw
+        };
+        let mut records = Vec::new();
+        for len in 0..=40 {
+            for repeat in 0..=len % 3 {
+                records.push(record(len, b'a' + repeat as u8, 1));
+            }
+            records.push(record(len, b'x', 2));
+        }
+        let mut expected = BTreeMap::new();
+        for len in 0..=40u64 {
+            let same = len % 3 + 1;
+            // Empty sequences are equal whatever the bases would be.
+            let counts = if len == 0 { vec![2] } else { vec![same, 1] };
+            for count in counts {
+                *expected.entry(count).or_insert(0) += 1;
+            }
+        }
+        for of in [1, 3] {
+            let mut histogram = BTreeMap::new();
+            for share in 0..of {
+                let mut sequences = SequenceCounts::new(share, of);
+                for raw in &records {
+                    sequences.push_record(RecordView::new(raw).unwrap());
+                }
+                for &count in sequences.counts.values() {
+                    *histogram.entry(u64::from(count)).or_insert(0) += 1;
+                }
+            }
+            assert_eq!(histogram, expected, "{of} shares");
+        }
     }
 }

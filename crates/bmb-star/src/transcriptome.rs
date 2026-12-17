@@ -14,8 +14,9 @@ use std::path::Path;
 use crate::gtf::GtfTables;
 use crate::index::StarIndex;
 use crate::params::StarParams;
+use crate::projection::{Block, Projections};
 use crate::seed::EncodedRead;
-use crate::stitch::{Exon, Transcript};
+use crate::stitch::Transcript;
 
 /// Exact ISO C++11 `std::mt19937` engine with GCC libstdc++ `std::uniform_real_distribution<double>(0.0, 1.0)`.
 #[derive(Debug, Clone)]
@@ -284,48 +285,43 @@ impl Transcriptome {
 
     /// Project a single genomic alignment `a_g` onto all compatible transcripts in descending
     /// `tr1` order, appending results to `out` (`Transcriptome_quantAlign.cpp` L91–114).
-    pub fn quant_align(&self, a_g: &Transcript, l_read: usize, out: &mut Vec<Transcript>) -> usize {
+    pub fn quant_align(&self, a_g: &Transcript, l_read: usize, out: &mut Projections) {
         if self.n_tr == 0 || a_g.n_exons == 0 {
-            return 0;
+            return;
         }
         let Some(mut tr1) = binary_search_1a(a_g.exons[0].g_start, &self.tr_s) else {
-            return 0;
+            return;
         };
         let a_g_end = a_g.exons[a_g.n_exons - 1].g_start;
-        let before = out.len();
 
         loop {
             if a_g_end <= self.tr_e[tr1] {
                 let ex_i = self.tr_ex_i[tr1] as usize;
                 let ex_n = self.tr_ex_n[tr1] as usize;
-                let mut a_t = Transcript::default();
-                if align_to_transcript(
-                    a_g,
-                    l_read,
-                    self.tr_s[tr1],
-                    self.tr_str[tr1],
-                    &self.ex_se[2 * ex_i..2 * (ex_i + ex_n)],
-                    &self.ex_len_cum[ex_i..ex_i + ex_n],
-                    ex_n,
-                    &mut a_t,
-                ) {
-                    a_t.chr = tr1 as u32;
-                    // Exact match to `Transcriptome_quantAlign.cpp` L107.
-                    a_t.strand = if self.tr_str[tr1] == 1 {
-                        a_g.strand
-                    } else {
-                        1 - a_g.strand
-                    };
-                    out.push(a_t);
-                }
+                // Exact match to `Transcriptome_quantAlign.cpp` L107.
+                let strand = if self.tr_str[tr1] == 1 {
+                    a_g.strand
+                } else {
+                    1 - a_g.strand
+                };
+                out.push_with(tr1 as u32, strand, |blocks| {
+                    align_to_transcript(
+                        a_g,
+                        l_read,
+                        self.tr_s[tr1],
+                        self.tr_str[tr1],
+                        &self.ex_se[2 * ex_i..2 * (ex_i + ex_n)],
+                        &self.ex_len_cum[ex_i..ex_i + ex_n],
+                        ex_n,
+                        blocks,
+                    )
+                });
             }
             if self.tr_e_max[tr1] < a_g_end || tr1 == 0 {
                 break;
             }
             tr1 -= 1;
         }
-
-        out.len() - before
     }
 }
 
@@ -339,7 +335,7 @@ pub fn project_read_to_transcriptome(
     align_g: &[Transcript],
     index: &StarIndex,
     params: &StarParams,
-    out: &mut Vec<Transcript>,
+    out: &mut Projections,
 ) {
     out.clear();
     let allow_indel = params.quant_tr_sam_output.allow_indel();
@@ -425,15 +421,16 @@ pub fn project_read_to_transcriptome(
 /// Step `rng` unconditionally for one mapped read (`unmapType < 0`) and set `primary_flag = true`
 /// on the selected transcriptome alignment (`ReadAlign_quantTranscriptome.cpp` L68–70).
 #[inline]
-pub fn assign_transcriptome_primary(rng: &mut Mt19937, align_t: &mut [Transcript]) {
+pub fn assign_transcriptome_primary(rng: &mut Mt19937, align_t: &mut Projections) {
     let u = rng.next_uniform_01();
     if !align_t.is_empty() {
         let idx = ((u * align_t.len() as f64) as usize).min(align_t.len() - 1);
-        align_t[idx].primary_flag = true;
+        align_t.set_primary(idx);
     }
 }
 
 /// Exact port of `alignToTranscript` (`Transcriptome_quantAlign.cpp` L5–89).
+/// Appends the aligned blocks to `out`. They are only complete if it returns `true`.
 #[allow(clippy::too_many_arguments)]
 fn align_to_transcript(
     a_g: &Transcript,
@@ -443,7 +440,7 @@ fn align_to_transcript(
     ex_se1: &[u32],
     ex_len_cum1: &[u32],
     ex_n1: usize,
-    a_t: &mut Transcript,
+    out: &mut Vec<Block>,
 ) -> bool {
     let diff0 = a_g.exons[0].g_start.wrapping_sub(tr_s1);
     if diff0 > u32::MAX as u64 {
@@ -465,8 +462,7 @@ fn align_to_transcript(
     }
     ex1 /= 2;
 
-    a_t.n_exons = 0;
-    a_t.primary_flag = false;
+    let first = out.len();
 
     for iab in 0..a_g.n_exons {
         let ex_g = a_g.exons[iab];
@@ -474,42 +470,36 @@ fn align_to_transcript(
             return false;
         }
         if iab == 0 || a_g.canon_sj[iab - 1] < 0 {
-            let idx = a_t.n_exons;
-            a_t.exons[idx] = Exon {
-                r_start: ex_g.r_start,
-                g_start: ex_g.g_start - tr_s1 - ex_se1[2 * ex1] as u64 + ex_len_cum1[ex1] as u64,
-                len: ex_g.len,
-                i_frag: ex_g.i_frag,
-                sj_a: 0,
-            };
-            if idx > 0 {
-                a_t.canon_sj[idx - 1] = a_g.canon_sj[iab - 1];
+            if iab > 0 {
+                out.last_mut().unwrap().gap = a_g.canon_sj[iab - 1];
             }
-            a_t.n_exons += 1;
+            out.push(Block {
+                r_start: ex_g.r_start as u32,
+                g_start: (ex_g.g_start - tr_s1) as u32 - ex_se1[2 * ex1] + ex_len_cum1[ex1],
+                len: ex_g.len as u32,
+                i_frag: ex_g.i_frag,
+                gap: 0,
+            });
         } else {
             // Merge adjacent spliced exons into a single contiguous transcript block.
-            a_t.exons[a_t.n_exons - 1].len += ex_g.len;
+            out.last_mut().unwrap().len += ex_g.len as u32;
         }
 
         if iab == a_g.n_exons - 1 {
             if tr_str1 == 2 {
-                let tr_length = (ex_len_cum1[ex_n1 - 1] + ex_se1[2 * ex_n1 - 1]
+                let tr_length = ex_len_cum1[ex_n1 - 1] + ex_se1[2 * ex_n1 - 1]
                     - ex_se1[2 * ex_n1 - 2]
-                    + 1) as u64;
-                for iex in 0..a_t.n_exons {
-                    a_t.exons[iex].r_start = l_read - (a_t.exons[iex].r_start + a_t.exons[iex].len);
-                    a_t.exons[iex].g_start =
-                        tr_length - (a_t.exons[iex].g_start + a_t.exons[iex].len as u64);
+                    + 1;
+                let blocks = &mut out[first..];
+                blocks.reverse();
+                for i in 0..blocks.len() {
+                    // Gaps are between blocks, so they move by one when the order turns.
+                    let gap = blocks.get(i + 1).map_or(0, |next| next.gap);
+                    let block = &mut blocks[i];
+                    block.r_start = l_read as u32 - (block.r_start + block.len);
+                    block.g_start = tr_length - (block.g_start + block.len);
+                    block.gap = gap;
                 }
-                a_t.exons[..a_t.n_exons].reverse();
-                if a_t.n_exons > 1 {
-                    a_t.canon_sj[..a_t.n_exons - 1].reverse();
-                }
-            }
-            for iex in 0..a_t.n_exons {
-                a_t.sj_annot[iex] = 0;
-                a_t.shift_sj[iex] = [0, 0];
-                a_t.sj_str[iex] = 0;
             }
             return true;
         }

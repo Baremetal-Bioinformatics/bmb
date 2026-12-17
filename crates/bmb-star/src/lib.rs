@@ -27,6 +27,7 @@ pub mod gtf;
 pub mod index;
 pub mod packed_array;
 pub mod params;
+pub mod projection;
 pub mod runner;
 pub mod seed;
 pub mod sink;

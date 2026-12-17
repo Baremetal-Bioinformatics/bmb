@@ -240,6 +240,75 @@ impl PackedArray {
     }
 }
 
+impl PackedArray {
+    /// Start packing `len` entries that will replace this array's entries from `start`.
+    pub fn packed_run(&self, start: u64, len: u64) -> PackedRun {
+        PackedRun {
+            start,
+            len: 0,
+            word_length: self.word_length,
+            bit_rec_mask: self.bit_rec_mask,
+            bytes: Vec::with_capacity(Self::byte_len(self.word_length, len) + 8),
+            word: 0,
+            used: (start * self.word_length % 8) as u32,
+        }
+    }
+
+    /// Replace the entries a finished run covers, keeping neighbours that share its end bytes.
+    pub fn copy_packed(&mut self, run: &PackedRun) {
+        if run.len == 0 {
+            return;
+        }
+        assert!(run.word_length == self.word_length && run.start + run.len <= self.length);
+        let first_bit = run.start * self.word_length;
+        let end_bit = first_bit + run.len * self.word_length;
+        let first = (first_bit / 8) as usize;
+        let dst = &mut self.as_bytes_mut()[first..end_bit.div_ceil(8) as usize];
+        let below = (1u8 << (first_bit % 8)) - 1;
+        let above = if end_bit.is_multiple_of(8) { 0 } else { u8::MAX << (end_bit % 8) };
+        let (head, tail) = (dst[0] & below, dst[dst.len() - 1] & above);
+        let n = dst.len();
+        dst.copy_from_slice(&run.bytes[..n]);
+        dst[0] |= head;
+        dst[n - 1] |= tail;
+    }
+}
+
+/// Consecutive entries packed apart from their array, so that tasks can write side by side.
+pub struct PackedRun {
+    start: u64,
+    len: u64,
+    word_length: u64,
+    bit_rec_mask: u64,
+    bytes: Vec<u8>,
+    word: u64,
+    used: u32,
+}
+
+impl PackedRun {
+    /// Append `x`, `times` times.
+    #[inline]
+    pub fn push(&mut self, x: u64, times: u64) {
+        let x = x & self.bit_rec_mask;
+        self.len += times;
+        for _ in 0..times {
+            self.word |= x << self.used;
+            let total = self.used + self.word_length as u32;
+            if total >= 64 {
+                self.bytes.extend_from_slice(&self.word.to_le_bytes());
+                // `used` is at least 7 here, because an entry has at most 57 bits.
+                self.word = x >> (64 - self.used);
+            }
+            self.used = total % 64;
+        }
+    }
+
+    pub fn finish(mut self) -> Self {
+        self.bytes.extend_from_slice(&self.word.to_le_bytes());
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

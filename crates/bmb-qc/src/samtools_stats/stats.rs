@@ -25,9 +25,68 @@ impl Record<'_> {
     fn base(&self, i: usize) -> usize {
         ((self.packed[i / 2] >> (4 * (1 - i % 2))) & 15) as usize
     }
+
+    /// G and C bases, without the padding nibble of an odd length.
+    fn gc(&self) -> usize {
+        // Per byte, how many of its two 4-bit codes are C (2) or G (4).
+        const GC: [u8; 256] = {
+            let mut table = [0; 256];
+            let mut i = 0;
+            while i < 256 {
+                table[i] = matches!(i >> 4, 2 | 4) as u8 + matches!(i & 15, 2 | 4) as u8;
+                i += 1;
+            }
+            table
+        };
+        let n = self.quals.len();
+        let whole: usize = self.packed[..n / 2].iter().map(|&b| usize::from(GC[b as usize])).sum();
+        whole + usize::from(n % 2 == 1 && matches!(self.base(n - 1), 2 | 4))
+    }
+
+    /// Samtools' read order: 0 for an unpaired or first read, 1 for a last read.
+    fn group(&self) -> Option<usize> {
+        let f = self.flag;
+        match usize::from(f & 64 != 0) + 2 * usize::from(f & 128 != 0) {
+            _ if f & 1 == 0 => Some(0),
+            1 => Some(0),
+            2 => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Query length with hard-clipped bases.
+    fn full_len(&self) -> usize {
+        self.quals.len()
+            + self
+                .cigar
+                .iter()
+                .filter(|c| **c & 15 == 5)
+                .map(|c| (c >> 4) as usize)
+                .sum::<usize>()
+    }
 }
 
-#[derive(Default)]
+/// Upstream's per-cycle buffer size after a read of `readlen`.
+fn grown(nbases: usize, readlen: usize) -> Option<usize> {
+    (readlen >= nbases).then(|| nbases + 2 * (1 + readlen - nbases))
+}
+
+fn add_rows<const N: usize>(into: &mut Vec<[u64; N]>, from: &[[u64; N]]) {
+    if into.len() < from.len() {
+        into.resize(from.len(), [0; N]);
+    }
+    for (into, from) in into.iter_mut().zip(from) {
+        add_row(into, from);
+    }
+}
+
+fn add_row(into: &mut [u64], from: &[u64]) {
+    for (into, from) in into.iter_mut().zip(from) {
+        *into += from;
+    }
+}
+
+#[derive(Clone, Default)]
 pub(super) struct Barcode {
     pub bases: Vec<[u64; 6]>,
     pub quals: Vec<[u64; 257]>,
@@ -80,6 +139,7 @@ impl Barcode {
 
 /// Streaming default-mode accumulator. No region, flag, read-group or length
 /// filters are applied by the pinned command.
+#[derive(Clone)]
 pub struct Stats {
     pub(super) chk: [u32; 3],
     pub(super) nbases: usize,
@@ -110,10 +170,14 @@ pub struct Stats {
     pub(super) cigar_bases: u64,
     pub(super) nm: u64,
     pub(super) mapq: [u64; 256],
+    /// Reads left out of `mapq` only because they are marked duplicate.
+    dup_mapq: [u64; 256],
     pub(super) isize: Vec<[u64; 3]>,
     pub(super) indels: [[u64; 2]; 300],
     pub(super) cycles: Vec<[u64; 4]>,
     pub(super) sorted: bool,
+    /// `nbases` as `add_ordered` sees it, which sizes the coverage ring.
+    ring_nbases: usize,
     tid: i32,
     pos: i64,
     gcd_pos: i64,
@@ -159,10 +223,12 @@ impl Stats {
             cigar_bases: 0,
             nm: 0,
             mapq: [0; 256],
+            dup_mapq: [0; 256],
             isize: vec![[0; 3]; 8001],
             indels: [[0; 2]; 300],
             cycles: vec![[0; 4]; 301],
             sorted: true,
+            ring_nbases: 300,
             tid: -1,
             pos: 0,
             gcd_pos: -1,
@@ -172,8 +238,26 @@ impl Stats {
             packed_scratch: Vec::new(),
         }
     }
+    /// What the same records would have given with no duplicate flag set, as
+    /// before duplicate marking.
+    pub fn without_duplicates(&self) -> Self {
+        let mut stats = self.clone();
+        stats.dup = 0;
+        stats.duplen = 0;
+        for (all, dup) in stats.mapq.iter_mut().zip(&mut stats.dup_mapq) {
+            *all += std::mem::take(dup);
+        }
+        stats
+    }
     /// Account for one record, preserving upstream's counter/filter ordering.
     pub fn add(&mut self, r: &Record<'_>) -> io::Result<()> {
+        self.add_counts(r)?;
+        self.add_ordered(r)
+    }
+
+    /// The part of [`Self::add`] that only counts. Records can be shared out
+    /// between accumulators in any way, then joined with [`Self::merge_counts`].
+    pub fn add_counts(&mut self, r: &Record<'_>) -> io::Result<()> {
         let n = r.quals.len();
         if r.packed.len() != n.div_ceil(2) {
             return Err(invalid("packed sequence length disagrees with qualities"));
@@ -197,25 +281,11 @@ impl Stats {
             self.dup += 1;
             self.duplen += n as u64;
         }
-        let order = if f & 1 == 0 {
-            1
-        } else {
-            usize::from(f & 64 != 0) + 2 * usize::from(f & 128 != 0)
-        };
-        let group = match order {
-            1 => Some(0),
-            2 => Some(1),
-            _ => None,
-        };
+        let group = r.group();
         let reverse = f & 16 != 0;
-        let readlen = n + r
-            .cigar
-            .iter()
-            .filter(|c| **c & 15 == 5)
-            .map(|c| (c >> 4) as usize)
-            .sum::<usize>();
-        if readlen >= self.nbases {
-            self.nbases += 2 * (1 + readlen - self.nbases);
+        let readlen = r.full_len();
+        if let Some(nbases) = grown(self.nbases, readlen) {
+            self.nbases = nbases;
             self.lens.resize(self.nbases + 1, [0; 3]);
             for q in &mut self.quals {
                 q.resize(self.nbases, [0; 256]);
@@ -225,14 +295,14 @@ impl Stats {
             }
             self.oriented.resize(self.nbases, [0; 4]);
             self.cycles.resize(self.nbases + 1, [0; 4]);
-            self.ring.grow(readlen);
         }
         self.maxlen[0] = self.maxlen[0].max(readlen);
         if let Some(g) = group {
             self.maxlen[g + 1] = self.maxlen[g + 1].max(readlen);
         }
-        if f & (4 | 0x100 | 0x800 | 0x200 | 0x400) == 0 {
-            self.mapq[r.mapq as usize] += 1;
+        if f & (4 | 0x100 | 0x800 | 0x200) == 0 {
+            let mapq = if f & 0x400 == 0 { &mut self.mapq } else { &mut self.dup_mapq };
+            mapq[r.mapq as usize] += 1;
         }
         let paired_mapped = f & 1 != 0 && f & (4 | 8) == 0;
         let mut gc = 0;
@@ -273,13 +343,6 @@ impl Stats {
                 let hi = ((gc + 1) * 199 / n).min(199);
                 for count in &mut self.gc[g][lo..hi] {
                     *count += 1;
-                }
-                if g == 0 {
-                    for i in 0..4 {
-                        if let Some(b) = r.barcode[i] {
-                            self.barcodes[i].add(b, r.barqual[i]);
-                        }
-                    }
                 }
             } else {
                 self.reads[2] += 1;
@@ -373,6 +436,36 @@ impl Stats {
         if r.cigar.is_empty() {
             return Err(invalid("mapped read with no CIGAR"));
         }
+        Ok(())
+    }
+
+    /// The part of [`Self::add`] that depends on record order: coverage, GC
+    /// depth, sortedness and barcodes. It needs every record, in order.
+    pub fn add_ordered(&mut self, r: &Record<'_>) -> io::Result<()> {
+        let n = r.quals.len();
+        if r.packed.len() != n.div_ceil(2) {
+            return Err(invalid("packed sequence length disagrees with qualities"));
+        }
+        let f = r.flag;
+        if f & 0x100 != 0 || n == 0 {
+            return Ok(());
+        }
+        let readlen = r.full_len();
+        if let Some(nbases) = grown(self.ring_nbases, readlen) {
+            self.ring_nbases = nbases;
+            self.ring.grow(readlen);
+        }
+        let group = r.group().filter(|_| f & 0x900 == 0);
+        if group == Some(0) {
+            for (total, (bases, quals)) in self.barcodes.iter_mut().zip(r.barcode.iter().zip(r.barqual)) {
+                if let Some(bases) = bases {
+                    total.add(bases, quals);
+                }
+            }
+        }
+        if f & 4 != 0 {
+            return Ok(());
+        }
         if self.tid == r.tid && r.pos < self.pos {
             self.sorted = false;
         }
@@ -388,6 +481,7 @@ impl Stats {
             }
             let bin = self.gcd.last_mut().unwrap();
             bin.1 = bin.1.wrapping_add(1);
+            let gc = if group.is_some() { r.gc() } else { 0 };
             bin.0 += gc as f32 / n as f32;
             self.ring.flush(r.pos)?;
             let mut p = r.pos;
@@ -403,6 +497,51 @@ impl Stats {
             }
         }
         Ok(())
+    }
+
+    /// Add the totals another accumulator gathered with [`Self::add_counts`].
+    pub fn merge_counts(&mut self, other: &Self) {
+        for (into, from) in self.chk.iter_mut().zip(other.chk) {
+            *into = into.wrapping_add(from);
+        }
+        for (into, from) in self.maxlen.iter_mut().zip(other.maxlen) {
+            *into = (*into).max(from);
+        }
+        self.nbases = self.nbases.max(other.nbases);
+        self.maxq = self.maxq.max(other.maxq);
+        add_rows(&mut self.lens, &other.lens);
+        for g in 0..2 {
+            add_rows(&mut self.quals[g], &other.quals[g]);
+            add_rows(&mut self.bases[g], &other.bases[g]);
+            add_row(&mut self.gc[g], &other.gc[g]);
+        }
+        add_rows(&mut self.oriented, &other.oriented);
+        add_rows(&mut self.isize, &other.isize);
+        add_rows(&mut self.cycles, &other.cycles);
+        for (into, from) in self.indels.iter_mut().zip(&other.indels) {
+            add_row(into, from);
+        }
+        add_row(&mut self.reads, &other.reads);
+        add_row(&mut self.length, &other.length);
+        add_row(&mut self.mapq, &other.mapq);
+        add_row(&mut self.dup_mapq, &other.dup_mapq);
+        // A sum of whole numbers far below 2^53, so the order is immaterial.
+        self.sumq += other.sumq;
+        self.dup += other.dup;
+        self.duplen += other.duplen;
+        self.unmapped += other.unmapped;
+        self.mapped += other.mapped;
+        self.paired_mapped += other.paired_mapped;
+        self.proper += other.proper;
+        self.paired += other.paired;
+        self.anomalous += other.anomalous;
+        self.mq0 += other.mq0;
+        self.qcfail += other.qcfail;
+        self.secondary += other.secondary;
+        self.supplementary += other.supplementary;
+        self.mapped_bases += other.mapped_bases;
+        self.cigar_bases += other.cigar_bases;
+        self.nm = self.nm.wrapping_add(other.nm);
     }
 }
 

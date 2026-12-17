@@ -116,6 +116,16 @@ impl Flagstat {
         Ok(())
     }
 
+    /// What the same records would have given with no duplicate flag set, as
+    /// before duplicate marking.
+    pub fn without_duplicates(&self) -> Self {
+        Self {
+            duplicates: [0; 2],
+            primary_duplicates: [0; 2],
+            ..self.clone()
+        }
+    }
+
     /// Merge another accumulator into `self`.
     pub fn merge(&mut self, other: &Self) {
         for w in 0..2 {

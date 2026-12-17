@@ -205,6 +205,32 @@ Per-stage detail: [bench/](bench/). Design notes behind each step of the timelin
 
 ## RNA-seq (`nf-core/rnaseq 3.27.0`, `--aligner star_salmon`)
 
+### Mac Studio, two full samples (2026-12-17)
+
+`bmb` and stock nf-core/rnaseq on the same M5 Ultra (36 cores, 512 GB), one sample at a time, with
+input files dropped from the cache before each run.
+
+| Sample | nf-core/rnaseq | `bmb`, CPU | `bmb`, GPU (Metal) | Faster (CPU) |
+|---|---:|---:|---:|---:|
+| GM12878_REP1, 93.1M pairs | 6,184–6,273 s | **170 s** | **160 s** | about 36× |
+| NA12716, 20M pairs | 1,921–1,956 s | **36.3 s** | **34.3 s** | about 53× |
+
+Salmon's quantification, all ten merged tables, featureCounts and STAR's junctions are
+byte-identical to stock's on both samples. Files that depend on duplicate marking differ by a few
+reads, as they do between stock's own runs.
+
+- `bmb` times are medians of three runs. Stock's are one run each with STAR at 12 and 36 cores.
+- **The fairest figure is 24×, on NA12716:** stock took 870 s with its reference files ready-made
+  and every file on the disk of the Linux VM it runs in. The table's 1,921–1,956 s includes about
+  860 s of one-off reference preparation and a slow host file share. GM12878 has no such run yet.
+- On a DGX Spark, without a VM, an earlier build was 9–10× faster than stock (below).
+- This is the time for one sample. In processor time `bmb` used 3.7× less on GM12878.
+- dupRadar, which can be skipped, took 42% of stock's time on GM12878.
+
+[All runs, the file-by-file comparison and the commands](docs/validation/rnaseq-mac-studio.md)
+
+### DGX Spark, earlier build
+
 Single-process `bmb rnaseq` on the same NVIDIA DGX Spark (GB10 GPU, 20 ARM cores, 128 GB unified memory): raw FASTQs → Trim Galore 2.3.0 + raw/post-trim FastQC → STAR 2.7.11b two-pass + `TranscriptomeSAM` (GB10 CUDA wavefront seeding, in-place THP index) → zero-BAM Salmon 2.7.0 VBEM → `tximport` (all 10 merged TSVs) → Picard 3.5.0 MarkDuplicates → single resident BAM + `samtools 1.24` `.bai`/stats/flagstat/idxstats + UCSC `bigWig` + RSeQC 5.0.4 (7 modules) + `dupRadar 1.38.0` + `featureCounts 2.1.1` biotype QC.
 
 The [Spark RNA-seq validation](docs/validation/rnaseq-final-spark.md)
@@ -255,6 +281,11 @@ Independent validation matched all ten `Solo.out` files, 126,092 junctions in
 `SJ.out.tab`, and the normalized `Log.final.out` on both backends. The GPU
 run took 216.6 s at 38.4 GiB and read the index from disk (24.6 s). The CPU
 run took 310.8 s at 37.2 GiB with a cached index (1.9 s). Each arm ran once.
+These runs were on the DGX Spark.
+
+On a Mac Studio (M5 Ultra, cached inputs, 2026-12-17) the same data took **99.1 s** on the CPU and
+**91.7 s** with Metal, against 166 s on the CPU for the previous build. The two builds wrote
+identical files.
 
 ---
 
@@ -302,7 +333,10 @@ reported alongside wall time to make the effect of filesystem caching visible.
 | 5 | GPU | 323.45 s | 49.91 GiB | 2.33 s |
 | 6 | CPU | 375.21 s | 49.16 GiB | 2.33 s |
 
-The GPU STAR median was **333.14 s** against **379.46 s** on CPU STAR
+On a Mac Studio (M5 Ultra, CPU, cached inputs, 2026-12-17) the same run took **194.9 s**, against
+232.2 s for the previous build, with identical files.
+
+On the Spark, the GPU STAR median was **333.14 s** against **379.46 s** on CPU STAR
 (**1.14×** end to end). The interval-aware split processed 41,283,314 input
 records and emitted 51,766,294. All six runs produced byte-identical markdup
 and recalibrated BAMs, BAIs and recalibration tables. A follow-up SHA-256

@@ -9,6 +9,7 @@ use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use bmb_io::bam::RecordView;
 use bmb_io::deflate::ZlibDeflater;
 use bmb_io::inflate::inflate;
+use rayon::prelude::*;
 
 const BIG_WIG_MAGIC: u32 = 0x888F_FC26;
 const BPT_MAGIC: u32 = 0x78CA_8C91;
@@ -279,6 +280,50 @@ fn zlib_compress_level6(deflater: &mut ZlibDeflater, input: &[u8], out: &mut Vec
     out.extend_from_slice(&checksum.to_be_bytes());
 }
 
+/// Blocks compressed before they are written. This bounds the memory they take.
+const BLOCKS_AT_ONCE: usize = 4096;
+
+/// Compress the blocks on the current rayon pool and write them in order. `encode` fills a
+/// block's bytes and returns its extent. Returns the index entries and the longest block.
+fn write_blocks<W: Write + Seek, T: Sync>(
+    w: &mut W,
+    blocks: &[T],
+    encode: impl Fn(&T, &mut Vec<u8>) -> RTreeBounds + Sync,
+) -> io::Result<(Vec<RTreeLeaf>, usize)> {
+    let mut data_offset = w.stream_position()?;
+    let mut leaves = Vec::with_capacity(blocks.len());
+    let mut longest = 0;
+    for blocks in blocks.chunks(BLOCKS_AT_ONCE) {
+        let compressed: Vec<_> = blocks
+            .par_iter()
+            .map_init(
+                || (ZlibDeflater::new(6), Vec::new()),
+                |(deflater, raw), block| {
+                    raw.clear();
+                    let bounds = encode(block, raw);
+                    let mut data = Vec::new();
+                    zlib_compress_level6(deflater, raw, &mut data);
+                    (bounds, data, raw.len())
+                },
+            )
+            .collect();
+        for (b, data, raw_len) in compressed {
+            w.write_all(&data)?;
+            leaves.push(RTreeLeaf {
+                start_chrom: b.start_chrom,
+                start_base: b.start_base,
+                end_chrom: b.end_chrom,
+                end_base: b.end_base,
+                data_offset,
+                data_size: data.len() as u64,
+            });
+            data_offset += data.len() as u64;
+            longest = longest.max(raw_len);
+        }
+    }
+    Ok((leaves, longest))
+}
+
 /// Compute `totalSummary` over sorted non-empty contigs.
 pub fn compute_total_summary(
     contigs: &[(String, u32, Vec<BedGraphItem>)],
@@ -393,8 +438,10 @@ fn build_zoom0(contigs: &[(String, u32, Vec<BedGraphItem>)], reduction: u32) -> 
                     c.max_val = val;
                 }
                 let nf = n as f32;
-                c.sum_data += nf * val;
-                c.sum_squares += nf * (val * val);
+                // The reference's arm64 build (bioconda 482) adds both products with one `fmla`,
+                // so neither is rounded on its own.
+                c.sum_data = nf.mul_add(val, c.sum_data);
+                c.sum_squares = nf.mul_add(val * val, c.sum_squares);
                 s = seg_end;
             }
         }
@@ -695,8 +742,8 @@ fn write_cir_tree<W: Write>(
 /// Count exact number of zoom records that `build_zoom0(contigs, reduction)` produces,
 /// matching Kent `bedGraphToBigWig.c::writeSections` (`resSizes[resTry]`).
 fn count_zoom_records(contigs: &[(String, u32, Vec<BedGraphItem>)], reduction: u32) -> u64 {
-    let mut count: u64 = 0;
-    for (_, chrom_size, items) in contigs {
+    contigs.par_iter().map(|(_, chrom_size, items)| {
+        let mut count: u64 = 0;
         let mut have_end = false;
         let mut end_pos: u32 = 0;
         for it in items {
@@ -713,11 +760,13 @@ fn count_zoom_records(contigs: &[(String, u32, Vec<BedGraphItem>)], reduction: u
                 end_pos = s.saturating_add(reduction).min(*chrom_size);
             }
         }
-    }
-    count
+        count
+    })
+    .sum()
 }
 
 /// Write a UCSC bigWig v4 file from C-locale sorted non-empty `(chrom_name, chrom_size, items)`.
+/// Blocks are compressed on the current rayon pool.
 pub fn write_bigwig<W: Write + Seek>(
     contigs: &[(String, u32, Vec<BedGraphItem>)],
     out: W,
@@ -744,46 +793,37 @@ pub fn write_bigwig<W: Write + Seek>(
     }
     w.write_all(&section_count.to_le_bytes())?;
 
-    let mut deflater = ZlibDeflater::new(6);
-    let mut raw_buf = Vec::with_capacity(24 + ITEMS_PER_SLOT * 12);
-    let mut cmp_buf = Vec::with_capacity(24 + ITEMS_PER_SLOT * 12);
-    let mut full_leaves = Vec::with_capacity(section_count as usize);
-    let mut max_uncomp_size: u32 = (ITEMS_PER_SLOT * 32) as u32;
-
-    for (cid, (_, _, items)) in contigs.iter().enumerate() {
-        let chrom_id = cid as u32;
-        for chunk in items.chunks(ITEMS_PER_SLOT) {
-            let chrom_start = chunk.first().unwrap().start;
-            let chrom_end = chunk.last().unwrap().end;
-            raw_buf.clear();
-            raw_buf.extend_from_slice(&chrom_id.to_le_bytes());
-            raw_buf.extend_from_slice(&chrom_start.to_le_bytes());
-            raw_buf.extend_from_slice(&chrom_end.to_le_bytes());
-            raw_buf.extend_from_slice(&0u32.to_le_bytes()); // itemStep
-            raw_buf.extend_from_slice(&0u32.to_le_bytes()); // itemSpan
-            raw_buf.push(1u8); // type = bedGraph
-            raw_buf.push(0u8); // reserved
-            raw_buf.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
-            for it in chunk {
-                raw_buf.extend_from_slice(&it.start.to_le_bytes());
-                raw_buf.extend_from_slice(&it.end.to_le_bytes());
-                raw_buf.extend_from_slice(&(it.value as f32).to_le_bytes());
-            }
-            max_uncomp_size = max_uncomp_size.max(raw_buf.len() as u32);
-            zlib_compress_level6(&mut deflater, &raw_buf, &mut cmp_buf);
-
-            let data_offset = w.stream_position()?;
-            w.write_all(&cmp_buf)?;
-            full_leaves.push(RTreeLeaf {
-                start_chrom: chrom_id,
-                start_base: chrom_start,
-                end_chrom: chrom_id,
-                end_base: chrom_end,
-                data_offset,
-                data_size: cmp_buf.len() as u64,
-            });
+    let sections: Vec<(u32, &[BedGraphItem])> = contigs
+        .iter()
+        .enumerate()
+        .flat_map(|(cid, (_, _, items))| {
+            items.chunks(ITEMS_PER_SLOT).map(move |chunk| (cid as u32, chunk))
+        })
+        .collect();
+    let (full_leaves, longest) = write_blocks(&mut w, &sections, |&(chrom_id, chunk), raw| {
+        let start_base = chunk.first().unwrap().start;
+        let end_base = chunk.last().unwrap().end;
+        raw.extend_from_slice(&chrom_id.to_le_bytes());
+        raw.extend_from_slice(&start_base.to_le_bytes());
+        raw.extend_from_slice(&end_base.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes()); // itemStep
+        raw.extend_from_slice(&0u32.to_le_bytes()); // itemSpan
+        raw.push(1u8); // type = bedGraph
+        raw.push(0u8); // reserved
+        raw.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        for it in chunk {
+            raw.extend_from_slice(&it.start.to_le_bytes());
+            raw.extend_from_slice(&it.end.to_le_bytes());
+            raw.extend_from_slice(&(it.value as f32).to_le_bytes());
         }
-    }
+        RTreeBounds {
+            start_chrom: chrom_id,
+            start_base,
+            end_chrom: chrom_id,
+            end_base,
+        }
+    })?;
+    let mut max_uncomp_size = ((ITEMS_PER_SLOT * 32) as u32).max(longest as u32);
 
     // 3. Write full-resolution R-tree.
     let full_index_offset = w.stream_position()?;
@@ -814,7 +854,6 @@ pub fn write_bigwig<W: Write + Seek>(
         }
 
         let mut prev_zoom: Vec<ZoomRecord> = Vec::new();
-        let mut z_raw_buf = Vec::with_capacity(ITEMS_PER_SLOT * 32);
         let mut cur_red = initial_reduction;
 
         for z_idx in 0..MAX_ZOOM_LEVELS {
@@ -832,35 +871,29 @@ pub fn write_bigwig<W: Write + Seek>(
             let zoom_count = cur_zoom.len() as u32;
             w.write_all(&zoom_count.to_le_bytes())?;
 
-            let mut zoom_leaves = Vec::with_capacity(cur_zoom.len().div_ceil(ITEMS_PER_SLOT));
-            for chunk in cur_zoom.chunks(ITEMS_PER_SLOT) {
-                z_raw_buf.clear();
-                for r in chunk {
-                    z_raw_buf.extend_from_slice(&r.chrom_id.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.start.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.end.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.valid_count.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.min_val.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.max_val.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.sum_data.to_le_bytes());
-                    z_raw_buf.extend_from_slice(&r.sum_squares.to_le_bytes());
-                }
-                max_uncomp_size = max_uncomp_size.max(z_raw_buf.len() as u32);
-                zlib_compress_level6(&mut deflater, &z_raw_buf, &mut cmp_buf);
-
-                let data_offset = w.stream_position()?;
-                w.write_all(&cmp_buf)?;
-                let first = chunk.first().unwrap();
-                let last = chunk.last().unwrap();
-                zoom_leaves.push(RTreeLeaf {
-                    start_chrom: first.chrom_id,
-                    start_base: first.start,
-                    end_chrom: last.chrom_id,
-                    end_base: last.end,
-                    data_offset,
-                    data_size: cmp_buf.len() as u64,
-                });
-            }
+            let blocks: Vec<_> = cur_zoom.chunks(ITEMS_PER_SLOT).collect();
+            let (zoom_leaves, longest) =
+                write_blocks(&mut w, &blocks, |chunk, raw| {
+                    for r in *chunk {
+                        raw.extend_from_slice(&r.chrom_id.to_le_bytes());
+                        raw.extend_from_slice(&r.start.to_le_bytes());
+                        raw.extend_from_slice(&r.end.to_le_bytes());
+                        raw.extend_from_slice(&r.valid_count.to_le_bytes());
+                        raw.extend_from_slice(&r.min_val.to_le_bytes());
+                        raw.extend_from_slice(&r.max_val.to_le_bytes());
+                        raw.extend_from_slice(&r.sum_data.to_le_bytes());
+                        raw.extend_from_slice(&r.sum_squares.to_le_bytes());
+                    }
+                    let first = chunk.first().unwrap();
+                    let last = chunk.last().unwrap();
+                    RTreeBounds {
+                        start_chrom: first.chrom_id,
+                        start_base: first.start,
+                        end_chrom: last.chrom_id,
+                        end_base: last.end,
+                    }
+                })?;
+            max_uncomp_size = max_uncomp_size.max(longest as u32);
 
             let zoom_index_offset = w.stream_position()?;
             write_cir_tree(
@@ -1075,6 +1108,46 @@ mod tests {
         )];
         assert_eq!(compute_total_summary(&contigs).sum_squares, 50_356_224.0);
         assert_eq!(build_zoom0(&contigs, 3)[0].sum_squares, 50_356_224.0);
+    }
+
+    /// A window of GM12878 coverage where rounding the product on its own gives 931748288.
+    #[test]
+    fn zoom_squares_are_summed_with_one_rounding() {
+        #[rustfmt::skip]
+        let depths = [
+            2495, 2501, 2496, 2504, 2502, 2481, 2494, 2553, 2547, 2608, 2593, 2594, 2597,
+            2593, 2580, 2545, 2528, 2531, 2540, 2527, 2525, 2469, 2451, 2439, 2453, 2459,
+            2453, 2460, 2442, 2506, 2522, 2559, 2545, 2531, 2519, 2484, 2483, 2273, 1754,
+            1721, 1598, 1554, 1561, 1599, 1603, 1505, 1520, 1526, 1538, 1536, 1555, 1568,
+            1578, 1588, 1590, 1618, 1631, 1678, 1740, 1815, 1854, 1957, 1942, 1956, 2058,
+            2080, 2142, 2156, 2191, 2236, 2308, 2357, 2380, 2412, 2432, 2448, 2457, 2451,
+            2461, 2485, 2491, 2520, 2662, 2696, 2571, 2555, 2514, 2540, 2543, 2544, 2543,
+            2558, 2549, 2529, 2592, 2609, 2595, 2603, 2604, 2585, 2598, 2600, 2632, 2622,
+            2609, 2595, 2591, 2540, 2566, 2572, 2582, 2626, 2640, 2654, 2658, 2676, 2698,
+            2679, 2674, 2681, 2663, 2668, 2677, 2688, 2683, 2680, 2691, 2632, 2662, 2621,
+            2566, 2598, 2621, 2635, 2653, 2657, 2724, 2691, 2694, 2593, 2553, 2529, 2514,
+            2501, 2489, 2474, 2459, 2430, 2437, 2441, 2426, 2429, 2416, 2367, 2348,
+        ];
+        let mut items = Vec::new();
+        let mut start = 0;
+        for (i, value) in depths.into_iter().enumerate() {
+            let span = match i { 12 => 3, 36 => 2, 120 => 2, 146 => 2, _ => 1 };
+            items.push(BedGraphItem { start, end: start + span, value });
+            start += span;
+        }
+        assert_eq!(start, 160);
+        let zoom = build_zoom0(&[("chr1".to_owned(), 160, items)], 160);
+        assert_eq!(zoom.len(), 1);
+        assert_eq!(zoom[0].sum_data, 382_126.0);
+        assert_eq!(zoom[0].sum_squares, 931_748_224.0);
+    }
+
+    /// Rounding the second product on its own gives 16777220.
+    #[test]
+    fn zoom_sums_are_added_with_one_rounding() {
+        let item = |start, end, value| BedGraphItem { start, end, value };
+        let contigs = [("chr1".to_owned(), 4, vec![item(0, 1, 1), item(1, 4, 5_592_407)])];
+        assert_eq!(build_zoom0(&contigs, 4)[0].sum_data, 16_777_222.0);
     }
 
     #[test]

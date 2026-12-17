@@ -69,7 +69,7 @@ const _: () = {
 /// the original STAR numeric base codes, one byte per base, with A/C/G/T pieces.
 /// The caller schedules successive waves using the returned match lengths.
 ///
-/// Returns `GpuError::Unavailable` without the CUDA backend or on a CUDA
+/// Returns `GpuError::Unavailable` without a GPU backend or on a CUDA
 /// device that cannot access pageable host memory. Discard the batch on error.
 pub fn star_seed_search_batch(
     index: &StarIndexGpuView<'_>,
@@ -77,19 +77,19 @@ pub fn star_seed_search_batch(
     queries: &[StarSeedQuery],
     out: &mut [StarSeedHit],
 ) -> Result<f32, GpuError> {
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "metal"))]
     {
-        cuda::search_batch(index, reads, queries, out)
+        gpu::search_batch(index, reads, queries, out)
     }
-    #[cfg(not(feature = "cuda"))]
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
     {
         let _ = (index, reads, queries, out);
         Err(GpuError::Unavailable)
     }
 }
 
-#[cfg(feature = "cuda")]
-mod cuda {
+#[cfg(any(feature = "cuda", feature = "metal"))]
+mod gpu {
     use std::ffi::{c_int, c_void};
 
     use crate::backend::{Pending, seed_stream};
@@ -256,7 +256,7 @@ mod cuda {
     }
 }
 
-#[cfg(all(test, feature = "cuda", not(feature = "hip")))]
+#[cfg(all(test, any(all(feature = "cuda", not(feature = "hip")), feature = "metal")))]
 mod tests {
     use super::*;
 
@@ -293,7 +293,9 @@ mod tests {
             ..StarSeedQuery::default()
         }];
         let mut hits = [StarSeedHit::default()];
-        star_seed_search_batch(&index, &[0; 3], &queries, &mut hits).unwrap();
+        // On the heap: Metal cannot wrap the read-only pages of a constant.
+        let reads = vec![0; 3];
+        star_seed_search_batch(&index, &reads, &queries, &mut hits).unwrap();
         assert_eq!(
             hits[0],
             StarSeedHit {
@@ -303,5 +305,21 @@ mod tests {
                 mult_overflow: 0,
             }
         );
+
+        // Queries the kernel must refuse, with the reason the caller reports,
+        // and the empty piece STAR maps to the whole suffix array.
+        let refused = |query: StarSeedQuery, reads: &[u8], why: &str| {
+            let mut hits = [StarSeedHit::default()];
+            let err = star_seed_search_batch(&index, reads, &[query], &mut hits).unwrap_err();
+            assert!(err.to_string().contains(why), "{err} should mention {why:?}");
+        };
+        refused(StarSeedQuery { piece_len: 4, ..queries[0] }, &reads, "read range");
+        refused(StarSeedQuery { dir_r: 2, ..queries[0] }, &reads, "direction");
+        refused(StarSeedQuery { dir_r: 0, ..queries[0] }, &reads, "read range");
+        refused(queries[0], &Vec::from([0, 4, 0]), "non-ACGT");
+        let empty = StarSeedQuery { piece_len: 0, ..queries[0] };
+        star_seed_search_batch(&index, &reads, &[empty], &mut hits).unwrap();
+        assert_eq!((hits[0].sa_start, hits[0].sa_end, hits[0].max_len), (0, 1, 0));
+        assert_eq!(star_seed_search_batch(&index, &reads, &[], &mut []).unwrap(), 0.0);
     }
 }

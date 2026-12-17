@@ -24,7 +24,7 @@ pub struct Exon {
 }
 
 /// Candidate or finalized alignment (`Transcript` in STAR).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Transcript {
     pub exons: [Exon; MAX_N_EXONS],
     pub n_exons: usize,
@@ -132,14 +132,19 @@ pub struct StitchResult {
     pub window_transcripts: Vec<Vec<Transcript>>,
     /// Index `(win_idx, 0)` of `trBest` in `window_transcripts`, or `None` if no valid window.
     pub best_win_idx: Option<usize>,
-    /// Best transcript (equals `window_transcripts[best_win_idx][0]` when `Some`, else default).
-    pub best: Transcript,
+    /// The alignment being stitched. Back to its initial state after every window.
+    scratch: Transcript,
 }
 
 impl StitchResult {
     pub fn clear(&mut self) {
         self.window_transcripts.clear();
-        self.reset_best();
+        self.best_win_idx = None;
+    }
+
+    /// The best alignment of the read (`trBest`).
+    pub fn best(&self) -> Option<&Transcript> {
+        self.best_win_idx.map(|i_w| &self.window_transcripts[i_w][0])
     }
 
     pub(crate) fn recycle_windows(&mut self, buffers: &mut Vec<Vec<Transcript>>) {
@@ -147,12 +152,7 @@ impl StitchResult {
             window.clear();
             buffers.push(window);
         }
-        self.reset_best();
-    }
-
-    fn reset_best(&mut self) {
         self.best_win_idx = None;
-        self.best = Transcript::default();
     }
 }
 
@@ -182,6 +182,8 @@ pub(crate) fn stitch_all_windows_reusing(
 
     let mut max_score_mate = [0i32; 2];
     let mut tr_n_total = 0usize;
+    // Score and genomic length of the best alignment so far.
+    let mut best = (0, 0);
 
     for i_w in 0..ws.n_w {
         let wa = &ws.wa[i_w];
@@ -195,12 +197,10 @@ pub(crate) fn stitch_all_windows_reusing(
         }
 
         let wc = ws.wc[i_w];
-        let tr_a = Transcript {
-            chr: wc.chr,
-            strand: wc.strand,
-            ro_str: wc.strand, // revertStrand is always false
-            ..Transcript::default()
-        };
+        let tr_a = &mut out.scratch;
+        tr_a.chr = wc.chr;
+        tr_a.strand = wc.strand;
+        tr_a.ro_str = wc.strand; // revertStrand is always false
 
         let r_seq = if tr_a.ro_str == 0 {
             &read.read1[0]
@@ -223,6 +223,15 @@ pub(crate) fn stitch_all_windows_reusing(
             &mut w_tr,
             &mut max_score_mate,
         );
+        debug_assert_eq!(
+            out.scratch,
+            Transcript {
+                chr: wc.chr,
+                strand: wc.strand,
+                ro_str: wc.strand,
+                ..Transcript::default()
+            }
+        );
 
         if w_tr.is_empty() {
             if w_tr.capacity() > 0 {
@@ -232,10 +241,8 @@ pub(crate) fn stitch_all_windows_reusing(
         }
 
         let cand = &w_tr[0];
-        if cand.max_score > out.best.max_score
-            || (cand.max_score == out.best.max_score && cand.g_length < out.best.g_length)
-        {
-            out.best = cand.clone();
+        if cand.max_score > best.0 || (cand.max_score == best.0 && cand.g_length < best.1) {
+            best = (cand.max_score, cand.g_length);
             out.best_win_idx = Some(out.window_transcripts.len());
         }
 
@@ -243,20 +250,153 @@ pub(crate) fn stitch_all_windows_reusing(
         out.window_transcripts.push(w_tr);
     }
 
-    if out.best.max_score == 0 {
+    if best.0 == 0 {
         out.recycle_windows(buffers);
     }
 }
 
+/// Everything that including one more seed, and finishing the alignment after it, can change.
+struct Undo {
+    first: Exon,
+    /// Index, exon and following junction of the last exon before the seed.
+    last: Option<(usize, Exon, i8, [u16; 2], u8, u8)>,
+    n_exons: usize,
+    ro_start: usize,
+    r_start: usize,
+    r_length: usize,
+    g_start: u64,
+    g_length: u64,
+    mapped_length: usize,
+    max_score: i32,
+    n_match: usize,
+    n_mm: usize,
+    n_gap: usize,
+    l_gap: u64,
+    n_del: usize,
+    l_del: u64,
+    n_ins: usize,
+    l_ins: u64,
+    n_unique: usize,
+    n_anchor: usize,
+    i_frag: i8,
+    sj_motif_strand: u8,
+    sj_yes: bool,
+}
+
+impl Undo {
+    fn new(tr: &Transcript) -> Self {
+        // Name every field, so that a new one cannot be forgotten here.
+        let &Transcript {
+            ref exons,
+            n_exons,
+            ref canon_sj,
+            ref shift_sj,
+            ref sj_annot,
+            ref sj_str,
+            chr: _,
+            strand: _,
+            ro_str: _,
+            r_start,
+            ro_start,
+            r_length,
+            g_start,
+            g_length,
+            c_start: _,
+            mapped_length,
+            max_score,
+            n_match,
+            n_mm,
+            n_gap,
+            l_gap,
+            n_del,
+            l_del,
+            n_ins,
+            l_ins,
+            n_unique,
+            n_anchor,
+            i_frag,
+            sj_motif_strand,
+            sj_yes,
+            primary_flag: _,
+        } = tr;
+        Self {
+            first: exons[0],
+            last: n_exons
+                .checked_sub(1)
+                .map(|i| (i, exons[i], canon_sj[i], shift_sj[i], sj_annot[i], sj_str[i])),
+            n_exons,
+            ro_start,
+            r_start,
+            r_length,
+            g_start,
+            g_length,
+            mapped_length,
+            max_score,
+            n_match,
+            n_mm,
+            n_gap,
+            l_gap,
+            n_del,
+            l_del,
+            n_ins,
+            l_ins,
+            n_unique,
+            n_anchor,
+            i_frag,
+            sj_motif_strand,
+            sj_yes,
+        }
+    }
+
+    fn restore(self, tr: &mut Transcript) {
+        // A seed adds at most one exon. Unused exons stay at their default.
+        if let Some(added) = tr.exons.get_mut(self.n_exons) {
+            *added = Exon::default();
+        }
+        tr.exons[0] = self.first;
+        if let Some((i, exon, canon_sj, shift_sj, sj_annot, sj_str)) = self.last {
+            tr.exons[i] = exon;
+            tr.canon_sj[i] = canon_sj;
+            tr.shift_sj[i] = shift_sj;
+            tr.sj_annot[i] = sj_annot;
+            tr.sj_str[i] = sj_str;
+        }
+        tr.n_exons = self.n_exons;
+        tr.ro_start = self.ro_start;
+        tr.r_start = self.r_start;
+        tr.r_length = self.r_length;
+        tr.g_start = self.g_start;
+        tr.g_length = self.g_length;
+        tr.mapped_length = self.mapped_length;
+        tr.max_score = self.max_score;
+        tr.n_match = self.n_match;
+        tr.n_mm = self.n_mm;
+        tr.n_gap = self.n_gap;
+        tr.l_gap = self.l_gap;
+        tr.n_del = self.n_del;
+        tr.l_del = self.l_del;
+        tr.n_ins = self.n_ins;
+        tr.l_ins = self.l_ins;
+        tr.n_unique = self.n_unique;
+        tr.n_anchor = self.n_anchor;
+        tr.i_frag = self.i_frag;
+        tr.sj_motif_strand = self.sj_motif_strand;
+        tr.sj_yes = self.sj_yes;
+    }
+}
+
 /// Recursive window stitching (`stitchWindowAligns.cpp`).
+///
+/// STAR copies the alignment for every seed it includes. Here one alignment is
+/// extended in place, and the caller undoes the change.
 #[allow(clippy::too_many_arguments)]
 fn stitch_window_aligns(
-    i_a: usize,
+    mut i_a: usize,
     wa: &[WindowAlign],
     mut score: i32,
     mut t_r2: usize,
     mut t_g2: u64,
-    mut tr_a: Transcript,
+    tr_a: &mut Transcript,
     read: &EncodedRead,
     r_seq: &[u8],
     index: &StarIndex,
@@ -265,392 +405,378 @@ fn stitch_window_aligns(
     max_score_mate: &mut [i32; 2],
 ) {
     let n_a = wa.len();
-    if i_a >= n_a && t_r2 == 0 {
+    // At each seed, first try including it, then go on without it (`L311–351`).
+    while i_a < n_a {
+        let seed = wa[i_a];
+        i_a += 1;
+        let undo = Undo::new(tr_a);
+        let d_score = if tr_a.n_exons > 0 {
+            stitch_align_to_transcript(
+                t_r2,
+                t_g2,
+                seed.r_start,
+                seed.g_start,
+                seed.length,
+                seed.i_frag,
+                seed.sj_a,
+                params,
+                r_seq,
+                index,
+                tr_a,
+                read.out_filter_mismatch_nmax_total,
+            )
+        } else {
+            tr_a.exons[0] = Exon {
+                r_start: seed.r_start,
+                g_start: seed.g_start,
+                len: seed.length,
+                i_frag: seed.i_frag,
+                sj_a: seed.sj_a,
+            };
+            tr_a.r_start = seed.r_start;
+            tr_a.g_start = seed.g_start;
+            tr_a.n_exons = 1;
+            tr_a.n_match = seed.length;
+            (seed.length as i32) * SCORE_MATCH
+        };
+
+        if d_score > -1_000_000 {
+            if seed.n_rep == 1 {
+                tr_a.n_unique += 1;
+            }
+            if seed.anchor > 0 {
+                tr_a.n_anchor += 1;
+            }
+            stitch_window_aligns(
+                i_a,
+                wa,
+                score + d_score,
+                seed.r_start + seed.length - 1,
+                seed.g_start + seed.length as u64 - 1,
+                tr_a,
+                read,
+                r_seq,
+                index,
+                params,
+                w_tr,
+                max_score_mate,
+            );
+        }
+        undo.restore(tr_a);
+
+        if seed.anchor == 2 && tr_a.n_anchor == 0 {
+            return;
+        }
+    }
+    if t_r2 == 0 {
         return;
     }
 
-    if i_a >= n_a {
-        // Leaf: outer end extension (`stitchWindowAligns.cpp` L23–81, EXTEND_ORDER == 1).
-        let l_read = read.l_read;
-        let v_order: [u8; 2] = if tr_a.ro_str == 0 { [0, 1] } else { [1, 0] };
+    // Leaf: outer end extension (`stitchWindowAligns.cpp` L23–81, EXTEND_ORDER == 1).
+    let l_read = read.l_read;
+    let v_order: [u8; 2] = if tr_a.ro_str == 0 { [0, 1] } else { [1, 0] };
 
-        for &ord in &v_order {
-            if ord == 0 {
-                // Extend at start (left).
-                if tr_a.r_start > 0 {
-                    let imate = tr_a.exons[0].i_frag as usize;
-                    let ext_to_end =
-                        params.align_ends_ext[imate][usize::from(tr_a.strand != imate as u8)];
-                    if let Some(step) = extend_align(
-                        r_seq,
-                        index,
-                        tr_a.r_start as i64 - 1,
-                        tr_a.g_start as i64 - 1,
-                        -1,
-                        -1,
-                        tr_a.r_start,
-                        t_r2 - tr_a.r_start + 1,
-                        tr_a.n_mm,
-                        read.out_filter_mismatch_nmax_total,
-                        params.out_filter_mismatch_nover_lmax,
-                        ext_to_end,
-                    ) {
-                        tr_a.add_extend(&step);
-                        score += step.max_score;
-                        tr_a.r_start -= step.extend_l;
-                        tr_a.g_start -= step.extend_l as u64;
-                        tr_a.exons[0].r_start = tr_a.r_start;
-                        tr_a.exons[0].g_start = tr_a.g_start;
-                        tr_a.exons[0].len += step.extend_l;
-                    }
+    for &ord in &v_order {
+        if ord == 0 {
+            // Extend at start (left).
+            if tr_a.r_start > 0 {
+                let imate = tr_a.exons[0].i_frag as usize;
+                let ext_to_end =
+                    params.align_ends_ext[imate][usize::from(tr_a.strand != imate as u8)];
+                if let Some(step) = extend_align(
+                    r_seq,
+                    index,
+                    tr_a.r_start as i64 - 1,
+                    tr_a.g_start as i64 - 1,
+                    -1,
+                    -1,
+                    tr_a.r_start,
+                    t_r2 - tr_a.r_start + 1,
+                    tr_a.n_mm,
+                    read.out_filter_mismatch_nmax_total,
+                    params.out_filter_mismatch_nover_lmax,
+                    ext_to_end,
+                ) {
+                    tr_a.add_extend(&step);
+                    score += step.max_score;
+                    tr_a.r_start -= step.extend_l;
+                    tr_a.g_start -= step.extend_l as u64;
+                    tr_a.exons[0].r_start = tr_a.r_start;
+                    tr_a.exons[0].g_start = tr_a.g_start;
+                    tr_a.exons[0].len += step.extend_l;
                 }
-            } else {
-                // Extend at end (right).
-                if t_r2 < l_read {
-                    let last = tr_a.n_exons - 1;
-                    let imate = tr_a.exons[last].i_frag as usize;
-                    let ext_to_end =
-                        params.align_ends_ext[imate][usize::from(imate as u8 == tr_a.strand)];
-                    if let Some(step) = extend_align(
-                        r_seq,
-                        index,
-                        t_r2 as i64 + 1,
-                        t_g2 as i64 + 1,
-                        1,
-                        1,
-                        l_read - t_r2 - 1,
-                        t_r2 - tr_a.r_start + 1,
-                        tr_a.n_mm,
-                        read.out_filter_mismatch_nmax_total,
-                        params.out_filter_mismatch_nover_lmax,
-                        ext_to_end,
-                    ) {
-                        tr_a.add_extend(&step);
-                        score += step.max_score;
-                        t_r2 += step.extend_l;
-                        t_g2 += step.extend_l as u64;
-                        tr_a.exons[last].len += step.extend_l;
-                    }
+            }
+        } else {
+            // Extend at end (right).
+            if t_r2 < l_read {
+                let last = tr_a.n_exons - 1;
+                let imate = tr_a.exons[last].i_frag as usize;
+                let ext_to_end =
+                    params.align_ends_ext[imate][usize::from(imate as u8 == tr_a.strand)];
+                if let Some(step) = extend_align(
+                    r_seq,
+                    index,
+                    t_r2 as i64 + 1,
+                    t_g2 as i64 + 1,
+                    1,
+                    1,
+                    l_read - t_r2 - 1,
+                    t_r2 - tr_a.r_start + 1,
+                    tr_a.n_mm,
+                    read.out_filter_mismatch_nmax_total,
+                    params.out_filter_mismatch_nover_lmax,
+                    ext_to_end,
+                ) {
+                    tr_a.add_extend(&step);
+                    score += step.max_score;
+                    t_r2 += step.extend_l;
+                    t_g2 += step.extend_l as u64;
+                    tr_a.exons[last].len += step.extend_l;
                 }
             }
         }
+    }
 
-        // Reference-end soft-clip check (`L83–87`).
-        if !params.align_soft_clip_at_reference_ends {
-            let chr = tr_a.chr as usize;
-            let last = tr_a.n_exons - 1;
-            if (tr_a.exons[last].g_start + (l_read - tr_a.exons[last].r_start) as u64)
-                > (index.chr_start[chr] + index.chr_length[chr])
-                || tr_a.exons[0].g_start < (index.chr_start[chr] + tr_a.exons[0].r_start as u64)
+    // Reference-end soft-clip check (`L83–87`).
+    if !params.align_soft_clip_at_reference_ends {
+        let chr = tr_a.chr as usize;
+        let last = tr_a.n_exons - 1;
+        if (tr_a.exons[last].g_start + (l_read - tr_a.exons[last].r_start) as u64)
+            > (index.chr_start[chr] + index.chr_length[chr])
+            || tr_a.exons[0].g_start < (index.chr_start[chr] + tr_a.exons[0].r_start as u64)
+        {
+            return;
+        }
+    }
+
+    // Compute `rLength` and `gLength` (`L90–94`).
+    let mut r_length = 0usize;
+    for ex in tr_a.exons.iter().take(tr_a.n_exons) {
+        r_length += ex.len;
+    }
+    tr_a.r_length = r_length;
+    tr_a.g_length = t_g2 + 1 - tr_a.g_start;
+
+    // Splice overhang filter (`L97–108`).
+    for isj in 0..tr_a.n_exons - 1 {
+        if tr_a.canon_sj[isj] >= 0 {
+            if tr_a.sj_annot[isj] == 1 {
+                let left_short = tr_a.exons[isj].len < params.align_sjdb_overhang_min
+                    && (isj == 0
+                        || tr_a.canon_sj[isj - 1] == -3
+                        || (tr_a.sj_annot[isj - 1] == 0 && tr_a.canon_sj[isj - 1] >= 0));
+                let right_short = tr_a.exons[isj + 1].len < params.align_sjdb_overhang_min
+                    && (isj == tr_a.n_exons - 2
+                        || tr_a.canon_sj[isj + 1] == -3
+                        || (tr_a.sj_annot[isj + 1] == 0 && tr_a.canon_sj[isj + 1] >= 0));
+                if left_short || right_short {
+                    return;
+                }
+            } else if tr_a.exons[isj].len
+                < params.align_sj_overhang_min + tr_a.shift_sj[isj][0] as usize
+                || tr_a.exons[isj + 1].len
+                    < params.align_sj_overhang_min + tr_a.shift_sj[isj][1] as usize
             {
                 return;
             }
         }
+    }
+    if tr_a.n_exons > 1
+        && tr_a.sj_annot[tr_a.n_exons - 2] == 1
+        && tr_a.exons[tr_a.n_exons - 1].len < params.align_sjdb_overhang_min
+    {
+        return;
+    }
 
-        // Compute `rLength` and `gLength` (`L90–94`).
-        let mut r_length = 0usize;
-        for ex in tr_a.exons.iter().take(tr_a.n_exons) {
-            r_length += ex.len;
+    // Intron strand & motif consistency (`L111–152`).
+    let mut sj_n = 0usize;
+    let mut intron_motifs = [0u32; 3];
+    tr_a.sj_yes = false;
+    for iex in 0..tr_a.n_exons - 1 {
+        if tr_a.canon_sj[iex] >= 0 {
+            sj_n += 1;
+            intron_motifs[tr_a.sj_str[iex] as usize] += 1;
+            tr_a.sj_yes = true;
         }
-        tr_a.r_length = r_length;
-        tr_a.g_length = t_g2 + 1 - tr_a.g_start;
-
-        // Splice overhang filter (`L97–108`).
-        for isj in 0..tr_a.n_exons - 1 {
-            if tr_a.canon_sj[isj] >= 0 {
-                if tr_a.sj_annot[isj] == 1 {
-                    let left_short = tr_a.exons[isj].len < params.align_sjdb_overhang_min
-                        && (isj == 0
-                            || tr_a.canon_sj[isj - 1] == -3
-                            || (tr_a.sj_annot[isj - 1] == 0 && tr_a.canon_sj[isj - 1] >= 0));
-                    let right_short = tr_a.exons[isj + 1].len < params.align_sjdb_overhang_min
-                        && (isj == tr_a.n_exons - 2
-                            || tr_a.canon_sj[isj + 1] == -3
-                            || (tr_a.sj_annot[isj + 1] == 0 && tr_a.canon_sj[isj + 1] >= 0));
-                    if left_short || right_short {
-                        return;
-                    }
-                } else if tr_a.exons[isj].len
-                    < params.align_sj_overhang_min + tr_a.shift_sj[isj][0] as usize
-                    || tr_a.exons[isj + 1].len
-                        < params.align_sj_overhang_min + tr_a.shift_sj[isj][1] as usize
-                {
-                    return;
-                }
-            }
-        }
-        if tr_a.n_exons > 1
-            && tr_a.sj_annot[tr_a.n_exons - 2] == 1
-            && tr_a.exons[tr_a.n_exons - 1].len < params.align_sjdb_overhang_min
-        {
-            return;
-        }
-
-        // Intron strand & motif consistency (`L111–152`).
-        let mut sj_n = 0usize;
-        let mut intron_motifs = [0u32; 3];
-        tr_a.sj_yes = false;
-        for iex in 0..tr_a.n_exons - 1 {
-            if tr_a.canon_sj[iex] >= 0 {
-                sj_n += 1;
-                intron_motifs[tr_a.sj_str[iex] as usize] += 1;
-                tr_a.sj_yes = true;
-            }
-        }
-        tr_a.sj_motif_strand = if intron_motifs[1] > 0 && intron_motifs[2] == 0 {
-            1
-        } else if intron_motifs[1] == 0 && intron_motifs[2] > 0 {
-            2
-        } else {
-            0
-        };
-        if intron_motifs[1] > 0
-            && intron_motifs[2] > 0
-            && params.out_filter_intron_strands == OutFilterIntronStrands::RemoveInconsistentStrands
-        {
-            return;
-        }
-        if sj_n > 0
-            && tr_a.sj_motif_strand == 0
-            && params.out_sam_strand_field == OutSamStrandField::IntronMotif
-        {
-            return;
-        }
-        match params.out_filter_intron_motifs {
-            OutFilterIntronMotifs::None => {}
-            OutFilterIntronMotifs::RemoveNoncanonical => {
-                if tr_a.canon_sj[..tr_a.n_exons - 1].contains(&0) {
-                    return;
-                }
-            }
-            OutFilterIntronMotifs::RemoveNoncanonicalUnannotated => {
-                for iex in 0..tr_a.n_exons - 1 {
-                    if tr_a.canon_sj[iex] == 0 && tr_a.sj_annot[iex] == 0 {
-                        return;
-                    }
-                }
-            }
-        }
-
-        // Spliced mate minimum mapped length (`L154–167`).
-        {
-            let mut nsj = 0usize;
-            let mut exl = 0usize;
-            for iex in 0..tr_a.n_exons {
-                exl += tr_a.exons[iex].len;
-                if iex == tr_a.n_exons - 1 || tr_a.canon_sj[iex] == -3 {
-                    let l_mate = read.read_length[tr_a.exons[iex].i_frag as usize];
-                    let min_over =
-                        (params.align_spliced_mate_map_lmin_over_lmate * l_mate as f64) as usize;
-                    if nsj > 0 && (exl < params.align_spliced_mate_map_lmin || exl < min_over) {
-                        return;
-                    }
-                    exl = 0;
-                    nsj = 0;
-                } else if tr_a.canon_sj[iex] >= 0 {
-                    nsj += 1;
-                }
-            }
-        }
-
-        // Overlapping-mate consistency (`L179–219`).
-        let last = tr_a.n_exons - 1;
-        if tr_a.exons[0].i_frag != tr_a.exons[last].i_frag {
-            if tr_a.exons[last].g_start + tr_a.exons[last].len as u64 <= tr_a.exons[0].g_start {
+    }
+    tr_a.sj_motif_strand = if intron_motifs[1] > 0 && intron_motifs[2] == 0 {
+        1
+    } else if intron_motifs[1] == 0 && intron_motifs[2] > 0 {
+        2
+    } else {
+        0
+    };
+    if intron_motifs[1] > 0
+        && intron_motifs[2] > 0
+        && params.out_filter_intron_strands == OutFilterIntronStrands::RemoveInconsistentStrands
+    {
+        return;
+    }
+    if sj_n > 0
+        && tr_a.sj_motif_strand == 0
+        && params.out_sam_strand_field == OutSamStrandField::IntronMotif
+    {
+        return;
+    }
+    match params.out_filter_intron_motifs {
+        OutFilterIntronMotifs::None => {}
+        OutFilterIntronMotifs::RemoveNoncanonical => {
+            if tr_a.canon_sj[..tr_a.n_exons - 1].contains(&0) {
                 return;
             }
-            let mut iex_m2 = tr_a.n_exons;
-            for (iex, &csj) in tr_a.canon_sj.iter().enumerate().take(last) {
-                if csj == -3 {
-                    iex_m2 = iex + 1;
-                    break;
+        }
+        OutFilterIntronMotifs::RemoveNoncanonicalUnannotated => {
+            for iex in 0..tr_a.n_exons - 1 {
+                if tr_a.canon_sj[iex] == 0 && tr_a.sj_annot[iex] == 0 {
+                    return;
                 }
+            }
+        }
+    }
+
+    // Spliced mate minimum mapped length (`L154–167`).
+    {
+        let mut nsj = 0usize;
+        let mut exl = 0usize;
+        for iex in 0..tr_a.n_exons {
+            exl += tr_a.exons[iex].len;
+            if iex == tr_a.n_exons - 1 || tr_a.canon_sj[iex] == -3 {
+                let l_mate = read.read_length[tr_a.exons[iex].i_frag as usize];
+                let min_over =
+                    (params.align_spliced_mate_map_lmin_over_lmate * l_mate as f64) as usize;
+                if nsj > 0 && (exl < params.align_spliced_mate_map_lmin || exl < min_over) {
+                    return;
+                }
+                exl = 0;
+                nsj = 0;
+            } else if tr_a.canon_sj[iex] >= 0 {
+                nsj += 1;
+            }
+        }
+    }
+
+    // Overlapping-mate consistency (`L179–219`).
+    let last = tr_a.n_exons - 1;
+    if tr_a.exons[0].i_frag != tr_a.exons[last].i_frag {
+        if tr_a.exons[last].g_start + tr_a.exons[last].len as u64 <= tr_a.exons[0].g_start {
+            return;
+        }
+        let mut iex_m2 = tr_a.n_exons;
+        for (iex, &csj) in tr_a.canon_sj.iter().enumerate().take(last) {
+            if csj == -3 {
+                iex_m2 = iex + 1;
+                break;
+            }
+        }
+        if tr_a.exons[iex_m2 - 1].g_start + tr_a.exons[iex_m2 - 1].len as u64
+            > tr_a.exons[iex_m2].g_start
+        {
+            let max_protrude = params.align_ends_protrude_n_bases_max;
+            if tr_a.exons[0].g_start
+                > tr_a.exons[iex_m2].g_start + tr_a.exons[0].r_start as u64 + max_protrude
+            {
+                return;
             }
             if tr_a.exons[iex_m2 - 1].g_start + tr_a.exons[iex_m2 - 1].len as u64
-                > tr_a.exons[iex_m2].g_start
+                > tr_a.exons[last].g_start
+                    + (l_read - tr_a.exons[last].r_start) as u64
+                    + max_protrude
             {
-                let max_protrude = params.align_ends_protrude_n_bases_max;
-                if tr_a.exons[0].g_start
-                    > tr_a.exons[iex_m2].g_start + tr_a.exons[0].r_start as u64 + max_protrude
-                {
-                    return;
-                }
-                if tr_a.exons[iex_m2 - 1].g_start + tr_a.exons[iex_m2 - 1].len as u64
-                    > tr_a.exons[last].g_start
-                        + (l_read - tr_a.exons[last].r_start) as u64
-                        + max_protrude
-                {
-                    return;
-                }
-
-                let mut iex1 = 1usize;
-                let mut iex2 = iex_m2 + 1;
-                while iex1 < iex_m2 {
-                    if tr_a.exons[iex1].g_start
-                        >= tr_a.exons[iex2 - 1].g_start + tr_a.exons[iex2 - 1].len as u64
-                    {
-                        break;
-                    }
-                    iex1 += 1;
-                }
-                while iex1 < iex_m2 && iex2 < tr_a.n_exons {
-                    if tr_a.canon_sj[iex1 - 1] < 0 {
-                        iex1 += 1;
-                        continue;
-                    }
-                    if tr_a.canon_sj[iex2 - 1] < 0 {
-                        iex2 += 1;
-                        continue;
-                    }
-                    if tr_a.exons[iex1].g_start != tr_a.exons[iex2].g_start
-                        || (tr_a.exons[iex1 - 1].g_start + tr_a.exons[iex1 - 1].len as u64)
-                            != (tr_a.exons[iex2 - 1].g_start + tr_a.exons[iex2 - 1].len as u64)
-                    {
-                        return;
-                    }
-                    iex1 += 1;
-                    iex2 += 1;
-                }
+                return;
             }
-        }
 
-        // Genomic length log2 penalty (`L221–225`).
-        if params.score_genomic_length_log2_scale != 0.0 {
-            let span = (tr_a.exons[last].g_start + tr_a.exons[last].len as u64
-                - tr_a.exons[0].g_start) as f64;
-            score += (span.log2() * params.score_genomic_length_log2_scale - 0.5).ceil() as i32;
-            score = score.max(0);
-        }
-
-        tr_a.ro_start = if tr_a.ro_str == 0 {
-            tr_a.r_start
-        } else {
-            l_read - tr_a.r_start - tr_a.r_length
-        };
-        tr_a.max_score = score;
-
-        if tr_a.exons[0].i_frag == tr_a.exons[last].i_frag {
-            tr_a.i_frag = tr_a.exons[0].i_frag as i8;
-            let f = tr_a.i_frag as usize;
-            max_score_mate[f] = max_score_mate[f].max(score);
-        } else {
-            tr_a.i_frag = -1;
-        }
-
-        // Per-window deduplication & insertion (`L245–304`).
-        let w_best_score = w_tr.first().map_or(0, |t| t.max_score);
-        let in_range = score + params.out_filter_multimap_score_range >= w_best_score
-            || (tr_a.i_frag >= 0
-                && score + params.out_filter_multimap_score_range
-                    >= max_score_mate[tr_a.i_frag as usize]);
-
-        if in_range {
-            tr_a.mapped_length = tr_a.r_length;
-            let mut i_tr = 0usize;
-            while i_tr < w_tr.len() {
-                let n_overlap = blocks_overlap(&tr_a, &w_tr[i_tr]);
-                let u_new = tr_a.mapped_length - n_overlap;
-                let u_old = w_tr[i_tr].mapped_length - n_overlap;
-                if u_new == 0 && score < w_tr[i_tr].max_score {
+            let mut iex1 = 1usize;
+            let mut iex2 = iex_m2 + 1;
+            while iex1 < iex_m2 {
+                if tr_a.exons[iex1].g_start
+                    >= tr_a.exons[iex2 - 1].g_start + tr_a.exons[iex2 - 1].len as u64
+                {
                     break;
-                } else if u_old == 0 {
-                    w_tr.remove(i_tr);
-                } else {
-                    i_tr += 1;
                 }
+                iex1 += 1;
             }
-
-            if i_tr == w_tr.len() {
-                let mut ins = 0usize;
-                while ins < w_tr.len() {
-                    if score > w_tr[ins].max_score
-                        || (score == w_tr[ins].max_score && tr_a.g_length < w_tr[ins].g_length)
-                    {
-                        break;
-                    }
-                    ins += 1;
+            while iex1 < iex_m2 && iex2 < tr_a.n_exons {
+                if tr_a.canon_sj[iex1 - 1] < 0 {
+                    iex1 += 1;
+                    continue;
                 }
-                w_tr.insert(ins, tr_a);
-                if w_tr.len() > params.align_transcripts_per_window_nmax {
-                    w_tr.truncate(params.align_transcripts_per_window_nmax);
+                if tr_a.canon_sj[iex2 - 1] < 0 {
+                    iex2 += 1;
+                    continue;
                 }
+                if tr_a.exons[iex1].g_start != tr_a.exons[iex2].g_start
+                    || (tr_a.exons[iex1 - 1].g_start + tr_a.exons[iex1 - 1].len as u64)
+                        != (tr_a.exons[iex2 - 1].g_start + tr_a.exons[iex2 - 1].len as u64)
+                {
+                    return;
+                }
+                iex1 += 1;
+                iex2 += 1;
             }
         }
-        return;
     }
 
-    // Internal node: try including `wa[i_a]` (`L311–345`).
-    let seed = wa[i_a];
-    let mut tr_ai = tr_a.clone();
-    let d_score = if tr_a.n_exons > 0 {
-        stitch_align_to_transcript(
-            t_r2,
-            t_g2,
-            seed.r_start,
-            seed.g_start,
-            seed.length,
-            seed.i_frag,
-            seed.sj_a,
-            params,
-            r_seq,
-            index,
-            &mut tr_ai,
-            read.out_filter_mismatch_nmax_total,
-        )
+    // Genomic length log2 penalty (`L221–225`).
+    if params.score_genomic_length_log2_scale != 0.0 {
+        let span = (tr_a.exons[last].g_start + tr_a.exons[last].len as u64
+            - tr_a.exons[0].g_start) as f64;
+        score += (span.log2() * params.score_genomic_length_log2_scale - 0.5).ceil() as i32;
+        score = score.max(0);
+    }
+
+    tr_a.ro_start = if tr_a.ro_str == 0 {
+        tr_a.r_start
     } else {
-        tr_ai.exons[0] = Exon {
-            r_start: seed.r_start,
-            g_start: seed.g_start,
-            len: seed.length,
-            i_frag: seed.i_frag,
-            sj_a: seed.sj_a,
-        };
-        tr_ai.r_start = seed.r_start;
-        tr_ai.g_start = seed.g_start;
-        tr_ai.n_exons = 1;
-        tr_ai.n_match = seed.length;
-        (seed.length as i32) * SCORE_MATCH
+        l_read - tr_a.r_start - tr_a.r_length
     };
+    tr_a.max_score = score;
 
-    if d_score > -1_000_000 {
-        if seed.n_rep == 1 {
-            tr_ai.n_unique += 1;
-        }
-        if seed.anchor > 0 {
-            tr_ai.n_anchor += 1;
-        }
-        stitch_window_aligns(
-            i_a + 1,
-            wa,
-            score + d_score,
-            seed.r_start + seed.length - 1,
-            seed.g_start + seed.length as u64 - 1,
-            tr_ai,
-            read,
-            r_seq,
-            index,
-            params,
-            w_tr,
-            max_score_mate,
-        );
+    if tr_a.exons[0].i_frag == tr_a.exons[last].i_frag {
+        tr_a.i_frag = tr_a.exons[0].i_frag as i8;
+        let f = tr_a.i_frag as usize;
+        max_score_mate[f] = max_score_mate[f].max(score);
+    } else {
+        tr_a.i_frag = -1;
     }
 
-    // Branch 2: exclude `wa[i_a]` (`L348–351`).
-    if seed.anchor != 2 || tr_a.n_anchor > 0 {
-        stitch_window_aligns(
-            i_a + 1,
-            wa,
-            score,
-            t_r2,
-            t_g2,
-            tr_a,
-            read,
-            r_seq,
-            index,
-            params,
-            w_tr,
-            max_score_mate,
-        );
+    // Per-window deduplication & insertion (`L245–304`).
+    let w_best_score = w_tr.first().map_or(0, |t| t.max_score);
+    let in_range = score + params.out_filter_multimap_score_range >= w_best_score
+        || (tr_a.i_frag >= 0
+            && score + params.out_filter_multimap_score_range
+                >= max_score_mate[tr_a.i_frag as usize]);
+
+    if in_range {
+        tr_a.mapped_length = tr_a.r_length;
+        let mut i_tr = 0usize;
+        while i_tr < w_tr.len() {
+            let n_overlap = blocks_overlap(tr_a, &w_tr[i_tr]);
+            let u_new = tr_a.mapped_length - n_overlap;
+            let u_old = w_tr[i_tr].mapped_length - n_overlap;
+            if u_new == 0 && score < w_tr[i_tr].max_score {
+                break;
+            } else if u_old == 0 {
+                w_tr.remove(i_tr);
+            } else {
+                i_tr += 1;
+            }
+        }
+
+        if i_tr == w_tr.len() {
+            let mut ins = 0usize;
+            while ins < w_tr.len() {
+                if score > w_tr[ins].max_score
+                    || (score == w_tr[ins].max_score && tr_a.g_length < w_tr[ins].g_length)
+                {
+                    break;
+                }
+                ins += 1;
+            }
+            w_tr.insert(ins, tr_a.clone());
+            if w_tr.len() > params.align_transcripts_per_window_nmax {
+                w_tr.truncate(params.align_transcripts_per_window_nmax);
+            }
+        }
     }
 }
 

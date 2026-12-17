@@ -59,8 +59,9 @@ pub fn select_and_filter(
         return MapOutcome::UnmappedOther;
     }
 
-    let max_score = stitch.best.max_score;
     let best_win_idx = stitch.best_win_idx.expect("best_win_idx set when n_w > 0");
+    let tr_best = stitch.best().unwrap();
+    let max_score = tr_best.max_score;
     let mut best_in_mult: Option<usize> = None;
 
     for (i_w, w_tr) in stitch.window_transcripts.iter().enumerate() {
@@ -88,7 +89,6 @@ pub fn select_and_filter(
     }
 
     // `mappedFilter()` (`ReadAlign_mappedFilter.cpp` L3–21) in strict priority order.
-    let tr_best = &stitch.best;
     let l_read_m1 = read.l_read.saturating_sub(1);
     let outcome = if tr_best.max_score < params.out_filter_score_min
         || tr_best.max_score < (params.out_filter_score_min_over_lread * l_read_m1 as f64) as i32

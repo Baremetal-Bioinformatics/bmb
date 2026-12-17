@@ -452,6 +452,17 @@ impl<'a> FeatureCountsAccumulator<'a> {
         self.add_record_view(&RecordView::new(raw)?)
     }
 
+    /// Add the counts of other records of the same sample, made with the same options.
+    pub fn merge(&mut self, other: Self) {
+        for (count, more) in self.counts.groups.iter_mut().zip(other.counts.groups) {
+            *count += more;
+        }
+        for (count, more) in self.counts.summary.iter_mut().zip(other.counts.summary) {
+            *count += more;
+        }
+        self.saw_pair |= other.saw_pair;
+    }
+
     /// Validate the input mode and return the final counts.
     pub fn finish(self) -> io::Result<Counts> {
         if self.options.paired_end && !self.saw_pair {

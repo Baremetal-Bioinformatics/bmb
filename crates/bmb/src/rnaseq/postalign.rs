@@ -19,7 +19,7 @@ use rayon::prelude::*;
 mod fanout;
 mod indexed_bam;
 mod records;
-use fanout::{Each, Encoded, Fanout, Share, in_order};
+use fanout::{Each, Encoded, Fanout, in_order};
 use indexed_bam::IndexedBam;
 use records::SortedRecords;
 pub(super) use records::{Chunks, Records, Shards};
@@ -220,7 +220,7 @@ impl<'a> Pipeline<'a> {
     ) -> io::Result<()> {
         let mut bam = IndexedBam::create(&self.root.join(&self.bam_name), self.threads)?;
         header.write(&mut bam)?;
-        let shares = (self.threads / 8).clamp(1, MAX_SHARES);
+        let shares = (self.threads / 6).clamp(1, MAX_SHARES);
         let mut stats = SamtoolsStats::new(header);
         let mut stat_counts: Vec<_> = (0..shares).map(|_| StatCounts::default()).collect();
         let mut more_dupradar = Vec::new();
@@ -248,29 +248,23 @@ impl<'a> Pipeline<'a> {
         let mut stranded = (qc.is_some() && strand != 0)
             .then(|| strand_coverage(header))
             .transpose()?;
-        let mut counts = reference
-            .map(|reference| {
-                FeatureCountsAccumulator::new(
-                    &reference.features,
-                    &header.refs,
-                    &CountOptions {
-                        strand,
-                        threads: self.threads,
-                        ..CountOptions::default()
-                    },
-                )
-            })
-            .transpose()?;
+        let mut counts = reference.map_or(Ok(Vec::new()), |reference| {
+            let options =
+                CountOptions { strand, threads: self.threads, ..CountOptions::default() };
+            let new = |_| {
+                FeatureCountsAccumulator::new(&reference.features, &header.refs, &options)
+            };
+            (0..shares).map(new).collect::<io::Result<_>>()
+        })?;
         let mut fanout = Fanout::new(self.threads);
         fanout.add("BAM", Encoded(&mut bam));
         fanout.add(
             "samtools stats",
             Each(|raw: &[u8], rec: RecordView<'_>| stats.add_ordered(raw, rec)),
         );
-        for (i, counts) in stat_counts.iter_mut().enumerate() {
-            let counts = Each(|raw: &[u8], rec: RecordView<'_>| counts.add(raw, rec));
-            fanout.add("samtools stats counts", Share::new(counts, i, shares));
-        }
+        fanout.add_shares("samtools stats counts", stat_counts.iter_mut().map(|counts| {
+            Each(|raw: &[u8], rec: RecordView<'_>| counts.add(raw, rec))
+        }));
         if let Some(qc) = &mut qc {
             let (coverage, rseqc, dupradar) = qc.consumers();
             sequences = rseqc.split_sequences(shares);
@@ -299,11 +293,9 @@ impl<'a> Pipeline<'a> {
                 Ok(())
             }));
         }
-        if let Some(counts) = &mut counts {
-            fanout.add("featureCounts", Each(|_: &[u8], rec: RecordView<'_>| {
-                counts.add_record_view(&rec)
-            }));
-        }
+        fanout.add_shares("featureCounts", counts.iter_mut().map(|counts| {
+            Each(|_: &[u8], rec: RecordView<'_>| counts.add_record_view(&rec))
+        }));
         feed(fanout)?;
         for counts in &stat_counts {
             stats.stats.merge_counts(&counts.stats);
@@ -347,6 +339,10 @@ impl<'a> Pipeline<'a> {
                 dupradar.finish().write_nfcore_tree(&self.root.join("dupradar"))
             });
         }
+        let counts = counts.into_iter().reduce(|mut all, share| {
+            all.merge(share);
+            all
+        });
         if let Some((counts, reference)) = counts.zip(reference) {
             outputs.add("featureCounts", move || {
                 self.write_featurecounts(counts, reference, strand)
@@ -426,11 +422,10 @@ impl<'a> Outputs<'a> {
 }
 
 /// Threads each of the slowest consumers can be split over.
-const MAX_SHARES: usize = 3;
+const MAX_SHARES: usize = 6;
 
 /// Ranges of records whose mates are paired in one go.
 const PAIR_RANGES: usize = 16;
-
 
 fn sorted_header(mut header: Header) -> io::Result<Header> {
     let head_end = header

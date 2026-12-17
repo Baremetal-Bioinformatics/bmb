@@ -1,6 +1,7 @@
 //! Feeds one ordered record stream to independent consumers on their own
 //! threads. Every consumer sees every record in stream order, so each result
-//! is the same as from a single loop over all of them.
+//! is the same as from a single loop over all of them. One whose result does not
+//! depend on the order can instead be split into shares that take turns.
 
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -39,38 +40,6 @@ impl<F: FnMut(&[u8], RecordView<'_>) -> io::Result<()> + Send> Consumer for Each
     }
 }
 
-/// Hands `consumer` one batch in every `of`, starting with number `share`.
-/// Together, `of` shares see each record once.
-pub(super) struct Share<C> {
-    consumer: C,
-    share: usize,
-    of: usize,
-    seen: usize,
-}
-
-impl<C> Share<C> {
-    pub(super) fn new(consumer: C, share: usize, of: usize) -> Self {
-        Self { consumer, share, of, seen: 0 }
-    }
-
-    /// Whether the next batch belongs to this share.
-    fn turn(&mut self) -> bool {
-        let mine = self.seen % self.of == self.share;
-        self.seen += 1;
-        mine
-    }
-}
-
-impl<C: Consumer> Consumer for Share<C> {
-    fn record(&mut self, raw: &[u8]) -> io::Result<()> {
-        if self.turn() { self.consumer.record(raw) } else { Ok(()) }
-    }
-
-    fn batch(&mut self, records: &[u8]) -> io::Result<()> {
-        if self.turn() { self.consumer.batch(records) } else { Ok(()) }
-    }
-}
-
 /// Writes the stream itself: batches are already encoded.
 pub(super) struct Encoded<'a, W>(pub(super) &'a mut W);
 
@@ -93,7 +62,21 @@ pub(super) struct Fanout<'a> {
 struct Task<'a> {
     name: &'static str,
     consumer: Box<dyn Consumer + 'a>,
+    share: Share,
     busy: Duration,
+}
+
+/// Takes batch `first`, and then one in every `of`.
+#[derive(Clone, Copy)]
+struct Share {
+    first: usize,
+    of: usize,
+}
+
+impl Share {
+    fn takes(self, batch: usize) -> bool {
+        batch % self.of == self.first
+    }
 }
 
 impl Task<'_> {
@@ -116,11 +99,23 @@ impl<'a> Fanout<'a> {
     }
 
     pub(super) fn add(&mut self, name: &'static str, consumer: impl Consumer + 'a) {
-        self.consumers.push(Task {
+        self.add_shares(name, [consumer]);
+    }
+
+    /// Add consumers that each see an equal share of the batches, and together all of them.
+    pub(super) fn add_shares<C: Consumer + 'a>(
+        &mut self,
+        name: &'static str,
+        consumers: impl IntoIterator<Item = C, IntoIter: ExactSizeIterator>,
+    ) {
+        let consumers = consumers.into_iter();
+        let of = consumers.len();
+        self.consumers.extend(consumers.enumerate().map(|(first, consumer)| Task {
             name,
             consumer: Box::new(consumer),
+            share: Share { first, of },
             busy: Duration::ZERO,
-        });
+        }));
     }
 
     fn workers(self) -> Vec<Vec<Task<'a>>> {
@@ -144,11 +139,12 @@ impl<'a> Fanout<'a> {
                 .workers()
                 .into_iter()
                 .map(|mut tasks| {
-                    let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(QUEUED_BATCHES);
+                    let (tx, rx) = sync_channel::<(usize, Arc<Vec<u8>>)>(QUEUED_BATCHES);
+                    let shares: Vec<_> = tasks.iter().map(|task| task.share).collect();
                     let spare: Sender<Vec<u8>> = spare.clone();
                     let worker = scope.spawn(move || -> io::Result<Busy> {
-                        for batch in rx {
-                            for task in &mut tasks {
+                        for (i, batch) in rx {
+                            for task in tasks.iter_mut().filter(|task| task.share.takes(i)) {
                                 task.run(|consumer| consumer.batch(&batch))?;
                             }
                             // The last consumer of a batch returns its buffer.
@@ -158,16 +154,22 @@ impl<'a> Fanout<'a> {
                         }
                         Ok(busy(&tasks))
                     });
-                    (tx, worker)
+                    ((tx, shares), worker)
                 })
                 .unzip();
+            let mut batches = 0..;
             let produced = produce(&mut |batch| {
                 let mut next = spares.try_recv().unwrap_or_default();
                 next.clear();
                 let full = Arc::new(std::mem::replace(batch, next));
-                for queue in &queues {
+                let i = batches.next().expect("the range has no end");
+                for (queue, shares) in &queues {
+                    // A queued batch that is not for this worker would only hold up the rest.
+                    if !shares.iter().any(|share| share.takes(i)) {
+                        continue;
+                    }
                     queue
-                        .send(Arc::clone(&full))
+                        .send((i, Arc::clone(&full)))
                         .map_err(|_| io::Error::other("a BAM record consumer stopped"))?;
                 }
                 Ok(())
@@ -344,6 +346,7 @@ mod tests {
         let batches = [encoded(&[0, 5, 9]), encoded(&[1]), encoded(&[]), encoded(&[7, 0])];
         for threads in [1, 2, 8] {
             let (mut a, mut b, mut copy) = (Vec::new(), Vec::new(), Vec::new());
+            let mut shares = [const { Vec::new() }; 3];
             let mut fanout = Fanout::new(threads);
             fanout.add("a", Each(|raw: &[u8], _: RecordView<'_>| {
                 a.push((raw.len(), raw[31]));
@@ -354,6 +357,12 @@ mod tests {
                 Ok(())
             }));
             fanout.add("copy", Encoded(&mut copy));
+            fanout.add_shares("shares", shares.iter_mut().map(|share| {
+                Each(|raw: &[u8], _: RecordView<'_>| {
+                    share.push((raw.len(), raw[31]));
+                    Ok(())
+                })
+            }));
             fanout
                 .run_stream(|emit| {
                     let mut buffer = Vec::new();
@@ -371,6 +380,12 @@ mod tests {
             assert_eq!(a, one.repeat(50));
             assert_eq!(b, a);
             assert_eq!(copy, batches.concat().repeat(50));
+            let of_batch = [&one[..3], &one[3..4], &[], &one[4..]];
+            for (first, share) in shares.iter().enumerate() {
+                let want: Vec<_> =
+                    (first..200).step_by(3).flat_map(|i| of_batch[i % 4]).copied().collect();
+                assert_eq!(*share, want);
+            }
         }
     }
 

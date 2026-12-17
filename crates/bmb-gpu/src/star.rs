@@ -316,7 +316,7 @@ mod tests {
         refused(StarSeedQuery { piece_len: 4, ..queries[0] }, &reads, "read range");
         refused(StarSeedQuery { dir_r: 2, ..queries[0] }, &reads, "direction");
         refused(StarSeedQuery { dir_r: 0, ..queries[0] }, &reads, "read range");
-        refused(queries[0], &vec![0, 4, 0], "non-ACGT");
+        refused(queries[0], &Vec::from([0, 4, 0]), "non-ACGT");
         let empty = StarSeedQuery { piece_len: 0, ..queries[0] };
         star_seed_search_batch(&index, &reads, &[empty], &mut hits).unwrap();
         assert_eq!((hits[0].sa_start, hits[0].sa_end, hits[0].max_len), (0, 1, 0));

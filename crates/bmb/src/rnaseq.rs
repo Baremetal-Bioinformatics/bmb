@@ -7,6 +7,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 use std::time::Instant;
 
 use clap::{Args as ClapArgs, ValueEnum};
@@ -189,7 +190,6 @@ impl Args {
         }
         let backend = use_gpu.then(GpuSeedBatcher::new).transpose().map_err(CliError::environment)?;
         run.device = Some(Device::cpu());
-        timing.begin("reference preparation");
         let options = MappingOptions {
             batch_size: self
                 .batch_size
@@ -211,13 +211,56 @@ impl Args {
         let annotation_stem = gtf_name.strip_suffix(".gtf").unwrap_or(gtf_name);
         let filtered = scratch.0.join(format!("{annotation_stem}.filtered.gtf"));
         let bed = filtered.with_extension("bed");
-        let bed_records = pool.install(|| self.prepare_annotation(&filtered, &bed))?;
-        let tx2gene = tximport::build_tx2gene(BufReader::new(File::open(&filtered)?))?;
-        let gene_map = GeneMap::load(&filtered)?;
-        let qc_ref = (!self.skip_qc)
-            .then(|| pool.install(|| postalign::QcReference::load(&filtered, &bed, bed_records)))
-            .transpose()?;
-        timing.lap("reference preparation");
+        let prepare = || {
+            let start = Instant::now();
+            let bed_records = pool.install(|| self.prepare_annotation(&filtered, &bed))?;
+            let tx2gene = tximport::build_tx2gene(BufReader::new(File::open(&filtered)?))?;
+            let gene_map = GeneMap::load(&filtered)?;
+            let qc_ref = (!self.skip_qc)
+                .then(|| {
+                    pool.install(|| postalign::QcReference::load(&filtered, &bed, bed_records))
+                })
+                .transpose()?;
+            eprintln!("Reference preparation {:.3}s", start.elapsed().as_secs_f64());
+            Ok::<_, io::Error>((tx2gene, gene_map, qc_ref))
+        };
+        let label = |sample: &samplesheet::SampleInput, stage: &str| {
+            if multi_sample { format!("[{}] {stage}", sample.name) } else { stage.to_owned() }
+        };
+        let prefix = |sample: &samplesheet::SampleInput| log_dir.join(format!("{}.", sample.name));
+        let load = |sample: &samplesheet::SampleInput, timing: &mut Timing<'_>| {
+            timing.begin(label(sample, "Trim Galore + FastQC"));
+            let spill = self.use_spill(sample)?;
+            let reads =
+                trim::run(sample, &self.outdir, self.skip_qc, threads, &scratch.0, spill)?;
+            timing.lap(label(sample, "Trim Galore + FastQC"));
+
+            timing.begin(label(sample, "STAR index load"));
+            let mut params = StarParams {
+                genome_dir: self.genome_dir.clone(),
+                sjdb_gtf_file: Some(filtered.clone()),
+                out_file_name_prefix: path_str(&prefix(sample))?.to_owned(),
+                run_thread_n: threads,
+                twopass_mode: TwoPassMode::Basic,
+                quant_tr_sam: true,
+                ..StarParams::rnaseq_preset()
+            };
+            params.set_rg_line(&[format!("ID:{}", sample.name), format!("SM:{}", sample.name)]);
+            params.finalize_sam_attributes();
+            let index = StarIndex::load(&self.genome_dir, &mut params)?;
+            timing.lap(label(sample, "STAR index load"));
+            Ok::<_, CliError>((spill, reads, params, index))
+        };
+        // The first sample's reads and index do not need the prepared annotation.
+        let (prepared, first) = thread::scope(|scope| {
+            let preparing = scope.spawn(prepare);
+            let first = load(&samples[0], &mut timing);
+            timing.begin("waiting for reference preparation");
+            (preparing.join().expect("reference preparation panicked"), first)
+        });
+        let (tx2gene, gene_map, qc_ref) = prepared?;
+        let mut first = Some(first?);
+        timing.lap("waiting for reference preparation");
 
         for (idx, sample) in samples.iter().enumerate() {
             if multi_sample {
@@ -230,41 +273,11 @@ impl Args {
                     if sample.r1.len() == 1 { "" } else { "s" },
                 );
             }
-            let lap_label = |stage: &str| {
-                if multi_sample {
-                    format!("[{}] {stage}", sample.name)
-                } else {
-                    stage.to_owned()
-                }
+            let lap_label = |stage: &str| label(sample, stage);
+            let (spill, mut reads, mut params, mut index) = match first.take() {
+                Some(loaded) => loaded,
+                None => load(sample, &mut timing)?,
             };
-
-            timing.begin(lap_label("Trim Galore + FastQC"));
-            let spill = self.use_spill(sample)?;
-            let mut reads = trim::run(
-                sample,
-                &self.outdir,
-                self.skip_qc,
-                threads,
-                &scratch.0,
-                spill,
-            )?;
-            timing.lap(lap_label("Trim Galore + FastQC"));
-
-            timing.begin(lap_label("STAR index load"));
-            let prefix = log_dir.join(format!("{}.", sample.name));
-            let mut params = StarParams {
-                genome_dir: self.genome_dir.clone(),
-                sjdb_gtf_file: Some(filtered.clone()),
-                out_file_name_prefix: path_str(&prefix)?.to_owned(),
-                run_thread_n: threads,
-                twopass_mode: TwoPassMode::Basic,
-                quant_tr_sam: true,
-                ..StarParams::rnaseq_preset()
-            };
-            params.set_rg_line(&[format!("ID:{}", sample.name), format!("SM:{}", sample.name)]);
-            params.finalize_sam_attributes();
-            let mut index = StarIndex::load(&self.genome_dir, &mut params)?;
-            timing.lap(lap_label("STAR index load"));
 
             timing.begin(lap_label("STAR two-pass alignment"));
             let mut sink = align::Sink::new(&pool, &root, &sample.name, self.emit_star_bams);
@@ -313,38 +326,49 @@ impl Args {
                 }
             }
 
-            timing.begin(lap_label("Salmon"));
-            let (transcripts, fragments, genomic) = sink.into_parts()?;
-            let strand = pool.install(|| {
-                run_salmon(sample, threads, &gene_map, &root, &transcripts, fragments)
-            })?;
-            timing.lap(lap_label("Salmon"));
-
             timing.begin(lap_label("coordinate sort"));
+            let (transcripts, fragments, genomic) = sink.into_parts()?;
             let postalign = postalign::Pipeline::new(&root, &sample.name, &self.fasta, threads)?;
-            match genomic {
-                align::Genomic::Memory(genomic) => {
-                    let sorted = postalign.sort(genomic, &pool)?;
-                    timing.lap(lap_label("coordinate sort"));
-                    timing.begin(lap_label("Picard MarkDuplicates"));
-                    let marked = postalign.mark(sorted)?;
-                    timing.lap(lap_label("Picard MarkDuplicates"));
-                    timing.begin(lap_label("BAM + QC outputs"));
-                    postalign.write(marked, qc_ref.as_ref(), strand, &pool)?;
-                    timing.lap(lap_label(if self.skip_qc {
-                        "BAM + BAI + samtools stats"
-                    } else {
-                        "BAM + BAI + samtools stats + RNA-seq BAM QC + featureCounts"
-                    }));
+            thread::scope(|scope| {
+                // Only the QC after duplicate marking needs Salmon's strandedness.
+                let salmon = scope.spawn(|| {
+                    pool.install(|| {
+                        run_salmon(sample, threads, &gene_map, &root, &transcripts, fragments)
+                    })
+                });
+                let strand = |timing: &mut Timing<'_>| {
+                    timing.begin(lap_label("waiting for Salmon"));
+                    let strand = salmon.join().expect("Salmon panicked")?;
+                    timing.lap(lap_label("waiting for Salmon"));
+                    Ok::<_, io::Error>(strand)
+                };
+                match genomic {
+                    align::Genomic::Memory(genomic) => {
+                        let sorted = postalign.sort(genomic, &pool)?;
+                        timing.lap(lap_label("coordinate sort"));
+                        timing.begin(lap_label("Picard MarkDuplicates"));
+                        let marked = postalign.mark(sorted)?;
+                        timing.lap(lap_label("Picard MarkDuplicates"));
+                        let strand = strand(&mut timing)?;
+                        timing.begin(lap_label("BAM + QC outputs"));
+                        postalign.write(marked, qc_ref.as_ref(), strand, &pool)?;
+                        timing.lap(lap_label(if self.skip_qc {
+                            "BAM + BAI + samtools stats"
+                        } else {
+                            "BAM + BAI + samtools stats + RNA-seq BAM QC + featureCounts"
+                        }));
+                    }
+                    align::Genomic::Spill(header, shards) => {
+                        let sorted = postalign.sort_spill(header, shards)?;
+                        timing.lap(lap_label("coordinate sort"));
+                        let strand = strand(&mut timing)?;
+                        timing.begin(lap_label("streamed Picard MarkDuplicates + BAM outputs"));
+                        postalign.mark_and_write_spill(sorted, qc_ref.as_ref(), strand, &pool)?;
+                        timing.lap(lap_label("streamed Picard MarkDuplicates + BAM outputs"));
+                    }
                 }
-                align::Genomic::Spill(header, shards) => {
-                    let sorted = postalign.sort_spill(header, shards)?;
-                    timing.lap(lap_label("coordinate sort"));
-                    timing.begin(lap_label("streamed Picard MarkDuplicates + BAM outputs"));
-                    postalign.mark_and_write_spill(sorted, qc_ref.as_ref(), strand, &pool)?;
-                    timing.lap(lap_label("streamed Picard MarkDuplicates + BAM outputs"));
-                }
-            }
+                Ok::<_, CliError>(())
+            })?;
         }
 
         drop(scratch);
@@ -403,6 +427,7 @@ fn run_salmon(
     transcripts: &[bmb_quant::TranscriptInfo],
     fragments: bmb_quant::FragmentSink,
 ) -> io::Result<u8> {
+    let start = Instant::now();
     let quant = bmb_quant::run_in_memory(
         transcripts,
         fragments,
@@ -417,8 +442,9 @@ fn run_salmon(
     let format = quant.expected_format.parse()?;
     let strand = Strandedness::qc_strand(format);
     eprintln!(
-        "Salmon library format {} (QC strand {strand})",
-        quant.expected_format
+        "Salmon library format {} (QC strand {strand}), {:.3}s",
+        quant.expected_format,
+        start.elapsed().as_secs_f64()
     );
     Ok(strand)
 }

@@ -635,6 +635,14 @@ fn load_sjdb(
         let sl: u8 = cols.next().unwrap().parse().unwrap();
         let sr: u8 = cols.next().unwrap().parse().unwrap();
         let st: u8 = cols.next().unwrap().parse().unwrap();
+        // STAR writes them in this order, and looking them up relies on it.
+        let after_last = sjdb_start.last().zip(sjdb_end.last()).is_none_or(|last| last < (&s, &e));
+        if !after_last || s >= sj_g_start {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sjdbInfo.txt: junction {s}-{e} is out of order, repeated or past the genome"),
+            ));
+        }
 
         let mut d = s - sjdb_overhang;
         let mut a = e + 1;
@@ -685,6 +693,23 @@ mod tests {
         let at = [i1, i2].into_iter().find(|&i| starts[i] == x)?;
         let down = (0..=at).rev().take_while(|&i| starts[i] == x).find(|&i| ends[i] == y);
         down.or_else(|| (at..n).take_while(|&i| starts[i] == x).find(|&i| ends[i] == y))
+    }
+
+    #[test]
+    fn junction_tables_out_of_order_are_rejected() {
+        let path = std::env::temp_dir().join(format!("bmb-sjdb-info-{}", std::process::id()));
+        let load = |rows: &[(u64, u64)]| {
+            let rows: String = rows.iter().map(|(s, e)| format!("{s}\t{e}\t1\t0\t0\t1\n")).collect();
+            let n = rows.lines().count();
+            std::fs::write(&path, format!("{n}\t100\n{rows}")).unwrap();
+            super::load_sjdb(&path, 10_000).map(|table| table.0).map_err(|error| error.kind())
+        };
+        let invalid = Err(std::io::ErrorKind::InvalidData);
+        assert_eq!(load(&[(4_096, 5_000), (4_096, 5_001), (8_192, 8_300)]), Ok(3));
+        assert_eq!(load(&[(4_096, 5_000), (8_192, 8_300), (4_097, 5_000)]), invalid);
+        assert_eq!(load(&[(4_096, 5_000), (4_096, 5_000)]), invalid);
+        assert_eq!(load(&[(10_000, 10_100)]), invalid);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

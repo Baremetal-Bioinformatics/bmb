@@ -7,6 +7,8 @@ use bmb_mem::HostArray;
 use rayon::prelude::*;
 use statrs::function::gamma::digamma;
 
+pub(crate) const RANGE_BINS: u32 = 4;
+
 use crate::fxhash::{FxHashMap, FxHasher};
 
 const SCALE: f64 = (1u64 << 40) as f64;
@@ -175,7 +177,7 @@ impl Builder {
             self.add_singleton_unit(tids[0]);
             return;
         }
-        let ranges = (tids.len() as f64).sqrt() as u32 + 4;
+        let ranges = (tids.len() as f64).sqrt() as u32 + RANGE_BINS;
         self.scratch_tids.clear();
         self.scratch_bins.clear();
         let ranges_f = ranges as f64;
@@ -796,7 +798,9 @@ fn run_shard(shard: &mut Shard, data: &ShardData, theta: &[f64]) {
 
 type Observer<'a> = &'a mut dyn FnMut(f64, &[f64]);
 
-pub(crate) fn optimize(classes: &[Class], n: usize) -> io::Result<(HostArray<f64>, u32, bool)> {
+type Estimate = (HostArray<f64>, u32, bool, f64);
+
+pub(crate) fn optimize(classes: &[Class], n: usize) -> io::Result<Estimate> {
     optimize_inner(classes, n, None)
 }
 
@@ -805,7 +809,7 @@ fn optimize_observed(
     classes: &[Class],
     n: usize,
     mut observe: impl FnMut(f64, &[f64]),
-) -> io::Result<(HostArray<f64>, u32, bool)> {
+) -> io::Result<Estimate> {
     optimize_inner(classes, n, Some(&mut observe))
 }
 
@@ -813,7 +817,7 @@ fn optimize_inner(
     classes: &[Class],
     n: usize,
     mut observe: Option<Observer<'_>>,
-) -> io::Result<(HostArray<f64>, u32, bool)> {
+) -> io::Result<Estimate> {
     let timer =
         std::env::var_os("BMB_QUANT_INFERENCE_TIMING").map(|_| std::time::Instant::now());
     let total: u64 = classes.iter().map(|c| c.count).sum();
@@ -963,6 +967,7 @@ fn optimize_inner(
             };
         });
     next.fill(0.0);
+    let mut dropped = 0.0;
     for i in 0..packed.counts.len() {
         let start = packed.offsets[i];
         let end = packed.offsets[i + 1];
@@ -972,6 +977,8 @@ fn optimize_inner(
             let t = packed.active[tids[0] as usize];
             if alpha[t] >= 1e-8 {
                 next[t] += packed.counts[i];
+            } else {
+                dropped += packed.counts[i];
             }
         } else {
             let denominator: f64 = tids
@@ -987,6 +994,8 @@ fn optimize_inner(
                         next[packed.active[r as usize]] += value * factor;
                     }
                 }
+            } else {
+                dropped += packed.counts[i];
             }
         }
     }
@@ -1005,7 +1014,7 @@ fn optimize_inner(
             phases[3].as_secs_f64(),
         );
     }
-    Ok((next, iterations, converged))
+    Ok((next, iterations, converged, dropped))
 }
 
 #[cfg(test)]
@@ -1031,7 +1040,7 @@ mod tests {
                 count: 90,
             },
         ];
-        let (counts, iterations, converged) = optimize(&classes, 3).unwrap();
+        let (counts, iterations, converged, _) = optimize(&classes, 3).unwrap();
         assert!(converged && iterations >= 50);
         assert_eq!(counts[2], 0.0);
         assert!((counts.iter().sum::<f64>() - 200.0).abs() < 1e-10);
@@ -1067,8 +1076,8 @@ mod determinism_tests {
                 .unwrap()
                 .install(|| optimize(&classes, 508).unwrap())
         };
-        let (one, it1, conv1) = estimate(1);
-        let (six, it6, conv6) = estimate(6);
+        let (one, it1, conv1, _) = estimate(1);
+        let (six, it6, conv6, _) = estimate(6);
         assert_eq!(it1, it6);
         assert_eq!(conv1, conv6);
         assert_eq!(
@@ -1136,7 +1145,7 @@ mod equivalence_tests {
         .unwrap();
         for threads in [1, 6, 20] {
             let mut step = 0;
-            let (actual, actual_iterations, actual_converged) = rayon::ThreadPoolBuilder::new()
+            let (actual, actual_iterations, actual_converged, _) = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .unwrap()

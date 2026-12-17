@@ -835,26 +835,36 @@ impl AsmScratch {
 /// (its k-prefix), so uniqueness is monotone in k and a galloping + binary search over the
 /// range finds the same first k.
 fn dbg_min_k_with(sc: &mut AsmScratch, max_k: usize) -> Option<usize> {
-    let mut lo = DBG_MIN_K - 1; // largest k known to repeat (or below the range)
-    let mut probe = DBG_MIN_K;
-    let mut step = 1usize;
+    first_passing_k(DBG_MIN_K, max_k, |k| sc.ref_kmers_unique(k))
+}
+
+/// Probe the common lower bound first, then bracket and bisect the first
+/// successful k. The last probe need not be the returned k.
+fn first_passing_k(
+    min_k: usize,
+    max_k: usize,
+    mut passes: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    debug_assert!(min_k <= max_k);
+    let mut lo = min_k;
+    if passes(lo) {
+        return Some(lo);
+    }
+    let mut step = 1;
     let mut hi = loop {
-        if probe >= max_k {
-            if !sc.ref_kmers_unique(max_k) {
-                return None;
-            }
-            break max_k;
+        if lo == max_k {
+            return None;
         }
-        if sc.ref_kmers_unique(probe) {
+        let probe = (lo + step).min(max_k);
+        if passes(probe) {
             break probe;
         }
         lo = probe;
-        probe += step;
         step *= 2;
     };
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
-        if sc.ref_kmers_unique(mid) {
+        if passes(mid) {
             hi = mid;
         } else {
             lo = mid;
@@ -1239,31 +1249,38 @@ fn assemble_haplotypes_with(
         return only_ref();
     };
     collect_read_runs(sc, reads, packed_pool, r_lo, r_hi, w_start, w_end);
-    let ks = min_k..=max_k;
-    for k in ks {
-        let snk = build_dbg(sc, k, ref_win, packed_pool);
-        if dbg_has_cycle(sc) {
-            continue;
-        }
-        dbg_prune(sc, 0, snk);
-        if dbg_count_paths(sc, 0, snk, DBG_MAX_NUM_PATHS) > DBG_MAX_NUM_PATHS {
-            return only_ref();
-        }
-        let mut paths = dbg_enumerate_paths(sc, 0, snk, ref_win, k);
-
-        if paths.len() > MAX_HAPLOTYPES {
-            paths.sort_by(|a, b| {
-                let (ar, br) = (a.1 == ref_win, b.1 == ref_win);
-                br.cmp(&ar).then(b.0.cmp(&a.0)).then_with(|| a.1.cmp(&b.1))
-            });
-            paths.truncate(MAX_HAPLOTYPES);
-        }
-        let mut haps: Vec<Vec<u8>> = paths.into_iter().map(|p| p.1).collect();
-        haps.sort_unstable();
-        haps.dedup();
-        return if haps.len() > 1 { haps } else { only_ref() };
+    // Each edge at k+1 comes from adjacent substrings of the reference
+    // or a fixed quality-filtered read run. Taking both k-prefixes yields
+    // an edge at k. A cycle therefore projects to a nonempty closed walk
+    // (possibly a self-loop) at every smaller k. This holds *before* pruning.
+    let mut last = (0, 0);
+    let Some(k) = first_passing_k(min_k, max_k, |k| {
+        last = (k, build_dbg(sc, k, ref_win, packed_pool));
+        !dbg_has_cycle(sc)
+    }) else {
+        return only_ref();
+    };
+    let snk = if last.0 == k {
+        last.1
+    } else {
+        build_dbg(sc, k, ref_win, packed_pool)
+    };
+    dbg_prune(sc, 0, snk);
+    if dbg_count_paths(sc, 0, snk, DBG_MAX_NUM_PATHS) > DBG_MAX_NUM_PATHS {
+        return only_ref();
     }
-    only_ref()
+    let mut paths = dbg_enumerate_paths(sc, 0, snk, ref_win, k);
+    if paths.len() > MAX_HAPLOTYPES {
+        paths.sort_by(|a, b| {
+            let (ar, br) = (a.1 == ref_win, b.1 == ref_win);
+            br.cmp(&ar).then(b.0.cmp(&a.0)).then_with(|| a.1.cmp(&b.1))
+        });
+        paths.truncate(MAX_HAPLOTYPES);
+    }
+    let mut haps: Vec<Vec<u8>> = paths.into_iter().map(|p| p.1).collect();
+    haps.sort_unstable();
+    haps.dedup();
+    if haps.len() > 1 { haps } else { only_ref() }
 }
 
 #[derive(Clone)]
@@ -3965,6 +3982,18 @@ mod tests {
 
         fn sort(&mut self) {
             self.reads.sort_by_key(|r| r.pos);
+        }
+    }
+
+    #[test]
+    fn graph_search_returns_the_first_success_or_none() {
+        for start in DBG_MIN_K..=DBG_MAX_K {
+            for first in start..=DBG_MAX_K + 1 {
+                assert_eq!(
+                    first_passing_k(start, DBG_MAX_K, |k| k >= first),
+                    (first <= DBG_MAX_K).then_some(first)
+                );
+            }
         }
     }
 

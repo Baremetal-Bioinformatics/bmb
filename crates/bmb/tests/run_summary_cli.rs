@@ -635,3 +635,37 @@ fn deepvariant_flags_rejected_outside_deepvariant() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("unsupported option"));
 }
+
+#[test]
+fn pcr_filter_rejects_reference_parity_plans() {
+    let output = bmb()
+        .args([
+            "germline",
+            "--caller",
+            "gatk",
+            "--fastq1",
+            "r1",
+            "--fastq2",
+            "r2",
+            "--sample",
+            "HG003",
+            "--prefix",
+            "HG003",
+            "--reference",
+            "ref",
+            "--targets",
+            "targets",
+            "--outdir",
+            "out",
+            "--plan",
+            "--dv-pcr-filter",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("--dv-pcr-filter requires --caller deepvariant"),
+        "{output:?}"
+    );
+}

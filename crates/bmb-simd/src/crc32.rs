@@ -1,3 +1,36 @@
+// Appending a fixed number of zero bytes is linear over GF(2). Build
+// its action on the 32 basis vectors once, then combine four byte lookups.
+#[cfg(any(test, all(target_arch = "aarch64", target_endian = "little")))]
+const STRIPE: usize = 4096;
+
+#[cfg(any(test, all(target_arch = "aarch64", target_endian = "little")))]
+fn append_zeros(c: u32) -> u32 {
+    static SHIFT: [[u32; 256]; 4] = {
+        let mut table = [[0u32; 256]; 4];
+        // The image of bit 31 is the image of bit zero after 31
+        // fewer shifts. One more shift gives the next lower bit.
+        let mut x = 1u32;
+        let mut n = 0;
+        while n < STRIPE * 8 {
+            x = if x & 1 == 0 { x >> 1 } else { (x >> 1) ^ 0xedb8_8320 };
+            n += 1;
+            let bit = STRIPE * 8 - n;
+            if bit < 32 {
+                let mut i = 0;
+                while i < 256 {
+                    if i & (1 << (bit % 8)) != 0 {
+                        table[bit / 8][i] ^= x;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        table
+    };
+    let [a, b, d, e] = c.to_le_bytes();
+    SHIFT[0][a as usize] ^ SHIFT[1][b as usize] ^ SHIFT[2][d as usize] ^ SHIFT[3][e as usize]
+}
+
 /// gzip CRC-32 (reflected 0xEDB88320) with the ARMv8 CRC32 instructions.
 ///
 /// `state` is the running register as in `bmb_io::crc32::Crc32`: the
@@ -19,6 +52,20 @@ pub fn crc32_update(state: u32, data: &[u8]) -> Option<u32> {
 #[target_feature(enable = "crc")]
 fn crc32_arm(mut c: u32, data: &[u8]) -> u32 {
     use core::arch::aarch64::{__crc32b, __crc32d};
+    // Four independent CRC chains hide the instruction latency on long
+    // decoded chunks. Only the first inherits the incoming register.
+    let (groups, data) = data.as_chunks::<{ 4 * STRIPE }>();
+    for group in groups {
+        let stripes = group.as_chunks::<STRIPE>().0;
+        let (mut cb, mut cd, mut ce) = (0, 0, 0);
+        for i in (0..STRIPE).step_by(8) {
+            c = __crc32d(c, u64::from_le_bytes(stripes[0][i..i + 8].try_into().unwrap()));
+            cb = __crc32d(cb, u64::from_le_bytes(stripes[1][i..i + 8].try_into().unwrap()));
+            cd = __crc32d(cd, u64::from_le_bytes(stripes[2][i..i + 8].try_into().unwrap()));
+            ce = __crc32d(ce, u64::from_le_bytes(stripes[3][i..i + 8].try_into().unwrap()));
+        }
+        c = append_zeros(append_zeros(append_zeros(c) ^ cb) ^ cd) ^ ce;
+    }
     let (words, rest) = data.as_chunks::<8>();
     for w in words {
         c = __crc32d(c, u64::from_le_bytes(*w));
@@ -46,6 +93,19 @@ mod tests {
             }
         }
         c
+    }
+
+    #[test]
+    fn stripe_shift_and_streaming_boundaries() {
+        let data: Vec<_> = (0..8 * STRIPE + 17).map(|i| (i ^ (i >> 9)) as u8).collect();
+        for c in [1, 0x1234_5678, u32::MAX] {
+            assert_eq!(append_zeros(c), portable(c, &[0; STRIPE]));
+            for n in [4 * STRIPE - 1, 4 * STRIPE, 4 * STRIPE + 1, data.len()] {
+                if let Some(actual) = crc32_update(c, &data[..n]) {
+                    assert_eq!(actual, portable(c, &data[..n]));
+                }
+            }
+        }
     }
 
     #[test]

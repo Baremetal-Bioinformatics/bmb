@@ -362,8 +362,22 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
   FP8-E4M3 on `sm_89+` (`357.1 MiB / 512 MiB` budget at `batch=256`) and FP16 on `sm_75..sm_86`
   (`506.8 MiB / 512 MiB` at `batch=256`, with automatic batch halving if needed). Verified on GB10
   via forced `BMB_DV_DISCRETE_VRAM=1` (`chr20` VCF byte-identical to unified FP8) and
-  `BMB_DV_DISCRETE_VRAM=1 BMB_DV_FP16=1` (`109,282` `chr20` calls, matching Metal FP16); physical
-  discrete PCIe card wall times are not yet measured.
+  `BMB_DV_DISCRETE_VRAM=1 BMB_DV_FP16=1` (`109,282` `chr20` calls, matching Metal FP16).
+- **Measured on a physical discrete card (2026-12-12):** HG002 30× on one NVIDIA RTX PRO 6000
+  Blackwell Server Edition (cloud VM, 16 Xeon Platinum 8559C cores, SMT off, 256 GiB RAM, warm index).
+  Medians of three interleaved runs per row. Every timed run gave the same decompressed VCF.
+
+  | Pinned CPU cores | Total | Alignment | Calling | Mean GPU use |
+  |---:|---:|---:|---:|---:|
+  | 4 | 2,448.0 s | 1,636.5 s | 773.4 s | 8.5% |
+  | 8 | 1,304.4 s | 845.9 s | 428.8 s | 16.4% |
+  | 16 | **746.8 s** | 452.6 s | 267.8 s | 27.4% |
+
+  The GPU mostly waited for the CPU, so core count set the speed. Peak sampled VRAM was 17.3 GiB.
+  F1 `0.9960` (SNP `0.9962`, non-SNP `0.9950`), from 7,526 false positives and 23,429 misses.
+  Before this test the caller chose each cuBLASLt algorithm by timing it at startup, and two runs on
+  this card gave different VCFs. It now takes the first working plan in a fixed order. No other
+  discrete card has been measured.
 - **Disclosures:**
   - **Warm index cache:** Reported wall times use a prebuilt `15.83 GiB` versioned dual-scale
     minimizer index cache (`BMBDVIX4`, keyed by FASTA SHA-256 under `$XDG_CACHE_HOME/bmb/index/` or

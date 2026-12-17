@@ -26,6 +26,8 @@ pub struct Pass2Stats {
     pub total_hard: usize,
     pub total_emitted: usize,
     pub wall_s: f64,
+    /// Legacy field name. Host wall time in the consumer, including rendering,
+    /// inference waits, postprocessing and VCF writes. Excludes queue waits.
     pub gpu_busy_s: f64,
 }
 
@@ -520,6 +522,48 @@ fn publish_vcf_pair(
     Ok(())
 }
 
+/// Evaluate the final biallelic representation, including sites reduced to
+/// one ALT during multiallelic postprocessing. The VCF anchor is zero-based
+/// here. Count only reference bases, stopping as soon as eight are found.
+fn pcr_indel_filter(
+    reference: &[u8],
+    anchor: usize,
+    ref_allele: &[u8],
+    alts: &[Vec<u8>],
+    qual: f64,
+    het: bool,
+    filter: &'static str,
+) -> &'static str {
+    if filter != "PASS" || !het || qual >= 10.0 || alts.len() != 1 {
+        return filter;
+    }
+    let base = match (ref_allele, alts[0].as_slice()) {
+        ([a], [b, x]) | ([a, x], [b]) if a == b && matches!(*x, b'A' | b'C' | b'G' | b'T') => *x,
+        _ => return filter,
+    };
+    let Some(right) = reference.get(anchor + 1..) else {
+        return filter;
+    };
+    let left = reference[..=anchor].iter().rev().take_while(|&&b| b == base);
+    let right = right.iter().take_while(|&&b| b == base);
+    if left.chain(right).take(8).count() == 8 {
+        "PcrHomopolymer"
+    } else {
+        filter
+    }
+}
+
+// CPU preparation runs concurrently with rendering and is the bottleneck
+// on small hosts. Both Rayon pools require at least one worker.
+fn pass2_workers(threads: usize) -> (usize, usize) {
+    let render = match threads {
+        0..=8 => 1,
+        9..=23 => (threads / 4).min(4),
+        _ => 8,
+    };
+    (threads.saturating_sub(render).max(1), render)
+}
+
 /// Run Pass 2: overlapped per-contig CPU prep || GPU DeepVariant 1.10.0 calling -> VCF/VCF.GZ.
 #[allow(clippy::too_many_arguments)]
 pub fn run_pass2_call(
@@ -532,15 +576,11 @@ pub fn run_pass2_call(
     _out_lock: &OutputLock,
     sample_name: &str,
     threads: usize,
+    pcr_filter: bool,
 ) -> io::Result<Pass2Stats> {
     let t_call0 = Instant::now();
     let batch = engine.batch_size();
-    let render_threads = if threads >= 24 {
-        8
-    } else {
-        threads.clamp(1, 4)
-    };
-    let prep_threads = threads.saturating_sub(render_threads).max(1);
+    let (prep_threads, render_threads) = pass2_workers(threads);
 
     let prep_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(prep_threads)
@@ -590,6 +630,9 @@ pub fn run_pass2_call(
         hdr.push_str("##FILTER=<ID=RefCall,Description=\"Genotyping model thinks this site is reference.\">\n");
         hdr.push_str("##FILTER=<ID=LowQual,Description=\"Confidence in this variant being real is below calling threshold.\">\n");
         hdr.push_str("##FILTER=<ID=NoCall,Description=\"Site has depth=0 resulting in no call.\">\n");
+        if pcr_filter {
+            hdr.push_str("##FILTER=<ID=PcrHomopolymer,Description=\"PCR WGS: biallelic heterozygous 1 bp indel in a reference homopolymer of at least 8 bases with unrounded QUAL below 10\">\n");
+        }
         for m in manifest {
             hdr.push_str(&format!("##contig=<ID={},length={}>\n", m.name, m.len));
         }
@@ -609,6 +652,14 @@ pub fn run_pass2_call(
     let mut tot_hard = 0usize;
     let mut tot_emitted = 0usize;
     let mut tot_gpu_s = 0.0f64;
+    // Host intervals only. Rendering overlaps device execution, so sync measures
+    // exposed wait, not total kernel duration. Never synchronize to profile.
+    let profile = std::env::var_os("BMB_DV_PROFILE").is_some();
+    let mut submit = std::time::Duration::ZERO;
+    let mut render = std::time::Duration::ZERO;
+    let mut sync = std::time::Duration::ZERO;
+    let mut setup = std::time::Duration::ZERO;
+    let mut post = std::time::Duration::ZERO;
 
     let mut img_slots = [vec![0u8; batch * DV_IMG_BYTES], vec![0u8; batch * DV_IMG_BYTES]];
     let mut prob_slots = [vec![0.0f32; batch * 3], vec![0.0f32; batch * 3]];
@@ -723,34 +774,52 @@ pub fn run_pass2_call(
             };
 
             let mut hard_probs = vec![[0.0f64; 3]; hard_idx.len()];
-            if n_batches > 0 {
-                let cur_b0 = batch.min(hard_idx.len());
-                render_into(0, cur_b0, &mut img_slots[0]);
-                for bi in 0..n_batches {
-                    let cur = bi & 1;
-                    let nxt = cur ^ 1;
+            if profile {
+                setup += tg0.elapsed();
+            }
+            // Queue the next batch before waiting for the previous one. Both backends
+            // copy inputs into slot-owned storage at submit and signal per-slot completion.
+            // The last iteration drains the tail, including a partial final batch.
+            for bi in 0..=n_batches {
+                if bi < n_batches {
+                    let slot = bi & 1;
                     let base = bi * batch;
-                    let cur_b = batch.min(hard_idx.len() - base);
-                    engine
-                        .inception_submit(cur, &img_slots[cur])
-                        .map_err(|e| io::Error::other(format!("GPU inception submit: {e}")))?;
-                    if bi + 1 < n_batches {
-                        let nbase = (bi + 1) * batch;
-                        let ncur = batch.min(hard_idx.len() - nbase);
-                        render_into(nbase, ncur, &mut img_slots[nxt]);
+                    let count = batch.min(hard_idx.len() - base);
+                    let before = profile.then(Instant::now);
+                    render_into(base, count, &mut img_slots[slot]);
+                    if let Some(start) = before {
+                        render += start.elapsed();
                     }
+                    let before = profile.then(Instant::now);
                     engine
-                        .inception_sync(cur, &mut prob_slots[cur])
-                        .map_err(|e| io::Error::other(format!("GPU inception sync: {e}")))?;
-                    for i in 0..cur_b {
-                        hard_probs[base + i] = [
-                            f64::from(prob_slots[cur][3 * i]),
-                            f64::from(prob_slots[cur][3 * i + 1]),
-                            f64::from(prob_slots[cur][3 * i + 2]),
-                        ];
+                        .inception_submit(slot, &img_slots[slot])
+                        .map_err(|e| io::Error::other(format!("GPU inception submit: {e}")))?;
+                    if let Some(start) = before {
+                        submit += start.elapsed();
                     }
                 }
+                if bi == 0 {
+                    continue;
+                }
+                let cur = (bi - 1) & 1;
+                let base = (bi - 1) * batch;
+                let cur_b = batch.min(hard_idx.len() - base);
+                let before = profile.then(Instant::now);
+                engine
+                    .inception_sync(cur, &mut prob_slots[cur])
+                    .map_err(|e| io::Error::other(format!("GPU inception sync: {e}")))?;
+                if let Some(start) = before {
+                    sync += start.elapsed();
+                }
+                for i in 0..cur_b {
+                    hard_probs[base + i] = [
+                        f64::from(prob_slots[cur][3 * i]),
+                        f64::from(prob_slots[cur][3 * i + 1]),
+                        f64::from(prob_slots[cur][3 * i + 2]),
+                    ];
+                }
             }
+            let post_start = profile.then(Instant::now);
             for (&ei, &probs) in hard_idx.iter().zip(hard_probs.iter()) {
                 pc.examples[ei].p = probs;
             }
@@ -794,6 +863,11 @@ pub fn run_pass2_call(
                     let mut ref_s = st.ref_seq.clone();
                     let mut alts = vec![st.alts[0].vcf_alt.clone()];
                     simplify_alleles(&mut ref_s, &mut alts);
+                    let filter = if pcr_filter {
+                        pcr_indel_filter(refseq, st.pos as usize, &ref_s, &alts, qual, best == 1, filter)
+                    } else {
+                        filter
+                    };
                     use std::fmt::Write as _;
                     let _ = write!(
                         out_buf,
@@ -902,6 +976,13 @@ pub fn run_pass2_call(
                     let mut alts: Vec<Vec<u8>> =
                         kept.iter().map(|&idx| st.alts[idx].vcf_alt.clone()).collect();
                     simplify_alleles(&mut ref_s, &mut alts);
+                    let filter = if pcr_filter {
+                        pcr_indel_filter(
+                            refseq, st.pos as usize, &ref_s, &alts, qual, gts[best] == (0, 1), filter,
+                        )
+                    } else {
+                        filter
+                    };
                     let alt_str: Vec<&str> = alts
                         .iter()
                         .map(|a| std::str::from_utf8(a).unwrap())
@@ -949,13 +1030,16 @@ pub fn run_pass2_call(
                 vcf.write_all(out_buf.as_bytes())?;
             }
 
+            if let Some(start) = post_start {
+                post += start.elapsed();
+            }
             let gs = tg0.elapsed().as_secs_f64();
             tot_examples += n_ex;
             tot_hard += hard_idx.len();
             tot_emitted += emitted_c;
             tot_gpu_s += gs;
             eprintln!(
-                "[bmb-dv] [{:>5}] reads={:8} | ex={:7} hard={:6} ({:.1}% SM) | emitted={:6} | cpu_prep={:.1}s gpu_call={:.1}s ({:.0} img/s)",
+                "[bmb-dv] [{:>5}] reads={:8} | ex={:7} hard={:6} ({:.1}% SM) | emitted={:6} | cpu_prep={:.1}s consumer_wall={:.1}s ({:.0} img/s)",
                 pc.name,
                 pc.reads.len(),
                 n_ex,
@@ -981,12 +1065,22 @@ pub fn run_pass2_call(
     }
     let wall_s = t_call0.elapsed().as_secs_f64();
     eprintln!(
-        "[bmb-dv] PASS 2 COMPLETE: {tot_emitted} variants emitted ({tot_examples} examples, {tot_hard} {} Inception-v3) in {wall_s:.2} s (GPU busy={tot_gpu_s:.2} s, {:.0} img/s) -> {}",
+        "[bmb-dv] PASS 2 COMPLETE: {tot_emitted} variants emitted ({tot_examples} examples, {tot_hard} {} Inception-v3) in {wall_s:.2} s (consumer wall={tot_gpu_s:.2} s, {:.0} img/s) -> {}",
         backend_label,
         tot_hard as f64 / tot_gpu_s.max(0.01),
         out_vcf.display()
     );
 
+    if profile {
+        eprintln!(
+            "[bmb-dv] Pass 2 host seconds: setup_sm={:.4} submit={:.4} render={:.4} sync={:.4} post_vcf={:.4}",
+            setup.as_secs_f64(),
+            submit.as_secs_f64(),
+            render.as_secs_f64(),
+            sync.as_secs_f64(),
+            post.as_secs_f64()
+        );
+    }
     Ok(Pass2Stats {
         total_examples: tot_examples,
         total_hard: tot_hard,
@@ -999,6 +1093,56 @@ pub fn run_pass2_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pass2_keeps_preparation_workers_on_small_hosts() {
+        assert_eq!(pass2_workers(1), (1, 1));
+        assert_eq!(pass2_workers(4), (3, 1));
+        assert_eq!(pass2_workers(7), (6, 1));
+        assert_eq!(pass2_workers(8), (7, 1));
+        assert_eq!(pass2_workers(9), (7, 2));
+        assert_eq!(pass2_workers(16), (12, 4));
+        assert_eq!(pass2_workers(20), (16, 4));
+        assert_eq!(pass2_workers(24), (16, 8));
+        for threads in 2..=64 {
+            let (prep, render) = pass2_workers(threads);
+            assert!(prep > 0 && render > 0);
+            assert_eq!(prep + render, threads);
+        }
+    }
+
+    #[test]
+    fn pcr_filter_requires_a_low_quality_het_in_a_long_reference_run() {
+        let seq = b"CAAAAAAAAG";
+        let alt = [b"CA".to_vec()];
+        let check = |q, het, filter| pcr_indel_filter(seq, 0, b"C", &alt, q, het, filter);
+        assert_eq!(check(9.99, true, "PASS"), "PcrHomopolymer");
+        assert_eq!(check(10.0, true, "PASS"), "PASS");
+        assert_eq!(check(4.0, false, "PASS"), "PASS");
+        assert_eq!(check(4.0, true, "LowQual"), "LowQual");
+        assert_eq!(
+            pcr_indel_filter(seq, 0, b"CA", &[b"C".to_vec()], 5.0, true, "PASS"),
+            "PcrHomopolymer"
+        );
+        assert_eq!(
+            pcr_indel_filter(&seq[..8], 0, b"C", &alt, 5.0, true, "PASS"),
+            "PASS"
+        );
+        assert_eq!(
+            pcr_indel_filter(seq, 4, b"A", &[b"AA".to_vec()], 5.0, true, "PASS"),
+            "PcrHomopolymer"
+        );
+        for alts in [
+            vec![b"A".to_vec()],
+            vec![b"CAA".to_vec()],
+            vec![b"CA".to_vec(), b"CG".to_vec()],
+        ] {
+            assert_eq!(
+                pcr_indel_filter(seq, 0, b"C", &alts, 5.0, true, "PASS"),
+                "PASS"
+            );
+        }
+    }
 
     #[test]
     fn simplify_alleles_trims_shared_suffix() {

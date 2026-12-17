@@ -889,7 +889,7 @@ extern "C" int bmb_dv_engine_create(
         }
     }
 
-    // Allocate device buffers + pinned host slots + cuBLASLt plans + autotune + CUDA Graph(s)
+    // Allocate device buffers + pinned host slots + cuBLASLt plans + CUDA Graph(s)
     DV_TRY_LT(cublasLtCreate(&eng->lt));
     DV_TRY_CUDA(cudaMalloc(&eng->d_ws, eng->ws_bytes));
     if (eng->use_fp8) {
@@ -944,18 +944,12 @@ extern "C" int bmb_dv_engine_create(
         }
     }
 
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
-    auto cleanup_tune = [&]() {
+    auto cleanup_preference = [&]() {
         if (pref) { cublasLtMatmulPreferenceDestroy(pref); pref = nullptr; }
-        if (ev0) { cudaEventDestroy(ev0); ev0 = nullptr; }
-        if (ev1) { cudaEventDestroy(ev1); ev1 = nullptr; }
     };
-    #define DV_TRY_CUDA_T(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) { cleanup_tune(); bmb_dv_engine_destroy(eng); return (int)_e; } } while(0)
-    #define DV_TRY_LT_T(x) do { cublasStatus_t _s = (x); if (_s != CUBLAS_STATUS_SUCCESS) { cleanup_tune(); bmb_dv_engine_destroy(eng); return 10000 + (int)_s; } } while(0)
-
-    DV_TRY_CUDA_T(cudaEventCreate(&ev0));
-    DV_TRY_CUDA_T(cudaEventCreate(&ev1));
+    #define DV_TRY_CUDA_T(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) { cleanup_preference(); bmb_dv_engine_destroy(eng); return (int)_e; } } while(0)
+    #define DV_TRY_LT_T(x) do { cublasStatus_t _s = (x); if (_s != CUBLAS_STATUS_SUCCESS) { cleanup_preference(); bmb_dv_engine_destroy(eng); return 10000 + (int)_s; } } while(0)
 
     eng->plans.resize(ops.size());
     DV_TRY_LT_T(cublasLtMatmulPreferenceCreate(&pref));
@@ -1023,8 +1017,8 @@ extern "C" int bmb_dv_engine_create(
         }
         cublasLtMatmulHeuristicResult_t res[16]; int nres = 0;
         DV_TRY_LT_T(cublasLtMatmulAlgoGetHeuristic(eng->lt, eng->plans[oi].opDesc, eng->plans[oi].aDesc, eng->plans[oi].bDesc, eng->plans[oi].cDesc, eng->plans[oi].dDesc, pref, 16, res, &nres));
-        if (nres <= 0) { cleanup_tune(); bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
-        float best_ms = 1e9f, alpha = 1.0f, beta = 0.0f;
+        if (nres <= 0) { cleanup_preference(); bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
+        float alpha = 1.0f, beta = 0.0f;
         void* Wp = fp8_layer ? (void*)w.dW8 : (void*)w.dW16;
         void* Xp = (oi == 0) ? (void*)eng->d_col16_stem
                  : fp8_layer ? (needs_im2col ? (void*)eng->d_col8 : (void*)(eng->bufs8[al_in.root_id] + al_in.c_off))
@@ -1034,51 +1028,27 @@ extern "C" int bmb_dv_engine_create(
                  : (void*)(eng->bufs16[al_out.root_id] + al_out.c_off);
         void* Cp = fp8_layer ? nullptr : Yp;
         int best_k = -1;
-        int tested_ok = 0;
-        for (int k = 0; k < nres && tested_ok < 8; ++k) {
+        for (int k = 0; k < nres; ++k) {
             if (res[k].state != CUBLAS_STATUS_SUCCESS) continue;
             if (cublasLtMatmul(eng->lt, eng->plans[oi].opDesc, &alpha, Wp, eng->plans[oi].aDesc, Xp, eng->plans[oi].bDesc, &beta, Cp, eng->plans[oi].cDesc, Yp, eng->plans[oi].dDesc, &res[k].algo, eng->d_ws, eng->ws_bytes, eng->stream) != CUBLAS_STATUS_SUCCESS) {
                 cudaGetLastError();
                 continue;
             }
-            if (nres == 1) {
-                if (cudaStreamSynchronize(eng->stream) == cudaSuccess) {
-                    best_k = k;
-                    tested_ok++;
-                }
-                break;
-            }
-            if (cudaEventRecord(ev0, eng->stream) != cudaSuccess) continue;
-            bool ok = true;
-            for (int rep = 0; rep < 2; ++rep) {
-                if (cublasLtMatmul(eng->lt, eng->plans[oi].opDesc, &alpha, Wp, eng->plans[oi].aDesc, Xp, eng->plans[oi].bDesc, &beta, Cp, eng->plans[oi].cDesc, Yp, eng->plans[oi].dDesc, &res[k].algo, eng->d_ws, eng->ws_bytes, eng->stream) != CUBLAS_STATUS_SUCCESS) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (!ok) {
-                cudaStreamSynchronize(eng->stream);
-                cudaGetLastError();
-                continue;
-            }
-            if (cudaEventRecord(ev1, eng->stream) != cudaSuccess || cudaEventSynchronize(ev1) != cudaSuccess) {
-                cudaGetLastError();
-                continue;
-            }
-            float ms = 0.0f;
-            if (cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) continue;
-            tested_ok++;
-            if (best_k < 0 || ms < best_ms) { best_ms = ms; best_k = k; }
+            // Timing-based selection changes accumulation order across runs
+            // on some GPUs. Take the first executable plan in heuristic order.
+            DV_TRY_CUDA_T(cudaStreamSynchronize(eng->stream));
+            best_k = k;
+            break;
         }
         if (best_k < 0) {
-            cleanup_tune();
+            cleanup_preference();
             bmb_dv_engine_destroy(eng);
             return (int)cudaErrorInvalidValue;
         }
         eng->plans[oi].algo = res[best_k].algo;
         eng->plans[oi].valid = true;
     }
-    cleanup_tune();
+    cleanup_preference();
     #undef DV_TRY_CUDA_T
     #undef DV_TRY_LT_T
 

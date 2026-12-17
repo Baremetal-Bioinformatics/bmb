@@ -26,6 +26,10 @@ pub(crate) struct Args {
     /// Optional cached minimizer index path for `--caller deepvariant` (defaults to `$XDG_CACHE_HOME/bmb/index/` or `~/.cache/bmb/index/dv_min21_51_m512_<16-hex-sha256-prefix>.bin`; unsupported outside `--caller deepvariant`).
     #[arg(long)]
     dv_index_cache: Option<PathBuf>,
+    /// Experimental DeepVariant filter for PCR-amplified WGS. Flag low-QUAL
+    /// heterozygous one-base indels in long homopolymers. Leave off for PCR-free reads.
+    #[arg(long, conflicts_with = "samplesheet")]
+    dv_pcr_filter: bool,
     /// BWA mismatch penalty (3 or 4; default 4, sarek uses 3 for tumour samples; unsupported with `--caller deepvariant`).
     #[arg(long, conflicts_with = "samplesheet")]
     pub(super) bwa_mismatch_penalty: Option<bmb_align::options::Options>,
@@ -182,6 +186,7 @@ impl Args {
             caller,
             model_dir,
             dv_index_cache,
+            dv_pcr_filter,
             bwa_mismatch_penalty,
             samplesheet,
             germline_resource,
@@ -259,6 +264,11 @@ impl Args {
             run.execution.requested = requested;
         }
         let result = (|| -> Result<Option<ExitCode>, CliError> {
+            if dv_pcr_filter && caller != GermlineCaller::Deepvariant {
+                return Err(CliError::input(
+                    "--dv-pcr-filter requires --caller deepvariant",
+                ));
+            }
             if caller == GermlineCaller::Deepvariant {
                 let mut unsupported: Vec<&str> = Vec::new();
                 if targets.is_some() {
@@ -360,6 +370,7 @@ impl Args {
                     sample: sample_name,
                     threads,
                     batch_size: 256,
+                    pcr_filter: dv_pcr_filter,
                 };
                 return run_plan::deepvariant(
                     &plan_options,

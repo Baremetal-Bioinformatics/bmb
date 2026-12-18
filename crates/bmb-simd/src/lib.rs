@@ -1,9 +1,10 @@
-//! Hand-written NEON kernels. Calling a `#[target_feature]` intrinsic needs
-//! `unsafe` at the boundary even though NEON is part of the aarch64 baseline,
-//! so the kernels live in this crate, the only other place besides
-//! `bmb-mem` and `bmb-gpu` where `unsafe` is allowed. Every `unsafe`
-//! here is a NEON load/store of a whole `[T; N]` array or a call into a
-//! `#[target_feature]` function after checking CPU support.
+//! Hand-written SIMD kernels (NEON on aarch64; runtime-dispatched PCLMULQDQ
+//! and AVX2 on x86-64). Calling a `#[target_feature]` intrinsic needs `unsafe`
+//! at the boundary even when the feature is part of the target baseline, so the
+//! kernels live in this crate, the only other place besides `bmb-mem` and
+//! `bmb-gpu` where `unsafe` is allowed. Every `unsafe` here is a whole-array
+//! `[T; N]` load/store or a call into a `#[target_feature]` function after
+//! checking CPU support.
 //!
 //! Every kernel has a portable counterpart here or in its caller; both must
 //! give identical results on all architectures.

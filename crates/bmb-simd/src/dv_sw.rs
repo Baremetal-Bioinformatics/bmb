@@ -5,26 +5,62 @@
 //! All dispatched kernels are bit-exact with their portable counterparts: every
 //! score, tie-break, and traceback byte matches identically.
 
-/// Pass 1 Stage C narrow half-band width (`±18`, `BW = 37`).
+/// Pass 1 Stage C narrow half-band width (`±18`).
 pub const CIGAR_BAND_NARROW: i32 = 18;
+/// Pass 1 Stage C narrow total band width (`2 * 18 + 1 = 37`).
 pub const CIGAR_BW_NARROW: usize = 37;
+/// Pass 1 Stage C narrow band width plus sentinel slot (`38`).
 pub const CIGAR_BWP1_NARROW: usize = 38;
 
-/// Pass 1 Stage C wide half-band width (`±64`, `BW = 129`).
+/// Pass 1 Stage C wide half-band width (`±64`).
 pub const CIGAR_BAND_WIDE: i32 = 64;
+/// Pass 1 Stage C wide total band width (`2 * 64 + 1 = 129`).
 pub const CIGAR_BW_WIDE: usize = 129;
+/// Pass 1 Stage C wide band width plus sentinel slot (`130`).
 pub const CIGAR_BWP1_WIDE: usize = 130;
 
-/// Pass 2 realigner scoring constants (`aln_match`, `aln_mismatch`,
-/// `aln_gap_open`, `aln_gap_extend`).
+/// Pass 1 Stage C sentinel score for unreachable gap states (`-15_000`).
+pub const CIGAR_NEG: i16 = -15_000;
+/// Maximum read length supported by `cigar_dp_banded_*` without `i16` overflow
+/// or collision with `CIGAR_NEG`.
+///
+/// Proof: match `+1` gives `M <= q.len() <= 4096` and transformed `D` satisfies
+/// `m_cur - 7 + d <= 4096 + 121 = 4217 << i16::MAX`. On the low end, every
+/// reachable cell has `M >= -9`, so valid gap chains stay `>= -16 - q.len() >=
+/// -4112 >> CIGAR_NEG`, while sentinel chains stay `>= CIGAR_NEG - 4096 - 7 =
+/// -19_103 >> i16::MIN`.
+pub const CIGAR_MAX_READ_LEN: usize = 4096;
+
+/// Pass 2 realigner match bonus (`+4`).
 pub const REALIGN_MATCH: i16 = 4;
+/// Pass 2 realigner mismatch penalty (`-6`).
 pub const REALIGN_MISMATCH: i16 = -6;
+/// Pass 2 realigner gap-open penalty (`-8`).
 pub const REALIGN_GOPEN: i16 = -8;
+/// Pass 2 realigner gap-extend penalty (`-2`).
 pub const REALIGN_GEXT: i16 = -2;
+/// Pass 2 realigner narrow half-band width (`±24`).
 pub const REALIGN_BAND_NARROW: usize = 24;
+/// Pass 2 realigner wide half-band width (`±64`).
 pub const REALIGN_BAND_WIDE: usize = 64;
+/// Pass 2 realigner maximum total band width (`2 * 64 + 1 = 129`).
 pub const REALIGN_MAXW: usize = 2 * REALIGN_BAND_WIDE + 1;
+/// Pass 2 realigner sentinel score for off-haplotype / unreachable cells (`-16_384`).
 pub const REALIGN_NEG: i16 = -16_384;
+/// Maximum read length supported by `realign_sw_dp*` without `i16` overflow or
+/// collision with `REALIGN_NEG`.
+///
+/// Proof: scores run in `i16` and match the `i32` reference exactly. A cell
+/// with a hap base has `H >= M >= REALIGN_MISMATCH (-6)`, so every valid `I`
+/// or `D` derived from such a cell satisfies
+/// `>= -14 - 2 * REALIGN_MAX_READ_LEN = -8206 >> REALIGN_NEG`, and
+/// `H <= REALIGN_MATCH * REALIGN_MAX_READ_LEN = 16_384` (with transformed
+/// `D` `<= 16_384 - 8 + 2 * (REALIGN_MAXW - 1) = 16_632 << i16::MAX`). Cells
+/// derived solely from off-hap / row-0 / band-edge sentinels stay near
+/// `REALIGN_NEG` (at lowest `REALIGN_NEG - 2 * REALIGN_MAXW - 10 = -16_652 >>
+/// i16::MIN`) and compare only at fixed offsets, preserving all comparisons,
+/// maxima, and traceback bits.
+pub const REALIGN_MAX_READ_LEN: usize = 4096;
 
 /// Rows up to this many diagonals take a serial prefix maximum on the portable
 /// path; wider rows take a Hillis-Steele log-step prefix maximum.
@@ -118,19 +154,25 @@ pub fn prefix_max(values: &mut [i16]) {
 /// Core Pass 1 Stage C banded 3-state affine-gap local SW DP fill.
 ///
 /// Returns `(best_score, best_i, best_d)` and populates `bt[..q.len() * BW]`.
-/// When `USE_AVX2` is true, must be inlined into an AVX2 `#[target_feature]`
-/// wrapper on `x86_64`.
+///
+/// # Safety
+/// When `USE_AVX2` is `true`, caller must have verified `avx2` support on
+/// `x86_64` and call this from a `#[target_feature(enable = "avx2")]` wrapper.
 #[inline(always)]
-fn cigar_dp_banded_core<const B: i32, const BW: usize, const BWP1: usize, const USE_AVX2: bool>(
+unsafe fn cigar_dp_banded_core<const B: i32, const BW: usize, const BWP1: usize, const USE_AVX2: bool>(
     q: &[u8],
     ref_contig: &[u8],
     est_pos: i32,
     bt: &mut [u8],
 ) -> (i32, usize, usize) {
-    const NEG: i16 = -15_000;
-    debug_assert_eq!(BWP1, BW + 1);
+    const NEG: i16 = CIGAR_NEG;
+    const { assert!(BWP1 == BW + 1) };
 
     let l = q.len();
+    assert!(
+        l <= CIGAR_MAX_READ_LEN,
+        "read length {l} exceeds CIGAR_MAX_READ_LEN ({CIGAR_MAX_READ_LEN})"
+    );
     if l == 0 {
         return (i32::from(NEG), 0, 0);
     }
@@ -266,7 +308,7 @@ fn cigar_dp_banded_core<const B: i32, const BW: usize, const BWP1: usize, const 
     let best_d = best_row[..BW]
         .iter()
         .position(|&v| v == best_unpenalized)
-        .unwrap_or(0);
+        .expect("best row contains its max");
     (best_sc, best_i, best_d)
 }
 
@@ -278,25 +320,33 @@ fn cigar_dp_banded_avx2<const B: i32, const BW: usize, const BWP1: usize>(
     est_pos: i32,
     bt: &mut [u8],
 ) -> (i32, usize, usize) {
-    cigar_dp_banded_core::<B, BW, BWP1, true>(q, ref_contig, est_pos, bt)
+    // SAFETY: Caller verified AVX2 support and this function enables `avx2`.
+    unsafe { cigar_dp_banded_core::<B, BW, BWP1, true>(q, ref_contig, est_pos, bt) }
 }
 
 /// Portable Pass 1 Stage C narrow (`±18`, `BW = 37`) DP fill.
+///
+/// Panics if `q.len() > CIGAR_MAX_READ_LEN` or `bt.len() < q.len() * CIGAR_BW_NARROW`.
 pub fn cigar_dp_banded_18_portable(
     q: &[u8],
     ref_contig: &[u8],
     est_pos: i32,
     bt: &mut [u8],
 ) -> (i32, usize, usize) {
-    cigar_dp_banded_core::<CIGAR_BAND_NARROW, CIGAR_BW_NARROW, CIGAR_BWP1_NARROW, false>(
-        q,
-        ref_contig,
-        est_pos,
-        bt,
-    )
+    // SAFETY: `USE_AVX2` is `false` (portable path).
+    unsafe {
+        cigar_dp_banded_core::<CIGAR_BAND_NARROW, CIGAR_BW_NARROW, CIGAR_BWP1_NARROW, false>(
+            q,
+            ref_contig,
+            est_pos,
+            bt,
+        )
+    }
 }
 
 /// Pass 1 Stage C narrow (`±18`, `BW = 37`) DP fill with x86-64 AVX2 runtime dispatch.
+///
+/// Panics if `q.len() > CIGAR_MAX_READ_LEN` or `bt.len() < q.len() * CIGAR_BW_NARROW`.
 pub fn cigar_dp_banded_18(
     q: &[u8],
     ref_contig: &[u8],
@@ -319,21 +369,28 @@ pub fn cigar_dp_banded_18(
 }
 
 /// Portable Pass 1 Stage C wide (`±64`, `BW = 129`) DP fill.
+///
+/// Panics if `q.len() > CIGAR_MAX_READ_LEN` or `bt.len() < q.len() * CIGAR_BW_WIDE`.
 pub fn cigar_dp_banded_64_portable(
     q: &[u8],
     ref_contig: &[u8],
     est_pos: i32,
     bt: &mut [u8],
 ) -> (i32, usize, usize) {
-    cigar_dp_banded_core::<CIGAR_BAND_WIDE, CIGAR_BW_WIDE, CIGAR_BWP1_WIDE, false>(
-        q,
-        ref_contig,
-        est_pos,
-        bt,
-    )
+    // SAFETY: `USE_AVX2` is `false` (portable path).
+    unsafe {
+        cigar_dp_banded_core::<CIGAR_BAND_WIDE, CIGAR_BW_WIDE, CIGAR_BWP1_WIDE, false>(
+            q,
+            ref_contig,
+            est_pos,
+            bt,
+        )
+    }
 }
 
 /// Pass 1 Stage C wide (`±64`, `BW = 129`) DP fill with x86-64 AVX2 runtime dispatch.
+///
+/// Panics if `q.len() > CIGAR_MAX_READ_LEN` or `bt.len() < q.len() * CIGAR_BW_WIDE`.
 pub fn cigar_dp_banded_64(
     q: &[u8],
     ref_contig: &[u8],
@@ -384,9 +441,13 @@ fn prefix_max_step(dst: &mut [i16], src: &[i16], step: usize) {
 /// One row of Pass 2 `banded_local_sw` over the `n` diagonals from `d_lo` that
 /// have a hap base: updates `h_prev` / `i_prev` in place and writes the row's
 /// traceback bytes. Returns the row's maximum M and its first diagonal offset.
+///
+/// # Safety
+/// When `USE_AVX2` is `true`, caller must have verified `avx2` support on
+/// `x86_64` and call this from a `#[target_feature(enable = "avx2")]` wrapper.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn sw_row_core<const USE_AVX2: bool>(
+unsafe fn sw_row_core<const USE_AVX2: bool>(
     n: usize,
     d_lo: usize,
     rc: u8,
@@ -426,11 +487,18 @@ fn sw_row_core<const USE_AVX2: bool>(
         }
     }
 
+    // The D chain along the row: D[d] = max(D[d-1] + GEXT, H[d-1] + GOPEN) with
+    // H = max(M, I, D) equals max(D[d-1] + GEXT, max(M, I)[d-1] + GOPEN), because
+    // D + GOPEN < D + GEXT. Diagonal 0 has no left neighbour (NEG, no extension); a
+    // left neighbour off the hap is a NEG cell.
     let (hl0, dl0) = if d_lo == 0 {
         (NEG - GO, NEG)
     } else {
         (NEG, NEG)
     };
+    // Unrolled: D[t] = max over u <= t of z[u] - 2t, with z[0] = D[0] and
+    // z[u] = max(M, I)[u-1] + GOPEN + 2u: a prefix maximum (vectorizes; the
+    // serial recurrence is a 4-cycle chain per cell).
     const _: () = assert!(REALIGN_GEXT == -2);
     r.fl[0] |= u8::from(dl0 + GE > hl0 + GO) << 4;
     r.dv[0] = (dl0 + GE).max(hl0 + GO);
@@ -508,8 +576,13 @@ fn sw_row_prefix_max_portable(n: usize, r: &mut SwRow) {
     }
 }
 
+/// Core Pass 2 haplotype realigner banded local SW DP fill.
+///
+/// # Safety
+/// When `USE_AVX2` is `true`, caller must have verified `avx2` support on
+/// `x86_64` and call this from a `#[target_feature(enable = "avx2")]` wrapper.
 #[inline(always)]
-fn realign_sw_dp_core<const USE_AVX2: bool>(
+unsafe fn realign_sw_dp_core<const USE_AVX2: bool>(
     rseq: &[u8],
     hap: &[u8],
     center: usize,
@@ -521,6 +594,10 @@ fn realign_sw_dp_core<const USE_AVX2: bool>(
     const NB: usize = 2 * REALIGN_BAND_NARROW + 1;
 
     let l = rseq.len();
+    assert!(
+        l <= REALIGN_MAX_READ_LEN,
+        "read length {l} exceeds REALIGN_MAX_READ_LEN ({REALIGN_MAX_READ_LEN})"
+    );
     let bw = 2 * band.min(REALIGN_BAND_WIDE) + 1;
     let band = bw / 2;
     if l == 0 || hap.is_empty() {
@@ -554,21 +631,24 @@ fn realign_sw_dp_core<const USE_AVX2: bool>(
         if n > 0 {
             let row = &mut bt[i * bw + d_lo..i * bw + d_hi];
             let hs = &hap[(jbase + d_lo as i64) as usize..(jbase + d_hi as i64) as usize];
-            let (rmax, t) = if d_lo == 0 && n == NB {
-                sw_row_core::<USE_AVX2>(NB, 0, rc, hs, &mut h_prev, &mut i_prev, &mut r, row)
-            } else if d_lo == 0 && n == REALIGN_MAXW {
-                sw_row_core::<USE_AVX2>(
-                    REALIGN_MAXW,
-                    0,
-                    rc,
-                    hs,
-                    &mut h_prev,
-                    &mut i_prev,
-                    &mut r,
-                    row,
-                )
-            } else {
-                sw_row_core::<USE_AVX2>(n, d_lo, rc, hs, &mut h_prev, &mut i_prev, &mut r, row)
+            // SAFETY: Caller upheld `USE_AVX2` precondition of `realign_sw_dp_core`.
+            let (rmax, t) = unsafe {
+                if d_lo == 0 && n == NB {
+                    sw_row_core::<USE_AVX2>(NB, 0, rc, hs, &mut h_prev, &mut i_prev, &mut r, row)
+                } else if d_lo == 0 && n == REALIGN_MAXW {
+                    sw_row_core::<USE_AVX2>(
+                        REALIGN_MAXW,
+                        0,
+                        rc,
+                        hs,
+                        &mut h_prev,
+                        &mut i_prev,
+                        &mut r,
+                        row,
+                    )
+                } else {
+                    sw_row_core::<USE_AVX2>(n, d_lo, rc, hs, &mut h_prev, &mut i_prev, &mut r, row)
+                }
             };
             if i32::from(rmax) > best.0 {
                 best = (i32::from(rmax), i, d_lo + t);
@@ -591,12 +671,14 @@ fn realign_sw_dp_avx2(
     band: usize,
     bt: &mut [u8],
 ) -> (i32, usize, usize) {
-    realign_sw_dp_core::<true>(rseq, hap, center, band, bt)
+    // SAFETY: Caller verified AVX2 support and this function enables `avx2`.
+    unsafe { realign_sw_dp_core::<true>(rseq, hap, center, band, bt) }
 }
 
 /// Portable Pass 2 haplotype realigner banded local SW DP fill.
 ///
 /// Caller must zero-initialize `bt[..rseq.len() * (2 * band.min(REALIGN_BAND_WIDE) + 1)]`.
+/// Panics if `rseq.len() > REALIGN_MAX_READ_LEN` or `bt` is too small.
 pub fn realign_sw_dp_portable(
     rseq: &[u8],
     hap: &[u8],
@@ -604,12 +686,14 @@ pub fn realign_sw_dp_portable(
     band: usize,
     bt: &mut [u8],
 ) -> (i32, usize, usize) {
-    realign_sw_dp_core::<false>(rseq, hap, center, band, bt)
+    // SAFETY: `USE_AVX2` is `false` (portable path).
+    unsafe { realign_sw_dp_core::<false>(rseq, hap, center, band, bt) }
 }
 
 /// Pass 2 haplotype realigner banded local SW DP fill with x86-64 AVX2 runtime dispatch.
 ///
 /// Caller must zero-initialize `bt[..rseq.len() * (2 * band.min(REALIGN_BAND_WIDE) + 1)]`.
+/// Panics if `rseq.len() > REALIGN_MAX_READ_LEN` or `bt` is too small.
 pub fn realign_sw_dp(
     rseq: &[u8],
     hap: &[u8],
@@ -659,6 +743,7 @@ mod tests {
     #[test]
     fn prefix_max_avx2_matches_portable_all_lengths_and_extremes() {
         if !std::arch::is_x86_feature_detected!("avx2") {
+            eprintln!("skipping prefix_max_avx2 test: CPU lacks AVX2");
             return;
         }
         let mut rng = Rng(0xDEAD_BEEF_CAFE_1234);
@@ -682,6 +767,302 @@ mod tests {
         }
     }
 
+    /// Independent naive scalar `i32` reference oracle for Pass 1 `cigar_dp_banded`
+    /// (verifies exact scores, tie-breaking, and every packed traceback bit without
+    /// sharing the prefix-max / `i16` implementation).
+    fn cigar_dp_oracle_i32(
+        b: i32,
+        q: &[u8],
+        ref_contig: &[u8],
+        est_pos: i32,
+    ) -> ((i32, usize, usize), Vec<u8>) {
+        let bw = (2 * b + 1) as usize;
+        let l = q.len();
+        if l == 0 {
+            return ((i32::from(CIGAR_NEG), 0, 0), Vec::new());
+        }
+        const NEG: i32 = -1_000_000;
+        let clen = ref_contig.len() as i32;
+        let mut m_prev = vec![0i32; bw];
+        let mut i_prev = vec![NEG; bw];
+        let mut d_prev = vec![NEG; bw];
+        let mut bt = vec![0u8; l * bw];
+        let mut best_sc = i32::from(CIGAR_NEG);
+        let mut best_i = l - 1;
+        let mut best_d = 0usize;
+
+        for (i, &qb) in q.iter().enumerate() {
+            let start_floor = if i == 0 { 0 } else { -5 };
+            let mut m_cur = vec![0i32; bw];
+            let mut i_cur = vec![NEG; bw];
+            let mut d_cur = vec![NEG; bw];
+
+            for d in 0..bw {
+                let rj = est_pos + i as i32 + (d as i32 - b);
+                let sc = if rj >= 0 && rj < clen {
+                    let rb = ref_contig[rj as usize];
+                    if qb < 4 && rb < 4 {
+                        if qb == rb { 1 } else { -4 }
+                    } else {
+                        -1
+                    }
+                } else {
+                    -4
+                };
+                let (mp, ip, dp) = (m_prev[d], i_prev[d], d_prev[d]);
+                let bm1 = mp.max(ip);
+                let bm2 = bm1.max(dp);
+                let bm = bm2.max(start_floor);
+                let bms = if start_floor > bm2 {
+                    3u8
+                } else if dp > bm1 {
+                    2u8
+                } else if ip > mp {
+                    1u8
+                } else {
+                    0u8
+                };
+                m_cur[d] = bm + sc;
+
+                let (oi, ei) = if d + 1 < bw {
+                    (m_prev[d + 1] - 7, i_prev[d + 1] - 1)
+                } else {
+                    (NEG, NEG - 1)
+                };
+                i_cur[d] = oi.max(ei);
+                bt[i * bw + d] = bms | (u8::from(ei >= oi) << 2);
+            }
+
+            // Serial D recurrence directly from definition: D[d] = max(M[d-1]-7, D[d-1]-1).
+            d_cur[0] = NEG;
+            for d in 1..bw {
+                let od = m_cur[d - 1] - 7;
+                let ed = d_cur[d - 1] - 1;
+                d_cur[d] = od.max(ed);
+                bt[i * bw + d] |= u8::from(ed >= od) << 3;
+            }
+
+            let mut row_max = i32::MIN;
+            let mut row_d = 0usize;
+            for (d, &v) in m_cur.iter().enumerate() {
+                if v > row_max {
+                    row_max = v;
+                    row_d = d;
+                }
+            }
+            let end_pen = if i == l - 1 { 0 } else { -5 };
+            let cand = row_max + end_pen;
+            if cand > best_sc {
+                best_sc = cand;
+                best_i = i;
+                best_d = row_d;
+            }
+            m_prev = m_cur;
+            i_prev = i_cur;
+            d_prev = d_cur;
+        }
+        ((best_sc, best_i, best_d), bt)
+    }
+
+    /// Independent naive scalar `i32` reference oracle for Pass 2 `realign_sw_dp`.
+    fn realign_sw_oracle_i32(
+        rseq: &[u8],
+        hap: &[u8],
+        center: usize,
+        band: usize,
+    ) -> ((i32, usize, usize), Vec<u8>) {
+        let bw = 2 * band.min(REALIGN_BAND_WIDE) + 1;
+        let band = bw / 2;
+        let l = rseq.len();
+        if l == 0 || hap.is_empty() {
+            return ((i32::MIN / 4, 0, 0), Vec::new());
+        }
+        const NEG: i32 = -1_000_000;
+        let hlen = hap.len() as i64;
+        let mut h_prev = vec![NEG; bw];
+        let mut i_prev = vec![NEG; bw];
+        let mut bt = vec![0u8; l * bw];
+        let mut best = (i32::MIN / 4, 0usize, 0usize);
+
+        for (i, &rc) in rseq.iter().enumerate() {
+            let mut h_cur = vec![NEG; bw];
+            let mut i_cur = vec![NEG; bw];
+            let mut d_cur = vec![NEG; bw];
+            for d in 0..bw {
+                let j = center as i64 + i as i64 + d as i64 - band as i64;
+                if j < 0 || j >= hlen {
+                    continue;
+                }
+                let s = if rc == hap[j as usize] {
+                    i32::from(REALIGN_MATCH)
+                } else {
+                    i32::from(REALIGN_MISMATCH)
+                };
+                let fresh = h_prev[d] <= 0;
+                let m = if fresh { s } else { h_prev[d] + s };
+
+                let (iw, iext) = if d + 1 < bw {
+                    let o = h_prev[d + 1] + i32::from(REALIGN_GOPEN);
+                    let e = i_prev[d + 1] + i32::from(REALIGN_GEXT);
+                    if e > o { (e, true) } else { (o, false) }
+                } else {
+                    (NEG, false)
+                };
+
+                let (dw, dext) = if d > 0 {
+                    let o = h_cur[d - 1] + i32::from(REALIGN_GOPEN);
+                    let e = d_cur[d - 1] + i32::from(REALIGN_GEXT);
+                    if e > o { (e, true) } else { (o, false) }
+                } else {
+                    (NEG, false)
+                };
+
+                let (h, src) = if m >= iw && m >= dw {
+                    (m, 0u8)
+                } else if iw >= dw {
+                    (iw, 1u8)
+                } else {
+                    (dw, 2u8)
+                };
+                h_cur[d] = h;
+                i_cur[d] = iw;
+                d_cur[d] = dw;
+                bt[i * bw + d] = src
+                    | (u8::from(fresh) << 2)
+                    | (u8::from(iext) << 3)
+                    | (u8::from(dext) << 4);
+                if m > best.0 {
+                    best = (m, i, d);
+                }
+            }
+            h_prev = h_cur;
+            i_prev = i_cur;
+        }
+        (best, bt)
+    }
+
+    #[test]
+    fn cigar_and_realign_match_independent_i32_oracle_and_edge_cases() {
+        // 1. Empty inputs.
+        let mut empty_bt = [];
+        assert_eq!(
+            cigar_dp_banded_18(&[], &[0, 1, 2], 0, &mut empty_bt),
+            (i32::from(CIGAR_NEG), 0, 0)
+        );
+        assert_eq!(
+            cigar_dp_banded_64(&[], &[0, 1, 2], 0, &mut empty_bt),
+            (i32::from(CIGAR_NEG), 0, 0)
+        );
+        assert_eq!(
+            realign_sw_dp(&[], b"ACGT", 0, 4, &mut empty_bt),
+            (i32::MIN / 4, 0, 0)
+        );
+        assert_eq!(
+            realign_sw_dp(b"ACGT", b"", 0, 4, &mut empty_bt),
+            (i32::MIN / 4, 0, 0)
+        );
+
+        // 2. Repetitive tied sequences + band 0 + band > REALIGN_BAND_WIDE.
+        let rep_ref = vec![0u8; 200];
+        let rep_q = vec![0u8; 40];
+        let mut bt18 = vec![0u8; rep_q.len() * CIGAR_BW_NARROW];
+        let got18 = cigar_dp_banded_18(&rep_q, &rep_ref, 50, &mut bt18);
+        let (exp18, exp_bt18) = cigar_dp_oracle_i32(CIGAR_BAND_NARROW, &rep_q, &rep_ref, 50);
+        assert_eq!(got18, exp18);
+        assert_eq!(bt18, exp_bt18);
+        // Earliest diagonal wins on ties (d == 0).
+        assert_eq!(got18, (40, 39, 0));
+
+        let rep_hap = b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let rep_read = b"AAAAAAAAAAAA";
+        for band in [0usize, 3, REALIGN_BAND_NARROW, REALIGN_BAND_WIDE, REALIGN_BAND_WIDE + 32] {
+            let bw = 2 * band.min(REALIGN_BAND_WIDE) + 1;
+            let mut bt = vec![0u8; rep_read.len() * bw];
+            let got = realign_sw_dp(rep_read, rep_hap, 15, band, &mut bt);
+            let (exp, exp_bt) = realign_sw_oracle_i32(rep_read, rep_hap, 15, band);
+            assert_eq!(got, exp, "realign tied oracle mismatch at band={band}");
+            assert_eq!(bt, exp_bt, "realign tied bt mismatch at band={band}");
+        }
+
+        // 3. Randomized sequences with indels, N bases, and edge clipping vs independent i32 oracle.
+        let mut rng = Rng(0xA5A5_5A5A_1357_2468);
+        for case in 0..40 {
+            let r = rand_2bit(&mut rng, 260, true);
+            let q = rand_2bit(&mut rng, 1 + (case % 90), true);
+            let est = match case % 4 {
+                0 => -5,
+                1 => 0,
+                2 => 200,
+                _ => 70,
+            };
+            let mut bt18 = vec![0u8; q.len() * CIGAR_BW_NARROW];
+            let got18 = cigar_dp_banded_18(&q, &r, est, &mut bt18);
+            let (exp18, exp_bt18) = cigar_dp_oracle_i32(CIGAR_BAND_NARROW, &q, &r, est);
+            assert_eq!(got18, exp18, "cigar_18 oracle mismatch case={case}");
+            assert_eq!(bt18, exp_bt18, "cigar_18 bt oracle mismatch case={case}");
+
+            let mut bt64 = vec![0u8; q.len() * CIGAR_BW_WIDE];
+            let got64 = cigar_dp_banded_64(&q, &r, est, &mut bt64);
+            let (exp64, exp_bt64) = cigar_dp_oracle_i32(CIGAR_BAND_WIDE, &q, &r, est);
+            assert_eq!(got64, exp64, "cigar_64 oracle mismatch case={case}");
+            assert_eq!(bt64, exp_bt64, "cigar_64 bt oracle mismatch case={case}");
+
+            let hap = rand_ascii(&mut rng, 220, true);
+            let read = rand_ascii(&mut rng, 1 + (case % 85), true);
+            let band = [0, 1, 7, 16, REALIGN_BAND_NARROW, 40, REALIGN_BAND_WIDE][case % 7];
+            let center = match case % 4 {
+                0 => 0,
+                1 => 3,
+                2 => 180,
+                _ => 60,
+            };
+            let bw = 2 * band + 1;
+            let mut rbt = vec![0u8; read.len() * bw];
+            let got_r = realign_sw_dp(&read, &hap, center, band, &mut rbt);
+            let (exp_r, exp_rbt) = realign_sw_oracle_i32(&read, &hap, center, band);
+            assert_eq!(got_r, exp_r, "realign oracle mismatch case={case} band={band}");
+            assert_eq!(rbt, exp_rbt, "realign bt oracle mismatch case={case} band={band}");
+        }
+    }
+
+    #[test]
+    fn max_supported_read_length_succeeds_without_overflow() {
+        let q_cigar = vec![0u8; CIGAR_MAX_READ_LEN];
+        let r_cigar = vec![0u8; CIGAR_MAX_READ_LEN + 200];
+        let mut bt18 = vec![0u8; CIGAR_MAX_READ_LEN * CIGAR_BW_NARROW];
+        let (sc18, i18, _) = cigar_dp_banded_18(&q_cigar, &r_cigar, 100, &mut bt18);
+        assert_eq!(sc18, CIGAR_MAX_READ_LEN as i32);
+        assert_eq!(i18, CIGAR_MAX_READ_LEN - 1);
+
+        let r_realign = vec![b'A'; REALIGN_MAX_READ_LEN];
+        let h_realign = vec![b'A'; REALIGN_MAX_READ_LEN + 200];
+        let mut bt_r = vec![0u8; REALIGN_MAX_READ_LEN * REALIGN_MAXW];
+        let (sc_r, i_r, _) =
+            realign_sw_dp(&r_realign, &h_realign, 100, REALIGN_BAND_WIDE, &mut bt_r);
+        assert_eq!(sc_r, (REALIGN_MAX_READ_LEN as i32) * i32::from(REALIGN_MATCH));
+        assert_eq!(i_r, REALIGN_MAX_READ_LEN - 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds CIGAR_MAX_READ_LEN")]
+    fn cigar_dp_rejects_length_above_max() {
+        let q = vec![0u8; CIGAR_MAX_READ_LEN + 1];
+        let r = vec![0u8; 64];
+        let mut bt = Vec::new();
+        let _ = cigar_dp_banded_18(&q, &r, 0, &mut bt);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds REALIGN_MAX_READ_LEN")]
+    fn realign_sw_dp_rejects_length_above_max() {
+        let r = vec![b'A'; REALIGN_MAX_READ_LEN + 1];
+        let h = vec![b'A'; 64];
+        let mut bt = Vec::new();
+        let _ = realign_sw_dp(&r, &h, 0, 0, &mut bt);
+    }
+
+    // Note: on non-x86_64 targets (e.g. aarch64), dispatched == portable so these
+    // tests exercise the portable path; real AVX2 vs portable equivalence runs on x86_64.
     #[test]
     fn cigar_dp_dispatched_matches_portable_randomized_and_adversarial() {
         let mut rng = Rng(0x1234_5678_9ABC_DEF0);
@@ -874,6 +1255,7 @@ mod tests {
     #[test]
     #[ignore]
     fn dv_sw_microbench() {
+        use std::hint::black_box;
         use std::time::Instant;
 
         let mut rng = Rng(42);
@@ -906,28 +1288,34 @@ mod tests {
             let mut acc_p = 0i64;
             for _ in 0..iters {
                 for (q, pos) in &cigar_cases {
+                    let (q, pos) = (black_box(q.as_slice()), black_box(*pos));
                     let (sc, _, _) = if wide {
-                        cigar_dp_banded_64_portable(q, &ref_2b, *pos, &mut bt64)
+                        cigar_dp_banded_64_portable(q, black_box(&ref_2b), pos, &mut bt64)
                     } else {
-                        cigar_dp_banded_18_portable(q, &ref_2b, *pos, &mut bt18)
+                        cigar_dp_banded_18_portable(q, black_box(&ref_2b), pos, &mut bt18)
                     };
                     acc_p += i64::from(sc);
                 }
             }
+            black_box(&bt18);
+            black_box(&bt64);
             let dt_p = t0.elapsed().as_secs_f64();
 
             let t1 = Instant::now();
             let mut acc_d = 0i64;
             for _ in 0..iters {
                 for (q, pos) in &cigar_cases {
+                    let (q, pos) = (black_box(q.as_slice()), black_box(*pos));
                     let (sc, _, _) = if wide {
-                        cigar_dp_banded_64(q, &ref_2b, *pos, &mut bt64)
+                        cigar_dp_banded_64(q, black_box(&ref_2b), pos, &mut bt64)
                     } else {
-                        cigar_dp_banded_18(q, &ref_2b, *pos, &mut bt18)
+                        cigar_dp_banded_18(q, black_box(&ref_2b), pos, &mut bt18)
                     };
                     acc_d += i64::from(sc);
                 }
             }
+            black_box(&bt18);
+            black_box(&bt64);
             let dt_d = t1.elapsed().as_secs_f64();
             assert_eq!(acc_p, acc_d);
             eprintln!(
@@ -961,20 +1349,34 @@ mod tests {
             let mut acc_p = 0i64;
             for _ in 0..iters {
                 for (r, c) in &realign_cases {
-                    let (sc, _, _) = realign_sw_dp_portable(r, &hap, *c, band, &mut bt);
+                    let (sc, _, _) = realign_sw_dp_portable(
+                        black_box(r.as_slice()),
+                        black_box(&hap),
+                        black_box(*c),
+                        band,
+                        &mut bt,
+                    );
                     acc_p += i64::from(sc);
                 }
             }
+            black_box(&bt);
             let dt_p = t0.elapsed().as_secs_f64();
 
             let t1 = Instant::now();
             let mut acc_d = 0i64;
             for _ in 0..iters {
                 for (r, c) in &realign_cases {
-                    let (sc, _, _) = realign_sw_dp(r, &hap, *c, band, &mut bt);
+                    let (sc, _, _) = realign_sw_dp(
+                        black_box(r.as_slice()),
+                        black_box(&hap),
+                        black_box(*c),
+                        band,
+                        &mut bt,
+                    );
                     acc_d += i64::from(sc);
                 }
             }
+            black_box(&bt);
             let dt_d = t1.elapsed().as_secs_f64();
             assert_eq!(acc_p, acc_d);
             eprintln!(

@@ -1410,6 +1410,7 @@ mod tests {
             (y, ho, wo)
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn cpu_maxpool(
             x: &[f32],
             hi: usize,
@@ -1806,6 +1807,213 @@ mod tests {
             .expect("zero-copy bootstrap");
             assert_eq!(out_zero[0], out_discrete[0]);
             assert_eq!(out_zero_boot[0], out_discrete_boot[0]);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    #[cfg(any(all(feature = "cuda", not(feature = "hip")), feature = "metal"))]
+    fn dv_engine_external_golden_parity() {
+        use std::path::PathBuf;
+        use std::time::Instant;
+
+        let dir = PathBuf::from(
+            std::env::var("BMB_DV_PARITY_DIR")
+                .expect("set BMB_DV_PARITY_DIR to an exported model directory with golden_* files"),
+        );
+        let spec_txt =
+            std::fs::read_to_string(dir.join("model_spec.json")).expect("read model_spec.json");
+
+        let parse_usize = |key: &str| -> usize {
+            let needle = format!("\"{key}\":");
+            let pos = spec_txt
+                .find(&needle)
+                .unwrap_or_else(|| panic!("missing {key} in model_spec.json"));
+            let rest = spec_txt[pos + needle.len()..].trim_start();
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest[..end]
+                .parse::<usize>()
+                .unwrap_or_else(|e| panic!("bad int for {key}: {e}"))
+        };
+        let parse_opt_str = |key: &str| -> Option<String> {
+            let needle = format!("\"{key}\":");
+            let pos = spec_txt.find(&needle)?;
+            let rest = spec_txt[pos + needle.len()..].trim_start();
+            let rest = rest.strip_prefix('"')?;
+            let end = rest.find('"')?;
+            Some(rest[..end].to_string())
+        };
+
+        let spec = DvModelSpec {
+            img_h: parse_usize("img_h"),
+            img_w: parse_usize("img_w"),
+            img_c: parse_usize("img_c"),
+            n_classes: parse_usize("n_classes"),
+            sm_in_feats: parse_usize("sm_in_feats"),
+            sm_hidden1: parse_usize("sm_hidden1"),
+            sm_hidden2: parse_usize("sm_hidden2"),
+        };
+        let inc_path = dir.join(parse_opt_str("inc_file").expect("inc_file"));
+        let sched_path = dir.join(parse_opt_str("sched_file").expect("sched_file"));
+        let sm_path = parse_opt_str("sm_file").map(|f| dir.join(f));
+
+        let imgs_u8 =
+            std::fs::read(dir.join("golden_inception_inputs.u8")).expect("read golden inputs");
+        let golden_bytes =
+            std::fs::read(dir.join("golden_inception_probs.f32")).expect("read golden probs");
+        let n_samples = imgs_u8.len() / spec.img_bytes();
+        assert_eq!(imgs_u8.len(), n_samples * spec.img_bytes());
+        assert_eq!(golden_bytes.len(), n_samples * spec.n_classes * 4);
+        let golden_probs: Vec<f32> = golden_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+
+        let mut eng = DvEngine::load_with_spec(
+            sm_path.as_deref(),
+            &inc_path,
+            &sched_path,
+            spec,
+            n_samples,
+        )
+        .expect("DvEngine::load_with_spec");
+
+        let mut got_probs = vec![0.0f32; n_samples * spec.n_classes];
+        eng.inception_submit(0, &imgs_u8).expect("inception_submit");
+        eng.inception_sync(0, &mut got_probs)
+            .expect("inception_sync");
+
+        let mut max_err = 0.0f32;
+        let mut sum_err = 0.0f64;
+        let mut argmax_ok = 0usize;
+        for i in 0..n_samples {
+            let g = &golden_probs[i * spec.n_classes..(i + 1) * spec.n_classes];
+            let p = &got_probs[i * spec.n_classes..(i + 1) * spec.n_classes];
+            for (&a, &b) in g.iter().zip(p.iter()) {
+                let d = (a - b).abs();
+                max_err = max_err.max(d);
+                sum_err += f64::from(d);
+            }
+            let ga = g
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            let pa = p
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            if ga == pa {
+                argmax_ok += 1;
+            }
+        }
+        let mean_err = sum_err / (n_samples * spec.n_classes) as f64;
+
+        let mut sm_max_err = None;
+        if spec.has_small_model() && dir.join("golden_sm_inputs.f32").exists() {
+            let sm_in_bytes = std::fs::read(dir.join("golden_sm_inputs.f32")).expect("sm inputs");
+            let sm_pr_bytes = std::fs::read(dir.join("golden_sm_probs.f32")).expect("sm probs");
+            let sm_in: Vec<f32> = sm_in_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            let sm_golden: Vec<f32> = sm_pr_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            let mut sm_got = vec![0.0f32; n_samples * spec.n_classes];
+            eng.small_model_batch(&sm_in, n_samples, &mut sm_got)
+                .expect("small_model_batch");
+            let err = sm_golden
+                .iter()
+                .zip(sm_got.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            sm_max_err = Some(err);
+        }
+
+        // Throughput microbenchmark at batch=64 with double-buffered ping-pong.
+        drop(eng);
+        let bench_batch = 64usize;
+        let mut bench_eng = DvEngine::load_with_spec(
+            sm_path.as_deref(),
+            &inc_path,
+            &sched_path,
+            spec,
+            bench_batch,
+        )
+        .expect("DvEngine bench load");
+        let bench_imgs: Vec<u8> = imgs_u8
+            .iter()
+            .copied()
+            .cycle()
+            .take(bench_batch * spec.img_bytes())
+            .collect();
+        let mut bench_out = vec![0.0f32; bench_batch * spec.n_classes];
+        // Warmup
+        bench_eng.inception_submit(0, &bench_imgs).unwrap();
+        bench_eng.inception_sync(0, &mut bench_out).unwrap();
+        let iters = 16usize;
+        let t0 = Instant::now();
+        bench_eng.inception_submit(0, &bench_imgs).unwrap();
+        for k in 1..iters {
+            bench_eng.inception_submit(k & 1, &bench_imgs).unwrap();
+            bench_eng
+                .inception_sync((k - 1) & 1, &mut bench_out)
+                .unwrap();
+        }
+        bench_eng
+            .inception_sync((iters - 1) & 1, &mut bench_out)
+            .unwrap();
+        let dt = t0.elapsed().as_secs_f64();
+        let img_per_s = (iters * bench_batch) as f64 / dt;
+
+        eprintln!(
+            "[dv-parity] {} ({}x{}x{}, {} cls, sm={}x{}x{}) | mode={} | inc max_abs_err={:.3e} mean_abs_err={:.3e} argmax={}/{} | sm_max_err={:?} | bench(B={}): {:.0} img/s ({:.2} s)",
+            dir.file_name().unwrap().to_string_lossy(),
+            spec.img_h,
+            spec.img_w,
+            spec.img_c,
+            spec.n_classes,
+            spec.sm_in_feats,
+            spec.sm_hidden1,
+            spec.sm_hidden2,
+            bench_eng.backend_label(),
+            max_err,
+            mean_err,
+            argmax_ok,
+            n_samples,
+            sm_max_err,
+            bench_batch,
+            img_per_s,
+            dt,
+        );
+
+        let max_err_gate: f32 = std::env::var("BMB_DV_PARITY_MAX_ERR")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5e-3);
+        assert!(
+            max_err < max_err_gate,
+            "Inception max_abs_err {max_err:.3e} exceeded {max_err_gate:.1e} gate"
+        );
+        assert_eq!(argmax_ok, n_samples, "Inception argmax mismatch");
+        if let Some(err) = sm_max_err {
+            assert!(
+                err < 1e-5,
+                "SmallModel max_abs_err {err:.3e} exceeded 1e-5 gate"
+            );
         }
     }
 }

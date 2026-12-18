@@ -66,6 +66,13 @@ class TestExportDvModels(unittest.TestCase):
         self.assertEqual(s2["sm_hidden1"], 0)
         self.assertEqual(s2["sm_hidden2"], 0)
 
+    def test_presets_cover_verified_gcs_layouts(self) -> None:
+        self.assertEqual(exp.MODEL_PRESETS["pacbio"]["default_shape"], (100, 147, 10))
+        self.assertEqual(exp.MODEL_PRESETS["ont"]["default_shape"], (100, 199, 10))
+        self.assertIsNone(exp.MODEL_PRESETS["wes"]["smallmodel_rel"])
+        self.assertEqual(exp.MODEL_PRESETS["deepsomatic_wgs"]["default_shape"], (200, 221, 7))
+        self.assertIn("DeepSomatic/1.10.0", exp.MODEL_PRESETS["deepsomatic_wgs"]["gcs_base"])
+
 
 if __name__ == "__main__":
     unittest.main()

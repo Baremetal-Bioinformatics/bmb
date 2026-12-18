@@ -57,6 +57,7 @@ import urllib.request
 from pathlib import Path
 
 GCS_BASE = "https://storage.googleapis.com/deepvariant/models/DeepVariant/1.10.0"
+GCS_DEEPSOMATIC_BASE = "https://storage.googleapis.com/deepvariant/models/DeepSomatic/1.10.0"
 SAVEDMODEL_FILES = [
     "fingerprint.pb",
     "saved_model.pb",
@@ -67,6 +68,7 @@ SMALLMODEL_REL = "smallmodels/deepvariant.wgs.smallmodel/model.keras"
 
 MODEL_PRESETS = {
     "wgs": {
+        "gcs_base": GCS_BASE,
         "savedmodel_rel": "savedmodels/deepvariant.wgs.savedmodel",
         "smallmodel_rel": "smallmodels/deepvariant.wgs.smallmodel/model.keras",
         "default_shape": (100, 221, 7),
@@ -75,28 +77,76 @@ MODEL_PRESETS = {
         "sched_out": "dv110_schedule.txt",
     },
     "wes": {
+        "gcs_base": GCS_BASE,
         "savedmodel_rel": "savedmodels/deepvariant.wes.savedmodel",
-        "smallmodel_rel": "smallmodels/deepvariant.wes.smallmodel/model.keras",
+        "smallmodel_rel": None,
         "default_shape": (100, 221, 7),
         "sm_out": "small_model_wes_1.10.0.bin",
         "inc_out": "dv110_wes_inception_v3_folded.bin",
         "sched_out": "dv110_wes_schedule.txt",
     },
     "pacbio": {
+        "gcs_base": GCS_BASE,
         "savedmodel_rel": "savedmodels/deepvariant.pacbio.savedmodel",
         "smallmodel_rel": "smallmodels/deepvariant.pacbio.smallmodel/model.keras",
-        "default_shape": (100, 221, 7),
+        "default_shape": (100, 147, 10),
         "sm_out": "small_model_pacbio_1.10.0.bin",
         "inc_out": "dv110_pacbio_inception_v3_folded.bin",
         "sched_out": "dv110_pacbio_schedule.txt",
     },
-    "ont_r104": {
-        "savedmodel_rel": "savedmodels/deepvariant.ont_r104.savedmodel",
-        "smallmodel_rel": "smallmodels/deepvariant.ont_r104.smallmodel/model.keras",
-        "default_shape": (100, 221, 7),
-        "sm_out": "small_model_ont_r104_1.10.0.bin",
-        "inc_out": "dv110_ont_r104_inception_v3_folded.bin",
-        "sched_out": "dv110_ont_r104_schedule.txt",
+    "ont": {
+        "gcs_base": GCS_BASE,
+        "savedmodel_rel": "savedmodels/deepvariant.ont.savedmodel",
+        "smallmodel_rel": "smallmodels/deepvariant.ont.smallmodel/model.keras",
+        "default_shape": (100, 199, 10),
+        "sm_out": "small_model_ont_1.10.0.bin",
+        "inc_out": "dv110_ont_inception_v3_folded.bin",
+        "sched_out": "dv110_ont_schedule.txt",
+    },
+    "deepsomatic_wgs": {
+        "gcs_base": GCS_DEEPSOMATIC_BASE,
+        "savedmodel_rel": "savedmodels/deepsomatic.wgs.savedmodel",
+        "smallmodel_rel": "smallmodels/deepsomatic.wgs.smallmodel/model.keras",
+        "default_shape": (200, 221, 7),
+        "sm_out": "small_model_deepsomatic_wgs_1.10.0.bin",
+        "inc_out": "ds110_wgs_inception_v3_folded.bin",
+        "sched_out": "ds110_wgs_schedule.txt",
+    },
+    "deepsomatic_wgs_tumor_only": {
+        "gcs_base": GCS_DEEPSOMATIC_BASE,
+        "savedmodel_rel": "savedmodels/deepsomatic.wgs_tumor_only.savedmodel",
+        "smallmodel_rel": None,
+        "default_shape": (100, 221, 8),
+        "sm_out": "small_model_deepsomatic_wgs_to_1.10.0.bin",
+        "inc_out": "ds110_wgs_to_inception_v3_folded.bin",
+        "sched_out": "ds110_wgs_to_schedule.txt",
+    },
+    "deepsomatic_wes": {
+        "gcs_base": GCS_DEEPSOMATIC_BASE,
+        "savedmodel_rel": "savedmodels/deepsomatic.wes.savedmodel",
+        "smallmodel_rel": None,
+        "default_shape": (200, 221, 7),
+        "sm_out": "small_model_deepsomatic_wes_1.10.0.bin",
+        "inc_out": "ds110_wes_inception_v3_folded.bin",
+        "sched_out": "ds110_wes_schedule.txt",
+    },
+    "deepsomatic_pacbio": {
+        "gcs_base": GCS_DEEPSOMATIC_BASE,
+        "savedmodel_rel": "savedmodels/deepsomatic.pacbio.savedmodel",
+        "smallmodel_rel": "smallmodels/deepsomatic.pacbio.smallmodel/model.keras",
+        "default_shape": (200, 147, 9),
+        "sm_out": "small_model_deepsomatic_pacbio_1.10.0.bin",
+        "inc_out": "ds110_pacbio_inception_v3_folded.bin",
+        "sched_out": "ds110_pacbio_schedule.txt",
+    },
+    "deepsomatic_ont": {
+        "gcs_base": GCS_DEEPSOMATIC_BASE,
+        "savedmodel_rel": "savedmodels/deepsomatic.ont.savedmodel",
+        "smallmodel_rel": "smallmodels/deepsomatic.ont.smallmodel/model.keras",
+        "default_shape": (200, 99, 9),
+        "sm_out": "small_model_deepsomatic_ont_1.10.0.bin",
+        "inc_out": "ds110_ont_inception_v3_folded.bin",
+        "sched_out": "ds110_ont_schedule.txt",
     },
 }
 
@@ -169,15 +219,16 @@ def download_file(url: str, dst: Path) -> None:
 
 def download_dv110(work_dir: Path, model_type: str = "wgs") -> tuple[Path, Path | None, Path | None]:
     preset = MODEL_PRESETS[model_type]
+    base = preset.get("gcs_base", GCS_BASE)
     sm_dir = work_dir / Path(preset["savedmodel_rel"]).name
     for rel in SAVEDMODEL_FILES:
-        url = f"{GCS_BASE}/{preset['savedmodel_rel']}/{rel}"
+        url = f"{base}/{preset['savedmodel_rel']}/{rel}"
         download_file(url, sm_dir / rel)
     info_path: Path | None = None
-    for info_name in ("example_info.json", "model.example_info.json"):
+    for info_name in ("model.example_info.json", "example_info.json"):
         try:
             dst = sm_dir / info_name
-            download_file(f"{GCS_BASE}/{preset['savedmodel_rel']}/{info_name}", dst)
+            download_file(f"{base}/{preset['savedmodel_rel']}/{info_name}", dst)
             info_path = dst
             break
         except Exception:
@@ -186,7 +237,7 @@ def download_dv110(work_dir: Path, model_type: str = "wgs") -> tuple[Path, Path 
     keras_path: Path | None = None
     if preset.get("smallmodel_rel"):
         keras_path = work_dir / "small_model.keras"
-        download_file(f"{GCS_BASE}/{preset['smallmodel_rel']}", keras_path)
+        download_file(f"{base}/{preset['smallmodel_rel']}", keras_path)
     return sm_dir, keras_path, info_path
 
 
@@ -400,6 +451,72 @@ def export_inception_and_schedule(
     return n_conv, ci0, n_classes
 
 
+def export_golden_vectors(
+    *,
+    savedmodel_dir: Path,
+    keras_path: Path | None,
+    img_shape: tuple[int, int, int],
+    sm_in_feats: int | None,
+    n_samples: int,
+    out_dir: Path,
+) -> dict[str, Path]:
+    """Run TensorFlow SavedModel (+ optional Keras Small Model) on deterministic inputs
+    and save raw binary golden vectors for GPU parity testing."""
+    import numpy as np
+    import tensorflow as tf
+
+    rng = np.random.default_rng(110)
+    h, w, c = img_shape
+    imgs_u8 = rng.integers(0, 256, size=(n_samples, h, w, c), dtype=np.uint8)
+
+    m = tf.saved_model.load(str(savedmodel_dir))
+    fn = m.signatures["serving_default"]
+    _, kw_specs = fn.structured_input_signature
+    if len(kw_specs) != 1:
+        raise RuntimeError(f"expected single input tensor in serving_default, got {list(kw_specs)}")
+    in_key, in_spec = next(iter(kw_specs.items()))
+    if in_spec.dtype == tf.float32:
+        tf_in = tf.constant((imgs_u8.astype(np.float32) - 128.0) / 128.0, dtype=tf.float32)
+    elif in_spec.dtype == tf.uint8:
+        tf_in = tf.constant(imgs_u8, dtype=tf.uint8)
+    else:
+        raise RuntimeError(f"unsupported SavedModel input dtype: {in_spec.dtype}")
+
+    out_dict = fn(**{in_key: tf_in})
+    out_key, out_tensor = next(iter(out_dict.items()))
+    probs = out_tensor.numpy().astype("<f4")
+    # If model returns logits rather than softmax probs, check row sums.
+    row_sums = probs.sum(axis=-1)
+    if not (np.all(probs >= 0.0) and np.allclose(row_sums, 1.0, atol=1e-3)):
+        probs = tf.nn.softmax(tf.constant(probs, dtype=tf.float32), axis=-1).numpy().astype("<f4")
+    print(
+        f"  GOLDEN inception ({in_key}:{in_spec.dtype.name} -> {out_key}): "
+        f"n={n_samples} shape={imgs_u8.shape} probs={probs.shape}"
+    )
+
+    written: dict[str, Path] = {}
+    in_p = out_dir / "golden_inception_inputs.u8"
+    pr_p = out_dir / "golden_inception_probs.f32"
+    in_p.write_bytes(np.ascontiguousarray(imgs_u8).tobytes())
+    pr_p.write_bytes(np.ascontiguousarray(probs).tobytes())
+    written["golden_inception_inputs.u8"] = in_p
+    written["golden_inception_probs.f32"] = pr_p
+
+    if keras_path is not None and sm_in_feats is not None and sm_in_feats > 0:
+        sm_in = rng.uniform(-2.0, 2.0, size=(n_samples, sm_in_feats)).astype("<f4")
+        km = tf.keras.models.load_model(str(keras_path), compile=False)
+        sm_probs = km(tf.constant(sm_in, dtype=tf.float32), training=False).numpy().astype("<f4")
+        print(f"  GOLDEN small_model: n={n_samples} feats={sm_in_feats} probs={sm_probs.shape}")
+        smi_p = out_dir / "golden_sm_inputs.f32"
+        smp_p = out_dir / "golden_sm_probs.f32"
+        smi_p.write_bytes(np.ascontiguousarray(sm_in).tobytes())
+        smp_p.write_bytes(np.ascontiguousarray(sm_probs).tobytes())
+        written["golden_sm_inputs.f32"] = smi_p
+        written["golden_sm_probs.f32"] = smp_p
+
+    return written
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=(
@@ -409,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument(
         "--model-type",
-        choices=["wgs", "wes", "pacbio", "ont_r104", "custom"],
+        choices=[*MODEL_PRESETS.keys(), "custom"],
         default="wgs",
         help="Model preset to export (default: wgs; keeps pinned v0.2.0 WGS filenames and digests)",
     )
@@ -448,6 +565,12 @@ def main(argv: list[str] | None = None) -> int:
         "--skip-digest-check",
         action="store_true",
         help="Skip strict SHA-256 verification against pinned DeepVariant 1.10.0 WGS digests",
+    )
+    ap.add_argument(
+        "--export-golden",
+        type=int,
+        default=0,
+        help="Also run TensorFlow on N deterministic synthetic inputs and write golden_*.{u8,f32} parity files",
     )
     args = ap.parse_args(argv)
 
@@ -539,8 +662,22 @@ def main(argv: list[str] | None = None) -> int:
                     channels=channels,
                     version=version,
                 )
+                spec_obj["inc_file"] = inc_name
+                spec_obj["sched_file"] = sched_name
+                if sm_dims is not None:
+                    spec_obj["sm_file"] = sm_name
                 spec_tmp.write_text(json.dumps(spec_obj, indent=2) + "\n", encoding="utf-8")
                 staged.append(("model_spec.json", spec_tmp, args.outdir / "model_spec.json"))
+
+            if args.export_golden > 0:
+                export_golden_vectors(
+                    savedmodel_dir=savedmodel_dir,
+                    keras_path=keras_path,
+                    img_shape=img_shape,
+                    sm_in_feats=sm_dims[0] if sm_dims is not None else None,
+                    n_samples=args.export_golden,
+                    out_dir=args.outdir,
+                )
 
         ok = True
         for name, tmp_path, _ in staged:

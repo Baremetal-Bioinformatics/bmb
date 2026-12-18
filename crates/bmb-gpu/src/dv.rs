@@ -28,6 +28,69 @@ pub const DV_IMG_BYTES: usize = DV_IMG_H * DV_IMG_W * DV_IMG_C;
 pub const DV_SM_FEATS: usize = 70;
 pub const DV_MIN_READ_LEN: u32 = 21;
 pub const DV_MAX_READ_LEN: u32 = 160;
+pub const DV_MAX_CLASSES: usize = 16;
+
+/// Model tensor geometry for [`DvEngine::load_with_spec`].
+///
+/// Set `sm_in_feats = 0` (alongside `sm_hidden1 = 0`, `sm_hidden2 = 0`, and
+/// `sm_weights = None`) for models without a Small Model MLP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DvModelSpec {
+    pub img_h: usize,
+    pub img_w: usize,
+    pub img_c: usize,
+    pub n_classes: usize,
+    pub sm_in_feats: usize,
+    pub sm_hidden1: usize,
+    pub sm_hidden2: usize,
+}
+
+impl DvModelSpec {
+    /// Official DeepVariant 1.10.0 WGS pileup and Small Model geometry (`100x221x7`, 3 classes, `70->750->750->3`).
+    pub const fn wgs_v110() -> Self {
+        Self {
+            img_h: DV_IMG_H,
+            img_w: DV_IMG_W,
+            img_c: DV_IMG_C,
+            n_classes: 3,
+            sm_in_feats: DV_SM_FEATS,
+            sm_hidden1: 750,
+            sm_hidden2: 750,
+        }
+    }
+
+    pub const fn img_bytes(&self) -> usize {
+        self.img_h * self.img_w * self.img_c
+    }
+
+    pub const fn has_small_model(&self) -> bool {
+        self.sm_in_feats > 0
+    }
+
+    pub fn validate(&self, has_sm_path: bool) -> Result<(), GpuError> {
+        if !(16..=1024).contains(&self.img_h)
+            || !(16..=1024).contains(&self.img_w)
+            || !(1..=64).contains(&self.img_c)
+            || !(2..=DV_MAX_CLASSES).contains(&self.n_classes)
+        {
+            return Err(GpuError::InvalidInput("dv model image or class dimensions out of range"));
+        }
+        if self.sm_in_feats == 0 {
+            if has_sm_path || self.sm_hidden1 != 0 || self.sm_hidden2 != 0 {
+                return Err(GpuError::InvalidInput(
+                    "dv model with sm_in_feats=0 must omit small model weights and hidden widths",
+                ));
+            }
+        } else if !has_sm_path
+            || !(1..=4096).contains(&self.sm_in_feats)
+            || !(1..=4096).contains(&self.sm_hidden1)
+            || !(1..=4096).contains(&self.sm_hidden2)
+        {
+            return Err(GpuError::InvalidInput("dv small model dimensions or path invalid"));
+        }
+        Ok(())
+    }
+}
 
 /// Returns `true` when this binary was compiled with the native CUDA or Metal DeepVariant backend.
 pub const fn dv_is_available() -> bool {
@@ -593,12 +656,13 @@ pub fn minalign_bootstrap(
     }
 }
 
-/// DeepVariant 1.10.0 GPU inference engine (Small Model MLP + Inception-v3 on CUDA or Metal).
+/// DeepVariant / DeepSomatic GPU inference engine (optional Small Model MLP + Inception-v3 on CUDA or Metal).
 pub struct DvEngine {
     #[cfg(any(all(feature = "cuda", not(feature = "hip")), feature = "metal"))]
     raw: *mut std::ffi::c_void,
     batch_size: usize,
     is_fp8: bool,
+    spec: DvModelSpec,
 }
 
 // SAFETY: DvEngine owns its GPU queue/stream and buffers exclusively; callers serialize access via &mut self.
@@ -611,19 +675,46 @@ impl DvEngine {
         schedule: &Path,
         batch_size: usize,
     ) -> Result<Self, GpuError> {
+        Self::load_with_spec(
+            Some(sm_weights),
+            inc_weights,
+            schedule,
+            DvModelSpec::wgs_v110(),
+            batch_size,
+        )
+    }
+
+    /// Load a DeepVariant-family engine with explicit tensor geometry from `spec`.
+    /// Pass `sm_weights = None` (with `spec.sm_in_feats == 0`) when the model has no Small Model.
+    pub fn load_with_spec(
+        sm_weights: Option<&Path>,
+        inc_weights: &Path,
+        schedule: &Path,
+        spec: DvModelSpec,
+        batch_size: usize,
+    ) -> Result<Self, GpuError> {
+        spec.validate(sm_weights.is_some())?;
         #[cfg(any(all(feature = "cuda", not(feature = "hip")), feature = "metal"))]
         {
-            ffi::engine_load(sm_weights, inc_weights, schedule, batch_size)
+            ffi::engine_load_with_spec(sm_weights, inc_weights, schedule, spec, batch_size)
         }
         #[cfg(not(any(all(feature = "cuda", not(feature = "hip")), feature = "metal")))]
         {
-            let _ = (sm_weights, inc_weights, schedule, batch_size);
+            let _ = (sm_weights, inc_weights, schedule, spec, batch_size);
             Err(GpuError::Unavailable)
         }
     }
 
     pub fn batch_size(&self) -> usize {
         self.batch_size
+    }
+
+    pub fn spec(&self) -> DvModelSpec {
+        self.spec
+    }
+
+    pub fn has_small_model(&self) -> bool {
+        self.spec.has_small_model()
     }
 
     /// Returns `true` when this engine runs FP8-E4M3 Inception-v3 inference.
@@ -646,7 +737,8 @@ impl DvEngine {
         }
     }
 
-    /// Evaluate Small Model MLP on `n` examples (`feats.len() == n * 70`, `out_probs.len() == n * 3`).
+    /// Evaluate Small Model MLP on `n` examples (`feats.len() >= n * spec.sm_in_feats`,
+    /// `out_probs.len() >= n * spec.n_classes`).
     pub fn small_model_batch(
         &mut self,
         feats: &[f32],
@@ -664,7 +756,7 @@ impl DvEngine {
         }
     }
 
-    /// Submit one `batch_size` batch of uint8 pileup tensors (`batch_size * 100 * 221 * 7` bytes)
+    /// Submit one `batch_size` batch of uint8 pileup tensors (`batch_size * spec.img_bytes()` bytes)
     /// into ping-pong slot `slot` (0 or 1).
     pub fn inception_submit(&mut self, slot: usize, u8_imgs: &[u8]) -> Result<(), GpuError> {
         #[cfg(any(all(feature = "cuda", not(feature = "hip")), feature = "metal"))]
@@ -678,7 +770,7 @@ impl DvEngine {
         }
     }
 
-    /// Synchronize ping-pong slot `slot` (0 or 1) and copy `batch_size * 3` softmax probs into `out_probs`.
+    /// Synchronize ping-pong slot `slot` (0 or 1) and copy `batch_size * spec.n_classes` softmax probs into `out_probs`.
     pub fn inception_sync(&mut self, slot: usize, out_probs: &mut [f32]) -> Result<(), GpuError> {
         #[cfg(any(all(feature = "cuda", not(feature = "hip")), feature = "metal"))]
         {
@@ -716,8 +808,7 @@ mod ffi {
     #[cfg(all(feature = "cuda", not(feature = "hip")))]
     use super::DvAlignSession;
     use super::{
-        DV_IMG_BYTES, DV_SM_FEATS, DvAlignScratch, DvEngine, DvIndexView, DvLocus, DvPairOut,
-        DvSlot,
+        DvAlignScratch, DvEngine, DvIndexView, DvLocus, DvModelSpec, DvPairOut, DvSlot,
     };
 
     #[repr(C)]
@@ -754,6 +845,17 @@ mod ffi {
         k51_cnt: *mut u32,
         rescue_scores: *mut u16,
         cap_pairs: u32,
+    }
+
+    #[repr(C)]
+    struct RawModelSpec {
+        img_h: i32,
+        img_w: i32,
+        img_c: i32,
+        n_classes: i32,
+        sm_in_feats: i32,
+        sm_hidden1: i32,
+        sm_hidden2: i32,
     }
 
     unsafe extern "C" {
@@ -799,10 +901,11 @@ mod ffi {
         #[cfg(all(feature = "cuda", not(feature = "hip")))]
         pub(super) fn bmb_dv_align_session_destroy(session: *mut c_void);
 
-        fn bmb_dv_engine_create(
+        fn bmb_dv_engine_create_ex(
             sm_weights_path: *const c_char,
             inc_weights_path: *const c_char,
             schedule_path: *const c_char,
+            spec: *const RawModelSpec,
             batch_size: c_int,
             out: *mut *mut c_void,
         ) -> c_int;
@@ -1044,26 +1147,42 @@ mod ffi {
         CString::new(s).map_err(|_| GpuError::InvalidInput("NUL byte in model path"))
     }
 
-    pub(super) fn engine_load(
-        sm_weights: &Path,
+    pub(super) fn engine_load_with_spec(
+        sm_weights: Option<&Path>,
         inc_weights: &Path,
         schedule: &Path,
+        spec: DvModelSpec,
         batch_size: usize,
     ) -> Result<DvEngine, GpuError> {
         let batch_c =
             c_int::try_from(batch_size).map_err(|_| GpuError::InvalidInput("dv batch_size overflow"))?;
-        if batch_c <= 0 || batch_c % 8 != 0 {
-            return Err(GpuError::InvalidInput("dv batch_size must be a positive multiple of 8"));
+        if batch_c <= 0 || batch_c > 256 || batch_c % 8 != 0 {
+            return Err(GpuError::InvalidInput(
+                "dv batch_size must be a positive multiple of 8 in 8..=256",
+            ));
         }
-        let sm = path_cstr(sm_weights)?;
+        let sm = match sm_weights {
+            Some(p) => Some(path_cstr(p)?),
+            None => None,
+        };
         let inc = path_cstr(inc_weights)?;
         let sch = path_cstr(schedule)?;
+        let raw_spec = RawModelSpec {
+            img_h: spec.img_h as i32,
+            img_w: spec.img_w as i32,
+            img_c: spec.img_c as i32,
+            n_classes: spec.n_classes as i32,
+            sm_in_feats: spec.sm_in_feats as i32,
+            sm_hidden1: spec.sm_hidden1 as i32,
+            sm_hidden2: spec.sm_hidden2 as i32,
+        };
         let mut raw: *mut c_void = std::ptr::null_mut();
         let rc = unsafe {
-            bmb_dv_engine_create(
-                sm.as_ptr(),
+            bmb_dv_engine_create_ex(
+                sm.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                 inc.as_ptr(),
                 sch.as_ptr(),
+                &raw_spec,
                 batch_c,
                 &mut raw,
             )
@@ -1079,6 +1198,7 @@ mod ffi {
             raw,
             batch_size: usize::try_from(actual_batch).unwrap_or(batch_size),
             is_fp8,
+            spec,
         })
     }
 
@@ -1088,13 +1208,16 @@ mod ffi {
         n: usize,
         out_probs: &mut [f32],
     ) -> Result<(), GpuError> {
+        if !eng.spec.has_small_model() {
+            return Err(GpuError::InvalidInput("dv engine was loaded without a small model"));
+        }
         let n_u32 =
             u32::try_from(n).map_err(|_| GpuError::InvalidInput("dv small model n overflow"))?;
         let need_f = n
-            .checked_mul(DV_SM_FEATS)
+            .checked_mul(eng.spec.sm_in_feats)
             .ok_or(GpuError::InvalidInput("dv small model feats overflow"))?;
         let need_p = n
-            .checked_mul(3)
+            .checked_mul(eng.spec.n_classes)
             .ok_or(GpuError::InvalidInput("dv small model probs overflow"))?;
         if feats.len() < need_f || out_probs.len() < need_p {
             return Err(GpuError::InvalidInput("dv small model slice too short"));
@@ -1117,7 +1240,7 @@ mod ffi {
     ) -> Result<(), GpuError> {
         let need = eng
             .batch_size
-            .checked_mul(DV_IMG_BYTES)
+            .checked_mul(eng.spec.img_bytes())
             .ok_or(GpuError::InvalidInput("dv inception image size overflow"))?;
         if slot > 1 || u8_imgs.len() < need {
             return Err(GpuError::InvalidInput("dv inception submit invalid slot or buffer"));
@@ -1138,7 +1261,7 @@ mod ffi {
     ) -> Result<(), GpuError> {
         let need = eng
             .batch_size
-            .checked_mul(3)
+            .checked_mul(eng.spec.n_classes)
             .ok_or(GpuError::InvalidInput("dv inception probs size overflow"))?;
         if slot > 1 || out_probs.len() < need {
             return Err(GpuError::InvalidInput("dv inception sync invalid slot or buffer"));
@@ -1169,6 +1292,571 @@ mod tests {
             Err(e) => e,
         };
         assert!(matches!(err, GpuError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn model_spec_validation_checks_bounds_and_small_model_consistency() {
+        let wgs = DvModelSpec::wgs_v110();
+        assert_eq!(wgs.img_bytes(), DV_IMG_BYTES);
+        assert!(wgs.has_small_model());
+        assert!(wgs.validate(true).is_ok());
+        assert!(wgs.validate(false).is_err());
+
+        let deepsomatic = DvModelSpec {
+            img_h: 150,
+            img_w: 221,
+            img_c: 10,
+            n_classes: 3,
+            sm_in_feats: 0,
+            sm_hidden1: 0,
+            sm_hidden2: 0,
+        };
+        assert!(!deepsomatic.has_small_model());
+        assert!(deepsomatic.validate(false).is_ok());
+        assert!(deepsomatic.validate(true).is_err());
+
+        let bad_hidden = DvModelSpec {
+            sm_hidden1: 64,
+            ..deepsomatic
+        };
+        assert!(bad_hidden.validate(false).is_err());
+
+        let bad_classes = DvModelSpec {
+            n_classes: 1,
+            ..deepsomatic
+        };
+        assert!(bad_classes.validate(false).is_err());
+
+        let bad_c = DvModelSpec {
+            img_c: 0,
+            ..deepsomatic
+        };
+        assert!(bad_c.validate(false).is_err());
+    }
+
+    #[cfg(any(all(feature = "cuda", not(feature = "hip")), feature = "metal"))]
+    #[test]
+    fn dv_engine_generalized_geometry_and_optional_small_model() {
+        use std::io::Write;
+
+        if crate::device_info(0).is_err() {
+            return;
+        }
+
+        // Tiny deterministic PRNG for synthetic weights & inputs.
+        fn lcg(state: &mut u64) -> f32 {
+            *state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = ((*state >> 40) & 0xFFFF) as f32 / 65536.0;
+            (bits - 0.5) * 0.4
+        }
+
+        fn softmax(logits: &[f32]) -> Vec<f32> {
+            let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let ex: Vec<f32> = logits.iter().map(|&v| (v - m).exp()).collect();
+            let sum: f32 = ex.iter().sum();
+            ex.into_iter().map(|v| v / sum).collect()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn cpu_conv2d_relu(
+            x: &[f32],
+            hi: usize,
+            wi: usize,
+            ci: usize,
+            w: &[f32], // OHWI [co, kh, kw, ci]
+            b: &[f32],
+            co: usize,
+            kh: usize,
+            kw: usize,
+            sh: usize,
+            sw: usize,
+            same: bool,
+        ) -> (Vec<f32>, usize, usize) {
+            let (ho, wo, pad_t, pad_l) = if same {
+                let ho = hi.div_ceil(sh);
+                let wo = wi.div_ceil(sw);
+                let pt = ((ho - 1) * sh + kh).saturating_sub(hi) / 2;
+                let pl = ((wo - 1) * sw + kw).saturating_sub(wi) / 2;
+                (ho, wo, pt as isize, pl as isize)
+            } else {
+                ((hi - kh) / sh + 1, (wi - kw) / sw + 1, 0isize, 0isize)
+            };
+            let mut y = vec![0.0f32; ho * wo * co];
+            for oy in 0..ho {
+                for ox in 0..wo {
+                    for oc in 0..co {
+                        let mut acc = b[oc];
+                        for ky in 0..kh {
+                            let iy = (oy * sh + ky) as isize - pad_t;
+                            if iy < 0 || iy >= hi as isize {
+                                continue;
+                            }
+                            for kx in 0..kw {
+                                let ix = (ox * sw + kx) as isize - pad_l;
+                                if ix < 0 || ix >= wi as isize {
+                                    continue;
+                                }
+                                let x_off = ((iy as usize) * wi + (ix as usize)) * ci;
+                                let w_off = ((oc * kh + ky) * kw + kx) * ci;
+                                for ic in 0..ci {
+                                    acc += x[x_off + ic] * w[w_off + ic];
+                                }
+                            }
+                        }
+                        y[(oy * wo + ox) * co + oc] = acc.max(0.0);
+                    }
+                }
+            }
+            (y, ho, wo)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn cpu_maxpool(
+            x: &[f32],
+            hi: usize,
+            wi: usize,
+            c: usize,
+            kh: usize,
+            kw: usize,
+            sh: usize,
+            sw: usize,
+        ) -> (Vec<f32>, usize, usize) {
+            let ho = (hi - kh) / sh + 1;
+            let wo = (wi - kw) / sw + 1;
+            let mut y = vec![0.0f32; ho * wo * c];
+            for oy in 0..ho {
+                for ox in 0..wo {
+                    for ch in 0..c {
+                        let mut best = f32::NEG_INFINITY;
+                        for ky in 0..kh {
+                            for kx in 0..kw {
+                                let v = x[((oy * sh + ky) * wi + (ox * sw + kx)) * c + ch];
+                                if v > best {
+                                    best = v;
+                                }
+                            }
+                        }
+                        y[(oy * wo + ox) * c + ch] = best;
+                    }
+                }
+            }
+            (y, ho, wo)
+        }
+
+        fn write_f32s(f: &mut std::fs::File, vals: &[f32]) {
+            for &v in vals {
+                f.write_all(&v.to_le_bytes()).unwrap();
+            }
+        }
+
+        struct SynthCase {
+            tag: &'static str,
+            spec: DvModelSpec,
+            seed: u64,
+        }
+
+        let cases = [
+            // DeepSomatic-like geometry with custom Small Model dimensions.
+            SynthCase {
+                tag: "somatic_150x221x10_sm",
+                spec: DvModelSpec {
+                    img_h: 150,
+                    img_w: 221,
+                    img_c: 10,
+                    n_classes: 3,
+                    sm_in_feats: 48,
+                    sm_hidden1: 64,
+                    sm_hidden2: 64,
+                },
+                seed: 0x1111_2222_3333_4444,
+            },
+            // Long-read rows geometry (300x221x8), 4 output classes, no Small Model.
+            SynthCase {
+                tag: "longread_300x221x8_nosm",
+                spec: DvModelSpec {
+                    img_h: 300,
+                    img_w: 221,
+                    img_c: 8,
+                    n_classes: 4,
+                    sm_in_feats: 0,
+                    sm_hidden1: 0,
+                    sm_hidden2: 0,
+                },
+                seed: 0x5555_6666_7777_8888,
+            },
+        ];
+
+        let dir = std::env::temp_dir().join(format!(
+            "bmb_dv_generalize_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for case in &cases {
+            let mut st = case.seed;
+            let spec = case.spec;
+            let c_mid = 16usize;
+
+            // 4-conv + maxpool + GAP + FC schedule matching stem + body invariants.
+            let sched_path = dir.join(format!("{}_sched.txt", case.tag));
+            std::fs::write(
+                &sched_path,
+                "CONV 1 0 0 2 2 0\n\
+                 CONV 2 1 1 1 1 0\n\
+                 CONV 3 2 2 1 1 1\n\
+                 MAXPOOL 4 3 3 3 2 2 0\n\
+                 CONV 5 4 3 1 1 1\n\
+                 GAP 6 5\n\
+                 FC 7 6\n",
+            )
+            .unwrap();
+
+            let conv_specs = [
+                (c_mid, 3usize, 3usize, spec.img_c),
+                (c_mid, 3, 3, c_mid),
+                (c_mid, 3, 3, c_mid),
+                (c_mid, 1, 1, c_mid),
+            ];
+            let mut conv_ws = Vec::new();
+            let mut conv_bs = Vec::new();
+            for &(co, kh, kw, ci) in &conv_specs {
+                let scale = 1.0 / ((kh * kw * ci) as f32).sqrt();
+                let w: Vec<f32> = (0..co * kh * kw * ci).map(|_| lcg(&mut st) * scale).collect();
+                let b: Vec<f32> = (0..co).map(|_| lcg(&mut st) * 0.1).collect();
+                conv_ws.push(w);
+                conv_bs.push(b);
+            }
+            let fc_w: Vec<f32> = (0..spec.n_classes * c_mid).map(|_| lcg(&mut st)).collect();
+            let fc_b: Vec<f32> = (0..spec.n_classes).map(|_| lcg(&mut st) * 0.1).collect();
+
+            let inc_path = dir.join(format!("{}_inc.bin", case.tag));
+            {
+                let mut f = std::fs::File::create(&inc_path).unwrap();
+                f.write_all(b"DV11").unwrap();
+                f.write_all(&(conv_specs.len() as u32).to_le_bytes()).unwrap();
+                for (i, &(co, kh, kw, ci)) in conv_specs.iter().enumerate() {
+                    for d in [co as u32, kh as u32, kw as u32, ci as u32] {
+                        f.write_all(&d.to_le_bytes()).unwrap();
+                    }
+                    write_f32s(&mut f, &conv_ws[i]);
+                    write_f32s(&mut f, &conv_bs[i]);
+                }
+                write_f32s(&mut f, &fc_w);
+                write_f32s(&mut f, &fc_b);
+            }
+
+            let mut sm_weights_opt = None;
+            let mut sm_ref = None;
+            if spec.has_small_model() {
+                let sm_path = dir.join(format!("{}_sm.bin", case.tag));
+                let w0: Vec<f32> = (0..spec.sm_in_feats * spec.sm_hidden1)
+                    .map(|_| lcg(&mut st) * 0.2)
+                    .collect();
+                let b0: Vec<f32> = (0..spec.sm_hidden1).map(|_| lcg(&mut st) * 0.05).collect();
+                let w1: Vec<f32> = (0..spec.sm_hidden1 * spec.sm_hidden2)
+                    .map(|_| lcg(&mut st) * 0.2)
+                    .collect();
+                let b1: Vec<f32> = (0..spec.sm_hidden2).map(|_| lcg(&mut st) * 0.05).collect();
+                let w2: Vec<f32> = (0..spec.sm_hidden2 * spec.n_classes)
+                    .map(|_| lcg(&mut st) * 0.2)
+                    .collect();
+                let b2: Vec<f32> = (0..spec.n_classes).map(|_| lcg(&mut st) * 0.05).collect();
+                {
+                    let mut f = std::fs::File::create(&sm_path).unwrap();
+                    for arr in [&w0, &b0, &w1, &b1, &w2, &b2] {
+                        write_f32s(&mut f, arr);
+                    }
+                }
+                sm_weights_opt = Some(sm_path);
+                sm_ref = Some((w0, b0, w1, b1, w2, b2));
+            }
+
+            let mut eng = DvEngine::load_with_spec(
+                sm_weights_opt.as_deref(),
+                &inc_path,
+                &sched_path,
+                spec,
+                8,
+            )
+            .unwrap_or_else(|e| panic!("failed to load generalized engine {}: {e}", case.tag));
+            assert_eq!(eng.batch_size(), 8);
+            assert_eq!(eng.spec(), spec);
+            assert_eq!(eng.has_small_model(), spec.has_small_model());
+
+            if let Some((w0, b0, w1, b1, w2, b2)) = sm_ref {
+                let n = 5usize;
+                let feats: Vec<f32> = (0..n * spec.sm_in_feats).map(|_| lcg(&mut st)).collect();
+                let mut got = vec![0.0f32; n * spec.n_classes];
+                eng.small_model_batch(&feats, n, &mut got).unwrap();
+                for row in 0..n {
+                    let x = &feats[row * spec.sm_in_feats..(row + 1) * spec.sm_in_feats];
+                    let mut h0 = vec![0.0f32; spec.sm_hidden1];
+                    for j in 0..spec.sm_hidden1 {
+                        let mut s = b0[j];
+                        for i in 0..spec.sm_in_feats {
+                            s += x[i] * w0[i * spec.sm_hidden1 + j];
+                        }
+                        h0[j] = s.max(0.0);
+                    }
+                    let mut h1 = vec![0.0f32; spec.sm_hidden2];
+                    for j in 0..spec.sm_hidden2 {
+                        let mut s = b1[j];
+                        for i in 0..spec.sm_hidden1 {
+                            s += h0[i] * w1[i * spec.sm_hidden2 + j];
+                        }
+                        h1[j] = s.max(0.0);
+                    }
+                    let mut lg = vec![0.0f32; spec.n_classes];
+                    for j in 0..spec.n_classes {
+                        let mut s = b2[j];
+                        for i in 0..spec.sm_hidden2 {
+                            s += h1[i] * w2[i * spec.n_classes + j];
+                        }
+                        lg[j] = s;
+                    }
+                    let exp = softmax(&lg);
+                    for j in 0..spec.n_classes {
+                        let diff = (got[row * spec.n_classes + j] - exp[j]).abs();
+                        assert!(
+                            diff < 1e-4,
+                            "{} sm mismatch at ({row},{j}): got={} exp={} diff={diff}",
+                            case.tag,
+                            got[row * spec.n_classes + j],
+                            exp[j]
+                        );
+                    }
+                }
+            } else {
+                let mut dummy = vec![0.0f32; spec.n_classes];
+                assert!(matches!(
+                    eng.small_model_batch(&[], 1, &mut dummy),
+                    Err(GpuError::InvalidInput(_))
+                ));
+            }
+
+            // Build 8 synthetic uint8 pileups and verify both ping-pong slots (0 and 1)
+            // against exact CPU FP32 reference.
+            let img_bytes = spec.img_bytes();
+            let mut imgs = vec![0u8; 8 * img_bytes];
+            for (idx, px) in imgs.iter_mut().enumerate() {
+                *px = ((idx.wrapping_mul(37).wrapping_add(case.seed as usize)) & 0xFF) as u8;
+            }
+            eng.inception_submit(0, &imgs).unwrap();
+            eng.inception_submit(1, &imgs).unwrap();
+            let mut probs = vec![0.0f32; 8 * spec.n_classes];
+            let mut probs_slot1 = vec![0.0f32; 8 * spec.n_classes];
+            eng.inception_sync(0, &mut probs).unwrap();
+            eng.inception_sync(1, &mut probs_slot1).unwrap();
+            assert_eq!(
+                probs, probs_slot1,
+                "{} slot 0 and slot 1 outputs differed",
+                case.tag
+            );
+
+            // Check batch item 0 and batch item 7 against exact CPU reference.
+            for b in [0usize, 7usize] {
+                let x0: Vec<f32> = imgs[b * img_bytes..(b + 1) * img_bytes]
+                    .iter()
+                    .map(|&u| (u as f32 - 128.0) / 128.0)
+                    .collect();
+                let (x1, h1, w1) = cpu_conv2d_relu(
+                    &x0, spec.img_h, spec.img_w, spec.img_c,
+                    &conv_ws[0], &conv_bs[0], c_mid, 3, 3, 2, 2, false,
+                );
+                let (x2, h2, w2) = cpu_conv2d_relu(
+                    &x1, h1, w1, c_mid, &conv_ws[1], &conv_bs[1], c_mid, 3, 3, 1, 1, false,
+                );
+                let (x3, h3, w3) = cpu_conv2d_relu(
+                    &x2, h2, w2, c_mid, &conv_ws[2], &conv_bs[2], c_mid, 3, 3, 1, 1, true,
+                );
+                let (x4, h4, w4) = cpu_maxpool(&x3, h3, w3, c_mid, 3, 3, 2, 2);
+                let (x5, h5, w5) = cpu_conv2d_relu(
+                    &x4, h4, w4, c_mid, &conv_ws[3], &conv_bs[3], c_mid, 1, 1, 1, 1, true,
+                );
+                let hw = (h5 * w5) as f32;
+                let mut gap = vec![0.0f32; c_mid];
+                for p in 0..(h5 * w5) {
+                    for ch in 0..c_mid {
+                        gap[ch] += x5[p * c_mid + ch];
+                    }
+                }
+                for v in &mut gap {
+                    *v /= hw;
+                }
+                let mut lg = vec![0.0f32; spec.n_classes];
+                for cls in 0..spec.n_classes {
+                    let mut s = fc_b[cls];
+                    for ch in 0..c_mid {
+                        s += gap[ch] * fc_w[cls * c_mid + ch];
+                    }
+                    lg[cls] = s;
+                }
+                let exp = softmax(&lg);
+                let got_row = &probs[b * spec.n_classes..(b + 1) * spec.n_classes];
+                let row_sum: f32 = got_row.iter().sum();
+                assert!((row_sum - 1.0).abs() < 1e-3, "{} probs sum={row_sum}", case.tag);
+                let tol = if eng.is_fp8() { 2e-2 } else { 5e-3 };
+                for cls in 0..spec.n_classes {
+                    let diff = (got_row[cls] - exp[cls]).abs();
+                    assert!(
+                        diff < tol,
+                        "{} inc mismatch at (b={b}, cls={cls}): got={} exp={} diff={diff}",
+                        case.tag, got_row[cls], exp[cls]
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(all(feature = "cuda", not(feature = "hip")), feature = "metal"))]
+    #[test]
+    fn dv_engine_batch_reduction_from_24_and_sm_hidden_budget() {
+        use std::io::Write;
+        if crate::device_info(0).is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "bmb_dv_budget_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_zero_f32s = |f: &mut std::fs::File, n: usize| {
+            let chunk = vec![0u8; 64 * 1024];
+            let mut rem = n * 4;
+            while rem > 0 {
+                let k = rem.min(chunk.len());
+                f.write_all(&chunk[..k]).unwrap();
+                rem -= k;
+            }
+        };
+
+        // 1. Force batch reduction from requested batch=24 on a 512x512x40 model (conv0 1x1
+        //    stride-2, co=16; conv1..3 1x1 stride-1, co=16): exceeds 512 MiB at B=24 and fits
+        //    at B=8 on EVERY backend (Metal: 1008 -> 336 MiB; CUDA FP8 zero-copy: 604 -> 276 MiB;
+        //    CUDA FP8 discrete: 844 -> 356 MiB; CUDA FP16 discrete: 864 -> 368 MiB).
+        //    Reduced batch MUST stay a multiple of 8 (>= 8), never 12 or 6.
+        {
+            let spec = DvModelSpec {
+                img_h: 512,
+                img_w: 512,
+                img_c: 40,
+                n_classes: 3,
+                sm_in_feats: 0,
+                sm_hidden1: 0,
+                sm_hidden2: 0,
+            };
+            let sched_path = dir.join("big_sched.txt");
+            std::fs::write(
+                &sched_path,
+                "CONV 1 0 0 2 2 0\nCONV 2 1 1 1 1 1\nCONV 3 2 2 1 1 1\nMAXPOOL 4 3 2 2 2 2 0\nCONV 5 4 3 1 1 1\nGAP 6 5\nFC 7 6\n",
+            )
+            .unwrap();
+            let inc_path = dir.join("big_inc.bin");
+            {
+                let mut f = std::fs::File::create(&inc_path).unwrap();
+                f.write_all(b"DV11").unwrap();
+                f.write_all(&4u32.to_le_bytes()).unwrap();
+                for (co, kh, kw, ci) in [
+                    (16u32, 1u32, 1u32, 40u32),
+                    (16, 1, 1, 16),
+                    (16, 1, 1, 16),
+                    (16, 1, 1, 16),
+                ] {
+                    for d in [co, kh, kw, ci] {
+                        f.write_all(&d.to_le_bytes()).unwrap();
+                    }
+                    write_zero_f32s(&mut f, (co * kh * kw * ci) as usize);
+                    write_zero_f32s(&mut f, co as usize);
+                }
+                write_zero_f32s(&mut f, 3 * 16);
+                write_zero_f32s(&mut f, 3);
+            }
+            let mut eng = DvEngine::load_with_spec(None, &inc_path, &sched_path, spec, 24)
+                .expect("load_with_spec(batch=24) should reduce to multiple of 8");
+            let b = eng.batch_size();
+            assert!(
+                (8..24).contains(&b) && b.is_multiple_of(8),
+                "expected reduced batch < 24 and multiple of 8, got {b}"
+            );
+            let imgs = vec![128u8; b * spec.img_bytes()];
+            let mut probs = vec![0.0f32; b * spec.n_classes];
+            eng.inception_submit(0, &imgs).unwrap();
+            eng.inception_sync(0, &mut probs).unwrap();
+            eng.inception_submit(1, &imgs).unwrap();
+            eng.inception_sync(1, &mut probs).unwrap();
+            for row in probs.chunks_exact(spec.n_classes) {
+                let s: f32 = row.iter().sum();
+                assert!((s - 1.0).abs() < 1e-3, "bad reduced-batch softmax sum={s}");
+            }
+        }
+
+        // 2. Oversized Small Model (4096 -> 4096 -> 4096 -> 16) exceeds 512 MiB ONLY when
+        //    hidden activations (`SM_CAP * (h1 + h2 + cls) * 4`) are properly counted (~513 MiB
+        //    vs ~257 MiB without hidden activations). Uses an exact-length sparse weight file
+        //    so rejection proves budget accounting rather than short-file EOF.
+        {
+            let spec = DvModelSpec {
+                img_h: 32,
+                img_w: 32,
+                img_c: 4,
+                n_classes: 16,
+                sm_in_feats: 4096,
+                sm_hidden1: 4096,
+                sm_hidden2: 4096,
+            };
+            let sched_path = dir.join("sm_sched.txt");
+            std::fs::write(
+                &sched_path,
+                "CONV 1 0 0 2 2 0\nCONV 2 1 1 1 1 0\nCONV 3 2 2 1 1 1\nMAXPOOL 4 3 2 2 2 2 0\nCONV 5 4 3 1 1 1\nGAP 6 5\nFC 7 6\n",
+            )
+            .unwrap();
+            let inc_path = dir.join("sm_inc.bin");
+            {
+                let mut f = std::fs::File::create(&inc_path).unwrap();
+                f.write_all(b"DV11").unwrap();
+                f.write_all(&4u32.to_le_bytes()).unwrap();
+                for (co, kh, kw, ci) in [
+                    (16u32, 3u32, 3u32, 4u32),
+                    (16, 3, 3, 16),
+                    (16, 3, 3, 16),
+                    (16, 1, 1, 16),
+                ] {
+                    for d in [co, kh, kw, ci] {
+                        f.write_all(&d.to_le_bytes()).unwrap();
+                    }
+                    write_zero_f32s(&mut f, (co * kh * kw * ci) as usize);
+                    write_zero_f32s(&mut f, co as usize);
+                }
+                write_zero_f32s(&mut f, 16 * 16);
+                write_zero_f32s(&mut f, 16);
+            }
+            let sm_elems = (spec.sm_in_feats * spec.sm_hidden1
+                + spec.sm_hidden1
+                + spec.sm_hidden1 * spec.sm_hidden2
+                + spec.sm_hidden2
+                + spec.sm_hidden2 * spec.n_classes
+                + spec.n_classes) as u64;
+            let sm_path = dir.join("sm_huge.bin");
+            let sm_f = std::fs::File::create(&sm_path).unwrap();
+            sm_f.set_len(sm_elems * 4).unwrap();
+            drop(sm_f);
+            let res = DvEngine::load_with_spec(Some(&sm_path), &inc_path, &sched_path, spec, 8);
+            assert!(
+                res.is_err(),
+                "expected 4096x4096 Small Model hidden budget to exceed 512 MiB and fail"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(all(feature = "cuda", not(feature = "hip")))]
@@ -1277,6 +1965,252 @@ mod tests {
             .expect("zero-copy bootstrap");
             assert_eq!(out_zero[0], out_discrete[0]);
             assert_eq!(out_zero_boot[0], out_discrete_boot[0]);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    #[cfg(any(all(feature = "cuda", not(feature = "hip")), feature = "metal"))]
+    fn dv_engine_external_golden_parity() {
+        use std::path::PathBuf;
+        use std::time::Instant;
+
+        let dir = PathBuf::from(
+            std::env::var("BMB_DV_PARITY_DIR")
+                .expect("set BMB_DV_PARITY_DIR to an exported model directory with golden_* files"),
+        );
+        let spec_txt =
+            std::fs::read_to_string(dir.join("model_spec.json")).expect("read model_spec.json");
+
+        let parse_usize = |key: &str| -> usize {
+            let needle = format!("\"{key}\":");
+            let pos = spec_txt
+                .find(&needle)
+                .unwrap_or_else(|| panic!("missing {key} in model_spec.json"));
+            let rest = spec_txt[pos + needle.len()..].trim_start();
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest[..end]
+                .parse::<usize>()
+                .unwrap_or_else(|e| panic!("bad int for {key}: {e}"))
+        };
+        let parse_opt_str = |key: &str| -> Option<String> {
+            let needle = format!("\"{key}\":");
+            let pos = spec_txt.find(&needle)?;
+            let rest = spec_txt[pos + needle.len()..].trim_start();
+            let rest = rest.strip_prefix('"')?;
+            let end = rest.find('"')?;
+            Some(rest[..end].to_string())
+        };
+
+        let spec = DvModelSpec {
+            img_h: parse_usize("img_h"),
+            img_w: parse_usize("img_w"),
+            img_c: parse_usize("img_c"),
+            n_classes: parse_usize("n_classes"),
+            sm_in_feats: parse_usize("sm_in_feats"),
+            sm_hidden1: parse_usize("sm_hidden1"),
+            sm_hidden2: parse_usize("sm_hidden2"),
+        };
+        let inc_path = dir.join(parse_opt_str("inc_file").expect("inc_file"));
+        let sched_path = dir.join(parse_opt_str("sched_file").expect("sched_file"));
+        let sm_path = parse_opt_str("sm_file").map(|f| dir.join(f));
+
+        let imgs_u8 =
+            std::fs::read(dir.join("golden_inception_inputs.u8")).expect("read golden inputs");
+        let golden_bytes =
+            std::fs::read(dir.join("golden_inception_probs.f32")).expect("read golden probs");
+        let n_samples = imgs_u8.len() / spec.img_bytes();
+        assert_eq!(imgs_u8.len(), n_samples * spec.img_bytes());
+        assert_eq!(golden_bytes.len(), n_samples * spec.n_classes * 4);
+        let golden_probs: Vec<f32> = golden_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+
+        let req_batch = n_samples.next_multiple_of(8).clamp(8, 64);
+        let mut eng = DvEngine::load_with_spec(
+            sm_path.as_deref(),
+            &inc_path,
+            &sched_path,
+            spec,
+            req_batch,
+        )
+        .expect("DvEngine::load_with_spec");
+
+        let act_batch = eng.batch_size();
+        let img_bytes = spec.img_bytes();
+        let mut got_probs = vec![0.0f32; n_samples * spec.n_classes];
+        let mut chunk_in = vec![0u8; act_batch * img_bytes];
+        let mut chunk_out = vec![0.0f32; act_batch * spec.n_classes];
+        let mut offset = 0usize;
+        while offset < n_samples {
+            let take = (n_samples - offset).min(act_batch);
+            chunk_in[..take * img_bytes]
+                .copy_from_slice(&imgs_u8[offset * img_bytes..(offset + take) * img_bytes]);
+            if take < act_batch {
+                chunk_in[take * img_bytes..].fill(0);
+            }
+            eng.inception_submit(0, &chunk_in).expect("inception_submit");
+            eng.inception_sync(0, &mut chunk_out)
+                .expect("inception_sync");
+            got_probs[offset * spec.n_classes..(offset + take) * spec.n_classes]
+                .copy_from_slice(&chunk_out[..take * spec.n_classes]);
+            offset += take;
+        }
+
+        assert!(
+            got_probs.iter().all(|v| v.is_finite()),
+            "Inception output contained non-finite probability"
+        );
+        let mut max_err = 0.0f32;
+        let mut sum_err = 0.0f64;
+        let mut argmax_ok = 0usize;
+        for i in 0..n_samples {
+            let g = &golden_probs[i * spec.n_classes..(i + 1) * spec.n_classes];
+            let p = &got_probs[i * spec.n_classes..(i + 1) * spec.n_classes];
+            for (&a, &b) in g.iter().zip(p.iter()) {
+                let d = (a - b).abs();
+                max_err = max_err.max(d);
+                sum_err += f64::from(d);
+            }
+            let ga = g
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            let pa = p
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            if ga == pa {
+                argmax_ok += 1;
+            }
+        }
+        let mean_err = sum_err / (n_samples * spec.n_classes) as f64;
+
+        let mut sm_max_err = None;
+        if spec.has_small_model() && dir.join("golden_sm_inputs.f32").exists() {
+            let sm_in_bytes = std::fs::read(dir.join("golden_sm_inputs.f32")).expect("sm inputs");
+            let sm_pr_bytes = std::fs::read(dir.join("golden_sm_probs.f32")).expect("sm probs");
+            assert_eq!(
+                sm_in_bytes.len(),
+                n_samples * spec.sm_in_feats * 4,
+                "golden_sm_inputs.f32 length mismatch"
+            );
+            assert_eq!(
+                sm_pr_bytes.len(),
+                n_samples * spec.n_classes * 4,
+                "golden_sm_probs.f32 length mismatch"
+            );
+            let sm_in: Vec<f32> = sm_in_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            let sm_golden: Vec<f32> = sm_pr_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            let mut sm_got = vec![0.0f32; n_samples * spec.n_classes];
+            eng.small_model_batch(&sm_in, n_samples, &mut sm_got)
+                .expect("small_model_batch");
+            assert!(
+                sm_got.iter().all(|v| v.is_finite()),
+                "SmallModel output contained non-finite probability"
+            );
+            let err = sm_golden
+                .iter()
+                .zip(sm_got.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            sm_max_err = Some(err);
+        }
+
+        // Throughput microbenchmark at requested batch=64 (honoring any budget reduction)
+        // with double-buffered ping-pong.
+        let is_fp8 = eng.is_fp8();
+        drop(eng);
+        let req_bench_batch = 64usize;
+        let mut bench_eng = DvEngine::load_with_spec(
+            sm_path.as_deref(),
+            &inc_path,
+            &sched_path,
+            spec,
+            req_bench_batch,
+        )
+        .expect("DvEngine bench load");
+        let bench_batch = bench_eng.batch_size();
+        let bench_imgs: Vec<u8> = imgs_u8
+            .iter()
+            .copied()
+            .cycle()
+            .take(bench_batch * spec.img_bytes())
+            .collect();
+        let mut bench_out = vec![0.0f32; bench_batch * spec.n_classes];
+        // Warmup
+        bench_eng.inception_submit(0, &bench_imgs).unwrap();
+        bench_eng.inception_sync(0, &mut bench_out).unwrap();
+        let iters = 16usize;
+        let t0 = Instant::now();
+        bench_eng.inception_submit(0, &bench_imgs).unwrap();
+        for k in 1..iters {
+            bench_eng.inception_submit(k & 1, &bench_imgs).unwrap();
+            bench_eng
+                .inception_sync((k - 1) & 1, &mut bench_out)
+                .unwrap();
+        }
+        bench_eng
+            .inception_sync((iters - 1) & 1, &mut bench_out)
+            .unwrap();
+        let dt = t0.elapsed().as_secs_f64();
+        let img_per_s = (iters * bench_batch) as f64 / dt;
+
+        eprintln!(
+            "[dv-parity] {} ({}x{}x{}, {} cls, sm={}x{}x{}) | mode={} | inc max_abs_err={:.3e} mean_abs_err={:.3e} argmax={}/{} | sm_max_err={:?} | bench(B={}): {:.0} img/s ({:.2} s)",
+            dir.file_name().unwrap().to_string_lossy(),
+            spec.img_h,
+            spec.img_w,
+            spec.img_c,
+            spec.n_classes,
+            spec.sm_in_feats,
+            spec.sm_hidden1,
+            spec.sm_hidden2,
+            bench_eng.backend_label(),
+            max_err,
+            mean_err,
+            argmax_ok,
+            n_samples,
+            sm_max_err,
+            bench_batch,
+            img_per_s,
+            dt,
+        );
+
+        let default_gate = if is_fp8 { 2e-2 } else { 5e-3 };
+        let max_err_gate: f32 = std::env::var("BMB_DV_PARITY_MAX_ERR")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(default_gate);
+        assert!(
+            max_err < max_err_gate,
+            "Inception max_abs_err {max_err:.3e} exceeded {max_err_gate:.1e} gate"
+        );
+        assert_eq!(argmax_ok, n_samples, "Inception argmax mismatch");
+        if let Some(err) = sm_max_err {
+            assert!(
+                err < 1e-5,
+                "SmallModel max_abs_err {err:.3e} exceeded 1e-5 gate"
+            );
         }
     }
 }

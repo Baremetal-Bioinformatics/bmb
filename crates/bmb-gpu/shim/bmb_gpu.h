@@ -426,9 +426,51 @@ int bmb_dv_minalign_batch(bmb_stream stream, const bmb_dv_index* idx,
                           int pestat_low, int pestat_high, const int16_t* isz_pen,
                           int seed_reads, float* out_ms);
 
-// Opaque handle for DeepVariant 1.10.0 GPU inference (Small Model MLP + FP8/FP16 Inception-v3).
+// Opaque handle for DeepVariant / DeepSomatic GPU inference (optional Small Model MLP +
+// FP8/FP16 Inception-v3).
 typedef struct bmb_dv_engine_s* bmb_dv_engine;
 
+// Maximum supported output class count for DeepVariant / DeepSomatic models.
+#define BMB_DV_MAX_CLASSES 16
+
+// Model tensor geometry for `bmb_dv_engine_create_ex`.
+// Set `sm_in_feats = 0` (with `sm_weights_path = NULL`) when the model has no Small Model.
+typedef struct {
+    int32_t img_h;       // Pileup height (e.g. 100 WGS/WES, 200 DeepSomatic, 100 long-read)
+    int32_t img_w;       // Pileup width (e.g. 221, 199, or 147)
+    int32_t img_c;       // Pileup channels (e.g. 7 WGS/WES/DeepSomatic, 8..16 long-read)
+    int32_t n_classes;   // Output classes (e.g. 3 for DeepVariant / DeepSomatic)
+    int32_t sm_in_feats; // Small Model input features (0 = no Small Model; 70 for DV 1.10 WGS)
+    int32_t sm_hidden1;  // Small Model hidden layer 1 width (0 if no Small Model; 750 for DV 1.10)
+    int32_t sm_hidden2;  // Small Model hidden layer 2 width (0 if no Small Model; 750 for DV 1.10)
+} bmb_dv_model_spec;
+
+// Shared spec validator used by both CUDA and Metal shims (mirrors Rust `DvModelSpec::validate`).
+static inline int bmb_dv_validate_model_spec(const bmb_dv_model_spec* spec,
+                                             const char* sm_weights_path) {
+    if (!spec) return 0;
+    if (spec->img_h < 16 || spec->img_h > 1024
+        || spec->img_w < 16 || spec->img_w > 1024
+        || spec->img_c < 1 || spec->img_c > 64
+        || spec->n_classes < 2 || spec->n_classes > BMB_DV_MAX_CLASSES) {
+        return 0;
+    }
+    if (spec->sm_in_feats == 0) {
+        return sm_weights_path == NULL && spec->sm_hidden1 == 0 && spec->sm_hidden2 == 0;
+    }
+    return sm_weights_path != NULL
+        && spec->sm_in_feats >= 1 && spec->sm_in_feats <= 4096
+        && spec->sm_hidden1 >= 1 && spec->sm_hidden1 <= 4096
+        && spec->sm_hidden2 >= 1 && spec->sm_hidden2 <= 4096;
+}
+
+// Create a DeepVariant / DeepSomatic inference engine for `spec` and requested `batch_size`
+// (must be a positive multiple of 8, <= 256). The backend may lower the active batch size
+// (preserving a positive multiple of 8) to stay within the 512 MiB ADR-0001 memory budget;
+// callers MUST query `bmb_dv_engine_batch_size(*out)` and pass batches of that size.
+int bmb_dv_engine_create_ex(const char* sm_weights_path, const char* inc_weights_path,
+                            const char* schedule_path, const bmb_dv_model_spec* spec,
+                            int batch_size, bmb_dv_engine* out);
 int bmb_dv_engine_create(const char* sm_weights_path, const char* inc_weights_path,
                          const char* schedule_path, int batch_size, bmb_dv_engine* out);
 void bmb_dv_engine_destroy(bmb_dv_engine engine);
@@ -436,13 +478,14 @@ int bmb_dv_engine_batch_size(bmb_dv_engine engine);
 // Returns 1 if the engine runs FP8-E4M3 Inception-v3, 0 for FP16.
 int bmb_dv_engine_is_fp8(bmb_dv_engine engine);
 
-// Evaluate Small Model MLP on `n` examples (`feats`: n * 70 f32s) -> `out_probs` (n * 3 f32 softmax probs).
+// Evaluate Small Model MLP on `n` examples (`feats`: n * sm_in_feats f32s) ->
+// `out_probs` (n * n_classes f32 softmax probs). Fails if the engine has no Small Model.
 int bmb_dv_small_model_batch(bmb_dv_engine engine, const float* feats, uint32_t n, float* out_probs);
 
 // Async double-buffered Inception-v3 submission on one of two internal ping-pong slots (`slot` in {0, 1}).
-// `u8_imgs`: `batch_size * 100 * 221 * 7` uint8 pileup tensor in host memory.
+// `u8_imgs`: `batch_size * img_h * img_w * img_c` uint8 pileup tensor in host memory.
 // Call `bmb_dv_inception_submit(engine, slot, u8_imgs)`, render the next batch on CPU,
-// then call `bmb_dv_inception_sync(engine, slot, out_probs)` to retrieve `batch_size * 3` softmax f32s.
+// then call `bmb_dv_inception_sync(engine, slot, out_probs)` to retrieve `batch_size * n_classes` softmax f32s.
 int bmb_dv_inception_submit(bmb_dv_engine engine, int slot, const uint8_t* u8_imgs);
 int bmb_dv_inception_sync(bmb_dv_engine engine, int slot, float* out_probs);
 

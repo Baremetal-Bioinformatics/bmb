@@ -12,6 +12,7 @@ pub mod align;
 pub mod call;
 pub mod index;
 pub mod prep;
+pub mod somatic;
 
 use std::fs;
 use std::io;

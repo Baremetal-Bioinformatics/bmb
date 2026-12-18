@@ -44,7 +44,7 @@ pub struct BaseStat {
 
 impl BaseStat {
     #[inline]
-    fn add(&mut self, mq: u8, bq: u32, is_rev: u8) {
+    pub(crate) fn add(&mut self, mq: u8, bq: u32, is_rev: u8) {
         self.cnt = self.cnt.saturating_add(1);
         self.sum_mq += u32::from(mq);
         self.sum_bq += bq;
@@ -2081,7 +2081,7 @@ pub(crate) fn indel_allele_anchor(
 /// Whether the match block ending at read offset `qpos_end` / reference `rpos_end` has its last
 /// base superseded by an allele from the next CIGAR word (upstream `AddReadAlleles`).
 #[inline]
-fn match_end_superseded(
+pub(crate) fn match_end_superseded(
     pslice: &[u8],
     cig: &[u32],
     next_ci: usize,
@@ -2345,7 +2345,7 @@ const _: () = assert!(
 );
 
 /// Stripe width for a pass over `reads`: fine unless a read outspans the look-back.
-fn stripe_width(reads: &[CompactRead]) -> u32 {
+pub(crate) fn stripe_width(reads: &[CompactRead]) -> u32 {
     let max_span = reads
         .par_iter()
         .map(|r| r.end_pos.saturating_sub(r.pos))
@@ -2359,7 +2359,7 @@ fn stripe_width(reads: &[CompactRead]) -> u32 {
 }
 
 /// `f(lo, hi)` over consecutive `width` bp stripes of `[0, clen)`, in parallel, in order.
-fn map_stripes<T: Send>(clen: u32, width: u32, f: impl Fn(u32, u32) -> T + Sync) -> Vec<T> {
+pub(crate) fn map_stripes<T: Send>(clen: u32, width: u32, f: impl Fn(u32, u32) -> T + Sync) -> Vec<T> {
     (0..clen.div_ceil(width).max(1))
         .into_par_iter()
         .map(|st| {
@@ -2768,6 +2768,48 @@ fn realign_windows(
         })
         .collect();
     (updates, assembled.len())
+}
+
+/// Run VARIANT_READS window detection, De Bruijn haplotype assembly, and
+/// read-to-haplotype realignment on coordinate-sorted `reads`, applying CIGAR
+/// updates in place (caller re-sorts if needed). Returns `(n_windows, n_assembled, n_updated)`.
+pub(crate) fn realign_sorted_reads_in_place(
+    reads: &mut [CompactRead],
+    packed_pool: &[u8],
+    cig_pool: &mut Vec<u32>,
+    refseq: &[u8],
+) -> (usize, usize, usize) {
+    let clen = refseq.len() as u32;
+    if reads.is_empty() || clen == 0 {
+        return (0, 0, 0);
+    }
+    let hot_per_stripe: Vec<Vec<u32>> = map_stripes(clen, stripe_width(reads), |s_lo, s_hi| {
+        variant_reads_hot_positions(reads, packed_pool, cig_pool, refseq, s_lo, s_hi)
+    });
+    let hot: Vec<u32> = hot_per_stripe.concat();
+    let windows = build_windows(&hot, clen);
+    drop(hot);
+    let (updates, n_assembled) = realign_windows(&windows, reads, packed_pool, cig_pool, refseq);
+    let mut n_updated = 0usize;
+    if !updates.is_empty() {
+        let mut umask = vec![0u8; reads.len()];
+        for u in updates {
+            if umask[u.read_idx] != 0 {
+                continue;
+            }
+            umask[u.read_idx] = 1;
+            let rd = &mut reads[u.read_idx];
+            rd.pos = u.new_pos;
+            rd.end_pos = u.new_end;
+            rd.cig_off = cig_pool.len() as u64;
+            rd.n_cig = u.cig.len() as u16;
+            for c in u.cig {
+                cig_pool.push((c.len << 4) | u32::from(c.op));
+            }
+            n_updated += 1;
+        }
+    }
+    (windows.len(), n_assembled, n_updated)
 }
 
 // ---------------- Pileup, candidates and Small Model features ----------------

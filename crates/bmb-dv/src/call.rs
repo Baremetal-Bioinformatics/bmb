@@ -32,7 +32,7 @@ pub struct Pass2Stats {
 }
 
 #[inline]
-fn base_color(c: u8) -> u8 {
+pub(crate) fn base_color(c: u8) -> u8 {
     match c {
         b'A' => 250,
         b'G' => 180,
@@ -46,7 +46,7 @@ fn base_color(c: u8) -> u8 {
 /// it: SNPs by base, INS/DEL by the read's own anchor base plus the inserted bases or deleted
 /// length (low-quality insertions support nothing).
 #[inline]
-fn read_supports_allele(
+pub(crate) fn read_supports_allele(
     rd: &CompactRead,
     pslice: &[u8],
     cig: &[u32],
@@ -118,7 +118,7 @@ fn read_supports_allele(
 
 /// Deterministic splitmix64 PRNG for DeepVariant read downsampling (`> 95` reads).
 #[inline]
-fn next_u64(state: &mut u64) -> u64 {
+pub(crate) fn next_u64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -128,7 +128,7 @@ fn next_u64(state: &mut u64) -> u64 {
 
 /// DeepVariant `EncodeRead` drops a read whose base at the candidate (the anchor base for an
 /// indel) has `BQ < 10`.
-fn low_bq_at_site(rd: &CompactRead, pslice: &[u8], cig: &[u32], site_pos: u32) -> bool {
+pub(crate) fn low_bq_at_site(rd: &CompactRead, pslice: &[u8], cig: &[u32], site_pos: u32) -> bool {
     let mut rp = rd.pos;
     let mut qp = 0usize;
     for &cw in cig {
@@ -352,7 +352,7 @@ pub fn render_pileup_image(
     }
 }
 
-fn simplify_alleles(ref_s: &mut Vec<u8>, alts: &mut [Vec<u8>]) {
+pub(crate) fn simplify_alleles(ref_s: &mut Vec<u8>, alts: &mut [Vec<u8>]) {
     while ref_s.len() > 1 {
         let last = *ref_s.last().unwrap();
         if alts.iter().any(|a| a.len() <= 1 || *a.last().unwrap() != last) {
@@ -366,7 +366,7 @@ fn simplify_alleles(ref_s: &mut Vec<u8>, alts: &mut [Vec<u8>]) {
 }
 
 /// Format Phred-scaled genotype likelihoods (VCF 4.2 `PL`, min-normalized to 0).
-fn write_pl(out: &mut String, gprobs: &[f64]) {
+pub(crate) fn write_pl(out: &mut String, gprobs: &[f64]) {
     use std::fmt::Write as _;
     let mut raw = [0i32; 15];
     let n = gprobs.len().min(raw.len());
@@ -390,7 +390,7 @@ fn write_pl(out: &mut String, gprobs: &[f64]) {
 }
 
 /// Format Variant Allele Fraction (`VAF`) matching DeepVariant precision (up to 4 decimals).
-fn write_vaf(out: &mut String, alt_cnt: u16, dp: u16) {
+pub(crate) fn write_vaf(out: &mut String, alt_cnt: u16, dp: u16) {
     use std::fmt::Write as _;
     if dp == 0 || alt_cnt == 0 {
         out.push('0');
@@ -403,13 +403,13 @@ fn write_vaf(out: &mut String, alt_cnt: u16, dp: u16) {
     out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
 }
 
-enum VcfOut {
+pub(crate) enum VcfOut {
     Plain(BufWriter<File>),
     Bgzf(ParallelBgzfWriter<File>),
 }
 
 impl VcfOut {
-    fn create_staged(stage_path: &Path, is_bgzf: bool) -> io::Result<Self> {
+    pub(crate) fn create_staged(stage_path: &Path, is_bgzf: bool) -> io::Result<Self> {
         if let Some(parent) = stage_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -423,14 +423,14 @@ impl VcfOut {
         }
     }
 
-    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+    pub(crate) fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         match self {
             Self::Plain(w) => w.write_all(buf),
             Self::Bgzf(w) => w.write_all(buf),
         }
     }
 
-    fn finish(self) -> io::Result<()> {
+    pub(crate) fn finish(self) -> io::Result<()> {
         match self {
             Self::Plain(mut w) => w.flush(),
             Self::Bgzf(w) => w.finish().map(|_| ()),
@@ -486,7 +486,7 @@ fn reject_directory_dest(path: &Path) -> io::Result<()> {
 
 /// Publish staged VCF (and optional TBI) while preserving any prior `(out_vcf, out_tbi)`
 /// pair if the second rename fails, and never moving or overwriting a directory destination.
-fn publish_vcf_pair(
+pub(crate) fn publish_vcf_pair(
     stage_vcf: &Path,
     out_vcf: &Path,
     stage_tbi: Option<(&Path, &Path)>,
@@ -555,7 +555,7 @@ fn pcr_indel_filter(
 
 // CPU preparation runs concurrently with rendering and is the bottleneck
 // on small hosts. Both Rayon pools require at least one worker.
-fn pass2_workers(threads: usize) -> (usize, usize) {
+pub(crate) fn pass2_workers(threads: usize) -> (usize, usize) {
     let render = match threads {
         0..=8 => 1,
         9..=23 => (threads / 4).min(4),

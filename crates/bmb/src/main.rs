@@ -575,6 +575,20 @@ fn bam_to_cram(
 enum Somatic {
     /// Run the complete BAM tumour-normal chain transactionally.
     Chain(somatic_chain::Chain),
+    /// Native GPU DeepSomatic 1.10.0 paired tumor-normal variant caller (BAM-in -> VCF/VCF.GZ).
+    Deepsomatic {
+        #[arg(long)] tumor_bam: PathBuf,
+        #[arg(long)] normal_bam: PathBuf,
+        #[arg(long)] reference: PathBuf,
+        #[arg(long)] output: PathBuf,
+        #[arg(long, alias = "regions")] targets: Option<PathBuf>,
+        #[arg(long)] wes: bool,
+        #[arg(long)] model_dir: Option<PathBuf>,
+        #[arg(long)] sample: Option<String>,
+        #[arg(long, default_value_t = 20)] threads: usize,
+        #[arg(long, default_value_t = 64)] batch_size: usize,
+        #[arg(long)] only_pass: bool,
+    },
     /// Call tumour-normal somatic variants (experimental raw VCF port).
     Mutect2 {
         #[arg(short = 'I', long = "input", required = true)] input: Vec<PathBuf>,
@@ -907,6 +921,36 @@ fn main() -> ExitCode {
         Command::Somatic(command) => {
             let result = match command {
                 Somatic::Chain(args) => args.run(),
+                Somatic::Deepsomatic {
+                    tumor_bam,
+                    normal_bam,
+                    reference,
+                    output,
+                    targets,
+                    wes,
+                    model_dir,
+                    sample,
+                    threads,
+                    batch_size,
+                    only_pass,
+                } => bmb_dv::somatic::run_deepsomatic(&bmb_dv::somatic::DeepSomaticConfig {
+                    tumor_bam,
+                    normal_bam,
+                    ref_fasta: reference,
+                    out_vcf: output,
+                    targets,
+                    preset: if wes {
+                        bmb_dv::somatic::DeepSomaticPreset::Wes
+                    } else {
+                        bmb_dv::somatic::DeepSomaticPreset::Wgs
+                    },
+                    model_dir,
+                    sample,
+                    threads,
+                    batch_size,
+                    only_pass,
+                })
+                .map(|_| ()),
                 Somatic::Mutect2 { input, normal_sample, reference, intervals, panel_of_normals, germline_resource, output, f1r2_tar_gz } => {
                     let stats = PathBuf::from(format!("{}.stats", output.display()));
                     bmb_somatic::mutect2_calls::vcf::run(&bmb_somatic::mutect2_regions::Inputs {

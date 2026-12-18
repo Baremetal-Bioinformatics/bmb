@@ -131,6 +131,7 @@ dependencies = [
  "bmb-gpu",
  "bmb-io",
  "bmb-mem",
+ "bmb-simd",
  "rayon",
 ]
 

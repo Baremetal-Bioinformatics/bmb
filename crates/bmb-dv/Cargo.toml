@@ -16,6 +16,7 @@ bmb-gate.workspace = true
 bmb-gpu.workspace = true
 bmb-io.workspace = true
 bmb-mem.workspace = true
+bmb-simd.workspace = true
 rayon.workspace = true
 
 [lints]

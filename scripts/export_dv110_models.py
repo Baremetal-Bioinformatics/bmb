@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import struct
 import sys
@@ -64,11 +65,92 @@ SAVEDMODEL_FILES = [
 ]
 SMALLMODEL_REL = "smallmodels/deepvariant.wgs.smallmodel/model.keras"
 
+MODEL_PRESETS = {
+    "wgs": {
+        "savedmodel_rel": "savedmodels/deepvariant.wgs.savedmodel",
+        "smallmodel_rel": "smallmodels/deepvariant.wgs.smallmodel/model.keras",
+        "default_shape": (100, 221, 7),
+        "sm_out": "small_model_wgs_1.10.0.bin",
+        "inc_out": "dv110_inception_v3_folded.bin",
+        "sched_out": "dv110_schedule.txt",
+    },
+    "wes": {
+        "savedmodel_rel": "savedmodels/deepvariant.wes.savedmodel",
+        "smallmodel_rel": "smallmodels/deepvariant.wes.smallmodel/model.keras",
+        "default_shape": (100, 221, 7),
+        "sm_out": "small_model_wes_1.10.0.bin",
+        "inc_out": "dv110_wes_inception_v3_folded.bin",
+        "sched_out": "dv110_wes_schedule.txt",
+    },
+    "pacbio": {
+        "savedmodel_rel": "savedmodels/deepvariant.pacbio.savedmodel",
+        "smallmodel_rel": "smallmodels/deepvariant.pacbio.smallmodel/model.keras",
+        "default_shape": (100, 221, 7),
+        "sm_out": "small_model_pacbio_1.10.0.bin",
+        "inc_out": "dv110_pacbio_inception_v3_folded.bin",
+        "sched_out": "dv110_pacbio_schedule.txt",
+    },
+    "ont_r104": {
+        "savedmodel_rel": "savedmodels/deepvariant.ont_r104.savedmodel",
+        "smallmodel_rel": "smallmodels/deepvariant.ont_r104.smallmodel/model.keras",
+        "default_shape": (100, 221, 7),
+        "sm_out": "small_model_ont_r104_1.10.0.bin",
+        "inc_out": "dv110_ont_r104_inception_v3_folded.bin",
+        "sched_out": "dv110_ont_r104_schedule.txt",
+    },
+}
+
 EXPECTED_SHA256 = {
     "small_model_wgs_1.10.0.bin": "c96de283b97c82adde743f381dcabefb89825f2a64c288819a02681c030ba4ac",
     "dv110_inception_v3_folded.bin": "63d214ba2aa9a1e77c7253751c3f0bf8ead8916d111476286b0aaf81ff1108cb",
     "dv110_schedule.txt": "76ff67c2d213b2e89e548d1d4ce4e91848e8d83ab91a161a701343ba3039c2bc",
 }
+
+
+def parse_example_info(path: Path) -> dict:
+    """Parse a DeepVariant / DeepSomatic `model.example_info.json` metadata file."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    shape = raw.get("shape")
+    if not (isinstance(shape, list) and len(shape) == 3 and all(isinstance(v, int) and v > 0 for v in shape)):
+        raise ValueError(f"invalid or missing 3D 'shape' in {path}: {shape!r}")
+    channels = raw.get("channels", [])
+    if channels and (not isinstance(channels, list) or len(channels) != shape[2]):
+        raise ValueError(
+            f"channel list length ({len(channels) if isinstance(channels, list) else 'non-list'}) "
+            f"does not match shape[2]={shape[2]} in {path}"
+        )
+    return {
+        "img_h": shape[0],
+        "img_w": shape[1],
+        "img_c": shape[2],
+        "channels": channels,
+        "version": str(raw.get("version", "")),
+    }
+
+
+def build_model_spec(
+    *,
+    model_type: str,
+    img_shape: tuple[int, int, int],
+    n_classes: int,
+    sm_dims: tuple[int, int, int] | None,
+    channels: list[int] | None = None,
+    version: str = "",
+) -> dict:
+    """Build a JSON spec matching Rust's `bmb_gpu::dv::DvModelSpec`."""
+    sm_in, sm_h1, sm_h2 = sm_dims if sm_dims is not None else (0, 0, 0)
+    return {
+        "model_type": model_type,
+        "version": version,
+        "img_h": int(img_shape[0]),
+        "img_w": int(img_shape[1]),
+        "img_c": int(img_shape[2]),
+        "n_classes": int(n_classes),
+        "sm_in_feats": int(sm_in),
+        "sm_hidden1": int(sm_h1),
+        "sm_hidden2": int(sm_h2),
+        "channels": list(channels or []),
+    }
 
 
 def sha256_file(path: Path) -> str:
@@ -85,48 +167,84 @@ def download_file(url: str, dst: Path) -> None:
     urllib.request.urlretrieve(url, dst)
 
 
-def download_dv110(work_dir: Path) -> tuple[Path, Path]:
-    sm_dir = work_dir / "deepvariant.wgs.savedmodel"
+def download_dv110(work_dir: Path, model_type: str = "wgs") -> tuple[Path, Path | None, Path | None]:
+    preset = MODEL_PRESETS[model_type]
+    sm_dir = work_dir / Path(preset["savedmodel_rel"]).name
     for rel in SAVEDMODEL_FILES:
-        url = f"{GCS_BASE}/savedmodels/deepvariant.wgs.savedmodel/{rel}"
+        url = f"{GCS_BASE}/{preset['savedmodel_rel']}/{rel}"
         download_file(url, sm_dir / rel)
-    keras_path = work_dir / "small_model.keras"
-    download_file(f"{GCS_BASE}/{SMALLMODEL_REL}", keras_path)
-    return sm_dir, keras_path
+    info_path: Path | None = None
+    for info_name in ("example_info.json", "model.example_info.json"):
+        try:
+            dst = sm_dir / info_name
+            download_file(f"{GCS_BASE}/{preset['savedmodel_rel']}/{info_name}", dst)
+            info_path = dst
+            break
+        except Exception:
+            if (sm_dir / info_name).exists():
+                (sm_dir / info_name).unlink()
+    keras_path: Path | None = None
+    if preset.get("smallmodel_rel"):
+        keras_path = work_dir / "small_model.keras"
+        download_file(f"{GCS_BASE}/{preset['smallmodel_rel']}", keras_path)
+    return sm_dir, keras_path, info_path
 
 
-def export_small_model(keras_path: Path, out_path: Path) -> None:
+def export_small_model(
+    keras_path: Path, out_path: Path, expected_dims: tuple[int, int, int, int] | None = None
+) -> tuple[int, int, int, int]:
+    """Export a 3-layer Dense Keras Small Model and return `(in_feats, h1, h2, n_classes)`."""
     import io
     import zipfile
 
     import h5py
     import numpy as np
 
-    expected = [
-        ("layers/dense/vars/0", (70, 750)),
-        ("layers/dense/vars/1", (750,)),
-        ("layers/dense_1/vars/0", (750, 750)),
-        ("layers/dense_1/vars/1", (750,)),
-        ("layers/dense_2/vars/0", (750, 3)),
-        ("layers/dense_2/vars/1", (3,)),
+    keys = [
+        "layers/dense/vars/0",
+        "layers/dense/vars/1",
+        "layers/dense_1/vars/0",
+        "layers/dense_1/vars/1",
+        "layers/dense_2/vars/0",
+        "layers/dense_2/vars/1",
     ]
     with zipfile.ZipFile(keras_path, "r") as zf:
         h5_bytes = zf.read("model.weights.h5")
     with h5py.File(io.BytesIO(h5_bytes), "r") as hf, out_path.open("wb") as out:
-        for key, shape in expected:
+        arrs = []
+        for key in keys:
             if key not in hf:
                 raise RuntimeError(f"missing expected dataset {key!r} in {keras_path}")
-            arr = hf[key][()]
-            if tuple(arr.shape) != shape:
-                raise RuntimeError(
-                    f"dataset {key!r} shape mismatch: got {arr.shape}, expected {shape}"
-                )
+            arrs.append(hf[key][()])
+        w0, b0, w1, b1, w2, b2 = arrs
+        if (
+            w0.ndim != 2
+            or w1.ndim != 2
+            or w2.ndim != 2
+            or b0.shape != (w0.shape[1],)
+            or w1.shape[0] != w0.shape[1]
+            or b1.shape != (w1.shape[1],)
+            or w2.shape[0] != w1.shape[1]
+            or b2.shape != (w2.shape[1],)
+        ):
+            raise RuntimeError(
+                f"inconsistent small-model layer shapes in {keras_path}: "
+                f"{[tuple(a.shape) for a in arrs]}"
+            )
+        dims = (int(w0.shape[0]), int(w0.shape[1]), int(w1.shape[1]), int(w2.shape[1]))
+        if expected_dims is not None and dims != expected_dims:
+            raise RuntimeError(
+                f"small-model dims mismatch: got {dims}, expected {expected_dims}"
+            )
+        for arr in arrs:
             out.write(np.ascontiguousarray(arr, dtype="<f4").tobytes())
+        return dims
 
 
 def export_inception_and_schedule(
     savedmodel_dir: Path, weights_out: Path, schedule_out: Path
-) -> None:
+) -> tuple[int, int, int]:
+    """Export folded Conv2D+BN weights + SSA schedule. Returns `(n_conv, ci0, n_classes)`."""
     import numpy as np
     import tensorflow as tf
 
@@ -147,10 +265,23 @@ def export_inception_and_schedule(
         raise RuntimeError(f"expected single BatchNorm epsilon, got {sorted(eps_set)}")
     eps = next(iter(eps_set))
 
-    # Fold Conv2D + BatchNorm weights into OHWI FP32.
+    # Discover all Conv2D + BatchNorm layers in index order and fold into OHWI FP32.
     vmap = {v.name: v.numpy() for v in m.variables}
+    conv_indices = []
+    for name in vmap:
+        if name == "conv2d/kernel:0":
+            conv_indices.append(0)
+        elif name.startswith("conv2d_") and name.endswith("/kernel:0"):
+            idx_s = name[len("conv2d_") : -len("/kernel:0")]
+            if idx_s.isdigit():
+                conv_indices.append(int(idx_s))
+    conv_indices.sort()
+    if not conv_indices or conv_indices != list(range(len(conv_indices))):
+        raise RuntimeError(f"non-contiguous Conv2D indices in {savedmodel_dir}: {conv_indices[:10]}")
+    n_conv = len(conv_indices)
+
     folded = []
-    for i in range(94):
+    for i in conv_indices:
         sfx = "" if i == 0 else f"_{i}"
         w = vmap[f"conv2d{sfx}/kernel:0"].astype(np.float64)
         beta = vmap[f"batch_normalization{sfx}/beta:0"].astype(np.float64)
@@ -163,8 +294,10 @@ def export_inception_and_schedule(
 
     fc_w = vmap["classification/kernel:0"].T.astype("<f4")
     fc_b = vmap["classification/bias:0"].astype("<f4")
-    if fc_w.shape != (3, 2048) or fc_b.shape != (3,):
+    if fc_w.ndim != 2 or fc_b.ndim != 1 or fc_w.shape[0] != fc_b.shape[0]:
         raise RuntimeError(f"unexpected FC head shapes: {fc_w.shape}, {fc_b.shape}")
+    n_classes = int(fc_w.shape[0])
+    ci0 = int(folded[0][0].shape[3])
 
     with weights_out.open("wb") as out:
         out.write(struct.pack("<4sI", b"DV11", len(folded)))
@@ -180,7 +313,7 @@ def export_inception_and_schedule(
     main_f = next(
         f
         for f in gd.library.function
-        if sum(1 for n in f.node_def if n.op == "Conv2D") == 94
+        if sum(1 for n in f.node_def if n.op == "Conv2D") == n_conv
     )
     in_name = main_f.signature.input_arg[0].name
     alias: dict[str, str] = {}
@@ -264,11 +397,21 @@ def export_inception_and_schedule(
             lines.append(f"{s['op']} {oid} {iids[0]}")
 
     schedule_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return n_conv, ci0, n_classes
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Export Google DeepVariant 1.10.0 WGS models for `bmb germline --caller deepvariant`."
+        description=(
+            "Export Google DeepVariant 1.10.0 (WGS/WES/PacBio/ONT) or DeepSomatic "
+            "models for `bmb`."
+        )
+    )
+    ap.add_argument(
+        "--model-type",
+        choices=["wgs", "wes", "pacbio", "ont_r104", "custom"],
+        default="wgs",
+        help="Model preset to export (default: wgs; keeps pinned v0.2.0 WGS filenames and digests)",
     )
     ap.add_argument(
         "--outdir",
@@ -279,59 +422,138 @@ def main() -> int:
     ap.add_argument(
         "--download",
         action="store_true",
-        help="Download official DeepVariant 1.10.0 WGS models from Google Cloud Storage",
+        help="Download official DeepVariant 1.10.0 models for --model-type from Google Cloud Storage",
     )
     ap.add_argument(
         "--savedmodel",
         type=Path,
-        help="Path to local deepvariant.wgs.savedmodel directory (if not using --download)",
+        help="Path to local SavedModel directory (if not using --download)",
     )
     ap.add_argument(
         "--small-model",
         type=Path,
-        help="Path to local DeepVariant 1.10.0 WGS small model .keras file (if not using --download)",
+        help="Optional path to local Small Model .keras file (required for local --model-type wgs)",
+    )
+    ap.add_argument(
+        "--example-info",
+        type=Path,
+        help="Optional path to model.example_info.json (auto-discovered in --savedmodel if present)",
+    )
+    ap.add_argument(
+        "--write-spec",
+        action="store_true",
+        help="Write model_spec.json alongside weights (always written for non-wgs model types)",
     )
     ap.add_argument(
         "--skip-digest-check",
         action="store_true",
-        help="Skip strict SHA-256 verification against the pinned DeepVariant 1.10.0 WGS digests",
+        help="Skip strict SHA-256 verification against pinned DeepVariant 1.10.0 WGS digests",
     )
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
-    if not args.download and (args.savedmodel is None or args.small_model is None):
-        ap.error("pass either --download or both --savedmodel and --small-model")
+    if args.download and args.model_type == "custom":
+        ap.error("--download cannot be combined with --model-type custom")
+    if not args.download:
+        if args.savedmodel is None:
+            ap.error("pass either --download or --savedmodel")
+        if args.model_type == "wgs" and args.small_model is None:
+            ap.error("--model-type wgs without --download requires both --savedmodel and --small-model")
+
+    preset = MODEL_PRESETS.get(
+        args.model_type,
+        {
+            "default_shape": (100, 221, 7),
+            "sm_out": "small_model.bin",
+            "inc_out": "inception_v3_folded.bin",
+            "sched_out": "schedule.txt",
+        },
+    )
 
     args.outdir.mkdir(parents=True, exist_ok=True)
     # Stage all outputs in temp files inside outdir, verify digests before
     # atomically replacing any existing installed models.
     pid = os.getpid()
-    sm_tmp = args.outdir / f".small_model_wgs_1.10.0.bin.tmp.{pid}"
-    inc_tmp = args.outdir / f".dv110_inception_v3_folded.bin.tmp.{pid}"
-    sched_tmp = args.outdir / f".dv110_schedule.txt.tmp.{pid}"
-    staged = [
-        ("small_model_wgs_1.10.0.bin", sm_tmp, args.outdir / "small_model_wgs_1.10.0.bin"),
-        ("dv110_inception_v3_folded.bin", inc_tmp, args.outdir / "dv110_inception_v3_folded.bin"),
-        ("dv110_schedule.txt", sched_tmp, args.outdir / "dv110_schedule.txt"),
-    ]
+    sm_name = preset["sm_out"]
+    inc_name = preset["inc_out"]
+    sched_name = preset["sched_out"]
+    sm_tmp = args.outdir / f".{sm_name}.tmp.{pid}"
+    inc_tmp = args.outdir / f".{inc_name}.tmp.{pid}"
+    sched_tmp = args.outdir / f".{sched_name}.tmp.{pid}"
+    spec_tmp = args.outdir / f".model_spec.json.tmp.{pid}"
+    staged: list[tuple[str, Path, Path]] = []
     try:
         with tempfile.TemporaryDirectory(prefix="bmb_dv110_") as tmp:
+            info_path = args.example_info
             if args.download:
-                savedmodel_dir, keras_path = download_dv110(Path(tmp))
+                savedmodel_dir, keras_path, dl_info = download_dv110(Path(tmp), args.model_type)
+                if info_path is None:
+                    info_path = dl_info
             else:
                 savedmodel_dir, keras_path = args.savedmodel, args.small_model
+                if info_path is None:
+                    for cand in ("example_info.json", "model.example_info.json"):
+                        p = savedmodel_dir / cand
+                        if p.exists():
+                            info_path = p
+                            break
 
-            export_small_model(keras_path, sm_tmp)
-            export_inception_and_schedule(savedmodel_dir, inc_tmp, sched_tmp)
+            sm_dims: tuple[int, int, int] | None = None
+            sm_classes: int | None = None
+            if keras_path is not None:
+                exp_sm = (70, 750, 750, 3) if args.model_type == "wgs" else None
+                in_f, h1, h2, sm_cls = export_small_model(keras_path, sm_tmp, exp_sm)
+                sm_dims = (in_f, h1, h2)
+                sm_classes = sm_cls
+                staged.append((sm_name, sm_tmp, args.outdir / sm_name))
+
+            _, ci0, n_classes = export_inception_and_schedule(savedmodel_dir, inc_tmp, sched_tmp)
+            staged.append((inc_name, inc_tmp, args.outdir / inc_name))
+            staged.append((sched_name, sched_tmp, args.outdir / sched_name))
+
+            if sm_classes is not None and sm_classes != n_classes:
+                raise RuntimeError(
+                    f"small model output classes ({sm_classes}) != Inception FC classes ({n_classes})"
+                )
+
+            if info_path is not None:
+                info = parse_example_info(info_path)
+                if info["img_c"] != ci0:
+                    raise RuntimeError(
+                        f"example_info channels ({info['img_c']}) != Conv2D[0] input channels ({ci0})"
+                    )
+                img_shape = (info["img_h"], info["img_w"], info["img_c"])
+                channels = info["channels"]
+                version = info["version"]
+            else:
+                dh, dw, _ = preset["default_shape"]
+                img_shape = (dh, dw, ci0)
+                channels = []
+                version = ""
+
+            if args.write_spec or args.model_type != "wgs":
+                spec_obj = build_model_spec(
+                    model_type=args.model_type,
+                    img_shape=img_shape,
+                    n_classes=n_classes,
+                    sm_dims=sm_dims,
+                    channels=channels,
+                    version=version,
+                )
+                spec_tmp.write_text(json.dumps(spec_obj, indent=2) + "\n", encoding="utf-8")
+                staged.append(("model_spec.json", spec_tmp, args.outdir / "model_spec.json"))
 
         ok = True
         for name, tmp_path, _ in staged:
-            expected = EXPECTED_SHA256[name]
             actual = sha256_file(tmp_path)
-            status = "OK" if actual == expected else "MISMATCH"
-            print(f"  {status:8s} {name}: {actual}")
-            if actual != expected:
-                ok = False
-        if not ok and not args.skip_digest_check:
+            if args.model_type == "wgs" and name in EXPECTED_SHA256:
+                expected = EXPECTED_SHA256[name]
+                status = "OK" if actual == expected else "MISMATCH"
+                print(f"  {status:8s} {name}: {actual}")
+                if actual != expected:
+                    ok = False
+            else:
+                print(f"  EXPORTED {name}: {actual}")
+        if args.model_type == "wgs" and not ok and not args.skip_digest_check:
             print(
                 "error: exported model digest did not match pinned DeepVariant 1.10.0 WGS SHA-256; "
                 "preserving any existing files in outdir",
@@ -341,10 +563,10 @@ def main() -> int:
         for _, tmp_path, dst_path in staged:
             os.replace(tmp_path, dst_path)
     finally:
-        for _, tmp_path, _ in staged:
+        for tmp_path in (sm_tmp, inc_tmp, sched_tmp, spec_tmp):
             if tmp_path.exists():
                 tmp_path.unlink()
-    print(f"Exported DeepVariant 1.10.0 WGS models to {args.outdir}")
+    print(f"Exported {args.model_type} models to {args.outdir}")
     return 0
 
 

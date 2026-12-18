@@ -30,8 +30,8 @@ namespace {
 constexpr int DV_K = 21;
 constexpr int DV_MAX_RLEN = 160;
 constexpr int DV_TOPK = 16;
-constexpr int DV_IMG_BYTES = 100 * 221 * 7;
 constexpr int SM_CAP = 8192;
+constexpr int MAX_DV_CLASSES = 16;
 
 struct DvSeedParams {
     uint64_t ht_mask;
@@ -125,9 +125,18 @@ struct DvConvW {
 
 struct bmb_dv_engine_s {
     int batch_size = 64;
+    int img_h = 100;
+    int img_w = 221;
+    int img_c = 7;
+    int n_classes = 3;
+    int sm_in = 0;
+    int sm_h1 = 0;
+    int sm_h2 = 0;
+    size_t img_bytes = 0;
+    bool has_small_model = false;
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
-    // Small Model MLP (FP32 MPSGraphExecutable, fixed SM_CAP rows)
+    // Small Model MLP (FP32 MPSGraphExecutable, fixed SM_CAP rows; optional)
     MPSGraphExecutable* sm_exe = nil;
     id<MTLBuffer> sm_in_buf = nil;
     id<MTLBuffer> sm_out_buf = nil;
@@ -419,11 +428,30 @@ extern "C" void bmb_dv_engine_destroy(bmb_dv_engine eng) {
     }
 }
 
-extern "C" int bmb_dv_engine_create(
+static bool validate_dv_model_spec(const bmb_dv_model_spec* spec, const char* sm_weights_path) {
+    if (!spec) return false;
+    if (spec->img_h < 16 || spec->img_h > 1024
+        || spec->img_w < 16 || spec->img_w > 1024
+        || spec->img_c < 1 || spec->img_c > 64
+        || spec->n_classes < 2 || spec->n_classes > MAX_DV_CLASSES) {
+        return false;
+    }
+    if (spec->sm_in_feats == 0) {
+        return sm_weights_path == nullptr && spec->sm_hidden1 == 0 && spec->sm_hidden2 == 0;
+    }
+    return sm_weights_path != nullptr
+        && spec->sm_in_feats >= 1 && spec->sm_in_feats <= 4096
+        && spec->sm_hidden1 >= 1 && spec->sm_hidden1 <= 4096
+        && spec->sm_hidden2 >= 1 && spec->sm_hidden2 <= 4096;
+}
+
+extern "C" int bmb_dv_engine_create_ex(
     const char* sm_weights_path, const char* inc_weights_path,
-    const char* schedule_path, int batch_size, bmb_dv_engine* out
+    const char* schedule_path, const bmb_dv_model_spec* spec,
+    int batch_size, bmb_dv_engine* out
 ) {
-    if (!sm_weights_path || !inc_weights_path || !schedule_path || !out) return NM_INVALID;
+    if (!inc_weights_path || !schedule_path || !out) return NM_INVALID;
+    if (!validate_dv_model_spec(spec, sm_weights_path)) return NM_INVALID;
     if (batch_size <= 0 || batch_size > 256 || (batch_size % 8) != 0) return NM_INVALID;
     *out = nullptr;
 
@@ -433,6 +461,15 @@ extern "C" int bmb_dv_engine_create(
 
         auto* eng = new bmb_dv_engine_s();
         eng->batch_size = batch_size;
+        eng->img_h = spec->img_h;
+        eng->img_w = spec->img_w;
+        eng->img_c = spec->img_c;
+        eng->n_classes = spec->n_classes;
+        eng->sm_in = spec->sm_in_feats;
+        eng->sm_h1 = spec->sm_hidden1;
+        eng->sm_h2 = spec->sm_hidden2;
+        eng->img_bytes = (size_t)spec->img_h * (size_t)spec->img_w * (size_t)spec->img_c;
+        eng->has_small_model = (spec->sm_in_feats > 0);
         eng->device = ctx->device;
         eng->queue = [ctx->device newCommandQueue];
         if (!eng->queue) {
@@ -441,12 +478,24 @@ extern "C" int bmb_dv_engine_create(
         }
 
         MPSGraphDevice* gdev = [MPSGraphDevice deviceWithMTLDevice:eng->device];
+        constexpr size_t MAX_ENGINE_BYTES = (size_t)512 * 1024 * 1024;
+        size_t sm_budget_bytes = 0;
 
-        // 1. Load, validate, and compile Small Model MLP (FP32)
-        {
+        // 1. Load, validate, and compile optional Small Model MLP (FP32)
+        if (eng->has_small_model) {
             FILE* wf = fopen(sm_weights_path, "rb");
             if (!wf) { bmb_dv_engine_destroy(eng); return NM_INVALID; }
-            std::vector<float> W0(70 * 750), b0(750), W1(750 * 750), b1(750), W2(750 * 3), b2(3);
+            const size_t n_in = (size_t)eng->sm_in;
+            const size_t n_h1 = (size_t)eng->sm_h1;
+            const size_t n_h2 = (size_t)eng->sm_h2;
+            const size_t n_cls = (size_t)eng->n_classes;
+            sm_budget_bytes =
+                (n_in * n_h1 + n_h1 + n_h1 * n_h2 + n_h2 + n_h2 * n_cls + n_cls) * sizeof(float)
+                + (size_t)SM_CAP * (n_in + n_cls) * sizeof(float);
+            if (sm_budget_bytes >= MAX_ENGINE_BYTES) {
+                fclose(wf); bmb_dv_engine_destroy(eng); return NM_INVALID;
+            }
+            std::vector<float> W0(n_in * n_h1), b0(n_h1), W1(n_h1 * n_h2), b1(n_h2), W2(n_h2 * n_cls), b2(n_cls);
             bool ok = fread(W0.data(), 4, W0.size(), wf) == W0.size()
                    && fread(b0.data(), 4, b0.size(), wf) == b0.size()
                    && fread(W1.data(), 4, W1.size(), wf) == W1.size()
@@ -458,28 +507,28 @@ extern "C" int bmb_dv_engine_create(
             if (!ok) { bmb_dv_engine_destroy(eng); return NM_INVALID; }
 
             MPSGraph* g = [MPSGraph new];
-            MPSGraphTensor* x = [g placeholderWithShape:@[@(SM_CAP), @70] dataType:MPSDataTypeFloat32 name:@"sm_x"];
-            MPSGraphTensor* tW0 = [g constantWithData:[NSData dataWithBytes:W0.data() length:W0.size() * 4] shape:@[@70, @750] dataType:MPSDataTypeFloat32];
-            MPSGraphTensor* tb0 = [g constantWithData:[NSData dataWithBytes:b0.data() length:b0.size() * 4] shape:@[@1, @750] dataType:MPSDataTypeFloat32];
-            MPSGraphTensor* tW1 = [g constantWithData:[NSData dataWithBytes:W1.data() length:W1.size() * 4] shape:@[@750, @750] dataType:MPSDataTypeFloat32];
-            MPSGraphTensor* tb1 = [g constantWithData:[NSData dataWithBytes:b1.data() length:b1.size() * 4] shape:@[@1, @750] dataType:MPSDataTypeFloat32];
-            MPSGraphTensor* tW2 = [g constantWithData:[NSData dataWithBytes:W2.data() length:W2.size() * 4] shape:@[@750, @3] dataType:MPSDataTypeFloat32];
-            MPSGraphTensor* tb2 = [g constantWithData:[NSData dataWithBytes:b2.data() length:b2.size() * 4] shape:@[@1, @3] dataType:MPSDataTypeFloat32];
+            MPSGraphTensor* x = [g placeholderWithShape:@[@(SM_CAP), @(eng->sm_in)] dataType:MPSDataTypeFloat32 name:@"sm_x"];
+            MPSGraphTensor* tW0 = [g constantWithData:[NSData dataWithBytes:W0.data() length:W0.size() * 4] shape:@[@(eng->sm_in), @(eng->sm_h1)] dataType:MPSDataTypeFloat32];
+            MPSGraphTensor* tb0 = [g constantWithData:[NSData dataWithBytes:b0.data() length:b0.size() * 4] shape:@[@1, @(eng->sm_h1)] dataType:MPSDataTypeFloat32];
+            MPSGraphTensor* tW1 = [g constantWithData:[NSData dataWithBytes:W1.data() length:W1.size() * 4] shape:@[@(eng->sm_h1), @(eng->sm_h2)] dataType:MPSDataTypeFloat32];
+            MPSGraphTensor* tb1 = [g constantWithData:[NSData dataWithBytes:b1.data() length:b1.size() * 4] shape:@[@1, @(eng->sm_h2)] dataType:MPSDataTypeFloat32];
+            MPSGraphTensor* tW2 = [g constantWithData:[NSData dataWithBytes:W2.data() length:W2.size() * 4] shape:@[@(eng->sm_h2), @(eng->n_classes)] dataType:MPSDataTypeFloat32];
+            MPSGraphTensor* tb2 = [g constantWithData:[NSData dataWithBytes:b2.data() length:b2.size() * 4] shape:@[@1, @(eng->n_classes)] dataType:MPSDataTypeFloat32];
 
             MPSGraphTensor* h0 = [g reLUWithTensor:[g additionWithPrimaryTensor:[g matrixMultiplicationWithPrimaryTensor:x secondaryTensor:tW0 name:nil] secondaryTensor:tb0 name:nil] name:nil];
             MPSGraphTensor* h1 = [g reLUWithTensor:[g additionWithPrimaryTensor:[g matrixMultiplicationWithPrimaryTensor:h0 secondaryTensor:tW1 name:nil] secondaryTensor:tb1 name:nil] name:nil];
             MPSGraphTensor* lg = [g additionWithPrimaryTensor:[g matrixMultiplicationWithPrimaryTensor:h1 secondaryTensor:tW2 name:nil] secondaryTensor:tb2 name:nil];
             MPSGraphTensor* pr = [g softMaxWithTensor:lg axis:1 name:@"sm_probs"];
 
-            NSDictionary* feeds = @{x: [[MPSGraphShapedType alloc] initWithShape:@[@(SM_CAP), @70] dataType:MPSDataTypeFloat32]};
+            NSDictionary* feeds = @{x: [[MPSGraphShapedType alloc] initWithShape:@[@(SM_CAP), @(eng->sm_in)] dataType:MPSDataTypeFloat32]};
             eng->sm_exe = [g compileWithDevice:gdev feeds:feeds targetTensors:@[pr] targetOperations:nil compilationDescriptor:nil];
             if (!eng->sm_exe) { bmb_dv_engine_destroy(eng); return NM_PIPELINE; }
 
-            eng->sm_in_buf = [eng->device newBufferWithLength:(size_t)SM_CAP * 70 * 4 options:MTLResourceStorageModeShared];
-            eng->sm_out_buf = [eng->device newBufferWithLength:(size_t)SM_CAP * 3 * 4 options:MTLResourceStorageModeShared];
+            eng->sm_in_buf = [eng->device newBufferWithLength:(size_t)SM_CAP * n_in * sizeof(float) options:MTLResourceStorageModeShared];
+            eng->sm_out_buf = [eng->device newBufferWithLength:(size_t)SM_CAP * n_cls * sizeof(float) options:MTLResourceStorageModeShared];
             if (!eng->sm_in_buf || !eng->sm_out_buf) { bmb_dv_engine_destroy(eng); return NM_ALLOC; }
-            eng->sm_in_td = [[MPSGraphTensorData alloc] initWithMTLBuffer:eng->sm_in_buf shape:@[@(SM_CAP), @70] dataType:MPSDataTypeFloat32];
-            eng->sm_out_td = [[MPSGraphTensorData alloc] initWithMTLBuffer:eng->sm_out_buf shape:@[@(SM_CAP), @3] dataType:MPSDataTypeFloat32];
+            eng->sm_in_td = [[MPSGraphTensorData alloc] initWithMTLBuffer:eng->sm_in_buf shape:@[@(SM_CAP), @(eng->sm_in)] dataType:MPSDataTypeFloat32];
+            eng->sm_out_td = [[MPSGraphTensorData alloc] initWithMTLBuffer:eng->sm_out_buf shape:@[@(SM_CAP), @(eng->n_classes)] dataType:MPSDataTypeFloat32];
         }
 
         // 2. Parse and strictly validate Inception-v3 schedule (same SSA/stem/CONCAT/GAP/FC rules as CUDA)
@@ -534,7 +583,7 @@ extern "C" int bmb_dv_engine_create(
             }
             if (ops.size() < 6 || max_id <= 0
                 || ops[0].kind != "CONV" || ops[0].out_id != 1 || ops[0].in_ids[0] != 0
-                || ops[0].widx != 0 || ops[0].sh != 2 || ops[0].sw != 2 || ops[0].same != 0
+                || ops[0].widx != 0
                 || ops[1].kind != "CONV" || ops[1].in_ids[0] != ops[0].out_id || ops[1].widx <= 0
                 || ops[2].kind != "CONV" || ops[2].in_ids[0] != ops[1].out_id || ops[2].widx <= 0
                 || ops[3].kind != "MAXPOOL" || ops[3].in_ids[0] != ops[2].out_id) {
@@ -564,54 +613,49 @@ extern "C" int bmb_dv_engine_create(
             }
         }
 
-        // 3. Load and validate folded Conv2D+BN weights + FC head
-        constexpr size_t MAX_ENGINE_BYTES = (size_t)512 * 1024 * 1024;
-        size_t engine_weight_and_staging_bytes = 0;
+        // 3. Load folded Conv2D+BN weights, infer shapes (to discover GAP channel count), then read FC head
         std::vector<DvConvW> weights;
-        std::vector<float> h_fcW(3 * 2048), h_fcb(3);
+        std::vector<float> h_fcW, h_fcb;
+        std::vector<DvShape> shapes(max_id + 1, {0, 0, 0});
+        size_t conv_weight_f16_bytes = 0;
+        size_t graph_const_bytes = 0;
+        int gap_c = 0;
         {
             FILE* wf = fopen(inc_weights_path, "rb");
             if (!wf) { bmb_dv_engine_destroy(eng); return NM_INVALID; }
+            auto fail_wf = [&]() -> int {
+                fclose(wf);
+                bmb_dv_engine_destroy(eng);
+                return NM_INVALID;
+            };
             char magic[4];
             uint32_t n_conv = 0;
             if (fread(magic, 1, 4, wf) != 4 || memcmp(magic, "DV11", 4) != 0
                 || fread(&n_conv, 4, 1, wf) != 1 || n_conv == 0 || n_conv > 256) {
-                fclose(wf); bmb_dv_engine_destroy(eng); return NM_INVALID;
+                return fail_wf();
             }
-            // ADR-0001 strict < 512 MiB budget across persistent weights,
-            // per-op MPSGraph constant copies, staging Metal buffers, transient
-            // FP32 load buffers, and full live-tensor activation peak across
-            // all branches (verified after shape inference below).
-            const size_t base_bytes =
-                (size_t)(70 * 750 + 750 + 750 * 750 + 750 + 750 * 3 + 3 + 3 * 2048 + 3) * 4
-                + (size_t)SM_CAP * (70 + 3) * 4
-                + (size_t)2 * (size_t)batch_size * ((size_t)DV_IMG_BYTES + 3 * sizeof(float));
-            size_t persistent_bytes = base_bytes;
-            if (persistent_bytes >= MAX_ENGINE_BYTES) {
-                fclose(wf); bmb_dv_engine_destroy(eng); return NM_INVALID;
-            }
+            size_t persistent_bytes = sm_budget_bytes;
             weights.resize(n_conv);
             for (uint32_t i = 0; i < n_conv; ++i) {
                 uint32_t d[4];
                 if (fread(d, 4, 4, wf) != 4
                     || d[0] == 0 || d[0] > 4096 || d[1] == 0 || d[1] > 16
                     || d[2] == 0 || d[2] > 16 || d[3] == 0 || d[3] > 4096) {
-                    fclose(wf); bmb_dv_engine_destroy(eng); return NM_INVALID;
+                    return fail_wf();
                 }
                 auto& w = weights[i];
                 w.co = (int)d[0]; w.kh = (int)d[1]; w.kw = (int)d[2]; w.ci = (int)d[3];
                 size_t nw = (size_t)d[0] * d[1] * d[2] * d[3];
-                // Count host FP16 storage here; per-CONV MPSGraph constant copies
-                // are summed across schedule ops below.
                 size_t layer_f16_bytes = (nw + (size_t)d[0]) * 2;
                 size_t tmp_f32_bytes = (nw + (size_t)d[0]) * 4;
                 if (persistent_bytes + layer_f16_bytes + tmp_f32_bytes >= MAX_ENGINE_BYTES) {
-                    fclose(wf); bmb_dv_engine_destroy(eng); return NM_INVALID;
+                    return fail_wf();
                 }
                 persistent_bytes += layer_f16_bytes;
+                conv_weight_f16_bytes += layer_f16_bytes;
                 std::vector<float> hW(nw), hb(d[0]);
                 if (fread(hW.data(), 4, nw, wf) != nw || fread(hb.data(), 4, d[0], wf) != d[0]) {
-                    fclose(wf); bmb_dv_engine_destroy(eng); return NM_INVALID;
+                    return fail_wf();
                 }
                 // Transpose OHWI [co, kh, kw, ci] -> HWIO [kh, kw, ci, co] in FP16
                 w.w_hwio_f16.resize(nw);
@@ -626,110 +670,127 @@ extern "C" int bmb_dv_engine_create(
                 w.b_f16.resize(w.co);
                 for (int co = 0; co < w.co; ++co) w.b_f16[co] = f32_to_f16_bits(hb[co]);
             }
+
+            // 4. Shape validation + unique CONCAT inputs + per-op constant budget
+            shapes[0] = {eng->img_h, eng->img_w, eng->img_c};
+            std::vector<bool> concat_used(max_id + 1, false);
+            for (const auto& op : ops) {
+                if (op.kind == "CONV") {
+                    if (op.widx < 0 || (size_t)op.widx >= weights.size()) return fail_wf();
+                    auto s = shapes[op.in_ids[0]];
+                    const auto& w = weights[op.widx];
+                    if (s.H <= 0 || s.W <= 0 || s.C != w.ci) return fail_wf();
+                    int Ho = 0, Wo = 0;
+                    if (!out_hw_pad(s.H, s.W, w.kh, w.kw, op.sh, op.sw, op.same, Ho, Wo)) return fail_wf();
+                    shapes[op.out_id] = {Ho, Wo, w.co};
+                    size_t const_b = (w.w_hwio_f16.size() + w.b_f16.size()) * 2u;
+                    if (const_b > MAX_ENGINE_BYTES || graph_const_bytes + const_b >= MAX_ENGINE_BYTES) {
+                        return fail_wf();
+                    }
+                    graph_const_bytes += const_b;
+                } else if (op.kind == "MAXPOOL" || op.kind == "AVGPOOL") {
+                    auto s = shapes[op.in_ids[0]];
+                    if (s.H <= 0 || s.W <= 0 || s.C <= 0) return fail_wf();
+                    int Ho = 0, Wo = 0;
+                    if (!out_hw_pad(s.H, s.W, op.kh, op.kw, op.sh, op.sw, op.same, Ho, Wo)) return fail_wf();
+                    shapes[op.out_id] = {Ho, Wo, s.C};
+                } else if (op.kind == "CONCAT") {
+                    auto s0 = shapes[op.in_ids[0]];
+                    int cs = 0;
+                    if (s0.H <= 0 || s0.W <= 0) return fail_wf();
+                    for (int id : op.in_ids) {
+                        if (concat_used[id] || shapes[id].H != s0.H || shapes[id].W != s0.W || shapes[id].C <= 0) {
+                            return fail_wf();
+                        }
+                        concat_used[id] = true;
+                        cs += shapes[id].C;
+                        if (cs > 16384) return fail_wf();
+                    }
+                    shapes[op.out_id] = {s0.H, s0.W, cs};
+                } else if (op.kind == "GAP") {
+                    auto s = shapes[op.in_ids[0]];
+                    if (s.H <= 0 || s.W <= 0 || s.C <= 0 || s.C > 8192) return fail_wf();
+                    gap_c = s.C;
+                    shapes[op.out_id] = {1, 1, s.C};
+                } else if (op.kind == "FC") {
+                    if (gap_c <= 0) return fail_wf();
+                    shapes[op.out_id] = {1, 1, eng->n_classes};
+                    size_t fc_const_b = ((size_t)gap_c * (size_t)eng->n_classes + (size_t)eng->n_classes) * sizeof(float);
+                    if (graph_const_bytes + fc_const_b >= MAX_ENGINE_BYTES) return fail_wf();
+                    graph_const_bytes += fc_const_b;
+                }
+            }
+            if (gap_c <= 0 || weights[0].ci != eng->img_c || shapes[1].H <= 0 || shapes[1].W <= 0) {
+                return fail_wf();
+            }
+            h_fcW.resize((size_t)eng->n_classes * (size_t)gap_c);
+            h_fcb.resize((size_t)eng->n_classes);
             if (fread(h_fcW.data(), 4, h_fcW.size(), wf) != h_fcW.size()
                 || fread(h_fcb.data(), 4, h_fcb.size(), wf) != h_fcb.size()
                 || fgetc(wf) != EOF) {
-                fclose(wf); bmb_dv_engine_destroy(eng); return NM_INVALID;
+                return fail_wf();
             }
             fclose(wf);
-            engine_weight_and_staging_bytes = persistent_bytes;
         }
 
-        // 4. Shape validation + unique CONCAT inputs + full live-tensor & per-op constant budget
-        std::vector<DvShape> shapes(max_id + 1, {0, 0, 0});
-        shapes[0] = {100, 221, 7};
-        std::vector<bool> concat_used(max_id + 1, false);
-        size_t graph_const_bytes = 0;
-        auto shape_f16_bytes = [&](const DvShape& s) -> size_t {
-            return (size_t)batch_size * (size_t)s.H * (size_t)s.W * (size_t)s.C * 2u;
-        };
-        for (const auto& op : ops) {
-            if (op.kind == "CONV") {
-                if (op.widx < 0 || (size_t)op.widx >= weights.size()) { bmb_dv_engine_destroy(eng); return NM_INVALID; }
-                auto s = shapes[op.in_ids[0]];
-                const auto& w = weights[op.widx];
-                if (s.H <= 0 || s.W <= 0 || s.C != w.ci) { bmb_dv_engine_destroy(eng); return NM_INVALID; }
-                int Ho = 0, Wo = 0;
-                if (!out_hw_pad(s.H, s.W, w.kh, w.kw, op.sh, op.sw, op.same, Ho, Wo)) {
+        // Compute exact peak simultaneously live activation bytes per image across all branches,
+        // and automatically halve `batch_size` down to 8 when needed to stay under ADR-0001's 512 MiB cap.
+        size_t per_img_peak_act_bytes = 0;
+        {
+            std::vector<int> last_use(max_id + 1, -1);
+            for (size_t oi = 0; oi < ops.size(); ++oi) {
+                for (int id : ops[oi].in_ids) last_use[id] = (int)oi;
+            }
+            auto shape_f16_per_img = [](const DvShape& s) -> size_t {
+                return (size_t)s.H * (size_t)s.W * (size_t)s.C * 2u;
+            };
+            size_t live = shape_f16_per_img(shapes[0]);
+            per_img_peak_act_bytes = live;
+            for (size_t oi = 0; oi < ops.size(); ++oi) {
+                const auto& op = ops[oi];
+                size_t out_b = (op.kind == "FC")
+                    ? ((size_t)eng->n_classes * sizeof(float))
+                    : shape_f16_per_img(shapes[op.out_id]);
+                if (out_b > MAX_ENGINE_BYTES || live > MAX_ENGINE_BYTES - out_b) {
                     bmb_dv_engine_destroy(eng); return NM_INVALID;
                 }
-                shapes[op.out_id] = {Ho, Wo, w.co};
-                size_t const_b = (w.w_hwio_f16.size() + w.b_f16.size()) * 2u;
-                if (const_b > MAX_ENGINE_BYTES || graph_const_bytes + const_b >= MAX_ENGINE_BYTES) {
-                    bmb_dv_engine_destroy(eng); return NM_INVALID;
-                }
-                graph_const_bytes += const_b;
-            } else if (op.kind == "MAXPOOL" || op.kind == "AVGPOOL") {
-                auto s = shapes[op.in_ids[0]];
-                if (s.H <= 0 || s.W <= 0 || s.C <= 0) { bmb_dv_engine_destroy(eng); return NM_INVALID; }
-                int Ho = 0, Wo = 0;
-                if (!out_hw_pad(s.H, s.W, op.kh, op.kw, op.sh, op.sw, op.same, Ho, Wo)) {
-                    bmb_dv_engine_destroy(eng); return NM_INVALID;
-                }
-                shapes[op.out_id] = {Ho, Wo, s.C};
-            } else if (op.kind == "CONCAT") {
-                auto s0 = shapes[op.in_ids[0]];
-                int cs = 0;
-                if (s0.H <= 0 || s0.W <= 0) { bmb_dv_engine_destroy(eng); return NM_INVALID; }
+                live += out_b;
+                if (live > per_img_peak_act_bytes) per_img_peak_act_bytes = live;
                 for (int id : op.in_ids) {
-                    if (concat_used[id] || shapes[id].H != s0.H || shapes[id].W != s0.W || shapes[id].C <= 0) {
-                        bmb_dv_engine_destroy(eng); return NM_INVALID;
+                    if (last_use[id] == (int)oi) {
+                        size_t in_b = shape_f16_per_img(shapes[id]);
+                        live = (live >= in_b) ? (live - in_b) : 0;
+                        last_use[id] = -1;
                     }
-                    concat_used[id] = true;
-                    cs += shapes[id].C;
-                    if (cs > 16384) { bmb_dv_engine_destroy(eng); return NM_INVALID; }
-                }
-                shapes[op.out_id] = {s0.H, s0.W, cs};
-            } else if (op.kind == "GAP") {
-                auto s = shapes[op.in_ids[0]];
-                if (s.H <= 0 || s.W <= 0 || s.C != 2048) { bmb_dv_engine_destroy(eng); return NM_INVALID; }
-                shapes[op.out_id] = {1, 1, s.C};
-            } else if (op.kind == "FC") {
-                shapes[op.out_id] = {1, 1, 3};
-                size_t fc_const_b = (size_t)(2048 * 3 + 3) * sizeof(float);
-                if (graph_const_bytes + fc_const_b >= MAX_ENGINE_BYTES) {
-                    bmb_dv_engine_destroy(eng); return NM_INVALID;
-                }
-                graph_const_bytes += fc_const_b;
-            }
-        }
-        // Compute exact peak simultaneously live activation bytes across all branches.
-        std::vector<int> last_use(max_id + 1, -1);
-        for (size_t oi = 0; oi < ops.size(); ++oi) {
-            for (int id : ops[oi].in_ids) last_use[id] = (int)oi;
-        }
-        size_t live_act_bytes = shape_f16_bytes(shapes[0]);
-        size_t peak_live_act_bytes = live_act_bytes;
-        for (size_t oi = 0; oi < ops.size(); ++oi) {
-            const auto& op = ops[oi];
-            size_t out_b = (op.kind == "FC")
-                ? ((size_t)batch_size * 3u * sizeof(float))
-                : shape_f16_bytes(shapes[op.out_id]);
-            if (out_b > MAX_ENGINE_BYTES || live_act_bytes + out_b >= MAX_ENGINE_BYTES) {
-                bmb_dv_engine_destroy(eng); return NM_INVALID;
-            }
-            live_act_bytes += out_b;
-            if (live_act_bytes > peak_live_act_bytes) peak_live_act_bytes = live_act_bytes;
-            for (int id : op.in_ids) {
-                if (last_use[id] == (int)oi) {
-                    size_t in_b = shape_f16_bytes(shapes[id]);
-                    live_act_bytes = (live_act_bytes >= in_b) ? (live_act_bytes - in_b) : 0;
-                    last_use[id] = -1;
                 }
             }
         }
-        if (engine_weight_and_staging_bytes + graph_const_bytes + peak_live_act_bytes >= MAX_ENGINE_BYTES) {
+        const size_t fc_host_bytes = (h_fcW.size() + h_fcb.size()) * sizeof(float);
+        const size_t fixed_bytes = sm_budget_bytes + fc_host_bytes + conv_weight_f16_bytes + graph_const_bytes;
+        if (fixed_bytes >= MAX_ENGINE_BYTES) {
             bmb_dv_engine_destroy(eng); return NM_INVALID;
         }
-        if (shapes[1].H != 49 || shapes[1].W != 110 || shapes[1].C != 32
-            || weights[0].co != 32 || weights[0].kh != 3 || weights[0].kw != 3 || weights[0].ci != 7) {
-            bmb_dv_engine_destroy(eng); return NM_INVALID;
+        int actual_batch = batch_size;
+        for (;;) {
+            size_t staging_b = 2u * (size_t)actual_batch * (eng->img_bytes + (size_t)eng->n_classes * sizeof(float));
+            size_t act_b = (size_t)actual_batch * per_img_peak_act_bytes;
+            if (staging_b < MAX_ENGINE_BYTES - fixed_bytes
+                && act_b < MAX_ENGINE_BYTES - fixed_bytes - staging_b) {
+                break;
+            }
+            if (actual_batch > 8 && (actual_batch % 2) == 0) {
+                actual_batch >>= 1;
+                continue;
+            }
+            bmb_dv_engine_destroy(eng);
+            return NM_INVALID;
         }
+        eng->batch_size = actual_batch;
 
         // 5. Build and compile Inception-v3 MPSGraphExecutable (FP16 NHWC -> FP32 softmax)
         {
             MPSGraph* g = [MPSGraph new];
-            MPSGraphTensor* x_u8 = [g placeholderWithShape:@[@(batch_size), @100, @221, @7]
+            MPSGraphTensor* x_u8 = [g placeholderWithShape:@[@(eng->batch_size), @(eng->img_h), @(eng->img_w), @(eng->img_c)]
                                                   dataType:MPSDataTypeUInt8
                                                       name:@"inc_u8"];
             MPSGraphTensor* x_f = [g castTensor:x_u8 toType:MPSDataTypeFloat16 name:@"x_f16"];
@@ -781,42 +842,42 @@ extern "C" int bmb_dv_engine_create(
                     T[op.out_id] = [g concatTensors:arr dimension:3 name:nil];
                 } else if (op.kind == "GAP") {
                     MPSGraphTensor* m = [g meanOfTensor:T[op.in_ids[0]] axes:@[@1, @2] name:nil];
-                    T[op.out_id] = [g reshapeTensor:m withShape:@[@(batch_size), @2048] name:nil];
+                    T[op.out_id] = [g reshapeTensor:m withShape:@[@(eng->batch_size), @(gap_c)] name:nil];
                 } else if (op.kind == "FC") {
                     MPSGraphTensor* x32 = [g castTensor:T[op.in_ids[0]] toType:MPSDataTypeFloat32 name:nil];
-                    std::vector<float> fcT(2048 * 3);
-                    for (int c = 0; c < 3; ++c)
-                        for (int k = 0; k < 2048; ++k)
-                            fcT[k * 3 + c] = h_fcW[c * 2048 + k];
+                    std::vector<float> fcT((size_t)gap_c * (size_t)eng->n_classes);
+                    for (int c = 0; c < eng->n_classes; ++c)
+                        for (int k = 0; k < gap_c; ++k)
+                            fcT[(size_t)k * (size_t)eng->n_classes + (size_t)c] = h_fcW[(size_t)c * (size_t)gap_c + (size_t)k];
                     MPSGraphTensor* wf = [g constantWithData:[NSData dataWithBytes:fcT.data() length:fcT.size() * 4]
-                                                       shape:@[@2048, @3] dataType:MPSDataTypeFloat32];
+                                                       shape:@[@(gap_c), @(eng->n_classes)] dataType:MPSDataTypeFloat32];
                     MPSGraphTensor* bf = [g constantWithData:[NSData dataWithBytes:h_fcb.data() length:h_fcb.size() * 4]
-                                                       shape:@[@1, @3] dataType:MPSDataTypeFloat32];
+                                                       shape:@[@1, @(eng->n_classes)] dataType:MPSDataTypeFloat32];
                     MPSGraphTensor* logits = [g additionWithPrimaryTensor:[g matrixMultiplicationWithPrimaryTensor:x32 secondaryTensor:wf name:nil]
                                                           secondaryTensor:bf name:nil];
                     T[op.out_id] = [g softMaxWithTensor:logits axis:1 name:@"inc_probs"];
                 }
             }
             MPSGraphTensor* out_t = T[ops.back().out_id];
-            NSDictionary* feeds = @{x_u8: [[MPSGraphShapedType alloc] initWithShape:@[@(batch_size), @100, @221, @7] dataType:MPSDataTypeUInt8]};
+            NSDictionary* feeds = @{x_u8: [[MPSGraphShapedType alloc] initWithShape:@[@(eng->batch_size), @(eng->img_h), @(eng->img_w), @(eng->img_c)] dataType:MPSDataTypeUInt8]};
             eng->inc_exe = [g compileWithDevice:gdev feeds:feeds targetTensors:@[out_t] targetOperations:nil compilationDescriptor:nil];
             if (!eng->inc_exe) { bmb_dv_engine_destroy(eng); return NM_PIPELINE; }
         }
 
         for (int s = 0; s < 2; ++s) {
-            eng->inc_in_buf[s] = [eng->device newBufferWithLength:(size_t)batch_size * DV_IMG_BYTES options:MTLResourceStorageModeShared];
-            eng->inc_out_buf[s] = [eng->device newBufferWithLength:(size_t)batch_size * 3 * sizeof(float) options:MTLResourceStorageModeShared];
+            eng->inc_in_buf[s] = [eng->device newBufferWithLength:(size_t)eng->batch_size * eng->img_bytes options:MTLResourceStorageModeShared];
+            eng->inc_out_buf[s] = [eng->device newBufferWithLength:(size_t)eng->batch_size * (size_t)eng->n_classes * sizeof(float) options:MTLResourceStorageModeShared];
             if (!eng->inc_in_buf[s] || !eng->inc_out_buf[s]) { bmb_dv_engine_destroy(eng); return NM_ALLOC; }
             eng->inc_in_td[s] = [[MPSGraphTensorData alloc] initWithMTLBuffer:eng->inc_in_buf[s]
-                                                                        shape:@[@(batch_size), @100, @221, @7]
+                                                                        shape:@[@(eng->batch_size), @(eng->img_h), @(eng->img_w), @(eng->img_c)]
                                                                      dataType:MPSDataTypeUInt8];
             eng->inc_out_td[s] = [[MPSGraphTensorData alloc] initWithMTLBuffer:eng->inc_out_buf[s]
-                                                                         shape:@[@(batch_size), @3]
+                                                                         shape:@[@(eng->batch_size), @(eng->n_classes)]
                                                                       dataType:MPSDataTypeFloat32];
         }
 
         // Warmup 1 pass to initialize MPSGraph runtime pipelines cleanly before timing
-        memset(eng->inc_in_buf[0].contents, 128, (size_t)batch_size * DV_IMG_BYTES);
+        memset(eng->inc_in_buf[0].contents, 128, (size_t)eng->batch_size * eng->img_bytes);
         MPSCommandBuffer* warm = [MPSCommandBuffer commandBufferFromCommandQueue:eng->queue];
         [eng->inc_exe encodeToCommandBuffer:warm inputsArray:@[eng->inc_in_td[0]] resultsArray:@[eng->inc_out_td[0]] executionDescriptor:nil];
         [warm commit];
@@ -831,6 +892,15 @@ extern "C" int bmb_dv_engine_create(
     }
 }
 
+extern "C" int bmb_dv_engine_create(
+    const char* sm_weights_path, const char* inc_weights_path,
+    const char* schedule_path, int batch_size, bmb_dv_engine* out
+) {
+    if (!sm_weights_path) return NM_INVALID;
+    const bmb_dv_model_spec wgs = {100, 221, 7, 3, 70, 750, 750};
+    return bmb_dv_engine_create_ex(sm_weights_path, inc_weights_path, schedule_path, &wgs, batch_size, out);
+}
+
 extern "C" int bmb_dv_engine_batch_size(bmb_dv_engine eng) {
     return eng ? eng->batch_size : 0;
 }
@@ -841,15 +911,18 @@ extern "C" int bmb_dv_engine_is_fp8(bmb_dv_engine eng) {
 }
 
 extern "C" int bmb_dv_small_model_batch(bmb_dv_engine eng, const float* feats, uint32_t n, float* out_probs) {
+    if (!eng || !eng->has_small_model) return NM_INVALID;
     if (n == 0) return NM_OK;
-    if (!eng || !feats || !out_probs) return NM_INVALID;
+    if (!feats || !out_probs) return NM_INVALID;
+    const size_t n_in = (size_t)eng->sm_in;
+    const size_t n_cls = (size_t)eng->n_classes;
     @autoreleasepool {
         for (uint32_t off = 0; off < n; off += (uint32_t)SM_CAP) {
             uint32_t chunk = std::min<uint32_t>((uint32_t)SM_CAP, n - off);
             float* dst = (float*)eng->sm_in_buf.contents;
-            memcpy(dst, feats + (size_t)off * 70, (size_t)chunk * 70 * sizeof(float));
+            memcpy(dst, feats + (size_t)off * n_in, (size_t)chunk * n_in * sizeof(float));
             if (chunk < (uint32_t)SM_CAP) {
-                memset(dst + (size_t)chunk * 70, 0, (size_t)(SM_CAP - chunk) * 70 * sizeof(float));
+                memset(dst + (size_t)chunk * n_in, 0, (size_t)(SM_CAP - chunk) * n_in * sizeof(float));
             }
             MPSCommandBuffer* cb = [MPSCommandBuffer commandBufferFromCommandQueue:eng->queue];
             if (!cb) return NM_COMMAND;
@@ -863,7 +936,7 @@ extern "C" int bmb_dv_small_model_batch(bmb_dv_engine eng, const float* feats, u
                 NSLog(@"bmb-gpu: dv_small_model failed: %@", cb.error);
                 return NM_COMMAND;
             }
-            memcpy(out_probs + (size_t)off * 3, eng->sm_out_buf.contents, (size_t)chunk * 3 * sizeof(float));
+            memcpy(out_probs + (size_t)off * n_cls, eng->sm_out_buf.contents, (size_t)chunk * n_cls * sizeof(float));
         }
         return NM_OK;
     }
@@ -876,7 +949,7 @@ extern "C" int bmb_dv_inception_submit(bmb_dv_engine eng, int slot, const uint8_
             [eng->inflight[slot] waitUntilCompleted];
             eng->inflight[slot] = nil;
         }
-        memcpy(eng->inc_in_buf[slot].contents, u8_imgs, (size_t)eng->batch_size * DV_IMG_BYTES);
+        memcpy(eng->inc_in_buf[slot].contents, u8_imgs, (size_t)eng->batch_size * eng->img_bytes);
         MPSCommandBuffer* cb = [MPSCommandBuffer commandBufferFromCommandQueue:eng->queue];
         if (!cb) return NM_COMMAND;
         [eng->inc_exe encodeToCommandBuffer:cb
@@ -900,7 +973,7 @@ extern "C" int bmb_dv_inception_sync(bmb_dv_engine eng, int slot, float* out_pro
             NSLog(@"bmb-gpu: dv_inception failed: %@", cb.error);
             return NM_COMMAND;
         }
-        memcpy(out_probs, eng->inc_out_buf[slot].contents, (size_t)eng->batch_size * 3 * sizeof(float));
+        memcpy(out_probs, eng->inc_out_buf[slot].contents, (size_t)eng->batch_size * (size_t)eng->n_classes * sizeof(float));
         return NM_OK;
     }
 }

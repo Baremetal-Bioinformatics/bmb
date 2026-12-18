@@ -25,21 +25,26 @@
 
 namespace {
 
-constexpr size_t IMG_BYTES = 100ULL * 221ULL * 7ULL;
 constexpr int B_STEM = 8;
 constexpr int SM_CAP = 8192;
+constexpr int MAX_DV_CLASSES = 16;
 constexpr size_t COL8_L2_CAP_BYTES = 8ULL * 1024 * 1024;
 
-__global__ void dv_softmax3_kernel(const float* __restrict__ logits, float* __restrict__ probs, int N) {
+__global__ void dv_softmax_kernel(const float* __restrict__ logits, float* __restrict__ probs, int N, int n_classes) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
-    float l0 = logits[3 * i + 0], l1 = logits[3 * i + 1], l2 = logits[3 * i + 2];
-    float m = fmaxf(l0, fmaxf(l1, l2));
-    float e0 = expf(l0 - m), e1 = expf(l1 - m), e2 = expf(l2 - m);
-    float inv = 1.0f / (e0 + e1 + e2);
-    probs[3 * i + 0] = e0 * inv;
-    probs[3 * i + 1] = e1 * inv;
-    probs[3 * i + 2] = e2 * inv;
+    const float* row = logits + (size_t)i * n_classes;
+    float* dst = probs + (size_t)i * n_classes;
+    float m = row[0];
+    for (int c = 1; c < n_classes; ++c) m = fmaxf(m, row[c]);
+    float sum = 0.0f;
+    float ex[MAX_DV_CLASSES];
+    for (int c = 0; c < n_classes; ++c) {
+        ex[c] = expf(row[c] - m);
+        sum += ex[c];
+    }
+    float inv = 1.0f / sum;
+    for (int c = 0; c < n_classes; ++c) dst[c] = ex[c] * inv;
 }
 
 __global__ void dv_f32_to_f16_kernel(const float* __restrict__ in, __half* __restrict__ out, size_t n) {
@@ -57,18 +62,29 @@ __global__ void dv_f16_to_fp8_scaled(const __half* __restrict__ in, __nv_fp8_e4m
     if (i < n) out[i] = __nv_fp8_e4m3(__half2float(in[i]) * inv_scale);
 }
 
-__global__ void dv_im2col_u8_to_f16_conv0(const uint8_t* __restrict__ in, __half* __restrict__ col, int B) {
+__global__ void dv_im2col_u8_to_f16_conv0(
+    const uint8_t* __restrict__ in, __half* __restrict__ col, int B,
+    int Hi, int Wi, int Ci, int Ho, int Wo, int kH, int kW, int sh, int sw, int padT, int padL
+) {
     size_t row = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
-    size_t n_rows = (size_t)B * 49 * 110;
+    size_t n_rows = (size_t)B * Ho * Wo;
     if (row >= n_rows) return;
-    int wo = (int)(row % 110); size_t t = row / 110; int ho = (int)(t % 49); int b = (int)(t / 49);
-    const uint8_t* src_b = in + (size_t)b * IMG_BYTES;
-    __half* dst = col + row * 63;
-    for (int k = lane; k < 63; k += 32) {
-        int ci = k % 7, rem = k / 7, kw = rem % 3, kh = rem / 3;
-        uint8_t u = src_b[((size_t)(ho * 2 + kh) * 221 + (wo * 2 + kw)) * 7 + ci];
-        dst[k] = __float2half(((float)u - 128.0f) * (1.0f / 128.0f));
+    int wo = (int)(row % Wo); size_t t = row / Wo; int ho = (int)(t % Ho); int b = (int)(t / Ho);
+    size_t img_bytes = (size_t)Hi * (size_t)Wi * (size_t)Ci;
+    const uint8_t* src_b = in + (size_t)b * img_bytes;
+    int K = kH * kW * Ci;
+    __half* dst = col + row * (size_t)K;
+    for (int k = lane; k < K; k += 32) {
+        int ci = k % Ci, rem = k / Ci, kw = rem % kW, kh = rem / kW;
+        int hi = ho * sh - padT + kh;
+        int wi = wo * sw - padL + kw;
+        if (hi >= 0 && hi < Hi && wi >= 0 && wi < Wi) {
+            uint8_t u = src_b[((size_t)hi * Wi + wi) * Ci + ci];
+            dst[k] = __float2half(((float)u - 128.0f) * (1.0f / 128.0f));
+        } else {
+            dst[k] = __float2half(0.0f);
+        }
     }
 }
 
@@ -84,6 +100,7 @@ __global__ void dv_im2col_nhwc_fp8_fast(
     size_t K = (size_t)kH * kW * Ci;
     __nv_fp8_e4m3* dst_row = col + row * K;
     const __nv_fp8_e4m3* src_b = in + (size_t)b * Hi * Wi * Ci;
+    bool vec16 = ((Ci & 15) == 0);
     int ci16 = Ci >> 4, k_off = 0;
     for (int kh = 0; kh < kH; ++kh) {
         int hi = ho * sh - padT + kh; bool h_ok = (hi >= 0 && hi < Hi);
@@ -91,13 +108,21 @@ __global__ void dv_im2col_nhwc_fp8_fast(
             int wi = wo * sw - padL + kw;
             __nv_fp8_e4m3* dst = dst_row + k_off;
             if (h_ok && wi >= 0 && wi < Wi) {
-                const uint4* s4 = reinterpret_cast<const uint4*>(src_b + ((size_t)hi * Wi + wi) * Ci);
-                uint4* d4 = reinterpret_cast<uint4*>(dst);
-                for (int c = lane; c < ci16; c += 32) d4[c] = s4[c];
-            } else {
+                const __nv_fp8_e4m3* src = src_b + ((size_t)hi * Wi + wi) * Ci;
+                if (vec16) {
+                    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+                    uint4* d4 = reinterpret_cast<uint4*>(dst);
+                    for (int c = lane; c < ci16; c += 32) d4[c] = s4[c];
+                } else {
+                    for (int c = lane; c < Ci; c += 32) dst[c] = src[c];
+                }
+            } else if (vec16) {
                 uint4 z = make_uint4(0, 0, 0, 0);
                 uint4* d4 = reinterpret_cast<uint4*>(dst);
                 for (int c = lane; c < ci16; c += 32) d4[c] = z;
+            } else {
+                __nv_fp8_e4m3 z = __nv_fp8_e4m3(0.0f);
+                for (int c = lane; c < Ci; c += 32) dst[c] = z;
             }
             k_off += Ci;
         }
@@ -182,31 +207,47 @@ __global__ void dv_pool_nhwc_fp8_strided(
 
 __global__ void dv_gap_fc_softmax_fp8(
     const __nv_fp8_e4m3* __restrict__ in, const float* __restrict__ fc_W, const float* __restrict__ fc_b,
-    float* __restrict__ probs, int B, int HW, int C
+    float* __restrict__ probs, int B, int HW, int C, int n_classes
 ) {
     int b = blockIdx.x; if (b >= B) return;
-    __shared__ float s0[256], s1[256], s2[256];
-    int tid = threadIdx.x; float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    __shared__ float sh[MAX_DV_CLASSES][256];
+    int tid = threadIdx.x;
+    float acc[MAX_DV_CLASSES];
+    for (int cls = 0; cls < n_classes; ++cls) acc[cls] = 0.0f;
     const __nv_fp8_e4m3* base = in + (size_t)b * HW * C;
     for (int c = tid; c < C; c += blockDim.x) {
         float mean = 0.0f;
         for (int p = 0; p < HW; ++p) mean += float(base[(size_t)p * C + c]);
         mean /= (float)HW;
-        a0 += mean * fc_W[0 * C + c];
-        a1 += mean * fc_W[1 * C + c];
-        a2 += mean * fc_W[2 * C + c];
+        for (int cls = 0; cls < n_classes; ++cls) {
+            acc[cls] += mean * fc_W[(size_t)cls * C + c];
+        }
     }
-    s0[tid] = a0; s1[tid] = a1; s2[tid] = a2; __syncthreads();
+    for (int cls = 0; cls < n_classes; ++cls) sh[cls][tid] = acc[cls];
+    __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) { s0[tid] += s0[tid + s]; s1[tid] += s1[tid + s]; s2[tid] += s2[tid + s]; }
+        if (tid < s) {
+            for (int cls = 0; cls < n_classes; ++cls) sh[cls][tid] += sh[cls][tid + s];
+        }
         __syncthreads();
     }
     if (tid == 0) {
-        float l0 = s0[0] + fc_b[0], l1 = s1[0] + fc_b[1], l2 = s2[0] + fc_b[2];
-        float m = fmaxf(l0, fmaxf(l1, l2));
-        float e0 = expf(l0 - m), e1 = expf(l1 - m), e2 = expf(l2 - m);
-        float inv = 1.0f / (e0 + e1 + e2);
-        probs[3 * b + 0] = e0 * inv; probs[3 * b + 1] = e1 * inv; probs[3 * b + 2] = e2 * inv;
+        float lg[MAX_DV_CLASSES];
+        float m = sh[0][0] + fc_b[0];
+        lg[0] = m;
+        for (int cls = 1; cls < n_classes; ++cls) {
+            lg[cls] = sh[cls][0] + fc_b[cls];
+            m = fmaxf(m, lg[cls]);
+        }
+        float sum = 0.0f;
+        for (int cls = 0; cls < n_classes; ++cls) {
+            lg[cls] = expf(lg[cls] - m);
+            sum += lg[cls];
+        }
+        float inv = 1.0f / sum;
+        for (int cls = 0; cls < n_classes; ++cls) {
+            probs[(size_t)b * n_classes + cls] = lg[cls] * inv;
+        }
     }
 }
 
@@ -290,31 +331,47 @@ __global__ void dv_pool_nhwc_f16_strided(
 
 __global__ void dv_gap_fc_softmax_f16(
     const __half* __restrict__ in, const float* __restrict__ fc_W, const float* __restrict__ fc_b,
-    float* __restrict__ probs, int B, int HW, int C
+    float* __restrict__ probs, int B, int HW, int C, int n_classes
 ) {
     int b = blockIdx.x; if (b >= B) return;
-    __shared__ float s0[256], s1[256], s2[256];
-    int tid = threadIdx.x; float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    __shared__ float sh[MAX_DV_CLASSES][256];
+    int tid = threadIdx.x;
+    float acc[MAX_DV_CLASSES];
+    for (int cls = 0; cls < n_classes; ++cls) acc[cls] = 0.0f;
     const __half* base = in + (size_t)b * HW * C;
     for (int c = tid; c < C; c += blockDim.x) {
         float mean = 0.0f;
         for (int p = 0; p < HW; ++p) mean += __half2float(base[(size_t)p * C + c]);
         mean /= (float)HW;
-        a0 += mean * fc_W[0 * C + c];
-        a1 += mean * fc_W[1 * C + c];
-        a2 += mean * fc_W[2 * C + c];
+        for (int cls = 0; cls < n_classes; ++cls) {
+            acc[cls] += mean * fc_W[(size_t)cls * C + c];
+        }
     }
-    s0[tid] = a0; s1[tid] = a1; s2[tid] = a2; __syncthreads();
+    for (int cls = 0; cls < n_classes; ++cls) sh[cls][tid] = acc[cls];
+    __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) { s0[tid] += s0[tid + s]; s1[tid] += s1[tid + s]; s2[tid] += s2[tid + s]; }
+        if (tid < s) {
+            for (int cls = 0; cls < n_classes; ++cls) sh[cls][tid] += sh[cls][tid + s];
+        }
         __syncthreads();
     }
     if (tid == 0) {
-        float l0 = s0[0] + fc_b[0], l1 = s1[0] + fc_b[1], l2 = s2[0] + fc_b[2];
-        float m = fmaxf(l0, fmaxf(l1, l2));
-        float e0 = expf(l0 - m), e1 = expf(l1 - m), e2 = expf(l2 - m);
-        float inv = 1.0f / (e0 + e1 + e2);
-        probs[3 * b + 0] = e0 * inv; probs[3 * b + 1] = e1 * inv; probs[3 * b + 2] = e2 * inv;
+        float lg[MAX_DV_CLASSES];
+        float m = sh[0][0] + fc_b[0];
+        lg[0] = m;
+        for (int cls = 1; cls < n_classes; ++cls) {
+            lg[cls] = sh[cls][0] + fc_b[cls];
+            m = fmaxf(m, lg[cls]);
+        }
+        float sum = 0.0f;
+        for (int cls = 0; cls < n_classes; ++cls) {
+            lg[cls] = expf(lg[cls] - m);
+            sum += lg[cls];
+        }
+        float inv = 1.0f / sum;
+        for (int cls = 0; cls < n_classes; ++cls) {
+            probs[(size_t)b * n_classes + cls] = lg[cls] * inv;
+        }
     }
 }
 
@@ -330,13 +387,26 @@ static void out_hw_pad(int Hi, int Wi, int kH, int kW, int sh, int sw, int same,
         int pt = (Ho - 1) * sh + kH - Hi; if (pt < 0) pt = 0;
         int pl = (Wo - 1) * sw + kW - Wi; if (pl < 0) pl = 0;
         padT = pt / 2; padL = pl / 2;
-    } else { Ho = (Hi - kH) / sh + 1; Wo = (Wi - kW) / sw + 1; padT = 0; padL = 0; }
+    } else if (Hi < kH || Wi < kW) {
+        Ho = 0; Wo = 0; padT = 0; padL = 0;
+    } else {
+        Ho = (Hi - kH) / sh + 1; Wo = (Wi - kW) / sw + 1; padT = 0; padL = 0;
+    }
 }
 
 } // namespace
 
 struct bmb_dv_engine_s {
     int batch_size = 256;
+    int img_h = 100;
+    int img_w = 221;
+    int img_c = 7;
+    int n_classes = 3;
+    int sm_in = 0;
+    int sm_h1 = 0;
+    int sm_h2 = 0;
+    size_t img_bytes = 0;
+    bool has_small_model = false;
     bool use_fp8 = true;
     bool zero_copy_u8 = false;
     // Small Model MLP weights + scratch + cuBLASLt FP32 plans
@@ -432,15 +502,43 @@ extern "C" void bmb_dv_engine_destroy(bmb_dv_engine eng) {
 #define DV_TRY_CUDA(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) { bmb_dv_engine_destroy(eng); return (int)_e; } } while(0)
 #define DV_TRY_LT(x) do { cublasStatus_t _s = (x); if (_s != CUBLAS_STATUS_SUCCESS) { bmb_dv_engine_destroy(eng); return 10000 + (int)_s; } } while(0)
 
-extern "C" int bmb_dv_engine_create(
+static bool validate_dv_model_spec(const bmb_dv_model_spec* spec, const char* sm_weights_path) {
+    if (!spec) return false;
+    if (spec->img_h < 16 || spec->img_h > 1024
+        || spec->img_w < 16 || spec->img_w > 1024
+        || spec->img_c < 1 || spec->img_c > 64
+        || spec->n_classes < 2 || spec->n_classes > MAX_DV_CLASSES) {
+        return false;
+    }
+    if (spec->sm_in_feats == 0) {
+        return sm_weights_path == nullptr && spec->sm_hidden1 == 0 && spec->sm_hidden2 == 0;
+    }
+    return sm_weights_path != nullptr
+        && spec->sm_in_feats >= 1 && spec->sm_in_feats <= 4096
+        && spec->sm_hidden1 >= 1 && spec->sm_hidden1 <= 4096
+        && spec->sm_hidden2 >= 1 && spec->sm_hidden2 <= 4096;
+}
+
+extern "C" int bmb_dv_engine_create_ex(
     const char* sm_weights_path, const char* inc_weights_path,
-    const char* schedule_path, int batch_size, bmb_dv_engine* out
+    const char* schedule_path, const bmb_dv_model_spec* spec,
+    int batch_size, bmb_dv_engine* out
 ) {
-    if (!sm_weights_path || !inc_weights_path || !schedule_path || !out) return (int)cudaErrorInvalidValue;
+    if (!inc_weights_path || !schedule_path || !out) return (int)cudaErrorInvalidValue;
+    if (!validate_dv_model_spec(spec, sm_weights_path)) return (int)cudaErrorInvalidValue;
     if (batch_size <= 0 || batch_size > 256 || (batch_size % B_STEM) != 0) return (int)cudaErrorInvalidValue;
 
     auto* eng = new bmb_dv_engine_s();
     eng->batch_size = batch_size;
+    eng->img_h = spec->img_h;
+    eng->img_w = spec->img_w;
+    eng->img_c = spec->img_c;
+    eng->n_classes = spec->n_classes;
+    eng->sm_in = spec->sm_in_feats;
+    eng->sm_h1 = spec->sm_hidden1;
+    eng->sm_h2 = spec->sm_hidden2;
+    eng->img_bytes = (size_t)spec->img_h * (size_t)spec->img_w * (size_t)spec->img_c;
+    eng->has_small_model = (spec->sm_in_feats > 0);
     int BATCH = batch_size;
 
     // Select FP8-E4M3 on Ada/Hopper/Blackwell (sm_89+), FP16 on Turing/Ampere (sm_75..sm_86).
@@ -481,11 +579,15 @@ extern "C" int bmb_dv_engine_create(
         return true;
     };
 
-    // 1. Load Small Model MLP weights
-    {
+    // 1. Load optional Small Model MLP weights
+    if (eng->has_small_model) {
         FILE* wf = fopen(sm_weights_path, "rb");
         if (!wf) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
-        std::vector<float> W0(70 * 750), b0(750), W1(750 * 750), b1(750), W2(750 * 3), b2(3);
+        const size_t n_in = (size_t)eng->sm_in;
+        const size_t n_h1 = (size_t)eng->sm_h1;
+        const size_t n_h2 = (size_t)eng->sm_h2;
+        const size_t n_cls = (size_t)eng->n_classes;
+        std::vector<float> W0(n_in * n_h1), b0(n_h1), W1(n_h1 * n_h2), b1(n_h2), W2(n_h2 * n_cls), b2(n_cls);
         bool ok = fread(W0.data(), 4, W0.size(), wf) == W0.size()
                && fread(b0.data(), 4, b0.size(), wf) == b0.size()
                && fread(W1.data(), 4, W1.size(), wf) == W1.size()
@@ -496,7 +598,7 @@ extern "C" int bmb_dv_engine_create(
         fclose(wf);
         if (!ok) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
         size_t sm_bytes = (W0.size() + b0.size() + W1.size() + b1.size() + W2.size() + b2.size()) * 4
-                        + (size_t)SM_CAP * (70 + 750 + 750 + 3 + 3) * 4;
+                        + (size_t)SM_CAP * (n_in + n_h1 + n_h2 + n_cls + n_cls) * 4;
         if (!reserve_dev_bytes(sm_bytes)) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
         DV_TRY_CUDA(cudaMalloc(&eng->dW0, W0.size() * 4));
         DV_TRY_CUDA(cudaMalloc(&eng->db0, b0.size() * 4));
@@ -510,11 +612,11 @@ extern "C" int bmb_dv_engine_create(
         DV_TRY_CUDA(cudaMemcpy(eng->db1, b1.data(), b1.size() * 4, cudaMemcpyHostToDevice));
         DV_TRY_CUDA(cudaMemcpy(eng->dW2, W2.data(), W2.size() * 4, cudaMemcpyHostToDevice));
         DV_TRY_CUDA(cudaMemcpy(eng->db2, b2.data(), b2.size() * 4, cudaMemcpyHostToDevice));
-        DV_TRY_CUDA(cudaMalloc(&eng->dX_sm,   (size_t)SM_CAP * 70 * 4));
-        DV_TRY_CUDA(cudaMalloc(&eng->dH0_sm,  (size_t)SM_CAP * 750 * 4));
-        DV_TRY_CUDA(cudaMalloc(&eng->dH1_sm,  (size_t)SM_CAP * 750 * 4));
-        DV_TRY_CUDA(cudaMalloc(&eng->dLog_sm, (size_t)SM_CAP * 3 * 4));
-        DV_TRY_CUDA(cudaMalloc(&eng->dPr_sm,  (size_t)SM_CAP * 3 * 4));
+        DV_TRY_CUDA(cudaMalloc(&eng->dX_sm,   (size_t)SM_CAP * n_in * 4));
+        DV_TRY_CUDA(cudaMalloc(&eng->dH0_sm,  (size_t)SM_CAP * n_h1 * 4));
+        DV_TRY_CUDA(cudaMalloc(&eng->dH1_sm,  (size_t)SM_CAP * n_h2 * 4));
+        DV_TRY_CUDA(cudaMalloc(&eng->dLog_sm, (size_t)SM_CAP * n_cls * 4));
+        DV_TRY_CUDA(cudaMalloc(&eng->dPr_sm,  (size_t)SM_CAP * n_cls * 4));
     }
 
     // 2. Parse and validate Inception-v3 schedule
@@ -563,7 +665,7 @@ extern "C" int bmb_dv_engine_create(
         }
         if (ops.size() < 6 || max_id <= 0
             || ops[0].kind != "CONV" || ops[0].out_id != 1 || ops[0].in_ids[0] != 0
-            || ops[0].widx != 0 || ops[0].sh != 2 || ops[0].sw != 2 || ops[0].same != 0
+            || ops[0].widx != 0
             || ops[1].kind != "CONV" || ops[1].in_ids[0] != ops[0].out_id || ops[1].widx <= 0
             || ops[2].kind != "CONV" || ops[2].in_ids[0] != ops[1].out_id || ops[2].widx <= 0
             || ops[3].kind != "MAXPOOL" || ops[3].in_ids[0] != ops[2].out_id) {
@@ -603,15 +705,21 @@ extern "C" int bmb_dv_engine_create(
         }
     }
 
-    // 3. Load and validate folded Conv2D+BN weights + FC head
-    // Only layer 0 uses FP16 weights; layers >= 1 use FP8 weights directly (saves ~44 MiB VRAM).
+    // 3. Load folded Conv2D+BN weights, infer shapes (to discover GAP channel count), then load FC head
+    std::vector<Shape> shapes(max_id + 1, {0, 0, 0});
+    int gap_c = 0;
     {
         FILE* wf = fopen(inc_weights_path, "rb");
         if (!wf) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
+        auto fail_wf = [&]() -> int {
+            fclose(wf);
+            bmb_dv_engine_destroy(eng);
+            return (int)cudaErrorInvalidValue;
+        };
         char magic[4]; uint32_t n_conv = 0;
         if (fread(magic, 1, 4, wf) != 4 || memcmp(magic, "DV11", 4) != 0
             || fread(&n_conv, 4, 1, wf) != 1 || n_conv == 0 || n_conv > 256) {
-            fclose(wf); bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue;
+            return fail_wf();
         }
         eng->weights.resize(n_conv);
         for (uint32_t i = 0; i < n_conv; ++i) {
@@ -619,7 +727,7 @@ extern "C" int bmb_dv_engine_create(
             if (fread(dims, 4, 4, wf) != 4
                 || dims[0] == 0 || dims[0] > 4096 || dims[1] == 0 || dims[1] > 16
                 || dims[2] == 0 || dims[2] > 16 || dims[3] == 0 || dims[3] > 4096) {
-                fclose(wf); bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue;
+                return fail_wf();
             }
             auto& w = eng->weights[i];
             w.co = (int)dims[0]; w.kh = (int)dims[1]; w.kw = (int)dims[2]; w.ci = (int)dims[3];
@@ -631,11 +739,11 @@ extern "C" int bmb_dv_engine_create(
                                + (size_t)dims[0] * 2;
             size_t w_tmp_bytes = nw * 4 + (size_t)dims[0] * 4;
             if (!check_peak_dev_bytes(w_dev_bytes + w_tmp_bytes) || !reserve_dev_bytes(w_dev_bytes)) {
-                fclose(wf); bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue;
+                return fail_wf();
             }
             std::vector<float> hW(nw), hb(dims[0]);
             if (fread(hW.data(), 4, nw, wf) != nw || fread(hb.data(), 4, dims[0], wf) != dims[0]) {
-                fclose(wf); bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue;
+                return fail_wf();
             }
             float max_w = 1e-6f;
             for (float v : hW) max_w = fmaxf(max_w, fabsf(v));
@@ -665,9 +773,50 @@ extern "C" int bmb_dv_engine_create(
                 fclose(wf); bmb_dv_engine_destroy(eng); return (int)ce;
             }
         }
-        std::vector<float> h_fcW(3 * 2048), h_fcb(3);
-        if (fread(h_fcW.data(), 4, h_fcW.size(), wf) != h_fcW.size() || fread(h_fcb.data(), 4, h_fcb.size(), wf) != h_fcb.size()) {
-            fclose(wf); bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue;
+
+        // 4. Shape inference + validation
+        shapes[0] = {eng->img_h, eng->img_w, eng->img_c};
+        for (size_t oi = 0; oi < ops.size(); ++oi) {
+            const auto& op = ops[oi];
+            if (op.kind == "CONV") {
+                if (op.widx < 0 || (size_t)op.widx >= eng->weights.size()) return fail_wf();
+                auto s = shapes[op.in_ids[0]]; auto& w = eng->weights[op.widx];
+                if (s.H <= 0 || s.W <= 0 || s.C != w.ci) return fail_wf();
+                int Ho, Wo, pT, pL; out_hw_pad(s.H, s.W, w.kh, w.kw, op.sh, op.sw, op.same, Ho, Wo, pT, pL);
+                if (Ho <= 0 || Wo <= 0) return fail_wf();
+                shapes[op.out_id] = {Ho, Wo, w.co};
+            } else if (op.kind == "MAXPOOL" || op.kind == "AVGPOOL") {
+                auto s = shapes[op.in_ids[0]]; int Ho, Wo, pT, pL;
+                if (s.H <= 0 || s.W <= 0 || s.C <= 0) return fail_wf();
+                out_hw_pad(s.H, s.W, op.kh, op.kw, op.sh, op.sw, op.same, Ho, Wo, pT, pL);
+                if (Ho <= 0 || Wo <= 0) return fail_wf();
+                shapes[op.out_id] = {Ho, Wo, s.C};
+            } else if (op.kind == "CONCAT") {
+                auto s0 = shapes[op.in_ids[0]]; int cs = 0;
+                if (s0.H <= 0 || s0.W <= 0) return fail_wf();
+                for (int id : op.in_ids) {
+                    if (shapes[id].H != s0.H || shapes[id].W != s0.W || shapes[id].C <= 0) return fail_wf();
+                    cs += shapes[id].C;
+                }
+                shapes[op.out_id] = {s0.H, s0.W, cs};
+            } else if (op.kind == "GAP") {
+                auto s = shapes[op.in_ids[0]];
+                if (s.H <= 0 || s.W <= 0 || s.C <= 0 || s.C > 8192) return fail_wf();
+                gap_c = s.C;
+                shapes[op.out_id] = {1, 1, s.C};
+            } else if (op.kind == "FC") {
+                if (gap_c <= 0) return fail_wf();
+                shapes[op.out_id] = {1, 1, eng->n_classes};
+            }
+        }
+        if (gap_c <= 0 || eng->weights[0].ci != eng->img_c || shapes[1].H <= 0 || shapes[1].W <= 0) {
+            return fail_wf();
+        }
+        std::vector<float> h_fcW((size_t)eng->n_classes * (size_t)gap_c), h_fcb((size_t)eng->n_classes);
+        if (fread(h_fcW.data(), 4, h_fcW.size(), wf) != h_fcW.size()
+            || fread(h_fcb.data(), 4, h_fcb.size(), wf) != h_fcb.size()
+            || fgetc(wf) != EOF) {
+            return fail_wf();
         }
         fclose(wf);
         if (!reserve_dev_bytes((h_fcW.size() + h_fcb.size()) * 4)) {
@@ -679,51 +828,7 @@ extern "C" int bmb_dv_engine_create(
         DV_TRY_CUDA(cudaMemcpy(eng->d_fcb, h_fcb.data(), h_fcb.size() * 4, cudaMemcpyHostToDevice));
     }
 
-    // 4. Shape inference + validation + zero-copy CONCAT aliasing
-    std::vector<Shape> shapes(max_id + 1, {0, 0, 0});
-    shapes[0] = {100, 221, 7};
-    for (size_t oi = 0; oi < ops.size(); ++oi) {
-        const auto& op = ops[oi];
-        if (op.kind == "CONV") {
-            if (op.widx < 0 || (size_t)op.widx >= eng->weights.size()) {
-                bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue;
-            }
-            auto s = shapes[op.in_ids[0]]; auto& w = eng->weights[op.widx];
-            if (s.H <= 0 || s.W <= 0 || s.C != w.ci) {
-                bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue;
-            }
-            int Ho, Wo, pT, pL; out_hw_pad(s.H, s.W, w.kh, w.kw, op.sh, op.sw, op.same, Ho, Wo, pT, pL);
-            if (Ho <= 0 || Wo <= 0) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
-            shapes[op.out_id] = {Ho, Wo, w.co};
-        } else if (op.kind == "MAXPOOL" || op.kind == "AVGPOOL") {
-            auto s = shapes[op.in_ids[0]]; int Ho, Wo, pT, pL;
-            if (s.H <= 0 || s.W <= 0 || s.C <= 0) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
-            out_hw_pad(s.H, s.W, op.kh, op.kw, op.sh, op.sw, op.same, Ho, Wo, pT, pL);
-            if (Ho <= 0 || Wo <= 0) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
-            shapes[op.out_id] = {Ho, Wo, s.C};
-        } else if (op.kind == "CONCAT") {
-            auto s0 = shapes[op.in_ids[0]]; int cs = 0;
-            if (s0.H <= 0 || s0.W <= 0) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
-            for (int id : op.in_ids) {
-                if (shapes[id].H != s0.H || shapes[id].W != s0.W || shapes[id].C <= 0) {
-                    bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue;
-                }
-                cs += shapes[id].C;
-            }
-            shapes[op.out_id] = {s0.H, s0.W, cs};
-        } else if (op.kind == "GAP") {
-            auto s = shapes[op.in_ids[0]];
-            if (s.H <= 0 || s.W <= 0 || s.C != 2048) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
-            shapes[op.out_id] = {1, 1, s.C};
-        } else if (op.kind == "FC") {
-            shapes[op.out_id] = {1, 1, 3};
-        }
-    }
-    if (shapes[1].H != 49 || shapes[1].W != 110 || shapes[1].C != 32
-        || eng->weights[0].co != 32 || eng->weights[0].kh != 3
-        || eng->weights[0].kw != 3 || eng->weights[0].ci != 7) {
-        bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue;
-    }
+    // Zero-copy CONCAT aliasing
     std::vector<Alias> alias(max_id + 1);
     std::vector<bool> concat_aliased(max_id + 1, false);
     for (int i = 0; i <= max_id; ++i) alias[i] = {i, 0, shapes[i].C};
@@ -755,7 +860,7 @@ extern "C" int bmb_dv_engine_create(
             if (al_in.c_off != 0 || al_in.root_C != shapes[in_id].C) {
                 bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue;
             }
-            if (op.kind == "GAP" && shapes[in_id].C != 2048) {
+            if (op.kind == "GAP" && shapes[in_id].C != gap_c) {
                 bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue;
             }
         }
@@ -845,15 +950,17 @@ extern "C" int bmb_dv_engine_create(
             }
         }
 
-        const size_t pinned_staging_bytes = 2ULL * ((size_t)BATCH * IMG_BYTES + (size_t)BATCH * 3 * 4);
-        const size_t d_u8_bytes = eng->zero_copy_u8 ? 0ULL : (size_t)BATCH * IMG_BYTES;
+        const int Ho0 = shapes[1].H, Wo0 = shapes[1].W, C0_out = shapes[1].C;
+        const size_t K0 = (size_t)eng->weights[0].kh * (size_t)eng->weights[0].kw * (size_t)eng->weights[0].ci;
+        const size_t pinned_staging_bytes = 2ULL * ((size_t)BATCH * eng->img_bytes + (size_t)BATCH * (size_t)eng->n_classes * 4);
+        const size_t d_u8_bytes = eng->zero_copy_u8 ? 0ULL : (size_t)BATCH * eng->img_bytes;
         size_t total_act_bytes = eng->ws_bytes
             + (eng->use_fp8 ? 4ULL : 0ULL)
             + d_u8_bytes
-            + (size_t)B_STEM * 49 * 110 * 63 * 2
-            + (eng->use_fp8 ? (size_t)B_STEM * 49 * 110 * 32 * 2 : 0ULL)
+            + (size_t)B_STEM * (size_t)Ho0 * (size_t)Wo0 * K0 * 2
+            + (eng->use_fp8 ? (size_t)B_STEM * (size_t)Ho0 * (size_t)Wo0 * (size_t)C0_out * 2 : 0ULL)
             + max_col_bytes
-            + (size_t)BATCH * 3 * 4
+            + (size_t)BATCH * (size_t)eng->n_classes * 4
             + pinned_staging_bytes;
         bool overflow = false;
         for (const auto& sl : pool_slots) {
@@ -890,18 +997,26 @@ extern "C" int bmb_dv_engine_create(
     }
 
     // Allocate device buffers + pinned host slots + cuBLASLt plans + CUDA Graph(s)
+    const int Ho0 = shapes[1].H, Wo0 = shapes[1].W, C0_out = shapes[1].C;
+    const size_t K0 = (size_t)eng->weights[0].kh * (size_t)eng->weights[0].kw * (size_t)eng->weights[0].ci;
+    int Ho0_chk = 0, Wo0_chk = 0, padT0 = 0, padL0 = 0;
+    out_hw_pad(eng->img_h, eng->img_w, eng->weights[0].kh, eng->weights[0].kw,
+               ops[0].sh, ops[0].sw, ops[0].same, Ho0_chk, Wo0_chk, padT0, padL0);
+    if (Ho0_chk != Ho0 || Wo0_chk != Wo0) {
+        bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue;
+    }
     DV_TRY_LT(cublasLtCreate(&eng->lt));
     DV_TRY_CUDA(cudaMalloc(&eng->d_ws, eng->ws_bytes));
     if (eng->use_fp8) {
         float one_f = 1.0f;
         DV_TRY_CUDA(cudaMalloc(&eng->d_one, 4));
         DV_TRY_CUDA(cudaMemcpy(eng->d_one, &one_f, 4, cudaMemcpyHostToDevice));
-        DV_TRY_CUDA(cudaMalloc(&eng->d_buf1_16, (size_t)B_STEM * 49 * 110 * 32 * 2));
+        DV_TRY_CUDA(cudaMalloc(&eng->d_buf1_16, (size_t)B_STEM * (size_t)Ho0 * (size_t)Wo0 * (size_t)C0_out * 2));
     }
     if (!eng->zero_copy_u8) {
-        DV_TRY_CUDA(cudaMalloc(&eng->d_u8, (size_t)BATCH * IMG_BYTES));
+        DV_TRY_CUDA(cudaMalloc(&eng->d_u8, (size_t)BATCH * eng->img_bytes));
     }
-    DV_TRY_CUDA(cudaMalloc(&eng->d_col16_stem, (size_t)B_STEM * 49 * 110 * 63 * 2));
+    DV_TRY_CUDA(cudaMalloc(&eng->d_col16_stem, (size_t)B_STEM * (size_t)Ho0 * (size_t)Wo0 * K0 * 2));
     eng->pool_ptrs.assign(pool_slots.size(), nullptr);
     for (size_t si = 0; si < pool_slots.size(); ++si) {
         DV_TRY_CUDA(cudaMalloc(&eng->pool_ptrs[si], pool_slots[si].bytes));
@@ -918,20 +1033,20 @@ extern "C" int bmb_dv_engine_create(
         if (eng->use_fp8) DV_TRY_CUDA(cudaMalloc(&eng->d_col8, max_col_bytes));
         else DV_TRY_CUDA(cudaMalloc(&eng->d_col16, max_col_bytes));
     }
-    DV_TRY_CUDA(cudaMalloc(&eng->d_probs, (size_t)BATCH * 3 * 4));
+    DV_TRY_CUDA(cudaMalloc(&eng->d_probs, (size_t)BATCH * (size_t)eng->n_classes * 4));
     DV_TRY_CUDA(cudaStreamCreateWithFlags(&eng->stream, cudaStreamNonBlocking));
 
     for (int s = 0; s < 2; ++s) {
-        DV_TRY_CUDA(cudaMallocHost(&eng->h_imgs[s], (size_t)BATCH * IMG_BYTES));
-        DV_TRY_CUDA(cudaMallocHost(&eng->h_probs[s], (size_t)BATCH * 3 * 4));
+        DV_TRY_CUDA(cudaMallocHost(&eng->h_imgs[s], (size_t)BATCH * eng->img_bytes));
+        DV_TRY_CUDA(cudaMallocHost(&eng->h_probs[s], (size_t)BATCH * (size_t)eng->n_classes * 4));
         DV_TRY_CUDA(cudaEventCreateWithFlags(&eng->done_ev[s], cudaEventDisableTiming));
-        memset(eng->h_imgs[s], 0, (size_t)BATCH * IMG_BYTES);
+        memset(eng->h_imgs[s], 0, (size_t)BATCH * eng->img_bytes);
     }
 
-    // Small Model exact FP32 cuBLASLt descriptors (col-major Y^T[M, N] = W^T[M, K] * X^T[K, N] + b)
-    {
-        const int sm_K[3] = {70, 750, 750};
-        const int sm_M[3] = {750, 750, 3};
+    // Optional Small Model exact FP32 cuBLASLt descriptors (col-major Y^T[M, N] = W^T[M, K] * X^T[K, N] + b)
+    if (eng->has_small_model) {
+        const int sm_K[3] = {eng->sm_in, eng->sm_h1, eng->sm_h2};
+        const int sm_M[3] = {eng->sm_h1, eng->sm_h2, eng->n_classes};
         float* sm_b[3] = {eng->db0, eng->db1, eng->db2};
         for (int l = 0; l < 3; ++l) {
             DV_TRY_LT(cublasLtMatmulDescCreate(&eng->sm_op[l], CUBLAS_COMPUTE_32F, CUDA_R_32F));
@@ -1054,13 +1169,17 @@ extern "C" int bmb_dv_engine_create(
 
     auto enqueue_graph = [&](cudaStream_t st, const uint8_t* u8_in) -> cublasStatus_t {
         float alpha = 1.0f, beta = 0.0f;
+        const auto& w0 = eng->weights[0];
+        const auto& op0 = ops[0];
         if (eng->use_fp8) {
             for (int b0 = 0; b0 < BATCH; b0 += B_STEM) {
-                dv_im2col_u8_to_f16_conv0<<<(B_STEM * 49 * 110 + 7) / 8, 256, 0, st>>>(u8_in + (size_t)b0 * IMG_BYTES, eng->d_col16_stem, B_STEM);
+                dv_im2col_u8_to_f16_conv0<<<(B_STEM * Ho0 * Wo0 + 7) / 8, 256, 0, st>>>(
+                    u8_in + (size_t)b0 * eng->img_bytes, eng->d_col16_stem, B_STEM,
+                    eng->img_h, eng->img_w, eng->img_c, Ho0, Wo0, w0.kh, w0.kw, op0.sh, op0.sw, padT0, padL0);
                 cublasStatus_t s = cublasLtMatmul(eng->lt, eng->plans[0].opDesc, &alpha, eng->weights[0].dW16, eng->plans[0].aDesc, eng->d_col16_stem, eng->plans[0].bDesc,
                                                   &beta, eng->d_buf1_16, eng->plans[0].cDesc, eng->d_buf1_16, eng->plans[0].dDesc, &eng->plans[0].algo, eng->d_ws, eng->ws_bytes, st);
                 if (s != CUBLAS_STATUS_SUCCESS) return s;
-                size_t n1 = (size_t)B_STEM * 49 * 110 * 32;
+                size_t n1 = (size_t)B_STEM * (size_t)Ho0 * (size_t)Wo0 * (size_t)C0_out;
                 dv_f16_to_fp8_scaled<<<(n1 + 255) / 256, 256, 0, st>>>(eng->d_buf1_16, eng->bufs8[1], n1, 1.0f);
                 for (size_t oi = 1; oi <= 2; ++oi) {
                     const auto& op = ops[oi]; auto si = shapes[op.in_ids[0]]; auto& w = eng->weights[op.widx];
@@ -1099,12 +1218,14 @@ extern "C" int bmb_dv_engine_create(
                     dv_pool_nhwc_fp8_strided<<<(BATCH * Ho * Wo + 7) / 8, 256, 0, st>>>(eng->bufs8[al_in.root_id] + al_in.c_off, eng->bufs8[al_out.root_id], BATCH, si.H, si.W, si.C, Ho, Wo, op.kh, op.kw, op.sh, op.sw, pT, pL, al_out.root_C, al_out.c_off, op.kind == "MAXPOOL");
                 } else if (op.kind == "GAP") {
                     auto si = shapes[op.in_ids[0]]; auto al_in = alias[op.in_ids[0]];
-                    dv_gap_fc_softmax_fp8<<<BATCH, 256, 0, st>>>(eng->bufs8[al_in.root_id], eng->d_fcW, eng->d_fcb, eng->d_probs, BATCH, si.H * si.W, si.C);
+                    dv_gap_fc_softmax_fp8<<<BATCH, 256, 0, st>>>(eng->bufs8[al_in.root_id], eng->d_fcW, eng->d_fcb, eng->d_probs, BATCH, si.H * si.W, si.C, eng->n_classes);
                 }
             }
         } else {
             for (int b0 = 0; b0 < BATCH; b0 += B_STEM) {
-                dv_im2col_u8_to_f16_conv0<<<(B_STEM * 49 * 110 + 7) / 8, 256, 0, st>>>(u8_in + (size_t)b0 * IMG_BYTES, eng->d_col16_stem, B_STEM);
+                dv_im2col_u8_to_f16_conv0<<<(B_STEM * Ho0 * Wo0 + 7) / 8, 256, 0, st>>>(
+                    u8_in + (size_t)b0 * eng->img_bytes, eng->d_col16_stem, B_STEM,
+                    eng->img_h, eng->img_w, eng->img_c, Ho0, Wo0, w0.kh, w0.kw, op0.sh, op0.sw, padT0, padL0);
                 cublasStatus_t s = cublasLtMatmul(eng->lt, eng->plans[0].opDesc, &alpha, eng->weights[0].dW16, eng->plans[0].aDesc, eng->d_col16_stem, eng->plans[0].bDesc,
                                                   &beta, eng->bufs16[1], eng->plans[0].cDesc, eng->bufs16[1], eng->plans[0].dDesc, &eng->plans[0].algo, eng->d_ws, eng->ws_bytes, st);
                 if (s != CUBLAS_STATUS_SUCCESS) return s;
@@ -1145,19 +1266,19 @@ extern "C" int bmb_dv_engine_create(
                     dv_pool_nhwc_f16_strided<<<(BATCH * Ho * Wo + 7) / 8, 256, 0, st>>>(eng->bufs16[al_in.root_id] + al_in.c_off, eng->bufs16[al_out.root_id], BATCH, si.H, si.W, si.C, Ho, Wo, op.kh, op.kw, op.sh, op.sw, pT, pL, al_out.root_C, al_out.c_off, op.kind == "MAXPOOL");
                 } else if (op.kind == "GAP") {
                     auto si = shapes[op.in_ids[0]]; auto al_in = alias[op.in_ids[0]];
-                    dv_gap_fc_softmax_f16<<<BATCH, 256, 0, st>>>(eng->bufs16[al_in.root_id], eng->d_fcW, eng->d_fcb, eng->d_probs, BATCH, si.H * si.W, si.C);
+                    dv_gap_fc_softmax_f16<<<BATCH, 256, 0, st>>>(eng->bufs16[al_in.root_id], eng->d_fcW, eng->d_fcb, eng->d_probs, BATCH, si.H * si.W, si.C, eng->n_classes);
                 }
             }
         }
         return CUBLAS_STATUS_SUCCESS;
     };
 
-    fprintf(stderr, "[dv-infer] sm_%d%d %s CUDA Graph (batch=%d, pool=%zu slots, %.1f MiB / 512 MiB budget)\n",
-            cc_major, cc_minor, eng->use_fp8 ? "FP8-E4M3" : "FP16", BATCH, pool_slots.size(),
+    fprintf(stderr, "[dv-infer] sm_%d%d %s CUDA Graph (shape=%dx%dx%d, classes=%d, batch=%d, pool=%zu slots, %.1f MiB / 512 MiB budget)\n",
+            cc_major, cc_minor, eng->use_fp8 ? "FP8-E4M3" : "FP16", eng->img_h, eng->img_w, eng->img_c, eng->n_classes, BATCH, pool_slots.size(),
             (double)dev_alloc_bytes / (1024.0 * 1024.0));
 
     if (!eng->zero_copy_u8) {
-        DV_TRY_CUDA(cudaMemset(eng->d_u8, 0, (size_t)BATCH * IMG_BYTES));
+        DV_TRY_CUDA(cudaMemset(eng->d_u8, 0, (size_t)BATCH * eng->img_bytes));
     }
     const uint8_t* warm_in = eng->zero_copy_u8 ? eng->h_imgs[0] : eng->d_u8;
     DV_TRY_LT(enqueue_graph(eng->stream, warm_in));
@@ -1178,6 +1299,15 @@ extern "C" int bmb_dv_engine_create(
     return 0;
 }
 
+extern "C" int bmb_dv_engine_create(
+    const char* sm_weights_path, const char* inc_weights_path,
+    const char* schedule_path, int batch_size, bmb_dv_engine* out
+) {
+    if (!sm_weights_path) return (int)cudaErrorInvalidValue;
+    const bmb_dv_model_spec wgs = {100, 221, 7, 3, 70, 750, 750};
+    return bmb_dv_engine_create_ex(sm_weights_path, inc_weights_path, schedule_path, &wgs, batch_size, out);
+}
+
 extern "C" int bmb_dv_engine_batch_size(bmb_dv_engine eng) {
     return eng ? eng->batch_size : 0;
 }
@@ -1187,10 +1317,11 @@ extern "C" int bmb_dv_engine_is_fp8(bmb_dv_engine eng) {
 }
 
 extern "C" int bmb_dv_small_model_batch(bmb_dv_engine eng, const float* feats, uint32_t n, float* out_probs) {
+    if (!eng || !eng->has_small_model) return (int)cudaErrorInvalidValue;
     if (n == 0) return 0;
-    if (!eng || !feats || !out_probs) return (int)cudaErrorInvalidValue;
-    const int sm_K[3] = {70, 750, 750};
-    const int sm_M[3] = {750, 750, 3};
+    if (!feats || !out_probs) return (int)cudaErrorInvalidValue;
+    const int sm_K[3] = {eng->sm_in, eng->sm_h1, eng->sm_h2};
+    const int sm_M[3] = {eng->sm_h1, eng->sm_h2, eng->n_classes};
     float* sm_W[3] = {eng->dW0, eng->dW1, eng->dW2};
     float* sm_X[3] = {eng->dX_sm, eng->dH0_sm, eng->dH1_sm};
     float* sm_Y[3] = {eng->dH0_sm, eng->dH1_sm, eng->dLog_sm};
@@ -1198,7 +1329,7 @@ extern "C" int bmb_dv_small_model_batch(bmb_dv_engine eng, const float* feats, u
 
     for (uint32_t base = 0; base < n; base += (uint32_t)SM_CAP) {
         uint32_t cur = std::min((uint32_t)SM_CAP, n - base);
-        cudaError_t e = cudaMemcpyAsync(eng->dX_sm, feats + (size_t)base * 70, (size_t)cur * 70 * 4, cudaMemcpyHostToDevice, eng->stream);
+        cudaError_t e = cudaMemcpyAsync(eng->dX_sm, feats + (size_t)base * (size_t)eng->sm_in, (size_t)cur * (size_t)eng->sm_in * 4, cudaMemcpyHostToDevice, eng->stream);
         if (e != cudaSuccess) return (int)e;
         bool full = (cur == (uint32_t)SM_CAP);
         for (int l = 0; l < 3; ++l) {
@@ -1221,10 +1352,10 @@ extern "C" int bmb_dv_small_model_batch(bmb_dv_engine eng, const float* feats, u
             }
             if (s != CUBLAS_STATUS_SUCCESS) return 10000 + (int)s;
         }
-        dv_softmax3_kernel<<<(cur + 255) / 256, 256, 0, eng->stream>>>(eng->dLog_sm, eng->dPr_sm, (int)cur);
+        dv_softmax_kernel<<<(cur + 255) / 256, 256, 0, eng->stream>>>(eng->dLog_sm, eng->dPr_sm, (int)cur, eng->n_classes);
         e = cudaGetLastError();
         if (e != cudaSuccess) return (int)e;
-        e = cudaMemcpyAsync(out_probs + (size_t)base * 3, eng->dPr_sm, (size_t)cur * 3 * 4, cudaMemcpyDeviceToHost, eng->stream);
+        e = cudaMemcpyAsync(out_probs + (size_t)base * (size_t)eng->n_classes, eng->dPr_sm, (size_t)cur * (size_t)eng->n_classes * 4, cudaMemcpyDeviceToHost, eng->stream);
         if (e != cudaSuccess) return (int)e;
     }
     cudaError_t e = cudaStreamSynchronize(eng->stream);
@@ -1233,7 +1364,7 @@ extern "C" int bmb_dv_small_model_batch(bmb_dv_engine eng, const float* feats, u
 
 extern "C" int bmb_dv_inception_submit(bmb_dv_engine eng, int slot, const uint8_t* u8_imgs) {
     if (!eng || !u8_imgs || slot < 0 || slot > 1) return (int)cudaErrorInvalidValue;
-    const size_t bytes = (size_t)eng->batch_size * IMG_BYTES;
+    const size_t bytes = (size_t)eng->batch_size * eng->img_bytes;
     memcpy(eng->h_imgs[slot], u8_imgs, bytes);
     cudaError_t e = cudaSuccess;
     if (!eng->zero_copy_u8) {
@@ -1243,7 +1374,7 @@ extern "C" int bmb_dv_inception_submit(bmb_dv_engine eng, int slot, const uint8_
     cudaGraphExec_t ge = eng->zero_copy_u8 ? eng->graph_exec[slot] : eng->graph_exec[0];
     e = cudaGraphLaunch(ge, eng->stream);
     if (e != cudaSuccess) return (int)e;
-    e = cudaMemcpyAsync(eng->h_probs[slot], eng->d_probs, (size_t)eng->batch_size * 3 * 4, cudaMemcpyDeviceToHost, eng->stream);
+    e = cudaMemcpyAsync(eng->h_probs[slot], eng->d_probs, (size_t)eng->batch_size * (size_t)eng->n_classes * 4, cudaMemcpyDeviceToHost, eng->stream);
     if (e != cudaSuccess) return (int)e;
     e = cudaEventRecord(eng->done_ev[slot], eng->stream);
     return (int)e;
@@ -1253,6 +1384,6 @@ extern "C" int bmb_dv_inception_sync(bmb_dv_engine eng, int slot, float* out_pro
     if (!eng || !out_probs || slot < 0 || slot > 1) return (int)cudaErrorInvalidValue;
     cudaError_t e = cudaEventSynchronize(eng->done_ev[slot]);
     if (e != cudaSuccess) return (int)e;
-    memcpy(out_probs, eng->h_probs[slot], (size_t)eng->batch_size * 3 * 4);
+    memcpy(out_probs, eng->h_probs[slot], (size_t)eng->batch_size * (size_t)eng->n_classes * 4);
     return 0;
 }

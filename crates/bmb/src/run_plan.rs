@@ -280,6 +280,7 @@ pub(crate) fn deepvariant(
 ) -> Result<Option<ExitCode>, Error> {
     use crate::run_summary::readable_file;
     run.inputs(cfg.fastq1.iter().chain(&cfg.fastq2).chain([&cfg.ref_fasta]));
+    run.inputs(cfg.targets.iter());
     run.inputs(cfg.index_cache.iter().filter(|path| path.exists()));
     crate::pipeline::check_identifier("--sample", &cfg.sample).map_err(Error::input)?;
     crate::pipeline::check_identifier("--prefix", prefix).map_err(Error::input)?;
@@ -288,6 +289,10 @@ pub(crate) fn deepvariant(
     }
     for path in cfg.fastq1.iter().chain(&cfg.fastq2).chain([&cfg.ref_fasta]) {
         readable_file(path).map_err(Error::input)?;
+    }
+    if let Some(targets_path) = &cfg.targets {
+        readable_file(targets_path).map_err(Error::input)?;
+        bmb_dv::bed::TargetBed::from_file(targets_path).map_err(Error::input)?;
     }
     check_output_path(outdir)?;
     let fai = with_suffix(&cfg.ref_fasta, ".fai");
@@ -320,10 +325,15 @@ pub(crate) fn deepvariant(
             )
         })?;
     run.execution.planned = Some(device.backend);
-    let models =
-        bmb_dv::ModelPaths::resolve(cfg.model_dir.as_deref()).map_err(Error::environment)?;
-    let model_files = [&models.sm_weights, &models.inc_weights, &models.schedule];
-    run.inputs(model_files);
+    let models = bmb_dv::ModelPaths::resolve_for_mode(cfg.model_dir.as_deref(), cfg.wes)
+        .map_err(Error::environment)?;
+    let mut model_files: Vec<&PathBuf> = Vec::with_capacity(3);
+    if let Some(sm) = &models.sm_weights {
+        model_files.push(sm);
+    }
+    model_files.push(&models.inc_weights);
+    model_files.push(&models.schedule);
+    run.inputs(model_files.iter().copied());
     for path in model_files {
         readable_file(path).map_err(Error::environment)?;
     }
@@ -331,6 +341,12 @@ pub(crate) fn deepvariant(
         let mut tbi = cfg.out_vcf.as_os_str().to_owned();
         tbi.push(".tbi");
         let mut outputs = vec![cfg.out_vcf.clone(), tbi.into()];
+        if let Some(gvcf) = &cfg.out_gvcf {
+            let mut gvcf_tbi = gvcf.as_os_str().to_owned();
+            gvcf_tbi.push(".tbi");
+            outputs.push(gvcf.clone());
+            outputs.push(gvcf_tbi.into());
+        }
         if cfg.keep_spill {
             outputs.push(cfg.spill_dir.clone());
         }

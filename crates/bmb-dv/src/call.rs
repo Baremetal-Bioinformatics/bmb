@@ -15,10 +15,23 @@ use bmb_io::htsjdk_index::write_tbi_htsjdk_vcf;
 use rayon::prelude::*;
 
 use crate::align::ContigManifest;
+use crate::bed::TargetBed;
+use crate::gvcf::{
+    EmittedVariant, write_gvcf_contig, write_gvcf_header, write_gvcf_nonref_pl_tail,
+};
 use crate::prep::{
     AltAllele, CompactRead, Example, PreparedContig, READ_LOOKBACK, Site, indel_allele_anchor,
     prepare_contig, unpack_base_ascii, unpack_bq,
 };
+
+/// Multiallelic probability fusion rule (`postprocess_variants.py` `--multiallelic_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiallelicMode {
+    /// DeepVariant 1.10.0 WGS default (`product` across all surviving CVOs).
+    Product,
+    /// DeepVariant 1.10.0 WES default (`min` across CVOs matching each genotype's allele pair).
+    Min,
+}
 
 #[derive(Debug, Clone)]
 pub struct Pass2Stats {
@@ -365,10 +378,79 @@ fn simplify_alleles(ref_s: &mut Vec<u8>, alts: &mut [Vec<u8>]) {
     }
 }
 
+/// Fuse surviving multiallelic CVO probability distributions into diploid genotype
+/// probabilities in standard VCF 4.2 ordering `(g1, g2)` with `0 <= g1 <= g2 <= kept.len()`.
+fn fuse_multiallelic_probs(
+    surv: &[&Example],
+    kept: &[usize],
+    mode: MultiallelicMode,
+) -> (Vec<(usize, usize)>, Vec<f64>) {
+    let m = kept.len();
+    let mut gts = Vec::with_capacity((m + 1) * (m + 2) / 2);
+    let mut gprobs = Vec::with_capacity((m + 1) * (m + 2) / 2);
+    let mut psum = 0.0f64;
+    for g2 in 0..=m {
+        for g1 in 0..=g2 {
+            let orig1 = if g1 == 0 { -1 } else { kept[g1 - 1] as i32 };
+            let orig2 = if g2 == 0 { -1 } else { kept[g2 - 1] as i32 };
+            let fused = match mode {
+                MultiallelicMode::Product => {
+                    let mut prod = 1.0f64;
+                    for ex in surv {
+                        let mut ov = 0usize;
+                        if orig1 >= 0 && (orig1 == ex.a1 as i32 || orig1 == ex.a2) {
+                            ov += 1;
+                        }
+                        if orig2 >= 0 && (orig2 == ex.a1 as i32 || orig2 == ex.a2) {
+                            ov += 1;
+                        }
+                        prod *= ex.p[ov];
+                    }
+                    prod
+                }
+                MultiallelicMode::Min => {
+                    let target_ov = usize::from(orig1 >= 0) + usize::from(orig2 >= 0);
+                    let mut min_p: Option<f64> = None;
+                    for ex in surv {
+                        let mut ov = 0usize;
+                        if orig1 >= 0 && (orig1 == ex.a1 as i32 || orig1 == ex.a2) {
+                            ov += 1;
+                        }
+                        if orig2 >= 0 && (orig2 == ex.a1 as i32 || orig2 == ex.a2) {
+                            ov += 1;
+                        }
+                        if ov == target_ov {
+                            let p = ex.p[ov];
+                            min_p = Some(match min_p {
+                                Some(cur) => cur.min(p),
+                                None => p,
+                            });
+                        }
+                    }
+                    min_p.unwrap_or(0.0)
+                }
+            };
+            gts.push((g1, g2));
+            gprobs.push(fused);
+            psum += fused;
+        }
+    }
+    if psum <= 0.0 {
+        // Upstream DeepVariant normalizes an all-zero vector uniformly.
+        let unif = 1.0 / (gprobs.len().max(1) as f64);
+        gprobs.fill(unif);
+        psum = 1.0;
+    }
+    for gp in &mut gprobs {
+        *gp /= psum;
+    }
+    (gts, gprobs)
+}
+
 /// Format Phred-scaled genotype likelihoods (VCF 4.2 `PL`, min-normalized to 0).
 fn write_pl(out: &mut String, gprobs: &[f64]) {
     use std::fmt::Write as _;
-    let mut raw = [0i32; 15];
+    let mut raw = [0i32; 45];
     let n = gprobs.len().min(raw.len());
     let mut min_v = i32::MAX;
     for (i, &p) in gprobs.iter().take(n).enumerate() {
@@ -564,7 +646,8 @@ fn pass2_workers(threads: usize) -> (usize, usize) {
     (threads.saturating_sub(render).max(1), render)
 }
 
-/// Run Pass 2: overlapped per-contig CPU prep || GPU DeepVariant 1.10.0 calling -> VCF/VCF.GZ.
+/// Run Pass 2: overlapped per-contig CPU prep || GPU DeepVariant 1.10.0 calling -> VCF/VCF.GZ
+/// (and optional gVCF `.g.vcf.gz` + `.tbi`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_pass2_call(
     engine: &mut DvEngine,
@@ -573,10 +656,13 @@ pub fn run_pass2_call(
     spill_dir: &Path,
     keep_spill: bool,
     out_vcf: &Path,
+    out_gvcf: Option<&Path>,
     _out_lock: &OutputLock,
     sample_name: &str,
     threads: usize,
     pcr_filter: bool,
+    targets: Option<&TargetBed>,
+    multiallelic_mode: MultiallelicMode,
 ) -> io::Result<Pass2Stats> {
     let t_call0 = Instant::now();
     let batch = engine.batch_size();
@@ -602,20 +688,38 @@ pub fn run_pass2_call(
     let pid = std::process::id();
     let stage_vcf = PathBuf::from(format!("{}.tmp.{pid}", out_vcf.display()));
     let stage_tbi = PathBuf::from(format!("{}.tbi.tmp.{pid}", out_vcf.display()));
+    let gvcf_stage = match out_gvcf {
+        Some(gvcf_path) => {
+            if let Some(parent) = gvcf_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let g_bgzf = gvcf_path
+                .to_str()
+                .is_some_and(|s| s.ends_with(".gz") || s.ends_with(".bgz"));
+            let sg = PathBuf::from(format!("{}.tmp.{pid}", gvcf_path.display()));
+            let st = PathBuf::from(format!("{}.tbi.tmp.{pid}", gvcf_path.display()));
+            Some((gvcf_path, g_bgzf, sg, st))
+        }
+        None => None,
+    };
     struct StageGuard {
-        vcf: PathBuf,
-        tbi: PathBuf,
+        paths: Vec<PathBuf>,
     }
     impl Drop for StageGuard {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.vcf);
-            let _ = std::fs::remove_file(&self.tbi);
+            for p in &self.paths {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
-    let _guard = StageGuard {
-        vcf: stage_vcf.clone(),
-        tbi: stage_tbi.clone(),
-    };
+    let mut guarded = vec![stage_vcf.clone(), stage_tbi.clone()];
+    if let Some((_, _, sg, st)) = &gvcf_stage {
+        guarded.push(sg.clone());
+        guarded.push(st.clone());
+    }
+    let _guard = StageGuard { paths: guarded };
 
     let backend_label = engine.backend_label();
     let mut vcf = VcfOut::create_staged(&stage_vcf, is_bgzf)?;
@@ -647,6 +751,46 @@ pub fn run_pass2_call(
         ));
         vcf.write_all(hdr.as_bytes())?;
     }
+    let mut gvcf_out = match &gvcf_stage {
+        Some((_, g_bgzf, sg, _)) => {
+            let mut g = VcfOut::create_staged(sg, *g_bgzf)?;
+            let mut ghdr = String::with_capacity(4096);
+            write_gvcf_header(&mut ghdr, backend_label, manifest, sample_name, pcr_filter);
+            g.write_all(ghdr.as_bytes())?;
+            Some(g)
+        }
+        None => None,
+    };
+    let emit_gvcf = gvcf_out.is_some();
+
+    struct ContigPlanItem {
+        manifest_idx: usize,
+        target_intervals: Option<Vec<(u32, u32)>>,
+    }
+    let contig_plan: Vec<ContigPlanItem> = manifest
+        .iter()
+        .enumerate()
+        .filter_map(|(mi, m)| match targets {
+            Some(bed) => {
+                let ivs = bed.intervals_for(&m.name, m.len);
+                if ivs.is_empty() {
+                    if !keep_spill && m.n_reads > 0 {
+                        let _ = std::fs::remove_file(spill_dir.join(format!("t{}.bin", m.cid)));
+                    }
+                    None
+                } else {
+                    Some(ContigPlanItem {
+                        manifest_idx: mi,
+                        target_intervals: Some(ivs),
+                    })
+                }
+            }
+            None => Some(ContigPlanItem {
+                manifest_idx: mi,
+                target_intervals: None,
+            }),
+        })
+        .collect();
 
     let mut tot_examples = 0usize;
     let mut tot_hard = 0usize;
@@ -668,14 +812,25 @@ pub fn run_pass2_call(
         // Bounded 1-contig queue so prep runs 1 contig ahead without blowing peak RAM.
         let (tx, rx) = sync_channel::<io::Result<PreparedContig>>(1);
         let prep_handle = scope.spawn(move || {
-            for (mi, m) in manifest.iter().enumerate() {
-                if let Some(next_m) = manifest.get(mi + 1)
-                    && next_m.n_reads > 0
+            for (pi, plan_item) in contig_plan.iter().enumerate() {
+                let m = &manifest[plan_item.manifest_idx];
+                if let Some(next_item) = contig_plan.get(pi + 1)
+                    && manifest[next_item.manifest_idx].n_reads > 0
                 {
-                    bmb_mem::advise_willneed(&spill_dir.join(format!("t{}.bin", next_m.cid)));
+                    bmb_mem::advise_willneed(
+                        &spill_dir.join(format!("t{}.bin", manifest[next_item.manifest_idx].cid)),
+                    );
                 }
-                let res = prep_pool
-                    .install(|| prepare_contig(m, &primary_refs[m.cid], spill_dir, keep_spill));
+                let res = prep_pool.install(|| {
+                    prepare_contig(
+                        m,
+                        &primary_refs[m.cid],
+                        spill_dir,
+                        keep_spill,
+                        plan_item.target_intervals.as_deref(),
+                        emit_gvcf,
+                    )
+                });
                 let is_err = res.is_err();
                 if tx.send(res).is_err() || is_err {
                     break;
@@ -685,47 +840,58 @@ pub fn run_pass2_call(
 
         for item in rx {
             let mut pc = item?;
+            let refseq = &primary_refs[pc.cid];
             if pc.examples.is_empty() {
+                if let Some(gvcf_w) = gvcf_out.as_mut() {
+                    write_gvcf_contig(&pc.name, refseq, &pc.gvcf_counts, &[], &mut |chunk| {
+                        gvcf_w.write_all(chunk.as_bytes())
+                    })?;
+                }
                 continue;
             }
             let tg0 = Instant::now();
             let n_ex = pc.examples.len();
-            let refseq = &primary_refs[pc.cid];
 
-            // 1. Small Model MLP on GPU
-            let mut sm_probs = vec![0.0f32; n_ex * 3];
-            engine
-                .small_model_batch(&pc.feats, n_ex, &mut sm_probs)
-                .map_err(|e| io::Error::other(format!("GPU small model: {e}")))?;
-            pc.feats.clear();
-            pc.feats.shrink_to_fit();
+            // 1. Small Model MLP on GPU (skipped for WES / models without a Small Model)
+            let hard_idx: Vec<usize> = if engine.has_small_model() {
+                let mut sm_probs = vec![0.0f32; n_ex * 3];
+                engine
+                    .small_model_batch(&pc.feats, n_ex, &mut sm_probs)
+                    .map_err(|e| io::Error::other(format!("GPU small model: {e}")))?;
+                pc.feats.clear();
+                pc.feats.shrink_to_fit();
 
-            let mut hard_idx: Vec<usize> = Vec::with_capacity(n_ex / 3);
-            for i in 0..n_ex {
-                let p0 = f64::from(sm_probs[3 * i]);
-                let p1 = f64::from(sm_probs[3 * i + 1]);
-                let p2 = f64::from(sm_probs[3 * i + 2]);
-                pc.examples[i].p = [p0, p1, p2];
-                let pmax = p0.max(p1).max(p2).min(1.0 - 1.25e-10);
-                let gq = -10.0 * (1.0 - pmax).log10();
-                let st_i = &pc.sites[pc.examples[i].site_idx];
-                let is_multi = st_i.alts.len() > 1;
-                let vaf0 = if st_i.dp > 0 {
-                    f64::from(st_i.alts[0].stat.cnt) / f64::from(st_i.dp)
-                } else {
-                    0.0
-                };
-                let is_shadow_vaf = !is_multi
-                    && ((st_i.alts[0].kind == 0 && vaf0 < 0.12)
-                        || (st_i.alts[0].kind != 0 && vaf0 < 0.06));
-                let thresh = if pc.examples[i].is_snp_only { 20.0 } else { 28.0 };
-                let resolved = !is_multi && !is_shadow_vaf && gq >= thresh;
-                pc.examples[i].resolved_sm = resolved;
-                if !resolved {
-                    hard_idx.push(i);
+                let mut hard = Vec::with_capacity(n_ex / 3);
+                for i in 0..n_ex {
+                    let p0 = f64::from(sm_probs[3 * i]);
+                    let p1 = f64::from(sm_probs[3 * i + 1]);
+                    let p2 = f64::from(sm_probs[3 * i + 2]);
+                    pc.examples[i].p = [p0, p1, p2];
+                    let pmax = p0.max(p1).max(p2).min(1.0 - 1.25e-10);
+                    let gq = -10.0 * (1.0 - pmax).log10();
+                    let st_i = &pc.sites[pc.examples[i].site_idx];
+                    let is_multi = st_i.alts.len() > 1;
+                    let vaf0 = if st_i.dp > 0 {
+                        f64::from(st_i.alts[0].stat.cnt) / f64::from(st_i.dp)
+                    } else {
+                        0.0
+                    };
+                    let is_shadow_vaf = !is_multi
+                        && ((st_i.alts[0].kind == 0 && vaf0 < 0.12)
+                            || (st_i.alts[0].kind != 0 && vaf0 < 0.06));
+                    let thresh = if pc.examples[i].is_snp_only { 20.0 } else { 28.0 };
+                    let resolved = !is_multi && !is_shadow_vaf && gq >= thresh;
+                    pc.examples[i].resolved_sm = resolved;
+                    if !resolved {
+                        hard.push(i);
+                    }
                 }
-            }
-            drop(sm_probs);
+                hard
+            } else {
+                pc.feats.clear();
+                pc.feats.shrink_to_fit();
+                (0..n_ex).collect()
+            };
 
             // 2. Precompute binary-search read ranges for all hard examples
             let rd_ranges: Vec<(usize, usize)> = render_pool.install(|| {
@@ -824,9 +990,14 @@ pub fn run_pass2_call(
                 pc.examples[ei].p = probs;
             }
 
-            // 4. DeepVariant 1.10.0 postprocessing (`product` multiallelic fusion,
+            // 4. DeepVariant 1.10.0 postprocessing (`product` for WGS / `min` for WES,
             //    full GT:GQ:DP:AD:VAF:PL + PASS/LowQual/RefCall/NoCall parity)
             let mut out_buf = String::with_capacity(4 << 20);
+            let mut emitted_variants: Vec<EmittedVariant> = if emit_gvcf {
+                Vec::with_capacity(pc.sites.len())
+            } else {
+                Vec::new()
+            };
             let mut emitted_c = 0usize;
             for st in &pc.sites {
                 let k_alts = st.alts.len();
@@ -868,14 +1039,14 @@ pub fn run_pass2_call(
                     } else {
                         filter
                     };
+                    let ref_str = std::str::from_utf8(&ref_s).unwrap();
+                    let alt0_str = std::str::from_utf8(&alts[0]).unwrap();
                     use std::fmt::Write as _;
                     let _ = write!(
                         out_buf,
-                        "{}\t{}\t.\t{}\t{}\t{qual:.1}\t{filter}\t.\tGT:GQ:DP:AD:VAF:PL\t{gt}:{gq}:{}:{},",
+                        "{}\t{}\t.\t{ref_str}\t{alt0_str}\t{qual:.1}\t{filter}\t.\tGT:GQ:DP:AD:VAF:PL\t{gt}:{gq}:{}:{},",
                         pc.name,
                         st.pos + 1,
-                        std::str::from_utf8(&ref_s).unwrap(),
-                        std::str::from_utf8(&alts[0]).unwrap(),
                         st.dp,
                         st.ref_cnt
                     );
@@ -884,6 +1055,27 @@ pub fn run_pass2_call(
                     out_buf.push(':');
                     write_pl(&mut out_buf, &ex.p);
                     out_buf.push('\n');
+                    if emit_gvcf {
+                        let mut gline = String::with_capacity(128);
+                        let _ = write!(
+                            gline,
+                            "{}\t{}\t.\t{ref_str}\t{alt0_str},<*>\t{qual:.1}\t{filter}\t.\tGT:GQ:DP:AD:VAF:PL\t{gt}:{gq}:{}:{},{alt_cnt},0:",
+                            pc.name,
+                            st.pos + 1,
+                            st.dp,
+                            st.ref_cnt
+                        );
+                        write_vaf(&mut gline, alt_cnt, st.dp);
+                        gline.push_str(",0:");
+                        write_pl(&mut gline, &ex.p);
+                        write_gvcf_nonref_pl_tail(&mut gline, 1);
+                        gline.push('\n');
+                        emitted_variants.push(EmittedVariant {
+                            start: st.pos,
+                            end: st.pos + ref_s.len() as u32,
+                            gvcf_line: gline,
+                        });
+                    }
                     if filter == "PASS" {
                         emitted_c += 1;
                     }
@@ -914,42 +1106,12 @@ pub fn run_pass2_call(
                             kept.contains(&ex.a1) && (ex.a2 < 0 || kept.contains(&(ex.a2 as usize)))
                         })
                         .collect();
-                    let m = kept.len();
-                    let mut gts = Vec::with_capacity((m + 1) * (m + 2) / 2);
-                    let mut gprobs = Vec::with_capacity((m + 1) * (m + 2) / 2);
-                    let mut psum = 0.0f64;
-                    for g2 in 0..=m {
-                        for g1 in 0..=g2 {
-                            let orig1 = if g1 == 0 { -1 } else { kept[g1 - 1] as i32 };
-                            let orig2 = if g2 == 0 { -1 } else { kept[g2 - 1] as i32 };
-                            let mut prod = 1.0f64;
-                            for ex in &surv {
-                                let mut ov = 0usize;
-                                if orig1 >= 0 && (orig1 == ex.a1 as i32 || orig1 == ex.a2) {
-                                    ov += 1;
-                                }
-                                if orig2 >= 0 && (orig2 == ex.a1 as i32 || orig2 == ex.a2) {
-                                    ov += 1;
-                                }
-                                prod *= ex.p[ov];
-                            }
-                            gts.push((g1, g2));
-                            gprobs.push(prod);
-                            psum += prod;
-                        }
-                    }
-                    if psum <= 0.0 {
-                        // Upstream DeepVariant normalizes an all-zero product vector uniformly.
-                        let unif = 1.0 / (gprobs.len().max(1) as f64);
-                        gprobs.fill(unif);
-                        psum = 1.0;
-                    }
+                    let (gts, gprobs) = fuse_multiallelic_probs(&surv, &kept, multiallelic_mode);
                     let mut best = 0usize;
                     let mut best_p = -1.0f64;
-                    for (i, gp) in gprobs.iter_mut().enumerate() {
-                        *gp /= psum;
-                        if *gp > best_p {
-                            best_p = *gp;
+                    for (i, &gp) in gprobs.iter().enumerate() {
+                        if gp > best_p {
+                            best_p = gp;
                             best = i;
                         }
                     }
@@ -983,18 +1145,18 @@ pub fn run_pass2_call(
                     } else {
                         filter
                     };
+                    let ref_str = std::str::from_utf8(&ref_s).unwrap();
                     let alt_str: Vec<&str> = alts
                         .iter()
                         .map(|a| std::str::from_utf8(a).unwrap())
                         .collect();
+                    let alt_joined = alt_str.join(",");
                     use std::fmt::Write as _;
                     let _ = write!(
                         out_buf,
-                        "{}\t{}\t.\t{}\t{}\t{qual:.1}\t{filter}\t.\tGT:GQ:DP:AD:VAF:PL\t",
+                        "{}\t{}\t.\t{ref_str}\t{alt_joined}\t{qual:.1}\t{filter}\t.\tGT:GQ:DP:AD:VAF:PL\t",
                         pc.name,
                         st.pos + 1,
-                        std::str::from_utf8(&ref_s).unwrap(),
-                        alt_str.join(","),
                     );
                     if is_nocall {
                         out_buf.push_str("./.");
@@ -1017,6 +1179,40 @@ pub fn run_pass2_call(
                     out_buf.push(':');
                     write_pl(&mut out_buf, &gprobs);
                     out_buf.push('\n');
+                    if emit_gvcf {
+                        let mut gline = String::with_capacity(160);
+                        let _ = write!(
+                            gline,
+                            "{}\t{}\t.\t{ref_str}\t{alt_joined},<*>\t{qual:.1}\t{filter}\t.\tGT:GQ:DP:AD:VAF:PL\t",
+                            pc.name,
+                            st.pos + 1,
+                        );
+                        if is_nocall {
+                            gline.push_str("./.");
+                        } else if filter == "RefCall" {
+                            gline.push_str("0/0");
+                        } else {
+                            let _ = write!(gline, "{}/{}", gts[best].0, gts[best].1);
+                        }
+                        let _ = write!(gline, ":{gq}:{}:{}", st.dp, st.ref_cnt);
+                        for &idx in &kept {
+                            let _ = write!(gline, ",{}", st.alts[idx].stat.cnt);
+                        }
+                        gline.push_str(",0:");
+                        for &idx in &kept {
+                            write_vaf(&mut gline, st.alts[idx].stat.cnt, st.dp);
+                            gline.push(',');
+                        }
+                        gline.push_str("0:");
+                        write_pl(&mut gline, &gprobs);
+                        write_gvcf_nonref_pl_tail(&mut gline, kept.len());
+                        gline.push('\n');
+                        emitted_variants.push(EmittedVariant {
+                            start: st.pos,
+                            end: st.pos + ref_s.len() as u32,
+                            gvcf_line: gline,
+                        });
+                    }
                     if filter == "PASS" {
                         emitted_c += 1;
                     }
@@ -1028,6 +1224,15 @@ pub fn run_pass2_call(
             }
             if !out_buf.is_empty() {
                 vcf.write_all(out_buf.as_bytes())?;
+            }
+            if let Some(gvcf_w) = gvcf_out.as_mut() {
+                write_gvcf_contig(
+                    &pc.name,
+                    refseq,
+                    &pc.gvcf_counts,
+                    &emitted_variants,
+                    &mut |chunk| gvcf_w.write_all(chunk.as_bytes()),
+                )?;
             }
 
             if let Some(start) = post_start {
@@ -1062,6 +1267,16 @@ pub fn run_pass2_call(
         publish_vcf_pair(&stage_vcf, out_vcf, Some((&stage_tbi, &tbi_path)))?;
     } else {
         publish_vcf_pair(&stage_vcf, out_vcf, None)?;
+    }
+    if let (Some(gvcf_w), Some((gvcf_path, g_bgzf, sg, st))) = (gvcf_out, gvcf_stage) {
+        gvcf_w.finish()?;
+        if g_bgzf {
+            write_tbi_htsjdk_vcf(&sg, &st)?;
+            let g_tbi = PathBuf::from(format!("{}.tbi", gvcf_path.display()));
+            publish_vcf_pair(&sg, gvcf_path, Some((&st, &g_tbi)))?;
+        } else {
+            publish_vcf_pair(&sg, gvcf_path, None)?;
+        }
     }
     let wall_s = t_call0.elapsed().as_secs_f64();
     eprintln!(
@@ -1407,5 +1622,72 @@ mod tests {
         assert!(err5.is_err());
         assert_eq!(std::fs::read(&rb_vcf).unwrap(), b"PRIOR_VCF");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiallelic_fusion_matches_upstream_min_and_product() {
+        let mk = |a1: usize, a2: i32, p: [f64; 3]| Example {
+            site_idx: 0,
+            a1,
+            a2,
+            is_snp_only: true,
+            p,
+            resolved_sm: false,
+        };
+        // 2-alt site: alt0 (0), alt1 (1), pair (0, 1)
+        let e0 = mk(0, -1, [0.10, 0.70, 0.20]);
+        let e1 = mk(1, -1, [0.05, 0.80, 0.15]);
+        let e01 = mk(0, 1, [0.02, 0.08, 0.90]);
+        let surv = [&e0, &e1, &e01];
+        let kept = [0usize, 1];
+
+        // Min mode (upstream `postprocess_variants.py` `convert_call_variants_outputs_to_probs_dict`):
+        // (0,0): min(0.10, 0.05, 0.02) = 0.02
+        // (0,1): min(0.70, 0.08)       = 0.08
+        // (1,1): min(0.20, 0.90)       = 0.20
+        // (0,2): min(0.80, 0.08)       = 0.08
+        // (1,2): min(0.90)             = 0.90
+        // (2,2): min(0.15, 0.90)       = 0.15
+        let (gts_min, probs_min) = fuse_multiallelic_probs(&surv, &kept, MultiallelicMode::Min);
+        assert_eq!(gts_min, vec![(0, 0), (0, 1), (1, 1), (0, 2), (1, 2), (2, 2)]);
+        let raw_min = [0.02, 0.08, 0.20, 0.08, 0.90, 0.15];
+        let sum_min: f64 = raw_min.iter().sum();
+        for (got, exp) in probs_min.iter().zip(raw_min.iter().map(|x| x / sum_min)) {
+            assert!((got - exp).abs() < 1e-12, "got {got}, expected {exp}");
+        }
+
+        // Product mode:
+        // (0,0): 0.10 * 0.05 * 0.02
+        // (0,1): 0.70 * 0.05 * 0.08
+        // (1,1): 0.20 * 0.05 * 0.90
+        // (0,2): 0.10 * 0.80 * 0.08
+        // (1,2): 0.70 * 0.80 * 0.90
+        // (2,2): 0.10 * 0.15 * 0.90
+        let (gts_prod, probs_prod) =
+            fuse_multiallelic_probs(&surv, &kept, MultiallelicMode::Product);
+        assert_eq!(gts_prod, gts_min);
+        let raw_prod = [
+            0.10 * 0.05 * 0.02,
+            0.70 * 0.05 * 0.08,
+            0.20 * 0.05 * 0.90,
+            0.10 * 0.80 * 0.08,
+            0.70 * 0.80 * 0.90,
+            0.10 * 0.15 * 0.90,
+        ];
+        let sum_prod: f64 = raw_prod.iter().sum();
+        for (got, exp) in probs_prod.iter().zip(raw_prod.iter().map(|x| x / sum_prod)) {
+            assert!((got - exp).abs() < 1e-12, "got {got}, expected {exp}");
+        }
+
+        // All-zero fallback normalizes uniformly in both modes
+        let z0 = mk(0, -1, [0.0, 0.0, 0.0]);
+        let z1 = mk(1, -1, [0.0, 0.0, 0.0]);
+        let z01 = mk(0, 1, [0.0, 0.0, 0.0]);
+        for mode in [MultiallelicMode::Product, MultiallelicMode::Min] {
+            let (_, p) = fuse_multiallelic_probs(&[&z0, &z1, &z01], &kept, mode);
+            for &x in &p {
+                assert!((x - 1.0 / 6.0).abs() < 1e-12);
+            }
+        }
     }
 }

@@ -1626,151 +1626,21 @@ struct SwAln {
     clipped: usize,
 }
 
-const SW_MAXW: usize = 2 * SW_BAND_WIDE + 1;
-const SW_NEG: i16 = -16_384;
-
-/// Row-local scratch of `banded_local_sw`, indexed from the row's first diagonal: M, I,
-/// max(M, I), the horizontal-gap (D) score, a prefix-maximum buffer and traceback bits.
-struct SwRow {
-    mv: [i16; SW_MAXW],
-    iv: [i16; SW_MAXW],
-    a: [i16; SW_MAXW],
-    dv: [i16; SW_MAXW],
-    tmp: [i16; SW_MAXW],
-    fl: [u8; SW_MAXW],
-}
-
-/// One row of `banded_local_sw` over the `n` diagonals from `d_lo` that have a hap base:
-/// updates `h_prev` / `i_prev` in place and writes the row's traceback bytes. Returns the row's
-/// maximum M and its first diagonal offset. Inlined with constant `n` for full rows.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn sw_row(
-    n: usize,
-    d_lo: usize,
-    rc: u8,
-    hs: &[u8],
-    h_prev: &mut [i16; SW_MAXW + 1],
-    i_prev: &mut [i16; SW_MAXW + 1],
-    r: &mut SwRow,
-    row: &mut [u8],
-) -> (i16, usize) {
-    const NEG: i16 = SW_NEG;
-    const M: i16 = SW_MATCH as i16;
-    const X: i16 = SW_MISMATCH as i16;
-    const GO: i16 = SW_GOPEN as i16;
-    const GE: i16 = SW_GEXT as i16;
-    let hs = &hs[..n];
-    let row = &mut row[..n];
-    // Phase 1: M and the vertical gap (I) depend only on the previous row.
-    {
-        let hp0 = &h_prev[d_lo..d_lo + n];
-        let hp1 = &h_prev[d_lo + 1..d_lo + n + 1];
-        let ip1 = &i_prev[d_lo + 1..d_lo + n + 1];
-        let (mv, iv) = (&mut r.mv[..n], &mut r.iv[..n]);
-        let (av, fl) = (&mut r.a[..n], &mut r.fl[..n]);
-        for t in 0..n {
-            let s = if rc == hs[t] { M } else { X };
-            let fresh = hp0[t] <= 0;
-            let m = if fresh { s } else { hp0[t] + s };
-            let o = hp1[t] + GO;
-            let e = ip1[t] + GE;
-            let iext = e > o;
-            let iw = if iext { e } else { o };
-            mv[t] = m;
-            iv[t] = iw;
-            av[t] = m.max(iw);
-            fl[t] = (u8::from(fresh) << 2) | (u8::from(iext) << 3);
-        }
-    }
-    // The D chain along the row: D[d] = max(D[d-1] + GEXT, H[d-1] + GOPEN) with
-    // H = max(M, I, D) equals max(D[d-1] + GEXT, max(M, I)[d-1] + GOPEN), because
-    // D + GOPEN < D + GEXT. Diagonal 0 has no left neighbour (NEG, no extension); a
-    // left neighbour off the hap is a NEG cell.
-    let (hl0, dl0) = if d_lo == 0 {
-        (NEG - GO, NEG)
-    } else {
-        (NEG, NEG)
-    };
-    // Unrolled: D[t] = max over u <= t of z[u] - 2t, with z[0] = D[0] and
-    // z[u] = max(M, I)[u-1] + GOPEN + 2u: a log-step prefix maximum (vectorizes; the
-    // serial recurrence is a 4-cycle chain per cell).
-    const _: () = assert!(SW_GEXT == -2);
-    r.fl[0] |= u8::from(dl0 + GE > hl0 + GO) << 4;
-    r.dv[0] = (dl0 + GE).max(hl0 + GO);
-    for t in 1..n {
-        r.dv[t] = r.a[t - 1] + GO + 2 * t as i16;
-    }
-    if n <= SW_PREFIX_SERIAL_MAX {
-        // Short rows: a serial running maximum (one compare-select per cell).
-        let mut run = r.dv[0];
-        for v in &mut r.dv[1..n] {
-            run = run.max(*v);
-            *v = run;
-        }
-    }
-    let mut step = if n <= SW_PREFIX_SERIAL_MAX { n } else { 1usize };
-    let mut in_dv = true;
-    while step < n {
-        if in_dv {
-            prefix_max_step(&mut r.tmp[..n], &r.dv[..n], step);
-        } else {
-            prefix_max_step(&mut r.dv[..n], &r.tmp[..n], step);
-        }
-        in_dv = !in_dv;
-        step *= 2;
-    }
-    if !in_dv {
-        r.dv[..n].copy_from_slice(&r.tmp[..n]);
-    }
-    for (t, v) in r.dv[..n].iter_mut().enumerate() {
-        *v -= 2 * t as i16;
-    }
-    // D-extension bits: D[d-1] + GEXT beats H[d-1] + GOPEN.
-    for t in 1..n {
-        let (d, h) = (r.dv[t - 1], r.a[t - 1].max(r.dv[t - 1]));
-        r.fl[t] |= u8::from(d + GE > h + GO) << 4;
-    }
-    // Phase 2: cell scores, sources and traceback bytes.
-    {
-        let (mv, iv, av, dv, fl) = (&r.mv[..n], &r.iv[..n], &r.a[..n], &r.dv[..n], &r.fl[..n]);
-        let hp = &mut h_prev[d_lo..d_lo + n];
-        let ip = &mut i_prev[d_lo..d_lo + n];
-        for t in 0..n {
-            let (m, iw, d) = (mv[t], iv[t], dv[t]);
-            let not_m = u8::from(m < iw || m < d);
-            let src = not_m + u8::from(not_m != 0 && iw < d);
-            hp[t] = av[t].max(d);
-            ip[t] = iw;
-            row[t] = src | fl[t];
-        }
-    }
-    // First maximum of M in row-major order.
-    let rmax = r.mv[..n].iter().copied().max().unwrap();
-    let t = r.mv[..n].iter().position(|&m| m == rmax).unwrap();
-    (rmax, t)
-}
-
-/// Rows up to this many diagonals take a serial prefix maximum; wider rows a log-step one.
-const SW_PREFIX_SERIAL_MAX: usize = 64;
-
-/// One Hillis-Steele step: `dst[t] = max(src[t], src[t - step])`.
-#[inline]
-fn prefix_max_step(dst: &mut [i16], src: &[i16], step: usize) {
-    let n = src.len();
-    dst[..step].copy_from_slice(&src[..step]);
-    for ((d, &x), &y) in dst[step..]
-        .iter_mut()
-        .zip(&src[step..])
-        .zip(&src[..n - step])
-    {
-        *d = x.max(y);
-    }
-}
+const _: () = assert!(
+    SW_MATCH == bmb_simd::dv_sw::REALIGN_MATCH as i32
+        && SW_MISMATCH == bmb_simd::dv_sw::REALIGN_MISMATCH as i32
+        && SW_GOPEN == bmb_simd::dv_sw::REALIGN_GOPEN as i32
+        && SW_GEXT == bmb_simd::dv_sw::REALIGN_GEXT as i32
+        && SW_BAND_NARROW == bmb_simd::dv_sw::REALIGN_BAND_NARROW
+        && SW_BAND_WIDE == bmb_simd::dv_sw::REALIGN_BAND_WIDE
+);
 
 /// Banded local (Smith-Waterman, affine-gap) alignment of `rseq` against `hap`, centred on hap
 /// offset `center` with half-width `band`. Unaligned read ends become leading/trailing
 /// insertions, which `compose_read_to_ref` turns into soft clips.
+///
+/// The DP fill runs in `bmb_simd::dv_sw::realign_sw_dp` (runtime-dispatched AVX2 on x86-64,
+/// bit-identical to the portable i16 path).
 fn banded_local_sw(
     rseq: &[u8],
     hap: &[u8],
@@ -1778,15 +1648,7 @@ fn banded_local_sw(
     band: usize,
     bt: &mut Vec<u8>,
 ) -> Option<SwAln> {
-    // Scores run in i16 (8 NEON lanes) and match the i32 reference exactly. A cell with a hap
-    // base has H >= M >= SW_MISMATCH, so every I or D value there is either derived from such a
-    // cell (>= -14 - 2 * 160 down a gap chain; H <= SW_MATCH * MAX_READ_LEN = 640) or one of
-    // NEG, NEG - 2, NEG - 8, NEG - 10 (an off-hap neighbour, row 0, or the band edge). Those are
-    // pairwise compared only with each other at fixed offsets, so any NEG far below -400
-    // (and far above i16::MIN) gives the same comparisons, maxima and traceback bits.
-    const NEG: i16 = SW_NEG;
     const _: () = assert!(SW_MATCH * (MAX_READ_LEN as i32) < 1000);
-    const GO: i16 = SW_GOPEN as i16;
     let l = rseq.len();
     let bw = 2 * band.min(SW_BAND_WIDE) + 1;
     let band = bw / 2;
@@ -1795,50 +1657,7 @@ fn banded_local_sw(
     }
     bt.clear();
     bt.resize(l * bw, 0);
-    let hlen = hap.len() as i64;
-    // Previous-row H and I. Slot `bw` is a sentinel that makes the last diagonal's vertical gap
-    // come out as (NEG, no extension), the value of the reference's `d + 1 < bw` guard.
-    let mut h_prev = [NEG; SW_MAXW + 1];
-    let mut i_prev = [NEG; SW_MAXW + 1];
-    h_prev[bw] = NEG - GO;
-    // Row-local scratch, indexed from the row's first diagonal `d_lo`: M, I, max(M, I), the
-    // horizontal-gap (D) score, and the traceback bits.
-    let mut r = SwRow {
-        mv: [0; SW_MAXW],
-        iv: [0; SW_MAXW],
-        a: [0; SW_MAXW],
-        dv: [0; SW_MAXW],
-        tmp: [0; SW_MAXW],
-        fl: [0; SW_MAXW],
-    };
-    let mut best = (i32::MIN / 4, 0usize, 0usize);
-    for (i, &rc) in rseq.iter().enumerate() {
-        let jbase = center as i64 + i as i64 - band as i64;
-        // Diagonals with a hap base: `d_lo <= d < d_hi`. Cells outside hold NEG (bt stays 0).
-        let d_lo = (-jbase).clamp(0, bw as i64) as usize;
-        let d_hi = (hlen - jbase).clamp(d_lo as i64, bw as i64) as usize;
-        let n = d_hi - d_lo;
-        if n > 0 {
-            let row = &mut bt[i * bw + d_lo..i * bw + d_hi];
-            let hs = &hap[(jbase + d_lo as i64) as usize..(jbase + d_hi as i64) as usize];
-            const NB: usize = 2 * SW_BAND_NARROW + 1;
-            let (rmax, t) = if d_lo == 0 && n == NB {
-                sw_row(NB, 0, rc, hs, &mut h_prev, &mut i_prev, &mut r, row)
-            } else if d_lo == 0 && n == SW_MAXW {
-                sw_row(SW_MAXW, 0, rc, hs, &mut h_prev, &mut i_prev, &mut r, row)
-            } else {
-                sw_row(n, d_lo, rc, hs, &mut h_prev, &mut i_prev, &mut r, row)
-            };
-            if i32::from(rmax) > best.0 {
-                best = (i32::from(rmax), i, d_lo + t);
-            }
-        }
-        h_prev[..d_lo].fill(NEG);
-        i_prev[..d_lo].fill(NEG);
-        h_prev[d_hi..bw].fill(NEG);
-        i_prev[d_hi..bw].fill(NEG);
-    }
-    let (score, end_i, end_d) = best;
+    let (score, end_i, end_d) = bmb_simd::dv_sw::realign_sw_dp(rseq, hap, center, band, bt);
     if score < 1 {
         return None;
     }

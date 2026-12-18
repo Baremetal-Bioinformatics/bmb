@@ -578,33 +578,8 @@ impl CigarScratch {
     }
 }
 
-/// Inclusive prefix maximum over eight i16 lanes at a time. Only the
-/// maximum of the previous block crosses a block boundary.
-#[inline(always)]
-fn prefix_max(values: &mut [i16]) {
-    let (blocks, tail) = values.as_chunks_mut::<8>();
-    let mut carry = i16::MIN;
-    for block in blocks {
-        let mut v = *block;
-        for shift in [1, 2, 4] {
-            let prev = v;
-            for i in shift..8 {
-                v[i] = prev[i].max(prev[i - shift]);
-            }
-        }
-        for lane in &mut v {
-            *lane = (*lane).max(carry);
-        }
-        carry = v[7];
-        *block = v;
-    }
-    for v in tail {
-        carry = carry.max(*v);
-        *v = carry;
-    }
-}
-
-/// Banded 3-state affine-gap local SW with auto-vectorized M/I + prefix-max D.
+/// Banded 3-state affine-gap local SW with auto-vectorized M/I + prefix-max D
+/// (runtime-dispatched AVX2 on x86-64 via `bmb-simd::dv_sw`).
 /// Matches BWA-MEM default scoring (`+1 / -4 / -6 open / -1 ext / -5 clip`).
 /// Runs a fast `±18` band first and automatically widens to `±64` when the narrow
 /// alignment is clipped or low-scoring (recovering 17–64 bp indels accurately).
@@ -625,7 +600,7 @@ fn align_read_cigar_cpu_with(
     out_cig: &mut [CigOp; 64],
     sc: &mut CigarScratch,
 ) -> (u32, u32, usize) {
-    let (p1, e1, nc1, sc1, big_clip) = align_read_cigar_cpu_banded::<18, 37, 38>(
+    let (p1, e1, nc1, sc1, big_clip) = align_read_cigar_cpu_banded::<18, 37>(
         q,
         ref_contig,
         est_pos,
@@ -637,7 +612,7 @@ fn align_read_cigar_cpu_with(
         return (p1, e1, nc1);
     }
     let mut wide_cig = [CigOp::default(); 64];
-    let (p2, e2, nc2, sc2, _) = align_read_cigar_cpu_banded::<64, 129, 130>(
+    let (p2, e2, nc2, sc2, _) = align_read_cigar_cpu_banded::<64, 129>(
         q,
         ref_contig,
         est_pos,
@@ -652,7 +627,7 @@ fn align_read_cigar_cpu_with(
     }
 }
 
-fn align_read_cigar_cpu_banded<const B: i32, const BW: usize, const BWP1: usize>(
+fn align_read_cigar_cpu_banded<const B: i32, const BW: usize>(
     q: &[u8],
     ref_contig: &[u8],
     est_pos: i32,
@@ -660,136 +635,27 @@ fn align_read_cigar_cpu_banded<const B: i32, const BW: usize, const BWP1: usize>
     bt: &mut [u8],
 ) -> (u32, u32, usize, i32, bool) {
     const NEG: i16 = -15_000;
-    debug_assert_eq!(BWP1, BW + 1);
 
     let l = q.len();
     if l == 0 || l > MAX_READ_LEN {
         return (0, 0, 0, i32::from(NEG), false);
     }
-    let clen = ref_contig.len() as i32;
-    // Extra sentinel at index `BW` makes `d = BW - 1` evaluate `oi = NEG, ei = NEG - 1`
-    // without an inner-loop `d + 1 < BW` branch.
-    let mut m_prev = [0i16; BWP1];
-    let mut m_cur = [0i16; BWP1];
-    let mut i_prev = [NEG; BWP1];
-    let mut i_cur = [NEG; BWP1];
-    let mut d_prev = [NEG; BW];
-    let mut d_cur = [NEG; BW];
-    let mut sc_buf = [0i16; BW];
-    m_prev[BW] = NEG + 7;
-    m_cur[BW] = NEG + 7;
 
-    let mut best_sc: i32 = i32::from(NEG);
-    let mut best_i: usize = l - 1;
-    let mut best_row = [NEG; BWP1];
-    let mut best_unpenalized = NEG;
-
-    let in_bounds = est_pos >= B && (est_pos + l as i32 - 1 + B) < clen;
-    let base_ref = (est_pos - B).max(0) as usize;
-
-    for (i, &qb) in q.iter().enumerate() {
-        let start_floor: i16 = if i == 0 { 0 } else { -5 };
-        let row_off = i * BW;
-        let bt_row = &mut bt[row_off..row_off + BW];
-
-        // 1. Vectorized substitution scores into `sc_buf[0..BW]`.
-        if in_bounds {
-            let rrow = &ref_contig[base_ref + i..base_ref + i + BW];
-            if qb < 4 {
-                for d in 0..BW {
-                    let rb = rrow[d];
-                    sc_buf[d] = if rb == qb {
-                        1
-                    } else if rb < 4 {
-                        -4
-                    } else {
-                        -1
-                    };
-                }
-            } else {
-                sc_buf.fill(-1);
-            }
-        } else {
-            let rbase = est_pos + (i as i32) - B;
-            for (d, slot) in sc_buf.iter_mut().enumerate() {
-                let rj = rbase + (d as i32);
-                *slot = if rj >= 0 && rj < clen {
-                    let rb = ref_contig[rj as usize];
-                    if qb < 4 && rb < 4 {
-                        if qb == rb { 1 } else { -4 }
-                    } else {
-                        -1
-                    }
-                } else {
-                    -4
-                };
-            }
+    let (best_sc, best_i, best_d) = match B {
+        bmb_simd::dv_sw::CIGAR_BAND_NARROW => {
+            bmb_simd::dv_sw::cigar_dp_banded_18(q, ref_contig, est_pos, bt)
         }
-
-        // 2. Auto-vectorized M and I transitions + packed backtrack bits (bits 0..2).
-        for d in 0..BW {
-            let mp = m_prev[d];
-            let ip = i_prev[d];
-            let dp = d_prev[d];
-            let bm1 = mp.max(ip);
-            let bm2 = bm1.max(dp);
-            let bm = bm2.max(start_floor);
-            let bms = if start_floor > bm2 {
-                3u8
-            } else if dp > bm1 {
-                2u8
-            } else if ip > mp {
-                1u8
-            } else {
-                0u8
-            };
-            m_cur[d] = bm + sc_buf[d];
-
-            let oi = m_prev[d + 1] - 7;
-            let ei = i_prev[d + 1] - 1;
-            i_cur[d] = oi.max(ei);
-            bt_row[d] = bms | (u8::from(ei >= oi) << 2);
+        bmb_simd::dv_sw::CIGAR_BAND_WIDE => {
+            bmb_simd::dv_sw::cigar_dp_banded_64(q, ref_contig, est_pos, bt)
         }
-
-        // 3. D recurrence via transformed prefix-max (`z[d] = d_cur[d] + d`).
-        d_cur[0] = NEG;
-        for d in 1..BW {
-            d_cur[d] = m_cur[d - 1] - 7 + d as i16;
-        }
-        prefix_max(&mut d_cur[1..]);
-        for (d, value) in d_cur.iter_mut().enumerate().skip(1) {
-            *value -= d as i16;
-        }
-        for d in 1..BW {
-            let take_e = (d_cur[d - 1] - 1) >= (m_cur[d - 1] - 7);
-            bt_row[d] |= u8::from(take_e) << 3;
-        }
-
-        // 4. Vectorized row maximum + exact strict-`>` tie-break.
-        let row_max = m_cur[..BW].iter().copied().max().unwrap();
-        let end_pen: i32 = if i == l - 1 { 0 } else { -5 };
-        let cand = i32::from(row_max) + end_pen;
-        if cand > best_sc {
-            best_sc = cand;
-            best_i = i;
-            best_row = m_cur;
-            best_unpenalized = row_max;
-        }
-
-        m_prev = m_cur;
-        i_prev = i_cur;
-        d_prev = d_cur;
-    }
+        _ => unreachable!("unsupported CIGAR band half-width {B}"),
+    };
 
     if best_sc < 10 {
         return (0, 0, 0, best_sc, false);
     }
 
-    // Only the winning row needs a leftmost maximum for traceback.
-    let best_d = best_row[..BW]
-        .iter()
-        .position(|&v| v == best_unpenalized)
-        .unwrap();
+    let clen = ref_contig.len() as i32;
     let mut rev = [CigOp::default(); MAX_READ_LEN + 160];
     let mut nrev = 0usize;
     if best_i < l - 1 {
@@ -1314,12 +1180,20 @@ pub fn run_pass1_align(
     });
 
     // Stage C: Rayon CPU Banded SW Traceback + Pack + Per-Contig Sequential Spill
+    let profile = std::env::var_os("BMB_DV_PROFILE").is_some();
     let mut s = 0usize;
     let mut chunk_idx = 0usize;
     let mut total_pairs = 0u64;
     let mut total_mapped = 0u64;
     let mut total_proper = 0u64;
     let mut cpu_busy_s = 0.0f64;
+    let mut stage_c_par_s = 0.0f64;
+    let mut spill_write_s = 0.0f64;
+    let mut total_sw_ns = 0u64;
+    let mut total_pack_ns = 0u64;
+    let mut total_sw_reads = 0u64;
+    let mut total_ug_reads = 0u64;
+    let mut total_spill_bytes = 0u64;
     let mut cpu_err: Option<io::Error> = None;
 
     loop {
@@ -1355,17 +1229,22 @@ pub fn run_pass1_align(
             const SUB_CHUNK: usize = 4096;
             let n_sub = cur.div_ceil(SUB_CHUNK);
 
-            type SubChunkOut = (u64, u64, Vec<Vec<u8>>, Vec<u64>);
+            type SubChunkOut = (u64, u64, Vec<Vec<u8>>, Vec<u64>, u64, u64, u64, u64);
+            let t_par = profile.then(Instant::now);
             let sub_results: Vec<SubChunkOut> =
                 (0..n_sub)
                     .into_par_iter()
                     .map_init(CigarScratch::new, |cigar_sc, si| {
+                        let t_sub = profile.then(Instant::now);
                         let p_lo = si * SUB_CHUNK;
                         let p_hi = (p_lo + SUB_CHUNK).min(cur);
                         let mut bufs: Vec<Vec<u8>> = (0..n_primary).map(|_| Vec::new()).collect();
                         let mut cnts = vec![0u64; n_primary];
                         let mut c_mapped = 0u64;
                         let mut c_proper = 0u64;
+                        let mut sub_sw_ns = 0u64;
+                        let mut sub_sw_reads = 0u64;
+                        let mut sub_ug_reads = 0u64;
 
                         let mut os = [[0u8; MAX_READ_LEN]; 2];
                         let mut oq = [[0u8; MAX_READ_LEN]; 2];
@@ -1431,6 +1310,9 @@ pub fn run_pass1_align(
                                     }
                                 }
                                 if is_ug != 0 || index.primary_slot(ctid as usize).is_none() {
+                                    if profile {
+                                        sub_ug_reads += 1;
+                                    }
                                     p0[m] = est.max(0) as u32;
                                     p1[m] = p0[m] + rlen as u32;
                                     unc5[m] = if is_rev != 0 {
@@ -1445,6 +1327,7 @@ pub fn run_pass1_align(
                                     ncig[m] = 1;
                                 } else {
                                     let ref_c = index.contig_2bit(ctid as usize);
+                                    let t_sw = profile.then(Instant::now);
                                     let (a0, a1, nc) = align_read_cigar_cpu_with(
                                         &os[m][..rlen],
                                         ref_c,
@@ -1452,6 +1335,10 @@ pub fn run_pass1_align(
                                         &mut cigs[m],
                                         cigar_sc,
                                     );
+                                    if let Some(t0) = t_sw {
+                                        sub_sw_ns += t0.elapsed().as_nanos() as u64;
+                                        sub_sw_reads += 1;
+                                    }
                                     p0[m] = a0;
                                     p1[m] = a1;
                                     ncig[m] = nc;
@@ -1526,14 +1413,36 @@ pub fn run_pass1_align(
                                 cnts[ctid] += 1;
                             }
                         }
-                        (c_mapped, c_proper, bufs, cnts)
+                        let sub_pack_ns = t_sub.map_or(0, |t0| {
+                            (t0.elapsed().as_nanos() as u64).saturating_sub(sub_sw_ns)
+                        });
+                        (
+                            c_mapped,
+                            c_proper,
+                            bufs,
+                            cnts,
+                            sub_sw_ns,
+                            sub_pack_ns,
+                            sub_sw_reads,
+                            sub_ug_reads,
+                        )
                     })
                     .collect();
+            if let Some(t0) = t_par {
+                stage_c_par_s += t0.elapsed().as_secs_f64();
+            }
 
+            let t_spill = profile.then(Instant::now);
             let mut write_res: io::Result<()> = Ok(());
-            for (cm, cp, bufs, cnts) in sub_results {
+            for (cm, cp, bufs, cnts, sw_ns, pack_ns, sw_n, ug_n) in sub_results {
                 total_mapped += cm;
                 total_proper += cp;
+                if profile {
+                    total_sw_ns += sw_ns;
+                    total_pack_ns += pack_ns;
+                    total_sw_reads += sw_n;
+                    total_ug_reads += ug_n;
+                }
                 if write_res.is_ok() {
                     for c in 0..n_primary {
                         if !bufs[c].is_empty() {
@@ -1547,10 +1456,16 @@ pub fn run_pass1_align(
                                 write_res = Err(e);
                                 break;
                             }
+                            if profile {
+                                total_spill_bytes += 8 + bufs[c].len() as u64;
+                            }
                             cread_counts[c] += cnts[c];
                         }
                     }
                 }
+            }
+            if let Some(t0) = t_spill {
+                spill_write_s += t0.elapsed().as_secs_f64();
             }
             if let Err(e) = write_res {
                 cpu_err = Some(e);
@@ -1629,6 +1544,14 @@ pub fn run_pass1_align(
         100.0 * total_mapped as f64 / (2.0 * total_pairs.max(1) as f64),
         100.0 * total_proper as f64 / total_pairs.max(1) as f64,
     );
+    if profile {
+        eprintln!(
+            "[bmb-dv] Pass 1 profile: wall={wall_s:.4}s rd={read_busy_s:.4}s gpu={gpu_busy_s:.4}s cpu={cpu_busy_s:.4}s | stage_c_par={stage_c_par_s:.4}s spill_write={spill_write_s:.4}s ({:.1} MiB) | worker_cpu: sw={:.4}s ({total_sw_reads} reads) pack_other={:.4}s (ug={total_ug_reads} reads)",
+            total_spill_bytes as f64 / (1024.0 * 1024.0),
+            total_sw_ns as f64 / 1e9,
+            total_pack_ns as f64 / 1e9,
+        );
+    }
 
     Ok(Pass1Stats {
         total_pairs,
@@ -1659,7 +1582,7 @@ mod tests {
                 for i in 1..len {
                     expected[i] = expected[i].max(expected[i - 1]);
                 }
-                prefix_max(&mut values);
+                bmb_simd::dv_sw::prefix_max(&mut values);
                 assert_eq!(values, expected);
             }
         }

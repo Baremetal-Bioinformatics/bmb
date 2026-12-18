@@ -11,6 +11,7 @@
 #![allow(unsafe_code)]
 
 mod crc32;
+pub mod dv_sw;
 mod sha256;
 pub mod sw_diag;
 pub use crc32::crc32_update;

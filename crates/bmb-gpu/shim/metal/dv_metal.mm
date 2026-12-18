@@ -31,7 +31,6 @@ constexpr int DV_K = 21;
 constexpr int DV_MAX_RLEN = 160;
 constexpr int DV_TOPK = 16;
 constexpr int SM_CAP = 8192;
-constexpr int MAX_DV_CLASSES = 16;
 
 struct DvSeedParams {
     uint64_t ht_mask;
@@ -428,30 +427,13 @@ extern "C" void bmb_dv_engine_destroy(bmb_dv_engine eng) {
     }
 }
 
-static bool validate_dv_model_spec(const bmb_dv_model_spec* spec, const char* sm_weights_path) {
-    if (!spec) return false;
-    if (spec->img_h < 16 || spec->img_h > 1024
-        || spec->img_w < 16 || spec->img_w > 1024
-        || spec->img_c < 1 || spec->img_c > 64
-        || spec->n_classes < 2 || spec->n_classes > MAX_DV_CLASSES) {
-        return false;
-    }
-    if (spec->sm_in_feats == 0) {
-        return sm_weights_path == nullptr && spec->sm_hidden1 == 0 && spec->sm_hidden2 == 0;
-    }
-    return sm_weights_path != nullptr
-        && spec->sm_in_feats >= 1 && spec->sm_in_feats <= 4096
-        && spec->sm_hidden1 >= 1 && spec->sm_hidden1 <= 4096
-        && spec->sm_hidden2 >= 1 && spec->sm_hidden2 <= 4096;
-}
-
 extern "C" int bmb_dv_engine_create_ex(
     const char* sm_weights_path, const char* inc_weights_path,
     const char* schedule_path, const bmb_dv_model_spec* spec,
     int batch_size, bmb_dv_engine* out
 ) {
     if (!inc_weights_path || !schedule_path || !out) return NM_INVALID;
-    if (!validate_dv_model_spec(spec, sm_weights_path)) return NM_INVALID;
+    if (!bmb_dv_validate_model_spec(spec, sm_weights_path)) return NM_INVALID;
     if (batch_size <= 0 || batch_size > 256 || (batch_size % 8) != 0) return NM_INVALID;
     *out = nullptr;
 
@@ -489,9 +471,12 @@ extern "C" int bmb_dv_engine_create_ex(
             const size_t n_h1 = (size_t)eng->sm_h1;
             const size_t n_h2 = (size_t)eng->sm_h2;
             const size_t n_cls = (size_t)eng->n_classes;
+            // Account for Small Model weights, input/output buffers, and peak MPSGraph
+            // FP32 hidden-layer + logit activations (`h0`, `h1`, `lg`) at `SM_CAP`,
+            // matching CUDA's ADR-0001 512 MiB accounting.
             sm_budget_bytes =
                 (n_in * n_h1 + n_h1 + n_h1 * n_h2 + n_h2 + n_h2 * n_cls + n_cls) * sizeof(float)
-                + (size_t)SM_CAP * (n_in + n_cls) * sizeof(float);
+                + (size_t)SM_CAP * (n_in + n_h1 + n_h2 + 2u * n_cls) * sizeof(float);
             if (sm_budget_bytes >= MAX_ENGINE_BYTES) {
                 fclose(wf); bmb_dv_engine_destroy(eng); return NM_INVALID;
             }
@@ -778,12 +763,22 @@ extern "C" int bmb_dv_engine_create_ex(
                 && act_b < MAX_ENGINE_BYTES - fixed_bytes - staging_b) {
                 break;
             }
-            if (actual_batch > 8 && (actual_batch % 2) == 0) {
-                actual_batch >>= 1;
-                continue;
+            if (actual_batch > 8) {
+                // Preserve `actual_batch % 8 == 0` and `actual_batch >= 8` (matches CUDA & header contract).
+                int next_batch = ((actual_batch / 2) / 8) * 8;
+                if (next_batch < 8) next_batch = 8;
+                if (next_batch < actual_batch) {
+                    actual_batch = next_batch;
+                    continue;
+                }
             }
             bmb_dv_engine_destroy(eng);
             return NM_INVALID;
+        }
+        if (actual_batch != batch_size) {
+            fprintf(stderr,
+                    "[dv-metal] reduced batch_size %d -> %d to fit 512 MiB ADR-0001 budget (shape=%dx%dx%d)\n",
+                    batch_size, actual_batch, eng->img_h, eng->img_w, eng->img_c);
         }
         eng->batch_size = actual_batch;
 

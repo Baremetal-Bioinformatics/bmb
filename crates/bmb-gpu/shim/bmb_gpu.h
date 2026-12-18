@@ -430,18 +430,44 @@ int bmb_dv_minalign_batch(bmb_stream stream, const bmb_dv_index* idx,
 // FP8/FP16 Inception-v3).
 typedef struct bmb_dv_engine_s* bmb_dv_engine;
 
+// Maximum supported output class count for DeepVariant / DeepSomatic models.
+#define BMB_DV_MAX_CLASSES 16
+
 // Model tensor geometry for `bmb_dv_engine_create_ex`.
 // Set `sm_in_feats = 0` (with `sm_weights_path = NULL`) when the model has no Small Model.
 typedef struct {
-    int32_t img_h;       // Pileup height (e.g. 100 WGS/WES, 150 DeepSomatic, 300 long-read rows)
-    int32_t img_w;       // Pileup width (e.g. 221 or 147)
-    int32_t img_c;       // Pileup channels (e.g. 7 WGS/WES, 8..16 DeepSomatic/long-read)
+    int32_t img_h;       // Pileup height (e.g. 100 WGS/WES, 200 DeepSomatic, 100 long-read)
+    int32_t img_w;       // Pileup width (e.g. 221, 199, or 147)
+    int32_t img_c;       // Pileup channels (e.g. 7 WGS/WES/DeepSomatic, 8..16 long-read)
     int32_t n_classes;   // Output classes (e.g. 3 for DeepVariant / DeepSomatic)
     int32_t sm_in_feats; // Small Model input features (0 = no Small Model; 70 for DV 1.10 WGS)
     int32_t sm_hidden1;  // Small Model hidden layer 1 width (0 if no Small Model; 750 for DV 1.10)
     int32_t sm_hidden2;  // Small Model hidden layer 2 width (0 if no Small Model; 750 for DV 1.10)
 } bmb_dv_model_spec;
 
+// Shared spec validator used by both CUDA and Metal shims (mirrors Rust `DvModelSpec::validate`).
+static inline int bmb_dv_validate_model_spec(const bmb_dv_model_spec* spec,
+                                             const char* sm_weights_path) {
+    if (!spec) return 0;
+    if (spec->img_h < 16 || spec->img_h > 1024
+        || spec->img_w < 16 || spec->img_w > 1024
+        || spec->img_c < 1 || spec->img_c > 64
+        || spec->n_classes < 2 || spec->n_classes > BMB_DV_MAX_CLASSES) {
+        return 0;
+    }
+    if (spec->sm_in_feats == 0) {
+        return sm_weights_path == NULL && spec->sm_hidden1 == 0 && spec->sm_hidden2 == 0;
+    }
+    return sm_weights_path != NULL
+        && spec->sm_in_feats >= 1 && spec->sm_in_feats <= 4096
+        && spec->sm_hidden1 >= 1 && spec->sm_hidden1 <= 4096
+        && spec->sm_hidden2 >= 1 && spec->sm_hidden2 <= 4096;
+}
+
+// Create a DeepVariant / DeepSomatic inference engine for `spec` and requested `batch_size`
+// (must be a positive multiple of 8, <= 256). The backend may lower the active batch size
+// (preserving a positive multiple of 8) to stay within the 512 MiB ADR-0001 memory budget;
+// callers MUST query `bmb_dv_engine_batch_size(*out)` and pass batches of that size.
 int bmb_dv_engine_create_ex(const char* sm_weights_path, const char* inc_weights_path,
                             const char* schedule_path, const bmb_dv_model_spec* spec,
                             int batch_size, bmb_dv_engine* out);

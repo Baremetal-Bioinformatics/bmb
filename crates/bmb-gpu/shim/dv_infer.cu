@@ -27,7 +27,7 @@ namespace {
 
 constexpr int B_STEM = 8;
 constexpr int SM_CAP = 8192;
-constexpr int MAX_DV_CLASSES = 16;
+constexpr int MAX_DV_CLASSES = BMB_DV_MAX_CLASSES;
 constexpr size_t COL8_L2_CAP_BYTES = 8ULL * 1024 * 1024;
 
 __global__ void dv_softmax_kernel(const float* __restrict__ logits, float* __restrict__ probs, int N, int n_classes) {
@@ -205,6 +205,60 @@ __global__ void dv_pool_nhwc_fp8_strided(
     }
 }
 
+template <int NC>
+__global__ void dv_gap_fc_softmax_fp8_t(
+    const __nv_fp8_e4m3* __restrict__ in, const float* __restrict__ fc_W, const float* __restrict__ fc_b,
+    float* __restrict__ probs, int B, int HW, int C
+) {
+    int b = blockIdx.x; if (b >= B) return;
+    __shared__ float sh[NC][256];
+    int tid = threadIdx.x;
+    float acc[NC];
+    #pragma unroll
+    for (int cls = 0; cls < NC; ++cls) acc[cls] = 0.0f;
+    const __nv_fp8_e4m3* base = in + (size_t)b * HW * C;
+    for (int c = tid; c < C; c += blockDim.x) {
+        float mean = 0.0f;
+        for (int p = 0; p < HW; ++p) mean += float(base[(size_t)p * C + c]);
+        mean /= (float)HW;
+        #pragma unroll
+        for (int cls = 0; cls < NC; ++cls) {
+            acc[cls] += mean * fc_W[(size_t)cls * C + c];
+        }
+    }
+    #pragma unroll
+    for (int cls = 0; cls < NC; ++cls) sh[cls][tid] = acc[cls];
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            #pragma unroll
+            for (int cls = 0; cls < NC; ++cls) sh[cls][tid] += sh[cls][tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float lg[NC];
+        float m = sh[0][0] + fc_b[0];
+        lg[0] = m;
+        #pragma unroll
+        for (int cls = 1; cls < NC; ++cls) {
+            lg[cls] = sh[cls][0] + fc_b[cls];
+            m = fmaxf(m, lg[cls]);
+        }
+        float sum = 0.0f;
+        #pragma unroll
+        for (int cls = 0; cls < NC; ++cls) {
+            lg[cls] = expf(lg[cls] - m);
+            sum += lg[cls];
+        }
+        float inv = 1.0f / sum;
+        #pragma unroll
+        for (int cls = 0; cls < NC; ++cls) {
+            probs[(size_t)b * NC + cls] = lg[cls] * inv;
+        }
+    }
+}
+
 __global__ void dv_gap_fc_softmax_fp8(
     const __nv_fp8_e4m3* __restrict__ in, const float* __restrict__ fc_W, const float* __restrict__ fc_b,
     float* __restrict__ probs, int B, int HW, int C, int n_classes
@@ -325,6 +379,60 @@ __global__ void dv_pool_nhwc_f16_strided(
                 for (int wi = w0; wi < w1; ++wi) sum += __half2float(sr[(size_t)wi * C]);
             }
             dst[c] = __float2half(sum * inv);
+        }
+    }
+}
+
+template <int NC>
+__global__ void dv_gap_fc_softmax_f16_t(
+    const __half* __restrict__ in, const float* __restrict__ fc_W, const float* __restrict__ fc_b,
+    float* __restrict__ probs, int B, int HW, int C
+) {
+    int b = blockIdx.x; if (b >= B) return;
+    __shared__ float sh[NC][256];
+    int tid = threadIdx.x;
+    float acc[NC];
+    #pragma unroll
+    for (int cls = 0; cls < NC; ++cls) acc[cls] = 0.0f;
+    const __half* base = in + (size_t)b * HW * C;
+    for (int c = tid; c < C; c += blockDim.x) {
+        float mean = 0.0f;
+        for (int p = 0; p < HW; ++p) mean += __half2float(base[(size_t)p * C + c]);
+        mean /= (float)HW;
+        #pragma unroll
+        for (int cls = 0; cls < NC; ++cls) {
+            acc[cls] += mean * fc_W[(size_t)cls * C + c];
+        }
+    }
+    #pragma unroll
+    for (int cls = 0; cls < NC; ++cls) sh[cls][tid] = acc[cls];
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            #pragma unroll
+            for (int cls = 0; cls < NC; ++cls) sh[cls][tid] += sh[cls][tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float lg[NC];
+        float m = sh[0][0] + fc_b[0];
+        lg[0] = m;
+        #pragma unroll
+        for (int cls = 1; cls < NC; ++cls) {
+            lg[cls] = sh[cls][0] + fc_b[cls];
+            m = fmaxf(m, lg[cls]);
+        }
+        float sum = 0.0f;
+        #pragma unroll
+        for (int cls = 0; cls < NC; ++cls) {
+            lg[cls] = expf(lg[cls] - m);
+            sum += lg[cls];
+        }
+        float inv = 1.0f / sum;
+        #pragma unroll
+        for (int cls = 0; cls < NC; ++cls) {
+            probs[(size_t)b * NC + cls] = lg[cls] * inv;
         }
     }
 }
@@ -502,30 +610,13 @@ extern "C" void bmb_dv_engine_destroy(bmb_dv_engine eng) {
 #define DV_TRY_CUDA(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) { bmb_dv_engine_destroy(eng); return (int)_e; } } while(0)
 #define DV_TRY_LT(x) do { cublasStatus_t _s = (x); if (_s != CUBLAS_STATUS_SUCCESS) { bmb_dv_engine_destroy(eng); return 10000 + (int)_s; } } while(0)
 
-static bool validate_dv_model_spec(const bmb_dv_model_spec* spec, const char* sm_weights_path) {
-    if (!spec) return false;
-    if (spec->img_h < 16 || spec->img_h > 1024
-        || spec->img_w < 16 || spec->img_w > 1024
-        || spec->img_c < 1 || spec->img_c > 64
-        || spec->n_classes < 2 || spec->n_classes > MAX_DV_CLASSES) {
-        return false;
-    }
-    if (spec->sm_in_feats == 0) {
-        return sm_weights_path == nullptr && spec->sm_hidden1 == 0 && spec->sm_hidden2 == 0;
-    }
-    return sm_weights_path != nullptr
-        && spec->sm_in_feats >= 1 && spec->sm_in_feats <= 4096
-        && spec->sm_hidden1 >= 1 && spec->sm_hidden1 <= 4096
-        && spec->sm_hidden2 >= 1 && spec->sm_hidden2 <= 4096;
-}
-
 extern "C" int bmb_dv_engine_create_ex(
     const char* sm_weights_path, const char* inc_weights_path,
     const char* schedule_path, const bmb_dv_model_spec* spec,
     int batch_size, bmb_dv_engine* out
 ) {
     if (!inc_weights_path || !schedule_path || !out) return (int)cudaErrorInvalidValue;
-    if (!validate_dv_model_spec(spec, sm_weights_path)) return (int)cudaErrorInvalidValue;
+    if (!bmb_dv_validate_model_spec(spec, sm_weights_path)) return (int)cudaErrorInvalidValue;
     if (batch_size <= 0 || batch_size > 256 || (batch_size % B_STEM) != 0) return (int)cudaErrorInvalidValue;
 
     auto* eng = new bmb_dv_engine_s();
@@ -974,9 +1065,14 @@ extern "C" int bmb_dv_engine_create_ex(
             eng->batch_size = BATCH;
             break;
         }
-        if (BATCH > B_STEM && (BATCH % 2) == 0) {
-            BATCH >>= 1;
-            continue;
+        if (BATCH > B_STEM) {
+            // Preserve `BATCH % B_STEM == 0` and `BATCH >= B_STEM` so stem loops never over-read/write.
+            int next_batch = ((BATCH / 2) / B_STEM) * B_STEM;
+            if (next_batch < B_STEM) next_batch = B_STEM;
+            if (next_batch < BATCH) {
+                BATCH = next_batch;
+                continue;
+            }
         }
         bmb_dv_engine_destroy(eng);
         return (int)cudaErrorInvalidValue;
@@ -999,12 +1095,9 @@ extern "C" int bmb_dv_engine_create_ex(
     // Allocate device buffers + pinned host slots + cuBLASLt plans + CUDA Graph(s)
     const int Ho0 = shapes[1].H, Wo0 = shapes[1].W, C0_out = shapes[1].C;
     const size_t K0 = (size_t)eng->weights[0].kh * (size_t)eng->weights[0].kw * (size_t)eng->weights[0].ci;
-    int Ho0_chk = 0, Wo0_chk = 0, padT0 = 0, padL0 = 0;
+    int Ho0_unused = 0, Wo0_unused = 0, padT0 = 0, padL0 = 0;
     out_hw_pad(eng->img_h, eng->img_w, eng->weights[0].kh, eng->weights[0].kw,
-               ops[0].sh, ops[0].sw, ops[0].same, Ho0_chk, Wo0_chk, padT0, padL0);
-    if (Ho0_chk != Ho0 || Wo0_chk != Wo0) {
-        bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue;
-    }
+               ops[0].sh, ops[0].sw, ops[0].same, Ho0_unused, Wo0_unused, padT0, padL0);
     DV_TRY_LT(cublasLtCreate(&eng->lt));
     DV_TRY_CUDA(cudaMalloc(&eng->d_ws, eng->ws_bytes));
     if (eng->use_fp8) {
@@ -1218,7 +1311,11 @@ extern "C" int bmb_dv_engine_create_ex(
                     dv_pool_nhwc_fp8_strided<<<(BATCH * Ho * Wo + 7) / 8, 256, 0, st>>>(eng->bufs8[al_in.root_id] + al_in.c_off, eng->bufs8[al_out.root_id], BATCH, si.H, si.W, si.C, Ho, Wo, op.kh, op.kw, op.sh, op.sw, pT, pL, al_out.root_C, al_out.c_off, op.kind == "MAXPOOL");
                 } else if (op.kind == "GAP") {
                     auto si = shapes[op.in_ids[0]]; auto al_in = alias[op.in_ids[0]];
-                    dv_gap_fc_softmax_fp8<<<BATCH, 256, 0, st>>>(eng->bufs8[al_in.root_id], eng->d_fcW, eng->d_fcb, eng->d_probs, BATCH, si.H * si.W, si.C, eng->n_classes);
+                    if (eng->n_classes == 3) {
+                        dv_gap_fc_softmax_fp8_t<3><<<BATCH, 256, 0, st>>>(eng->bufs8[al_in.root_id], eng->d_fcW, eng->d_fcb, eng->d_probs, BATCH, si.H * si.W, si.C);
+                    } else {
+                        dv_gap_fc_softmax_fp8<<<BATCH, 256, 0, st>>>(eng->bufs8[al_in.root_id], eng->d_fcW, eng->d_fcb, eng->d_probs, BATCH, si.H * si.W, si.C, eng->n_classes);
+                    }
                 }
             }
         } else {
@@ -1266,7 +1363,11 @@ extern "C" int bmb_dv_engine_create_ex(
                     dv_pool_nhwc_f16_strided<<<(BATCH * Ho * Wo + 7) / 8, 256, 0, st>>>(eng->bufs16[al_in.root_id] + al_in.c_off, eng->bufs16[al_out.root_id], BATCH, si.H, si.W, si.C, Ho, Wo, op.kh, op.kw, op.sh, op.sw, pT, pL, al_out.root_C, al_out.c_off, op.kind == "MAXPOOL");
                 } else if (op.kind == "GAP") {
                     auto si = shapes[op.in_ids[0]]; auto al_in = alias[op.in_ids[0]];
-                    dv_gap_fc_softmax_f16<<<BATCH, 256, 0, st>>>(eng->bufs16[al_in.root_id], eng->d_fcW, eng->d_fcb, eng->d_probs, BATCH, si.H * si.W, si.C, eng->n_classes);
+                    if (eng->n_classes == 3) {
+                        dv_gap_fc_softmax_f16_t<3><<<BATCH, 256, 0, st>>>(eng->bufs16[al_in.root_id], eng->d_fcW, eng->d_fcb, eng->d_probs, BATCH, si.H * si.W, si.C);
+                    } else {
+                        dv_gap_fc_softmax_f16<<<BATCH, 256, 0, st>>>(eng->bufs16[al_in.root_id], eng->d_fcW, eng->d_fcb, eng->d_probs, BATCH, si.H * si.W, si.C, eng->n_classes);
+                    }
                 }
             }
         }

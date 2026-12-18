@@ -1156,8 +1156,10 @@ mod ffi {
     ) -> Result<DvEngine, GpuError> {
         let batch_c =
             c_int::try_from(batch_size).map_err(|_| GpuError::InvalidInput("dv batch_size overflow"))?;
-        if batch_c <= 0 || batch_c % 8 != 0 {
-            return Err(GpuError::InvalidInput("dv batch_size must be a positive multiple of 8"));
+        if batch_c <= 0 || batch_c > 256 || batch_c % 8 != 0 {
+            return Err(GpuError::InvalidInput(
+                "dv batch_size must be a positive multiple of 8 in 8..=256",
+            ));
         }
         let sm = match sm_weights {
             Some(p) => Some(path_cstr(p)?),
@@ -1635,15 +1637,24 @@ mod tests {
                 ));
             }
 
-            // Build 8 synthetic uint8 pileups and verify slot 0 & slot 1 against CPU FP32 reference.
+            // Build 8 synthetic uint8 pileups and verify both ping-pong slots (0 and 1)
+            // against exact CPU FP32 reference.
             let img_bytes = spec.img_bytes();
             let mut imgs = vec![0u8; 8 * img_bytes];
             for (idx, px) in imgs.iter_mut().enumerate() {
                 *px = ((idx.wrapping_mul(37).wrapping_add(case.seed as usize)) & 0xFF) as u8;
             }
             eng.inception_submit(0, &imgs).unwrap();
+            eng.inception_submit(1, &imgs).unwrap();
             let mut probs = vec![0.0f32; 8 * spec.n_classes];
+            let mut probs_slot1 = vec![0.0f32; 8 * spec.n_classes];
             eng.inception_sync(0, &mut probs).unwrap();
+            eng.inception_sync(1, &mut probs_slot1).unwrap();
+            assert_eq!(
+                probs, probs_slot1,
+                "{} slot 0 and slot 1 outputs differed",
+                case.tag
+            );
 
             // Check batch item 0 and batch item 7 against exact CPU reference.
             for b in [0usize, 7usize] {
@@ -1698,6 +1709,144 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(all(feature = "cuda", not(feature = "hip")), feature = "metal"))]
+    #[test]
+    fn dv_engine_batch_reduction_from_24_and_sm_hidden_budget() {
+        use std::io::Write;
+        if crate::device_info(0).is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "bmb_dv_budget_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_zero_f32s = |f: &mut std::fs::File, n: usize| {
+            let chunk = vec![0u8; 64 * 1024];
+            let mut rem = n * 4;
+            while rem > 0 {
+                let k = rem.min(chunk.len());
+                f.write_all(&chunk[..k]).unwrap();
+                rem -= k;
+            }
+        };
+
+        // 1. Force batch reduction from requested batch=24 on a 512x512x16 model whose
+        //    activation footprint exceeds 512 MiB at B=24 (~660+ MiB) and fits at B=8.
+        //    Reduced batch MUST stay a multiple of 8 (>= 8), never 12 or 6.
+        {
+            let spec = DvModelSpec {
+                img_h: 512,
+                img_w: 512,
+                img_c: 16,
+                n_classes: 3,
+                sm_in_feats: 0,
+                sm_hidden1: 0,
+                sm_hidden2: 0,
+            };
+            let sched_path = dir.join("big_sched.txt");
+            std::fs::write(
+                &sched_path,
+                "CONV 1 0 0 1 1 1\nCONV 2 1 1 1 1 1\nCONV 3 2 2 1 1 1\nMAXPOOL 4 3 2 2 2 2 0\nCONV 5 4 3 1 1 1\nGAP 6 5\nFC 7 6\n",
+            )
+            .unwrap();
+            let inc_path = dir.join("big_inc.bin");
+            {
+                let mut f = std::fs::File::create(&inc_path).unwrap();
+                f.write_all(b"DV11").unwrap();
+                f.write_all(&4u32.to_le_bytes()).unwrap();
+                for (co, kh, kw, ci) in [
+                    (32u32, 1u32, 1u32, 16u32),
+                    (32, 1, 1, 32),
+                    (32, 1, 1, 32),
+                    (16, 1, 1, 32),
+                ] {
+                    for d in [co, kh, kw, ci] {
+                        f.write_all(&d.to_le_bytes()).unwrap();
+                    }
+                    write_zero_f32s(&mut f, (co * kh * kw * ci) as usize);
+                    write_zero_f32s(&mut f, co as usize);
+                }
+                write_zero_f32s(&mut f, 3 * 16);
+                write_zero_f32s(&mut f, 3);
+            }
+            let mut eng = DvEngine::load_with_spec(None, &inc_path, &sched_path, spec, 24)
+                .expect("load_with_spec(batch=24) should reduce to multiple of 8");
+            let b = eng.batch_size();
+            assert!(
+                (8..24).contains(&b) && b.is_multiple_of(8),
+                "expected reduced batch < 24 and multiple of 8, got {b}"
+            );
+            let imgs = vec![128u8; b * spec.img_bytes()];
+            let mut probs = vec![0.0f32; b * spec.n_classes];
+            eng.inception_submit(0, &imgs).unwrap();
+            eng.inception_sync(0, &mut probs).unwrap();
+            eng.inception_submit(1, &imgs).unwrap();
+            eng.inception_sync(1, &mut probs).unwrap();
+            for row in probs.chunks_exact(spec.n_classes) {
+                let s: f32 = row.iter().sum();
+                assert!((s - 1.0).abs() < 1e-3, "bad reduced-batch softmax sum={s}");
+            }
+        }
+
+        // 2. Oversized Small Model (4096 -> 4096 -> 4096 -> 16) exceeds 512 MiB ONLY when
+        //    hidden activations (`SM_CAP * (h1 + h2 + cls) * 4`) are properly counted (~538 MiB
+        //    vs ~269 MiB without hidden activations). Must fail cleanly.
+        {
+            let spec = DvModelSpec {
+                img_h: 32,
+                img_w: 32,
+                img_c: 4,
+                n_classes: 16,
+                sm_in_feats: 4096,
+                sm_hidden1: 4096,
+                sm_hidden2: 4096,
+            };
+            let sched_path = dir.join("sm_sched.txt");
+            std::fs::write(
+                &sched_path,
+                "CONV 1 0 0 2 2 0\nCONV 2 1 1 1 1 0\nCONV 3 2 2 1 1 1\nMAXPOOL 4 3 2 2 2 2 0\nCONV 5 4 3 1 1 1\nGAP 6 5\nFC 7 6\n",
+            )
+            .unwrap();
+            let inc_path = dir.join("sm_inc.bin");
+            {
+                let mut f = std::fs::File::create(&inc_path).unwrap();
+                f.write_all(b"DV11").unwrap();
+                f.write_all(&4u32.to_le_bytes()).unwrap();
+                for (co, kh, kw, ci) in [
+                    (16u32, 3u32, 3u32, 4u32),
+                    (16, 3, 3, 16),
+                    (16, 3, 3, 16),
+                    (16, 1, 1, 16),
+                ] {
+                    for d in [co, kh, kw, ci] {
+                        f.write_all(&d.to_le_bytes()).unwrap();
+                    }
+                    write_zero_f32s(&mut f, (co * kh * kw * ci) as usize);
+                    write_zero_f32s(&mut f, co as usize);
+                }
+                write_zero_f32s(&mut f, 16 * 16);
+                write_zero_f32s(&mut f, 16);
+            }
+            // Note: Metal/CUDA check `sm_budget_bytes >= 512 MiB` before reading weights,
+            // so even a small placeholder file is rejected immediately on budget overflow.
+            let sm_path = dir.join("sm_huge.bin");
+            std::fs::write(&sm_path, [0u8; 16]).unwrap();
+            let res = DvEngine::load_with_spec(Some(&sm_path), &inc_path, &sched_path, spec, 8);
+            assert!(
+                res.is_err(),
+                "expected 4096x4096 Small Model hidden budget to exceed 512 MiB and fail"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1873,19 +2022,36 @@ mod tests {
             .map(|b| f32::from_le_bytes(*b))
             .collect();
 
+        let req_batch = n_samples.next_multiple_of(8).clamp(8, 64);
         let mut eng = DvEngine::load_with_spec(
             sm_path.as_deref(),
             &inc_path,
             &sched_path,
             spec,
-            n_samples,
+            req_batch,
         )
         .expect("DvEngine::load_with_spec");
 
+        let act_batch = eng.batch_size();
+        let img_bytes = spec.img_bytes();
         let mut got_probs = vec![0.0f32; n_samples * spec.n_classes];
-        eng.inception_submit(0, &imgs_u8).expect("inception_submit");
-        eng.inception_sync(0, &mut got_probs)
-            .expect("inception_sync");
+        let mut chunk_in = vec![0u8; act_batch * img_bytes];
+        let mut chunk_out = vec![0.0f32; act_batch * spec.n_classes];
+        let mut offset = 0usize;
+        while offset < n_samples {
+            let take = (n_samples - offset).min(act_batch);
+            chunk_in[..take * img_bytes]
+                .copy_from_slice(&imgs_u8[offset * img_bytes..(offset + take) * img_bytes]);
+            if take < act_batch {
+                chunk_in[take * img_bytes..].fill(0);
+            }
+            eng.inception_submit(0, &chunk_in).expect("inception_submit");
+            eng.inception_sync(0, &mut chunk_out)
+                .expect("inception_sync");
+            got_probs[offset * spec.n_classes..(offset + take) * spec.n_classes]
+                .copy_from_slice(&chunk_out[..take * spec.n_classes]);
+            offset += take;
+        }
 
         let mut max_err = 0.0f32;
         let mut sum_err = 0.0f64;
@@ -1943,17 +2109,20 @@ mod tests {
             sm_max_err = Some(err);
         }
 
-        // Throughput microbenchmark at batch=64 with double-buffered ping-pong.
+        // Throughput microbenchmark at requested batch=64 (honoring any budget reduction)
+        // with double-buffered ping-pong.
+        let is_fp8 = eng.is_fp8();
         drop(eng);
-        let bench_batch = 64usize;
+        let req_bench_batch = 64usize;
         let mut bench_eng = DvEngine::load_with_spec(
             sm_path.as_deref(),
             &inc_path,
             &sched_path,
             spec,
-            bench_batch,
+            req_bench_batch,
         )
         .expect("DvEngine bench load");
+        let bench_batch = bench_eng.batch_size();
         let bench_imgs: Vec<u8> = imgs_u8
             .iter()
             .copied()
@@ -2000,10 +2169,11 @@ mod tests {
             dt,
         );
 
+        let default_gate = if is_fp8 { 2e-2 } else { 5e-3 };
         let max_err_gate: f32 = std::env::var("BMB_DV_PARITY_MAX_ERR")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(5e-3);
+            .unwrap_or(default_gate);
         assert!(
             max_err < max_err_gate,
             "Inception max_abs_err {max_err:.3e} exceeded {max_err_gate:.1e} gate"

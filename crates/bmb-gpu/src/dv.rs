@@ -1739,14 +1739,16 @@ mod tests {
             }
         };
 
-        // 1. Force batch reduction from requested batch=24 on a 512x512x16 model whose
-        //    activation footprint exceeds 512 MiB at B=24 (~660+ MiB) and fits at B=8.
+        // 1. Force batch reduction from requested batch=24 on a 512x512x40 model (conv0 1x1
+        //    stride-2, co=16; conv1..3 1x1 stride-1, co=16): exceeds 512 MiB at B=24 and fits
+        //    at B=8 on EVERY backend (Metal: 1008 -> 336 MiB; CUDA FP8 zero-copy: 604 -> 276 MiB;
+        //    CUDA FP8 discrete: 844 -> 356 MiB; CUDA FP16 discrete: 864 -> 368 MiB).
         //    Reduced batch MUST stay a multiple of 8 (>= 8), never 12 or 6.
         {
             let spec = DvModelSpec {
                 img_h: 512,
                 img_w: 512,
-                img_c: 16,
+                img_c: 40,
                 n_classes: 3,
                 sm_in_feats: 0,
                 sm_hidden1: 0,
@@ -1755,7 +1757,7 @@ mod tests {
             let sched_path = dir.join("big_sched.txt");
             std::fs::write(
                 &sched_path,
-                "CONV 1 0 0 1 1 1\nCONV 2 1 1 1 1 1\nCONV 3 2 2 1 1 1\nMAXPOOL 4 3 2 2 2 2 0\nCONV 5 4 3 1 1 1\nGAP 6 5\nFC 7 6\n",
+                "CONV 1 0 0 2 2 0\nCONV 2 1 1 1 1 1\nCONV 3 2 2 1 1 1\nMAXPOOL 4 3 2 2 2 2 0\nCONV 5 4 3 1 1 1\nGAP 6 5\nFC 7 6\n",
             )
             .unwrap();
             let inc_path = dir.join("big_inc.bin");
@@ -1764,10 +1766,10 @@ mod tests {
                 f.write_all(b"DV11").unwrap();
                 f.write_all(&4u32.to_le_bytes()).unwrap();
                 for (co, kh, kw, ci) in [
-                    (32u32, 1u32, 1u32, 16u32),
-                    (32, 1, 1, 32),
-                    (32, 1, 1, 32),
-                    (16, 1, 1, 32),
+                    (16u32, 1u32, 1u32, 40u32),
+                    (16, 1, 1, 16),
+                    (16, 1, 1, 16),
+                    (16, 1, 1, 16),
                 ] {
                     for d in [co, kh, kw, ci] {
                         f.write_all(&d.to_le_bytes()).unwrap();
@@ -1798,8 +1800,9 @@ mod tests {
         }
 
         // 2. Oversized Small Model (4096 -> 4096 -> 4096 -> 16) exceeds 512 MiB ONLY when
-        //    hidden activations (`SM_CAP * (h1 + h2 + cls) * 4`) are properly counted (~538 MiB
-        //    vs ~269 MiB without hidden activations). Must fail cleanly.
+        //    hidden activations (`SM_CAP * (h1 + h2 + cls) * 4`) are properly counted (~513 MiB
+        //    vs ~257 MiB without hidden activations). Uses an exact-length sparse weight file
+        //    so rejection proves budget accounting rather than short-file EOF.
         {
             let spec = DvModelSpec {
                 img_h: 32,
@@ -1836,10 +1839,16 @@ mod tests {
                 write_zero_f32s(&mut f, 16 * 16);
                 write_zero_f32s(&mut f, 16);
             }
-            // Note: Metal/CUDA check `sm_budget_bytes >= 512 MiB` before reading weights,
-            // so even a small placeholder file is rejected immediately on budget overflow.
+            let sm_elems = (spec.sm_in_feats * spec.sm_hidden1
+                + spec.sm_hidden1
+                + spec.sm_hidden1 * spec.sm_hidden2
+                + spec.sm_hidden2
+                + spec.sm_hidden2 * spec.n_classes
+                + spec.n_classes) as u64;
             let sm_path = dir.join("sm_huge.bin");
-            std::fs::write(&sm_path, [0u8; 16]).unwrap();
+            let sm_f = std::fs::File::create(&sm_path).unwrap();
+            sm_f.set_len(sm_elems * 4).unwrap();
+            drop(sm_f);
             let res = DvEngine::load_with_spec(Some(&sm_path), &inc_path, &sched_path, spec, 8);
             assert!(
                 res.is_err(),
@@ -2053,6 +2062,10 @@ mod tests {
             offset += take;
         }
 
+        assert!(
+            got_probs.iter().all(|v| v.is_finite()),
+            "Inception output contained non-finite probability"
+        );
         let mut max_err = 0.0f32;
         let mut sum_err = 0.0f64;
         let mut argmax_ok = 0usize;
@@ -2086,6 +2099,16 @@ mod tests {
         if spec.has_small_model() && dir.join("golden_sm_inputs.f32").exists() {
             let sm_in_bytes = std::fs::read(dir.join("golden_sm_inputs.f32")).expect("sm inputs");
             let sm_pr_bytes = std::fs::read(dir.join("golden_sm_probs.f32")).expect("sm probs");
+            assert_eq!(
+                sm_in_bytes.len(),
+                n_samples * spec.sm_in_feats * 4,
+                "golden_sm_inputs.f32 length mismatch"
+            );
+            assert_eq!(
+                sm_pr_bytes.len(),
+                n_samples * spec.n_classes * 4,
+                "golden_sm_probs.f32 length mismatch"
+            );
             let sm_in: Vec<f32> = sm_in_bytes
                 .as_chunks::<4>()
                 .0
@@ -2101,6 +2124,10 @@ mod tests {
             let mut sm_got = vec![0.0f32; n_samples * spec.n_classes];
             eng.small_model_batch(&sm_in, n_samples, &mut sm_got)
                 .expect("small_model_batch");
+            assert!(
+                sm_got.iter().all(|v| v.is_finite()),
+                "SmallModel output contained non-finite probability"
+            );
             let err = sm_golden
                 .iter()
                 .zip(sm_got.iter())

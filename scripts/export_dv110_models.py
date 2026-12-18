@@ -406,6 +406,34 @@ def export_small_model(
         return dims
 
 
+def fold_conv_bn_weights(
+    w: object,
+    beta: object,
+    mean: object,
+    var: object,
+    eps: float,
+    gamma: object = None,
+) -> tuple[object, object]:
+    """Fold Conv2D kernel `[kH, kW, C_in, C_out]` and BatchNorm parameters into OHWI FP32.
+
+    When `gamma` is absent (as in official DeepVariant/DeepSomatic `scale=False` layers),
+    computes `scale = 1 / sqrt(var + eps)` identically to pinned WGS exports; when a custom
+    model includes learned `gamma`, folds `scale = gamma / sqrt(var + eps)`.
+    """
+    import numpy as np
+
+    w64 = np.asarray(w, dtype=np.float64)
+    beta64 = np.asarray(beta, dtype=np.float64)
+    mean64 = np.asarray(mean, dtype=np.float64)
+    var64 = np.asarray(var, dtype=np.float64)
+    scale = 1.0 / np.sqrt(var64 + eps)
+    if gamma is not None:
+        scale = np.asarray(gamma, dtype=np.float64) * scale
+    wf = (w64 * scale[None, None, None, :]).transpose(3, 0, 1, 2).astype("<f4")
+    bf = (beta64 - mean64 * scale).astype("<f4")
+    return wf, bf
+
+
 def export_inception_and_schedule(
     savedmodel_dir: Path, weights_out: Path, schedule_out: Path
 ) -> tuple[int, int, int, tuple[int | None, int | None, int | None]]:
@@ -464,13 +492,14 @@ def export_inception_and_schedule(
     folded = []
     for i in conv_indices:
         sfx = "" if i == 0 else f"_{i}"
-        w = vmap[f"conv2d{sfx}/kernel:0"].astype(np.float64)
-        beta = vmap[f"batch_normalization{sfx}/beta:0"].astype(np.float64)
-        mean = vmap[f"batch_normalization{sfx}/moving_mean:0"].astype(np.float64)
-        var = vmap[f"batch_normalization{sfx}/moving_variance:0"].astype(np.float64)
-        scale = 1.0 / np.sqrt(var + eps)
-        wf = (w * scale[None, None, None, :]).transpose(3, 0, 1, 2).astype("<f4")
-        bf = (beta - mean * scale).astype("<f4")
+        wf, bf = fold_conv_bn_weights(
+            w=vmap[f"conv2d{sfx}/kernel:0"],
+            beta=vmap[f"batch_normalization{sfx}/beta:0"],
+            mean=vmap[f"batch_normalization{sfx}/moving_mean:0"],
+            var=vmap[f"batch_normalization{sfx}/moving_variance:0"],
+            eps=eps,
+            gamma=vmap.get(f"batch_normalization{sfx}/gamma:0"),
+        )
         folded.append((wf, bf))
 
     fc_w = vmap["classification/kernel:0"].T.astype("<f4")
@@ -589,13 +618,13 @@ def export_golden_vectors(
     sm_in_feats: int | None,
     n_samples: int,
     out_dir: Path,
-    stage_pid: int | None = None,
+    stage_pid: int,
 ) -> list[tuple[str, Path, Path]]:
     """Run TensorFlow SavedModel (+ optional Keras Small Model) on deterministic inputs
     and write staged raw binary golden vectors for GPU parity testing.
 
     Returns `(name, tmp_path, dst_path)` entries to be installed atomically with the
-    exported model files.
+    exported model files. Any temp files written before an error are cleaned up.
     """
     import numpy as np
     import tensorflow as tf
@@ -631,30 +660,36 @@ def export_golden_vectors(
 
     def stage_path(name: str) -> tuple[Path, Path]:
         dst = out_dir / name
-        tmp = out_dir / f".{name}.tmp.{stage_pid}" if stage_pid is not None else dst
+        tmp = out_dir / f".{name}.tmp.{stage_pid}"
         return tmp, dst
 
     staged_goldens: list[tuple[str, Path, Path]] = []
-    for name, arr in (
-        ("golden_inception_inputs.u8", imgs_u8),
-        ("golden_inception_probs.f32", probs),
-    ):
-        tmp_p, dst_p = stage_path(name)
-        tmp_p.write_bytes(np.ascontiguousarray(arr).tobytes())
-        staged_goldens.append((name, tmp_p, dst_p))
-
-    if keras_path is not None and sm_in_feats is not None and sm_in_feats > 0:
-        sm_in = rng.uniform(-2.0, 2.0, size=(n_samples, sm_in_feats)).astype("<f4")
-        km = tf.keras.models.load_model(str(keras_path), compile=False)
-        sm_probs = km(tf.constant(sm_in, dtype=tf.float32), training=False).numpy().astype("<f4")
-        print(f"  GOLDEN small_model: n={n_samples} feats={sm_in_feats} probs={sm_probs.shape}")
+    try:
         for name, arr in (
-            ("golden_sm_inputs.f32", sm_in),
-            ("golden_sm_probs.f32", sm_probs),
+            ("golden_inception_inputs.u8", imgs_u8),
+            ("golden_inception_probs.f32", probs),
         ):
             tmp_p, dst_p = stage_path(name)
             tmp_p.write_bytes(np.ascontiguousarray(arr).tobytes())
             staged_goldens.append((name, tmp_p, dst_p))
+
+        if keras_path is not None and sm_in_feats is not None and sm_in_feats > 0:
+            sm_in = rng.uniform(-2.0, 2.0, size=(n_samples, sm_in_feats)).astype("<f4")
+            km = tf.keras.models.load_model(str(keras_path), compile=False)
+            sm_probs = km(tf.constant(sm_in, dtype=tf.float32), training=False).numpy().astype("<f4")
+            print(f"  GOLDEN small_model: n={n_samples} feats={sm_in_feats} probs={sm_probs.shape}")
+            for name, arr in (
+                ("golden_sm_inputs.f32", sm_in),
+                ("golden_sm_probs.f32", sm_probs),
+            ):
+                tmp_p, dst_p = stage_path(name)
+                tmp_p.write_bytes(np.ascontiguousarray(arr).tobytes())
+                staged_goldens.append((name, tmp_p, dst_p))
+    except BaseException:
+        for _, tmp_p, _ in staged_goldens:
+            if tmp_p.exists():
+                tmp_p.unlink()
+        raise
 
     return staged_goldens
 

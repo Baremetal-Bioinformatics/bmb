@@ -257,6 +257,26 @@ class TestExportDvModels(unittest.TestCase):
             self.assertEqual(spec["shape_source"], "cli")
             self.assertNotIn("sm_file", spec)
 
+    def test_fold_conv_bn_weights_supports_optional_gamma(self) -> None:
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        w = np.array([[[[2.0, -1.0]]]], dtype=np.float32)  # [1, 1, 1, 2]
+        beta = np.array([0.5, -0.25], dtype=np.float32)
+        mean = np.array([1.0, 2.0], dtype=np.float32)
+        var = np.array([4.0, 9.0], dtype=np.float32)
+        eps = 0.0
+
+        wf_no_g, bf_no_g = exp.fold_conv_bn_weights(w, beta, mean, var, eps)
+        np.testing.assert_allclose(wf_no_g.reshape(-1), [1.0, -1.0 / 3.0], rtol=1e-6)
+        np.testing.assert_allclose(bf_no_g, [0.0, -0.25 - 2.0 / 3.0], rtol=1e-6)
+
+        gamma = np.array([3.0, -6.0], dtype=np.float32)
+        wf_g, bf_g = exp.fold_conv_bn_weights(w, beta, mean, var, eps, gamma=gamma)
+        np.testing.assert_allclose(wf_g.reshape(-1), [3.0, 2.0], rtol=1e-6)
+        np.testing.assert_allclose(bf_g, [0.5 - 1.5, -0.25 + 4.0], rtol=1e-6)
+
     def test_presets_cover_verified_gcs_layouts(self) -> None:
         self.assertEqual(exp.MODEL_PRESETS["pacbio"]["default_shape"], (100, 147, 10))
         self.assertEqual(exp.MODEL_PRESETS["ont"]["default_shape"], (100, 199, 10))

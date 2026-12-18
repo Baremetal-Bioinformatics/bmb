@@ -672,12 +672,16 @@ extern "C" int bmb_dv_engine_create_ex(
 
     // 1. Load optional Small Model MLP weights
     if (eng->has_small_model) {
-        FILE* wf = fopen(sm_weights_path, "rb");
-        if (!wf) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
         const size_t n_in = (size_t)eng->sm_in;
         const size_t n_h1 = (size_t)eng->sm_h1;
         const size_t n_h2 = (size_t)eng->sm_h2;
         const size_t n_cls = (size_t)eng->n_classes;
+        const size_t sm_bytes =
+            (n_in * n_h1 + n_h1 + n_h1 * n_h2 + n_h2 + n_h2 * n_cls + n_cls) * 4
+            + (size_t)SM_CAP * (n_in + n_h1 + n_h2 + n_cls + n_cls) * 4;
+        if (!reserve_dev_bytes(sm_bytes)) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
+        FILE* wf = fopen(sm_weights_path, "rb");
+        if (!wf) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
         std::vector<float> W0(n_in * n_h1), b0(n_h1), W1(n_h1 * n_h2), b1(n_h2), W2(n_h2 * n_cls), b2(n_cls);
         bool ok = fread(W0.data(), 4, W0.size(), wf) == W0.size()
                && fread(b0.data(), 4, b0.size(), wf) == b0.size()
@@ -688,9 +692,6 @@ extern "C" int bmb_dv_engine_create_ex(
                && fgetc(wf) == EOF;
         fclose(wf);
         if (!ok) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
-        size_t sm_bytes = (W0.size() + b0.size() + W1.size() + b1.size() + W2.size() + b2.size()) * 4
-                        + (size_t)SM_CAP * (n_in + n_h1 + n_h2 + n_cls + n_cls) * 4;
-        if (!reserve_dev_bytes(sm_bytes)) { bmb_dv_engine_destroy(eng); return (int)cudaErrorInvalidValue; }
         DV_TRY_CUDA(cudaMalloc(&eng->dW0, W0.size() * 4));
         DV_TRY_CUDA(cudaMalloc(&eng->db0, b0.size() * 4));
         DV_TRY_CUDA(cudaMalloc(&eng->dW1, W1.size() * 4));
@@ -958,8 +959,8 @@ extern "C" int bmb_dv_engine_create_ex(
     }
 
     // 5. Liveness-interval pooling + L2-tiled spatial im2col + ADR-0001 < 512 MiB budget.
-    // If the requested batch size exceeds 512 MiB (e.g. FP16 fallback at batch=256), halve
-    // BATCH automatically down to B_STEM until the engine fits cleanly under budget.
+    // If the requested batch size exceeds 512 MiB (e.g. FP16 fallback at batch=256), step
+    // BATCH down (preserving multiples of B_STEM >= B_STEM) until it fits under budget.
     std::vector<int> first_def(max_id + 1, (int)ops.size() + 1);
     std::vector<int> last_use(max_id + 1, -1);
     for (int oi = 0; oi < (int)ops.size(); ++oi) {

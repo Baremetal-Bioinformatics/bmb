@@ -389,6 +389,10 @@ impl LongReadModelPaths {
         model_dir: Option<&Path>,
         use_small_model: bool,
     ) -> io::Result<Self> {
+        let env_hint = match preset {
+            LongReadPreset::Pacbio => "BMB_DV_LR_MODEL_DIR",
+            LongReadPreset::Ont => "BMB_DV_ONT_MODEL_DIR or BMB_DV_LR_MODEL_DIR",
+        };
         let dir = if let Some(d) = model_dir {
             d.to_path_buf()
         } else if preset == LongReadPreset::Ont
@@ -402,10 +406,6 @@ impl LongReadModelPaths {
                 .join(".cache/bmb/models")
                 .join(preset.default_subdir())
         } else {
-            let env_hint = match preset {
-                LongReadPreset::Pacbio => "BMB_DV_LR_MODEL_DIR",
-                LongReadPreset::Ont => "BMB_DV_ONT_MODEL_DIR or BMB_DV_LR_MODEL_DIR",
-            };
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
@@ -423,7 +423,7 @@ impl LongReadModelPaths {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
-                    "missing DeepVariant 1.10.0 {} Small Model weights: {} (pass --model-dir or set BMB_DV_LR_MODEL_DIR)",
+                    "missing DeepVariant 1.10.0 {} Small Model weights: {} (pass --model-dir or set {env_hint})",
                     preset.label(),
                     sm.display()
                 ),
@@ -437,7 +437,7 @@ impl LongReadModelPaths {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!(
-                        "missing DeepVariant 1.10.0 {} {label}: {} (pass --model-dir or set BMB_DV_LR_MODEL_DIR)",
+                        "missing DeepVariant 1.10.0 {} {label}: {} (pass --model-dir or set {env_hint})",
                         preset.label(),
                         p.display()
                     ),
@@ -610,7 +610,7 @@ pub struct LongReadConfig {
     pub batch_size: usize,
     pub no_small_model: bool,
     /// Run native internal DirectPhasing per 25 kb partition (default `true`
-    /// for PacBio HiFi; set to `false` via `--use-bam-hp` to use BAM `HP` tags).
+    /// for PacBio HiFi and ONT R10.4.1; set to `false` via `--use-bam-hp` to use BAM `HP` tags).
     pub phase_reads: bool,
     pub only_pass: bool,
 }
@@ -1366,6 +1366,15 @@ fn classify_read_at_site(
             }
             1 => {
                 if rp == site_pos + 1
+                    && !lr_match_end_superseded(
+                        seq_slice,
+                        slen,
+                        cig,
+                        ci + 1,
+                        qp + len,
+                        rp,
+                        refseq,
+                    )
                     && let Some(anchor) = lr_indel_allele_anchor(seq_slice, slen, qp, rp, cw, refseq)
                 {
                     let bsum: u32 = qual_slice[qp..qp + len]
@@ -1395,6 +1404,15 @@ fn classify_read_at_site(
             }
             3 => {
                 if rp == site_pos + 1
+                    && !lr_match_end_superseded(
+                        seq_slice,
+                        slen,
+                        cig,
+                        ci + 1,
+                        qp + len,
+                        rp,
+                        refseq,
+                    )
                     && lr_indel_allele_anchor(seq_slice, slen, qp, rp, cw, refseq).is_some()
                 {
                     return ReadSiteObs::SoftClip;
@@ -1760,6 +1778,15 @@ fn discover_flank_phasing_sites(
                 1 => {
                     if rpos > win_lo
                         && rpos <= win_hi
+                        && !lr_match_end_superseded(
+                            seq_slice,
+                            slen,
+                            cig,
+                            ci + 1,
+                            qpos + len,
+                            rpos,
+                            refseq,
+                        )
                         && let Some(anchor_b) =
                             lr_indel_allele_anchor(seq_slice, slen, qpos, rpos, cw, refseq)
                     {
@@ -1813,6 +1840,15 @@ fn discover_flank_phasing_sites(
                 3 => {
                     if rpos > win_lo
                         && rpos <= win_hi
+                        && !lr_match_end_superseded(
+                            seq_slice,
+                            slen,
+                            cig,
+                            ci + 1,
+                            qpos + len,
+                            rpos,
+                            refseq,
+                        )
                         && lr_indel_allele_anchor(seq_slice, slen, qpos, rpos, cw, refseq).is_some()
                     {
                         let bsum: u32 = qual_slice[qpos..qpos + len]
@@ -2326,7 +2362,8 @@ fn phase_contig_partitions(
                     let mut p_counts = vec![[0usize; 2]; k_alts];
                     let ov_lo = core_max_end.partition_point(|&me| me <= st.pos);
                     let ov_hi = ov_lo
-                        + core_reads[ov_lo..].partition_point(|&ri| buf.reads[ri].pos <= st.pos);
+                        + core_reads[ov_lo..]
+                            .partition_point(|&ri| buf.reads[ri].pos <= st.pos + 1);
                     for ci in ov_lo..ov_hi {
                         let hp = core_phases[ci];
                         if hp != 1 && hp != 2 {
@@ -2721,7 +2758,17 @@ fn discover_longread_stripe(
                     }
                 }
                 1 => {
-                    if rpos > h_lo && rpos <= h_hi
+                    if rpos > h_lo
+                        && rpos <= h_hi
+                        && !lr_match_end_superseded(
+                            seq_slice,
+                            slen,
+                            cig,
+                            ci + 1,
+                            qpos + len,
+                            rpos,
+                            refseq,
+                        )
                         && let Some(anchor_b) =
                             lr_indel_allele_anchor(seq_slice, slen, qpos, rpos, cw, refseq)
                     {
@@ -2781,7 +2828,17 @@ fn discover_longread_stripe(
                     }
                 }
                 3 => {
-                    if rpos > h_lo && rpos <= h_hi
+                    if rpos > h_lo
+                        && rpos <= h_hi
+                        && !lr_match_end_superseded(
+                            seq_slice,
+                            slen,
+                            cig,
+                            ci + 1,
+                            qpos + len,
+                            rpos,
+                            refseq,
+                        )
                         && lr_indel_allele_anchor(seq_slice, slen, qpos, rpos, cw, refseq).is_some()
                     {
                         let anchor = rpos - 1;
@@ -3757,8 +3814,9 @@ pub fn fuzzy_supports_alt_color(read_supports_alt: u8) -> u8 {
 ///   read supports another candidate alt allele OR the REF allele (`supports_ref = true`)
 ///   whose length differs by `1` or `2` bp from an image alt allele with compatible phase
 ///   (`alt_phase == 0 || read_hp == 0 || alt_phase == read_hp`).
-/// - `2` (`FUZZY_SUPPORT_OTHER_ALT` -> `152`): read supports another non-fuzzy alt allele.
-/// - `0` (`FUZZY_SUPPORT_REF_OR_NONE` -> `152`): reference or non-supporting read.
+/// - `0` (`FUZZY_SUPPORT_REF_OR_NONE` -> `152`): reference, non-supporting, or ordinary
+///   non-fuzzy alternate allele (upstream `ReadSupportsAlt` discards `2` for ordinary
+///   alternates when `use_rejected_alleles = false` and returns `0`).
 pub fn compute_fuzzy_read_support(
     ref_len: usize,
     all_alt_lens: &[usize],
@@ -3791,7 +3849,7 @@ pub fn compute_fuzzy_read_support(
         if let Some(fuzzy) = check_fuzzy_len(all_alt_lens[ai]) {
             return fuzzy;
         }
-        return FUZZY_SUPPORT_OTHER_ALT;
+        return FUZZY_SUPPORT_REF_OR_NONE;
     }
 
     if supports_ref
@@ -7593,10 +7651,10 @@ mod tests {
         assert_eq!(ont_buf.reads.len(), 1, "ONT must filter out supplementary 0x800");
 
         // 2. Uniform 0.10 SNP/INDEL VAF threshold + min_bq = 1:
-        // Build 25 reads over 300 bp ref ('A' everywhere):
-        // - Pos 80: 3 reads with BQ=5 SNP 'C' (VAF = 3/25 = 0.12 >= 0.10, BQ=5 >= 1 -> ONT accepts; PacBio rejects BQ<10)
-        // - Pos 140: 2 reads with 3 bp INS (VAF = 2/25 = 0.08 < 0.10 -> ONT rejects; PacBio accepts >= 0.05!)
-        // - Pos 200: 3 reads with 1 bp INS (VAF = 3/25 = 0.12 >= 0.10 -> both accept; at 3/29=0.1034 ONT accepts, PacBio rejects < 0.12!)
+        // Build 29 reads over 300 bp ref ('A' everywhere):
+        // - Pos 80: 3 reads with BQ=5 SNP 'C' (VAF = 3/29 = 0.1034 >= 0.10, BQ=5 >= 1 -> ONT accepts; PacBio rejects BQ<10)
+        // - Pos 140: 2 reads with 3 bp INS (VAF = 2/29 = 0.0690 < 0.10 -> ONT rejects; PacBio accepts >= 0.05!)
+        // - Pos 200: 3 reads with 1 bp INS (VAF = 3/29 = 0.1034 >= 0.10 -> ONT accepts; PacBio rejects < 0.12!)
         let refseq = vec![b'A'; 300];
         let mut buf = LongReadBuf::default();
         for i in 0..29 {
@@ -7693,20 +7751,21 @@ mod tests {
             compute_fuzzy_read_support(1, &alt_lens, &[0], &alt_phases, 0, Some(1), false),
             FUZZY_SUPPORT_ONE_BP_DIFF
         );
-        // 4. alt1 (len 3, diff=1) on OPPOSITE phase (HP=2 != alt_phase 1) -> 2 (152)
+        // 4. alt1 (len 3, diff=1) on OPPOSITE phase (HP=2 != alt_phase 1) -> 0 (152; upstream
+        //    `ReadSupportsAlt` discards code 2 for ordinary non-fuzzy alts and returns 0)
         assert_eq!(
             compute_fuzzy_read_support(1, &alt_lens, &[0], &alt_phases, 2, Some(1), false),
-            FUZZY_SUPPORT_OTHER_ALT
+            FUZZY_SUPPORT_REF_OR_NONE
         );
         // 5. alt2 (len 4, diff=2) on same phase (HP=1) -> 9 (203)
         assert_eq!(
             compute_fuzzy_read_support(1, &alt_lens, &[0], &alt_phases, 1, Some(2), false),
             FUZZY_SUPPORT_TWO_BP_DIFF
         );
-        // 6. alt3 (len 6, diff=4) on same phase (HP=1) -> 2 (152, non-fuzzy other alt)
+        // 6. alt3 (len 6, diff=4) on same phase (HP=1) -> 0 (152, non-fuzzy ordinary alt)
         assert_eq!(
             compute_fuzzy_read_support(1, &alt_lens, &[0], &alt_phases, 1, Some(3), false),
-            FUZZY_SUPPORT_OTHER_ALT
+            FUZZY_SUPPORT_REF_OR_NONE
         );
         // 7. REF read (len=1, diff=|2-1|=1) on same phase (HP=1) -> 10 (228)!
         assert_eq!(
@@ -7873,5 +7932,83 @@ mod tests {
         assert_eq!(n_exact, 5, "5 exact 1bp-INS reads");
         assert_eq!(n_fuzzy_1bp, 3, "2x 2bp-INS + 1x same-phase REF read fuzzy-matched at 228");
         assert_eq!(n_unsup, 8, "8 opposite-phase REF reads remain 152");
+    }
+
+    #[test]
+    fn adjacent_indels_supersede_preceding_op_without_double_counting_depth() {
+        // Upstream `AlleleCounter::AddReadAlleles` (`allelecounter.cc:489-492`) skips
+        // an observation when the immediately following observation shares its position
+        // (e.g. `202M1I103D854M` -> the trailing `D` supersedes `1I`, counting DP once).
+        let refseq = vec![b'A'; 400];
+        let mut buf = LongReadBuf::default();
+        // 10 reads total covering pos 100:
+        // - 6 REF reads (`200M` starting at pos 50)
+        // - 4 reads with `51M 1I 3D 146M` starting at pos 50:
+        //     51M ends at rp=101 (pos 100 superseded by 1I),
+        //     1I anchors at pos 100 (superseded by immediately following 3D!),
+        //     3D anchors at pos 100 (survives and counts ONCE!).
+        for i in 0..6 {
+            let seq = vec![b'A'; 200];
+            let q = vec![25u8; 200];
+            let cig = [200u32 << 4];
+            push_synthetic_read(&mut buf, format!("ref_{i}").as_bytes(), 50, &seq, &q, &cig, 60, 0, 0, 0);
+        }
+        for i in 0..4 {
+            let mut seq = vec![b'A'; 198]; // 51 + 1 + 146
+            seq[51] = b'G'; // inserted base (superseded by trailing 3D)
+            let q = vec![25u8; 198];
+            let cig = [51u32 << 4, (1u32 << 4) | 1, (3u32 << 4) | 2, 146u32 << 4];
+            push_synthetic_read(&mut buf, format!("adj_{i}").as_bytes(), 50, &seq, &q, &cig, 60, 0, 0, 0);
+        }
+        finalize_long_read_buf(&mut buf);
+
+        // 1. `classify_read_at_site` must report the surviving `Del(len=3)`, NOT `Ins(len=1)`.
+        let adj_rd = buf.reads.iter().find(|r| r.n_cig == 4).unwrap();
+        let obs = classify_read_at_site(
+            adj_rd,
+            buf.seq_slice(adj_rd),
+            buf.qual_slice(adj_rd),
+            buf.cig_slice(adj_rd),
+            &refseq,
+            100,
+        );
+        assert!(
+            matches!(obs, ReadSiteObs::Del { len: 3, .. }),
+            "expected Del(len=3) superseding 1I, got {obs:?}"
+        );
+
+        // 2. Main candidate discovery must count DP == 10 (NOT 14) and emit ONLY the 3bp deletion.
+        let (sites, _, _, _, _) = discover_longread_candidates_for_preset(
+            &buf,
+            &refseq,
+            None,
+            LongReadPreset::Ont,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].pos, 100);
+        assert_eq!(sites[0].dp, 10, "adjacent 1I3D must not double-count DP");
+        assert_eq!(sites[0].alts.len(), 1, "superseded 1I must not become a candidate alt");
+        assert_eq!(sites[0].alts[0].kind, 2);
+        assert_eq!(sites[0].alts[0].indel_len, -3);
+        assert_eq!(sites[0].alts[0].stat.cnt, 4);
+
+        // 3. Flank phasing discovery must also avoid double-counting DP and emit only the 3bp deletion.
+        let core_idx: Vec<usize> = (0..buf.reads.len()).collect();
+        let flank_sites = discover_flank_phasing_sites(
+            &core_idx,
+            &buf,
+            &refseq,
+            50,
+            250,
+            LongReadPreset::Ont,
+        );
+        assert_eq!(flank_sites.len(), 1);
+        assert_eq!(flank_sites[0].pos, 100);
+        assert_eq!(flank_sites[0].end_pos, 104);
+        assert_eq!(flank_sites[0].num_called_alleles, 1);
+        assert!(!flank_sites[0].is_pure_snp);
     }
 }

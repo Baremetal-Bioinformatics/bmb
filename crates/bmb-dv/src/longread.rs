@@ -1,5 +1,5 @@
-//! Track 2 Native Long-Read DeepVariant 1.10.0 PacBio HiFi caller (Rung 1:
-//! BAM-in germline caller, zero `unsafe`).
+//! Track 2 Native Long-Read DeepVariant 1.10.0 PacBio HiFi caller (Rung 2a:
+//! BAM-in germline caller with native internal DirectPhasing, zero `unsafe`).
 //!
 //! Invoked via `bmb longread --bam ... --reference ... --output ...`:
 //! 1. Resolves DeepVariant 1.10.0 PacBio HiFi folded Inception-v3 + 106-feature
@@ -12,41 +12,48 @@
 //!    destinations).
 //! 3. Loads long reads per contig cleanly with `u32` sequence/CIGAR lengths,
 //!    4-bit BAM sequence storage, uncapped raw Phred base qualities (`0..=93`),
-//!    supplementary alignment preservation (`keep_supplementary_alignments = true`,
-//!    `min_mapping_quality = 1`), and `HP` integer aux tag extraction (`0/1/2`).
+//!    and supplementary alignment preservation (`keep_supplementary_alignments = true`,
+//!    `min_mapping_quality = 1`). By default (`phase_reads = true`), BAM `HP`
+//!    aux tags are ignored and replaced by native internal DirectPhasing; pass
+//!    `--use-bam-hp` to opt out and consume pre-existing BAM `HP` tags (`0/1/2`).
 //! 4. Discovers PacBio HiFi candidate sites without local realignment
 //!    (`realign_reads = false`, `min_count = 2`, `vsc_min_fraction_snps = 0.12`,
 //!    `vsc_small_indel_threshold = 1`, `small_indels = 0.12`,
-//!    `large_indels = 0.05`, `min_base_quality = 10`) and extracts exact
+//!    `large_indels = 0.05`, `min_base_quality = 10`), runs per-25 kb partition
+//!    DirectPhasing (padded ±20% = ±5 kb, matching upstream DeepVariant 1.10.0
+//!    `direct_phasing.cc` + `PHASE_READS_REGION_PADDING_PCT`), and extracts exact
 //!    106-feature haplotype Small Model vectors (`SNP GQ >= 19`, `INDEL GQ >= 22`).
 //! 5. Renders exact `100 x 147 x 10` PacBio pileup tensors (channels
 //!    `[1, 2, 3, 4, 5, 6, 7, 26, 9, 10]`: base, BQ, MQ, strand, allele support,
 //!    base differs from ref, haplotype tag, supplementary alignment, and
 //!    alt-aligned `diff_channels` for indels via full-row semi-global affine-gap
 //!    Gotoh alignment on trimmed reads; `mt19937_64` GCC 12 `std::shuffle`,
-//!    `sort_by_haplotypes = true`, `'N'`-padded contig edges) and runs
+//!    `sort_by_haplotypes = true`, `'N'`-padded contig edges) using the exact
+//!    same per-partition DirectPhasing `HP` assignments, and runs
 //!    double-buffered async GPU Inception-v3 inference.
 //! 6. Applies DeepVariant 1.10.0 germline postprocessing (`MultiallelicMode::Product`,
 //!    arbitrary `Number=G` PL formatting, allele simplification) and publishes
 //!    BGZF `.vcf.gz` + `.tbi` (and optional `.g.vcf.gz` + `.tbi`) transactionally
 //!    under an advisory lock.
 //!
-//! ## Rung 1 Disclosures & Tracked Limitations (for Rung 2)
-//! - **Phasing (`HP` tags):** Rung 1 consumes pre-existing BAM `HP` tags (e.g.
-//!   from WhatsHap/HipPhase) and logs per-contig HP-tag coverage, emitting a
-//!   warning when `< 50%` of reads are HP-tagged. Native internal DirectPhasing
-//!   (matching upstream DeepVariant 1.10 PacBio `phase_reads`) is planned for
-//!   Rung 2. Untagged PacBio BAMs (`0%` HP) remain callable with lower INDEL
-//!   accuracy (disclosed in the PR #65 Science Gate: HG002 `chr20` `F1=0.99563`,
-//!   INDEL `F1=0.97180` vs HP-tagged `F1=0.99908`, INDEL `F1=0.99529`).
+//! ## Rung 2a Disclosures & Tracked Follow-Ups
+//! - **Phasing (`HP` tags):** Native internal DirectPhasing (`crate::direct_phasing`,
+//!   enabled by default matching upstream `model.example_info.json` `phase_reads = true`)
+//!   phases untagged PacBio HiFi BAMs on contig-aligned 25 kb partitions (`pos / 25_000`,
+//!   padded ±20% = ±5 kb using only reads overlapping the unpadded 25 kb core partition)
+//!   with zero external phasing tools. Under `--targets`, read queries are expanded by
+//!   `LR_MAX_INDEL_LEN` before rounding to contig-aligned 25 kb partition boundaries (±5 kb)
+//!   so cross-partition deletions receive identical phasing to whole-contig runs. Pass
+//!   `--use-bam-hp` to consume pre-existing BAM `HP` tags (e.g. WhatsHap/HipPhase); a
+//!   `< 50%` warning is emitted only in `--use-bam-hp` mode.
 //! - **Small Model multiallelic routing:** Conservative native policy routes
 //!   multiallelic sites directly to Inception-v3 with alt-aligned `diff_channels`.
 //! - **Alt-alignment & partition cap:** Uses native full-row semi-global Gotoh
 //!   DP (`+4/-6/-8/-2`) rather than upstream's `FastPassAligner` k-mer/SSW path,
 //!   and does not yet enforce upstream's `max_reads_per_partition=600` reservoir cap.
-//! - **Verification scope:** Rung 1 Science Gate covers GIAB HG002 and held-out
-//!   HG003 `chr20` on Apple Metal; `chr20–22` expansion and Spark CUDA runtime
-//!   verification are tracked follow-ups.
+//! - **Verification scope:** Rung 2a Science Gate covers GIAB HG002 and held-out
+//!   HG003 `chr20` (untagged and HP-tagged) on Apple Metal; `chr20–22` expansion
+//!   and Spark CUDA runtime verification are tracked follow-ups.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -68,6 +75,10 @@ use rayon::prelude::*;
 use crate::call::{
     MultiallelicMode, VcfOut, acquire_output_lock, base_color, fuse_multiallelic_probs,
     publish_staged_files, simplified_span_overlaps_targets, simplify_alleles, write_vaf,
+};
+use crate::direct_phasing::{
+    DEFAULT_PHASE_MAX_CANDIDATES, DirectPhasing, DirectPhasingOptions,
+    PHASE_READS_REGION_PADDING_PCT, PhasingCandidate, ReadSupport,
 };
 use crate::gvcf::{
     EmittedVariant, GvcfCounts, GvcfSpanCounts, write_gvcf_contig, write_gvcf_nonref_pl_tail,
@@ -133,6 +144,9 @@ const LR_OVERLAP_BUF: i64 = 5;
 /// Padding around target BED intervals when querying BAM records (covers
 /// `LR_MAX_INDEL_LEN` left-anchored deletions plus pileup flank context).
 const TARGET_READ_PAD: u32 = 1000;
+/// Expanded padding around target BED intervals when internal DirectPhasing is
+/// enabled (covers the ±5 kb phasing window around targeted 25 kb partitions).
+const TARGET_READ_PAD_PHASE: u32 = 5_000;
 /// Maximum BAI/TBI coordinate (`2^29`).
 const BAI_MAX_COORD: u32 = 1 << 29;
 /// BAM flags rejected by PacBio HiFi `ReadRequirements`:
@@ -470,6 +484,9 @@ pub struct LongReadConfig {
     pub threads: usize,
     pub batch_size: usize,
     pub no_small_model: bool,
+    /// Run native internal DirectPhasing per 25 kb partition (default `true`
+    /// for PacBio HiFi; set to `false` via `--use-bam-hp` to use BAM `HP` tags).
+    pub phase_reads: bool,
     pub only_pass: bool,
 }
 
@@ -484,6 +501,7 @@ pub struct LongReadReport {
     pub total_refcall: usize,
     pub total_nocall: usize,
     pub total_wall_s: f64,
+    pub phasing_wall_s: f64,
     pub inference_wall_s: f64,
 }
 
@@ -712,6 +730,7 @@ fn filter_and_pack_long_read(
     cig_tmp: &mut Vec<u32>,
     out: &mut LongReadBuf,
     padded_targets: Option<&[(u32, u32)]>,
+    parse_bam_hp: bool,
 ) -> io::Result<bool> {
     let flag = rec.flag();
     if (flag & LR_BAM_REJECT_FLAGS) != 0 {
@@ -803,7 +822,11 @@ fn filter_and_pack_long_read(
         return Ok(false);
     }
 
-    let hp = rec.aux().map_or(0, extract_hp_tag_from_aux);
+    let hp = if parse_bam_hp {
+        rec.aux().map_or(0, extract_hp_tag_from_aux)
+    } else {
+        0
+    };
     let seq_off = out.seq_pool.len() as u64;
     let qual_off = out.qual_pool.len() as u64;
     let cig_off = out.cig_pool.len() as u64;
@@ -878,12 +901,32 @@ fn finalize_long_read_buf(buf: &mut LongReadBuf) {
     }
 }
 
-fn padded_target_intervals(targets: &[(u32, u32)], clen: u32) -> Vec<(u32, u32)> {
+fn padded_target_intervals(
+    targets: &[(u32, u32)],
+    clen: u32,
+    phase_reads: bool,
+) -> Vec<(u32, u32)> {
     let cap = clen.min(BAI_MAX_COORD);
     let mut padded = Vec::with_capacity(targets.len());
     for &(s, e) in targets {
-        let ps = s.saturating_sub(TARGET_READ_PAD).min(cap);
-        let pe = e.saturating_add(TARGET_READ_PAD).min(cap);
+        let (ps, pe) = if phase_reads && s < e {
+            // Account for deletions up to `LR_MAX_INDEL_LEN` bp anchored in the
+            // preceding 25 kb partition whose span extends into `[s, e)`.
+            let s_anchor = s.saturating_sub(LR_MAX_INDEL_LEN as u32);
+            let p_start = (s_anchor / LR_PARTITION_BP) * LR_PARTITION_BP;
+            let p_end = e
+                .div_ceil(LR_PARTITION_BP)
+                .saturating_mul(LR_PARTITION_BP);
+            (
+                p_start.saturating_sub(TARGET_READ_PAD_PHASE).min(cap),
+                p_end.saturating_add(TARGET_READ_PAD_PHASE).min(cap),
+            )
+        } else {
+            (
+                s.saturating_sub(TARGET_READ_PAD).min(cap),
+                e.saturating_add(TARGET_READ_PAD).min(cap),
+            )
+        };
         if ps < pe {
             padded.push((ps, pe));
         }
@@ -897,6 +940,7 @@ fn load_contig_long_reads_indexed(
     tid: usize,
     clen: u32,
     targets: Option<&[(u32, u32)]>,
+    parse_bam_hp: bool,
 ) -> io::Result<LongReadBuf> {
     let mut out = LongReadBuf::default();
     if clen == 0 {
@@ -911,7 +955,7 @@ fn load_contig_long_reads_indexed(
         ));
     }
     let padded_owned: Option<Vec<(u32, u32)>> =
-        targets.map(|ivs| padded_target_intervals(ivs, clen));
+        targets.map(|ivs| padded_target_intervals(ivs, clen, !parse_bam_hp));
     let query_ivs: Vec<(usize, u32, u32)> = match &padded_owned {
         Some(padded) => padded.iter().map(|&(s, e)| (tid, s, e)).collect(),
         None => vec![(tid, 0, clen)],
@@ -929,7 +973,7 @@ fn load_contig_long_reads_indexed(
         if rec.ref_id() != tid_i32 {
             continue;
         }
-        filter_and_pack_long_read(rec, &mut cig_tmp, &mut out, padded_ref)?;
+        filter_and_pack_long_read(rec, &mut cig_tmp, &mut out, padded_ref, parse_bam_hp)?;
     }
     finalize_long_read_buf(&mut out);
     Ok(out)
@@ -950,6 +994,7 @@ fn load_all_contigs_unindexed(
     active_contigs: &[(usize, String, u32)],
     targets_by_name: Option<&HashMap<String, Vec<(u32, u32)>>>,
     inflate_threads: usize,
+    parse_bam_hp: bool,
 ) -> io::Result<Vec<LongReadBuf>> {
     load_all_contigs_unindexed_with_limit(
         bam_path,
@@ -957,6 +1002,7 @@ fn load_all_contigs_unindexed(
         targets_by_name,
         inflate_threads,
         MAX_UNINDEXED_MULTI_CONTIG_BAM_BYTES as usize,
+        parse_bam_hp,
     )
 }
 
@@ -966,6 +1012,7 @@ fn load_all_contigs_unindexed_with_limit(
     targets_by_name: Option<&HashMap<String, Vec<(u32, u32)>>>,
     inflate_threads: usize,
     max_retained_bytes: usize,
+    parse_bam_hp: bool,
 ) -> io::Result<Vec<LongReadBuf>> {
     if active_contigs.len() > 1 && targets_by_name.is_none() {
         let file_len = fs::metadata(bam_path)?.len();
@@ -994,7 +1041,7 @@ fn load_all_contigs_unindexed_with_limit(
         }
         let padded = targets_by_name
             .and_then(|m| m.get(name))
-            .map(|ivs| padded_target_intervals(ivs, *clen));
+            .map(|ivs| padded_target_intervals(ivs, *clen, !parse_bam_hp));
         padded_by_slot.push(padded);
     }
     let mut bufs: Vec<LongReadBuf> = (0..active_contigs.len())
@@ -1014,6 +1061,7 @@ fn load_all_contigs_unindexed_with_limit(
                 &mut cig_tmp,
                 &mut bufs[slot],
                 padded_by_slot[slot].as_deref(),
+                parse_bam_hp,
             )?;
             if kept {
                 let after = long_read_buf_retained_bytes(&bufs[slot]);
@@ -1426,6 +1474,306 @@ pub fn encode_base_features_12(
     ]
 }
 
+/// Compact per-25 kb-partition DirectPhasing read haplotype table for a contig.
+///
+/// For any candidate at `site_pos`, partition `p = site_pos / LR_PARTITION_BP`
+/// stores a contiguous slice of `HP` tags (`0`, `1`, or `2`) covering global
+/// read indices `r_lo..r_hi`, giving `O(1)` lookup with zero hashing for both
+/// 106-feature Small Model extraction and `100 x 147 x 10` pileup rendering.
+#[derive(Debug, Default, Clone)]
+pub struct PartitionHpTable {
+    /// Per-partition `(r_lo, r_hi, data_off)` into `phases`.
+    parts: Vec<(usize, usize, usize)>,
+    /// Flat array of `0 / 1 / 2` HP tags across all phased partitions.
+    phases: Vec<u8>,
+    /// Number of alignment records in the contig buffer assigned `HP=1` or
+    /// `HP=2` in at least one partition.
+    pub phased_alignments: usize,
+    /// Total alignment records in the contig buffer.
+    pub total_reads: usize,
+    /// Wall time spent running DirectPhasing for this contig (seconds).
+    pub phasing_s: f64,
+}
+
+impl PartitionHpTable {
+    /// Look up the DirectPhasing `HP` tag (`0`, `1`, or `2`) for global read
+    /// index `read_idx` in the 25 kb partition containing `site_pos`.
+    #[inline]
+    pub fn hp_for_site_read(&self, site_pos: u32, read_idx: usize) -> u8 {
+        let p = (site_pos / LR_PARTITION_BP) as usize;
+        if let Some(&(r_lo, r_hi, off)) = self.parts.get(p)
+            && read_idx >= r_lo
+            && read_idx < r_hi
+        {
+            return self.phases[off + (read_idx - r_lo)];
+        }
+        0
+    }
+}
+
+/// Compact candidate descriptor retained across stripes for per-partition
+/// DirectPhasing.
+#[derive(Debug, Clone, Copy)]
+struct PhasingSite {
+    pos: u32,
+    end_pos: u32,
+    num_called_alleles: u8,
+    is_pure_snp: bool,
+    /// Bitmask of called SNP alt bases (`A=1, C=2, G=4, T=8`) when `is_pure_snp`.
+    snp_alt_mask: u8,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FlankPileup {
+    dp_hq: u16,
+    b_cnt: [u16; 4],
+}
+
+/// Discover PacBio candidate `PhasingSite`s inside padding flank `[win_lo, win_hi)`
+/// using **only** `core_reads` (reads overlapping the unpadded 25 kb partition
+/// `[p_start, p_end)`), matching upstream `make_examples_core.py:2264, 2869-2893`.
+fn discover_flank_phasing_sites(
+    core_reads: &[usize],
+    buf: &LongReadBuf,
+    refseq: &[u8],
+    win_lo: u32,
+    win_hi: u32,
+) -> Vec<PhasingSite> {
+    let clen = refseq.len() as u32;
+    let win_hi = win_hi.min(clen);
+    if win_lo >= win_hi || core_reads.is_empty() {
+        return Vec::new();
+    }
+    let wlen = (win_hi - win_lo) as usize;
+    let mut pile = vec![FlankPileup::default(); wlen];
+    let mut ind_map: HashMap<LrIndelKey, u16> = HashMap::new();
+
+    for &ri in core_reads {
+        let rd = &buf.reads[ri];
+        if rd.end_pos <= win_lo || rd.pos > win_hi {
+            continue;
+        }
+        let slen = rd.seq_len as usize;
+        let seq_slice = buf.seq_slice(rd);
+        let qual_slice = buf.qual_slice(rd);
+        let cig = buf.cig_slice(rd);
+        let mut rpos = rd.pos;
+        let mut qpos = 0usize;
+
+        for (ci, &cw) in cig.iter().enumerate() {
+            let len = (cw >> 4) as usize;
+            let op = cw & 0xF;
+            match op {
+                0 => {
+                    let rpos_end = rpos + len as u32;
+                    if rpos_end > win_lo && rpos < win_hi {
+                        let superseded = len > 0
+                            && lr_match_end_superseded(
+                                seq_slice,
+                                slen,
+                                cig,
+                                ci + 1,
+                                qpos + len,
+                                rpos_end,
+                                refseq,
+                            );
+                        let m_end = if superseded { len - 1 } else { len };
+                        let i0 = win_lo.saturating_sub(rpos) as usize;
+                        let i1 = (win_hi.saturating_sub(rpos) as usize).min(m_end);
+                        if i0 < i1 {
+                            let p0 = (rpos as usize + i0) - win_lo as usize;
+                            for off in 0..(i1 - i0) {
+                                let qi = qpos + i0 + off;
+                                let bi = lr_base_2bit(seq_slice, qi);
+                                if bi >= 4 {
+                                    continue;
+                                }
+                                if qual_slice[qi] >= LR_MIN_BQ {
+                                    let pp = &mut pile[p0 + off];
+                                    pp.dp_hq = pp.dp_hq.saturating_add(1);
+                                    pp.b_cnt[usize::from(bi)] =
+                                        pp.b_cnt[usize::from(bi)].saturating_add(1);
+                                }
+                            }
+                        }
+                    }
+                    rpos = rpos_end;
+                    qpos += len;
+                    if rpos > win_hi {
+                        break;
+                    }
+                }
+                1 => {
+                    if rpos > win_lo
+                        && rpos <= win_hi
+                        && let Some(anchor_b) =
+                            lr_indel_allele_anchor(seq_slice, slen, qpos, rpos, cw, refseq)
+                    {
+                        let bsum: u32 = qual_slice[qpos..qpos + len]
+                            .iter()
+                            .map(|&q| u32::from(q))
+                            .sum();
+                        if bsum / len as u32 >= u32::from(LR_MIN_BQ) {
+                            let anchor = rpos - 1;
+                            let pp = &mut pile[(anchor - win_lo) as usize];
+                            pp.dp_hq = pp.dp_hq.saturating_add(1);
+                            let mut seq_vec = Vec::with_capacity(len);
+                            for i in 0..len {
+                                seq_vec.push(lr_base_ascii(seq_slice, qpos + i));
+                            }
+                            let ik = LrIndelKey {
+                                pos: anchor,
+                                len: len as i16,
+                                anchor: anchor_b,
+                                seq: seq_vec,
+                            };
+                            let e = ind_map.entry(ik).or_default();
+                            *e = e.saturating_add(1);
+                        }
+                    }
+                    qpos += len;
+                }
+                2 => {
+                    if rpos > win_lo
+                        && rpos <= win_hi
+                        && let Some(anchor_b) =
+                            lr_indel_allele_anchor(seq_slice, slen, qpos, rpos, cw, refseq)
+                    {
+                        let anchor = rpos - 1;
+                        let pp = &mut pile[(anchor - win_lo) as usize];
+                        pp.dp_hq = pp.dp_hq.saturating_add(1);
+                        let ik = LrIndelKey {
+                            pos: anchor,
+                            len: -(len as i16),
+                            anchor: anchor_b,
+                            seq: Vec::new(),
+                        };
+                        let e = ind_map.entry(ik).or_default();
+                        *e = e.saturating_add(1);
+                    }
+                    rpos += len as u32;
+                    if rpos > win_hi {
+                        break;
+                    }
+                }
+                3 => {
+                    if rpos > win_lo
+                        && rpos <= win_hi
+                        && lr_indel_allele_anchor(seq_slice, slen, qpos, rpos, cw, refseq).is_some()
+                    {
+                        let bsum: u32 = qual_slice[qpos..qpos + len]
+                            .iter()
+                            .map(|&q| u32::from(q))
+                            .sum();
+                        if bsum / len as u32 >= u32::from(LR_MIN_BQ) {
+                            let anchor = rpos - 1;
+                            let pp = &mut pile[(anchor - win_lo) as usize];
+                            pp.dp_hq = pp.dp_hq.saturating_add(1);
+                        }
+                    }
+                    qpos += len;
+                }
+                4 => {
+                    rpos += len as u32;
+                    if rpos > win_hi {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut indels_at: HashMap<u32, Vec<(LrIndelKey, u16)>> = HashMap::new();
+    let mut has_ind = vec![false; wlen];
+    for (k, cnt) in ind_map {
+        let idx = (k.pos - win_lo) as usize;
+        let dp = pile[idx].dp_hq;
+        if cnt >= LR_MIN_COUNT_INDELS && dp > 0 {
+            let vaf = f64::from(cnt) / f64::from(dp);
+            if vaf >= pacbio_indel_min_fraction(usize::from(k.len.unsigned_abs())) {
+                has_ind[idx] = true;
+                indels_at.entry(k.pos).or_default().push((k, cnt));
+            }
+        }
+    }
+
+    let mut out: Vec<PhasingSite> = Vec::new();
+    for pos in win_lo..win_hi {
+        let idx = (pos - win_lo) as usize;
+        let pp = &pile[idx];
+        if pp.dp_hq < LR_MIN_COUNT_SNPS.min(LR_MIN_COUNT_INDELS) {
+            continue;
+        }
+        let rbi = base_to_2bit(refseq[pos as usize]);
+        if rbi >= 4 {
+            continue;
+        }
+        let snp_ok = |b: u8| {
+            let c = pp.b_cnt[usize::from(b)];
+            c >= LR_MIN_COUNT_SNPS && (f64::from(c) / f64::from(pp.dp_hq)) >= LR_MIN_FRACTION_SNPS
+        };
+        if !has_ind[idx] && !(0..4u8).any(|b| b != rbi && snp_ok(b)) {
+            continue;
+        }
+
+        // Collect (cnt, kind, snp_base, indel_len, anchor, seq) to match top-8 truncation.
+        let mut alts: Vec<(u16, u8, u8, i16, u8, Vec<u8>)> = Vec::new();
+        for b in 0..4u8 {
+            if b != rbi && snp_ok(b) {
+                alts.push((pp.b_cnt[usize::from(b)], 0, bit2_to_ascii(b), 0, 0, Vec::new()));
+            }
+        }
+        if let Some(ivec) = indels_at.get(&pos).filter(|_| has_ind[idx]) {
+            for (ik, cnt) in ivec {
+                let kind = if ik.len > 0 { 1u8 } else { 2u8 };
+                alts.push((*cnt, kind, 0, ik.len, ik.anchor, ik.seq.clone()));
+            }
+        }
+        if alts.is_empty() {
+            continue;
+        }
+        if alts.len() > 8 {
+            alts.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| a.4.cmp(&b.4))
+                    .then_with(|| a.5.cmp(&b.5))
+            });
+            alts.truncate(8);
+        }
+        let max_del = alts
+            .iter()
+            .filter(|a| a.1 == 2)
+            .map(|a| (-a.3) as usize)
+            .max()
+            .unwrap_or(0);
+        if (pos as usize) + 1 + max_del > clen as usize {
+            continue;
+        }
+        let is_pure_snp = max_del == 0 && alts.iter().all(|a| a.1 == 0);
+        let mut snp_alt_mask = 0u8;
+        if is_pure_snp {
+            for a in &alts {
+                let b2 = base_to_2bit(a.2);
+                if b2 < 4 {
+                    snp_alt_mask |= 1 << b2;
+                }
+            }
+        }
+        out.push(PhasingSite {
+            pos,
+            end_pos: pos + 1 + max_del as u32,
+            num_called_alleles: alts.len() as u8,
+            is_pure_snp,
+            snp_alt_mask,
+        });
+    }
+    out
+}
+
 /// Compute exact per-haplotype `(ref_hp[0..3], alt_hp[alt_i][0..3])` all-reads
 /// `BaseStat`s at a candidate site for the 106-feature haplotype Small Model.
 fn compute_site_hp_stats(
@@ -1434,19 +1782,25 @@ fn compute_site_hp_stats(
     alts: &[AltAllele],
     buf: &LongReadBuf,
     refseq: &[u8],
+    hp_table: Option<&PartitionHpTable>,
 ) -> ([BaseStat; 3], Vec<[BaseStat; 3]>) {
     let mut ref_hp = [BaseStat::default(); 3];
     let mut alt_hp = vec![[BaseStat::default(); 3]; alts.len()];
     let (r_lo, r_hi) = buf.overlap_range(pos, pos.saturating_add(2));
-    for rd in &buf.reads[r_lo..r_hi] {
+    for (rel, rd) in buf.reads[r_lo..r_hi].iter().enumerate() {
         if rd.end_pos <= pos {
             continue;
         }
+        let ri = r_lo + rel;
         let seq_slice = buf.seq_slice(rd);
         let qual_slice = buf.qual_slice(rd);
         let cig = buf.cig_slice(rd);
         let obs = classify_read_at_site(rd, seq_slice, qual_slice, cig, refseq, pos);
-        let h = usize::from(rd.hp.min(2));
+        let hp = match hp_table {
+            Some(t) => t.hp_for_site_read(pos, ri),
+            None => rd.hp,
+        };
+        let h = usize::from(hp.min(2));
         match obs {
             ReadSiteObs::Base { base, bq } => {
                 if base == ref_base {
@@ -1489,6 +1843,358 @@ fn compute_site_hp_stats(
         }
     }
     (ref_hp, alt_hp)
+}
+
+/// Phase every active 25 kb partition on a contig independently in parallel
+/// using upstream-exact `DirectPhasing` with ±20% (±5 kb) region padding.
+///
+/// Matches upstream `make_examples_core.py:2264, 2869-2893`: only reads
+/// overlapping the unpadded core partition `[p_start, p_end)` participate in
+/// padding candidate discovery, `ref_total` depth checks, and the phasing graph.
+fn phase_contig_partitions(
+    buf: &LongReadBuf,
+    refseq: &[u8],
+    all_sites: &[Site],
+    all_phasing_sites: &[PhasingSite],
+) -> PartitionHpTable {
+    let t_phase = Instant::now();
+    let clen = refseq.len() as u32;
+    let total_reads = buf.reads.len();
+    if clen == 0 || total_reads == 0 || all_sites.is_empty() {
+        return PartitionHpTable {
+            parts: Vec::new(),
+            phases: Vec::new(),
+            phased_alignments: 0,
+            total_reads,
+            phasing_s: t_phase.elapsed().as_secs_f64(),
+        };
+    }
+
+    let n_parts = clen.div_ceil(LR_PARTITION_BP) as usize;
+    let has_names = buf.names.meta.len() == total_reads;
+
+    let part_results: Vec<(usize, usize, Vec<u8>)> = (0..n_parts)
+        .into_par_iter()
+        .map(|p| {
+            let p_start = (p as u32).saturating_mul(LR_PARTITION_BP);
+            let p_end = p_start.saturating_add(LR_PARTITION_BP).min(clen);
+            // Skip partitions with zero emitted candidate sites.
+            let s_idx = all_sites.partition_point(|s| s.pos < p_start);
+            if s_idx >= all_sites.len() || all_sites[s_idx].pos >= p_end {
+                return (0usize, 0usize, Vec::new());
+            }
+
+            let pad = ((u64::from(p_end - p_start) * u64::from(PHASE_READS_REGION_PADDING_PCT))
+                / 100) as u32;
+            let e_start = p_start.saturating_sub(pad);
+            let e_end = p_end.saturating_add(pad).min(clen);
+
+            // Restrict reads strictly to those overlapping the unpadded core
+            // partition `[p_start, p_end)` (`rd.pos < p_end && rd.end_pos > p_start`).
+            let (r_lo, r_hi) = buf.overlap_range(p_start, p_end);
+            if r_lo >= r_hi {
+                return (r_lo, r_hi, Vec::new());
+            }
+            let mut core_reads: Vec<usize> = Vec::with_capacity(r_hi - r_lo);
+            let mut core_max_end: Vec<u32> = Vec::with_capacity(r_hi - r_lo);
+            let mut running_end = 0u32;
+            for ri in r_lo..r_hi {
+                let rd = &buf.reads[ri];
+                if rd.pos < p_end && rd.end_pos > p_start {
+                    core_reads.push(ri);
+                    running_end = running_end.max(rd.end_pos);
+                    core_max_end.push(running_end);
+                }
+            }
+            if core_reads.is_empty() {
+                return (r_lo, r_hi, vec![0u8; r_hi - r_lo]);
+            }
+
+            // Recompute ALL phasing candidates across `[e_start, e_end)` strictly
+            // from `core_reads` so even a non-core read starting at `p_end` with
+            // a leading soft clip cannot leak depth into `p_end - 1`.
+            let _ = all_phasing_sites;
+            let window_cands =
+                discover_flank_phasing_sites(&core_reads, buf, refseq, e_start, e_end);
+
+            let total_cands = window_cands.len();
+            if total_cands == 0 || total_cands > DEFAULT_PHASE_MAX_CANDIDATES {
+                return (r_lo, r_hi, vec![0u8; r_hi - r_lo]);
+            }
+
+            // Map each core-overlapping alignment to its canonical `(qname, read_num)`
+            // key ID so primary + supplementary alignments share one DirectPhasing `ReadIndex`.
+            let n_core = core_reads.len();
+            let mut core_key_ids: Vec<usize> = Vec::with_capacity(n_core);
+            let num_unique_reads = if has_names {
+                let mut key_map: HashMap<(&[u8], u8), usize> = HashMap::with_capacity(n_core);
+                let mut next_id = 0usize;
+                for &ri in &core_reads {
+                    let key = ReadNameTable::get_from(&buf.names.pool, buf.names.meta[ri]);
+                    let id = *key_map.entry(key).or_insert_with(|| {
+                        let cur = next_id;
+                        next_id += 1;
+                        cur
+                    });
+                    core_key_ids.push(id);
+                }
+                next_id
+            } else {
+                core_key_ids.extend(0..n_core);
+                n_core
+            };
+
+            let mut dp_cands: Vec<PhasingCandidate> = Vec::with_capacity(total_cands);
+            // Per-canonical-key observation scratch: `(gen, slot_0ref_1to4alt, is_hq)`.
+            let mut key_obs: Vec<(u32, u8, bool)> = vec![(0u32, 0u8, false); num_unique_reads];
+            let mut touched_keys: Vec<usize> = Vec::with_capacity(64);
+            let mut cur_gen = 0u32;
+            const BASE_STR: [&str; 4] = ["A", "C", "G", "T"];
+
+            for ps in &window_cands {
+                cur_gen = cur_gen.wrapping_add(1);
+                if cur_gen == 0 {
+                    for slot in &mut key_obs {
+                        slot.0 = 0;
+                    }
+                    cur_gen = 1;
+                }
+                touched_keys.clear();
+
+                let ref_base = refseq[ps.pos as usize];
+                let ov_lo = core_max_end.partition_point(|&me| me <= ps.pos);
+                let ov_hi =
+                    ov_lo + core_reads[ov_lo..].partition_point(|&ri| buf.reads[ri].pos <= ps.pos);
+
+                if !ps.is_pure_snp {
+                    // Count canonical-key-deduplicated REF support from core reads only,
+                    // resolving conflicting HQ non-ref vs LQ REF observations per canonical
+                    // key (matching the SNP canonical-key HQ-over-LQ preference), and pass
+                    // `ref_total` directly (zero dummy ReadSupport allocations).
+                    for ci in ov_lo..ov_hi {
+                        let ri = core_reads[ci];
+                        let rd = &buf.reads[ri];
+                        if rd.end_pos <= ps.pos {
+                            continue;
+                        }
+                        let obs = classify_read_at_site(
+                            rd,
+                            buf.seq_slice(rd),
+                            buf.qual_slice(rd),
+                            buf.cig_slice(rd),
+                            refseq,
+                            ps.pos,
+                        );
+                        let (slot, is_hq) = match obs {
+                            ReadSiteObs::None => continue,
+                            ReadSiteObs::Base { base, bq } => {
+                                (if base == ref_base { 0u8 } else { 1u8 }, bq >= LR_MIN_BQ)
+                            }
+                            ReadSiteObs::Ins { mean_bq, .. } => {
+                                (1u8, mean_bq >= u32::from(LR_MIN_BQ))
+                            }
+                            ReadSiteObs::Del { .. } | ReadSiteObs::SoftClip => (1u8, true),
+                        };
+                        let key_id = core_key_ids[ci];
+                        if key_obs[key_id].0 != cur_gen {
+                            key_obs[key_id] = (cur_gen, slot, is_hq);
+                            touched_keys.push(key_id);
+                        } else if !key_obs[key_id].2 && is_hq {
+                            key_obs[key_id] = (cur_gen, slot, true);
+                        }
+                    }
+                    let canon_ref_total = touched_keys
+                        .iter()
+                        .filter(|&&key_id| key_obs[key_id].1 == 0)
+                        .count();
+
+                    let ref_span = ps.end_pos.saturating_sub(ps.pos) as usize;
+                    let marker_pair: [&str; 2] = if ref_span == 1 {
+                        ["AA", "AC"]
+                    } else {
+                        ["A", "C"]
+                    };
+                    let n_markers = usize::from(ps.num_called_alleles).min(2);
+                    let alt_support = marker_pair[..n_markers]
+                        .iter()
+                        .map(|&s| (s.to_owned(), Vec::new()))
+                        .collect();
+                    dp_cands.push(PhasingCandidate {
+                        start: ps.pos,
+                        end: ps.end_pos,
+                        ref_total: canon_ref_total,
+                        ref_support: Vec::new(),
+                        alt_support,
+                    });
+                    continue;
+                }
+
+                // Pure SNP candidate: deduplicate canonical keys while preferring HQ
+                // (`bq >= LR_MIN_BQ`) over LQ if primary + supplementary overlap `ps.pos`.
+                for ci in ov_lo..ov_hi {
+                    let ri = core_reads[ci];
+                    let rd = &buf.reads[ri];
+                    if rd.end_pos <= ps.pos {
+                        continue;
+                    }
+                    let obs = classify_read_at_site(
+                        rd,
+                        buf.seq_slice(rd),
+                        buf.qual_slice(rd),
+                        buf.cig_slice(rd),
+                        refseq,
+                        ps.pos,
+                    );
+                    if let ReadSiteObs::Base { base, bq } = obs {
+                        let slot = if base == ref_base {
+                            0u8
+                        } else {
+                            let b2 = base_to_2bit(base);
+                            if b2 < 4 && (ps.snp_alt_mask & (1 << b2)) != 0 {
+                                1 + b2
+                            } else {
+                                continue;
+                            }
+                        };
+                        let is_hq = bq >= LR_MIN_BQ;
+                        let key_id = core_key_ids[ci];
+                        let entry = &mut key_obs[key_id];
+                        if entry.0 != cur_gen {
+                            *entry = (cur_gen, slot, is_hq);
+                            touched_keys.push(key_id);
+                        } else if !entry.2 && is_hq {
+                            entry.1 = slot;
+                            entry.2 = true;
+                        }
+                    }
+                }
+
+                let mut canon_ref_total = 0usize;
+                let mut ref_support: Vec<ReadSupport> = Vec::with_capacity(touched_keys.len());
+                let mut alt_buckets: [Vec<ReadSupport>; 4] =
+                    [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+                for &key_id in &touched_keys {
+                    let (_, slot, is_hq) = key_obs[key_id];
+                    if slot == 0 {
+                        canon_ref_total += 1;
+                        if is_hq {
+                            ref_support.push(ReadSupport {
+                                read_index: key_id,
+                                is_low_quality: false,
+                            });
+                        }
+                    } else if is_hq {
+                        alt_buckets[usize::from(slot - 1)].push(ReadSupport {
+                            read_index: key_id,
+                            is_low_quality: false,
+                        });
+                    }
+                }
+
+                let mut alt_support: Vec<(String, Vec<ReadSupport>)> = Vec::with_capacity(2);
+                for (b2, bucket) in alt_buckets.into_iter().enumerate() {
+                    if (ps.snp_alt_mask & (1 << b2)) != 0 {
+                        alt_support.push((BASE_STR[b2].to_owned(), bucket));
+                    }
+                }
+                dp_cands.push(PhasingCandidate {
+                    start: ps.pos,
+                    end: ps.end_pos,
+                    ref_total: canon_ref_total,
+                    ref_support,
+                    alt_support,
+                });
+            }
+
+            let mut dp = DirectPhasing::new(DirectPhasingOptions::default());
+            let core_phases = dp.phase_reads(&dp_cands, num_unique_reads, &core_key_ids);
+            let mut phases = vec![0u8; r_hi - r_lo];
+            for (&ri, &hp) in core_reads.iter().zip(core_phases.iter()) {
+                phases[ri - r_lo] = hp;
+            }
+            (r_lo, r_hi, phases)
+        })
+        .collect();
+
+    let total_entries: usize = part_results.iter().map(|p| p.2.len()).sum();
+    let mut parts: Vec<(usize, usize, usize)> = Vec::with_capacity(n_parts);
+    let mut phases: Vec<u8> = Vec::with_capacity(total_entries);
+    let mut aln_phased = vec![false; total_reads];
+
+    for (r_lo, r_hi, p_phases) in part_results {
+        let off = phases.len();
+        if p_phases.is_empty() {
+            parts.push((0, 0, off));
+            continue;
+        }
+        for (rel, &hp) in p_phases.iter().enumerate() {
+            if hp == 1 || hp == 2 {
+                aln_phased[r_lo + rel] = true;
+            }
+        }
+        phases.extend_from_slice(&p_phases);
+        parts.push((r_lo, r_hi, off));
+    }
+
+    let phased_alignments = aln_phased.iter().filter(|&&b| b).count();
+    PartitionHpTable {
+        parts,
+        phases,
+        phased_alignments,
+        total_reads,
+        phasing_s: t_phase.elapsed().as_secs_f64(),
+    }
+}
+
+/// Populate the 36 haplotype Small Model features (`70..106`: `HP_0`, `HP_1`, `HP_2`)
+/// across all sites using DirectPhasing `hp_table` in parallel.
+fn fill_sm_hp_features(
+    sites: &[Site],
+    examples: &[Example],
+    feats: &mut [f32],
+    buf: &LongReadBuf,
+    refseq: &[u8],
+    hp_table: &PartitionHpTable,
+) {
+    let site_hp_stats: Vec<([BaseStat; 3], Vec<[BaseStat; 3]>)> = sites
+        .par_iter()
+        .map(|st| {
+            compute_site_hp_stats(
+                st.pos,
+                refseq[st.pos as usize],
+                &st.alts,
+                buf,
+                refseq,
+                Some(hp_table),
+            )
+        })
+        .collect();
+
+    for (st, (ref_hp, alt_hp)) in sites.iter().zip(site_hp_stats.iter()) {
+        for (rel, ex) in examples[st.ex_start..st.ex_start + st.ex_count]
+            .iter()
+            .enumerate()
+        {
+            let ex_i = st.ex_start + rel;
+            let base_off = ex_i * LR_SM_FEATS;
+            let unfiltered_total_depth = feats[base_off + 3] as u32;
+            let cur_alt_hp: [BaseStat; 3] = if ex.a2 < 0 {
+                alt_hp[ex.a1]
+            } else {
+                let j = ex.a2 as usize;
+                [
+                    alt_hp[ex.a1][0].merged(&alt_hp[j][0]),
+                    alt_hp[ex.a1][1].merged(&alt_hp[j][1]),
+                    alt_hp[ex.a1][2].merged(&alt_hp[j][2]),
+                ]
+            };
+            for h in 0..3 {
+                let f12 = encode_base_features_12(&ref_hp[h], &cur_alt_hp[h], unfiltered_total_depth);
+                let dst = base_off + 70 + h * 12;
+                feats[dst..dst + 12].copy_from_slice(&f12);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1568,7 +2274,13 @@ fn push_sm_106_features(
     }
 }
 
-type LrStripeOut = (Vec<Site>, Vec<Example>, Vec<f32>, Vec<GvcfSpanCounts>);
+type LrStripeOut = (
+    Vec<Site>,
+    Vec<Example>,
+    Vec<f32>,
+    Vec<GvcfSpanCounts>,
+    Vec<PhasingSite>,
+);
 
 /// Intersect `[s_lo, s_hi)` with optional merged target intervals, clipped to `clen`.
 fn clipped_stripe_gvcf_ranges(
@@ -1610,22 +2322,36 @@ fn discover_longread_stripe(
     targets: Option<&[(u32, u32)]>,
     extract_sm_feats: bool,
     emit_gvcf: bool,
+    phase_reads: bool,
     s_lo: u32,
     s_hi: u32,
 ) -> LrStripeOut {
     let clen = refseq.len() as u32;
     let s_hi = s_hi.min(clen);
     if s_lo >= s_hi {
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
     // A deletion of up to `LR_MAX_INDEL_LEN` bp anchored near the end of this
     // stripe (`pos < s_hi`) has `site_end <= pos + 1 + LR_MAX_INDEL_LEN`, so
     // it can overlap a target starting in the next stripe (`< s_hi + LR_MAX_INDEL_LEN`).
-    let cand_hi = s_hi.saturating_add(LR_MAX_INDEL_LEN as u32);
+    // When internal DirectPhasing is active with `--targets`, retain stripes within
+    // `[-LR_PARTITION_BP, +LR_PARTITION_BP + LR_MAX_INDEL_LEN]` so any partition that
+    // contains a target-overlapping site (including left-anchored deletions) is kept;
+    // phasing candidates inside each partition are recomputed directly from `core_reads`.
+    let cand_lo = if phase_reads {
+        s_lo.saturating_sub(LR_PARTITION_BP)
+    } else {
+        s_lo
+    };
+    let cand_hi = if phase_reads {
+        s_hi.saturating_add(LR_PARTITION_BP + LR_MAX_INDEL_LEN as u32)
+    } else {
+        s_hi.saturating_add(LR_MAX_INDEL_LEN as u32)
+    };
     if let Some(ivs) = targets
-        && !intervals_overlap_range(ivs, s_lo, cand_hi)
+        && !intervals_overlap_range(ivs, cand_lo, cand_hi)
     {
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
 
     let gvcf_ranges = if emit_gvcf {
@@ -1648,7 +2374,7 @@ fn discover_longread_stripe(
                 counts: vec![(0, 0); (hi - lo) as usize],
             })
             .collect();
-        return (Vec::new(), Vec::new(), Vec::new(), gvcf_spans);
+        return (Vec::new(), Vec::new(), Vec::new(), gvcf_spans, Vec::new());
     }
 
     let mut pile = vec![LrPosPileup::default(); h_len];
@@ -1871,6 +2597,7 @@ fn discover_longread_stripe(
     let mut sites: Vec<Site> = Vec::new();
     let mut examples: Vec<Example> = Vec::new();
     let mut feats: Vec<f32> = Vec::new();
+    let mut phasing_sites: Vec<PhasingSite> = Vec::new();
 
     for pos in s_lo..s_hi {
         let idx = (pos - h_lo) as usize;
@@ -1950,6 +2677,27 @@ fn discover_longread_stripe(
             continue;
         }
         let site_end = pos + 1 + max_del as u32;
+        let ref_s = pp.b[usize::from(rbi)];
+        let ref_all = pp.lo[usize::from(rbi)].plus_hq(&ref_s);
+        if phase_reads {
+            let is_pure_snp = max_del == 0 && alts.iter().all(|a| a.kind == 0);
+            let mut snp_alt_mask = 0u8;
+            if is_pure_snp {
+                for a in &alts {
+                    let b2 = base_to_2bit(a.snp_base);
+                    if b2 < 4 {
+                        snp_alt_mask |= 1 << b2;
+                    }
+                }
+            }
+            phasing_sites.push(PhasingSite {
+                pos,
+                end_pos: site_end,
+                num_called_alleles: alts.len() as u8,
+                is_pure_snp,
+                snp_alt_mask,
+            });
+        }
         if let Some(t_ivs) = targets
             && !intervals_overlap_range(t_ivs, pos, site_end)
         {
@@ -1983,11 +2731,13 @@ fn discover_longread_stripe(
                 .then_with(|| a.indel_len.cmp(&b.indel_len))
         });
 
-        let ref_s = pp.b[usize::from(rbi)];
-        let ref_all = pp.lo[usize::from(rbi)].plus_hq(&ref_s);
         let total_nonref = u32::from(pp.nonref_all);
-        let (ref_hp, alt_hp) = if extract_sm_feats {
-            compute_site_hp_stats(pos, refseq[pos as usize], &alts, buf, refseq)
+        let (ref_hp, alt_hp) = if extract_sm_feats && !phase_reads {
+            compute_site_hp_stats(pos, refseq[pos as usize], &alts, buf, refseq, None)
+        } else if extract_sm_feats {
+            // Haplotype features `70..106` are populated after per-partition
+            // DirectPhasing via `fill_sm_hp_features`.
+            ([BaseStat::default(); 3], vec![[BaseStat::default(); 3]; alts.len()])
         } else {
             ([BaseStat::default(); 3], Vec::new())
         };
@@ -2107,7 +2857,7 @@ fn discover_longread_stripe(
         });
     }
 
-    (sites, examples, feats, gvcf_spans)
+    (sites, examples, feats, gvcf_spans, phasing_sites)
 }
 
 pub fn discover_longread_candidates(
@@ -2117,9 +2867,34 @@ pub fn discover_longread_candidates(
     extract_sm_feats: bool,
     emit_gvcf: bool,
 ) -> (Vec<Site>, Vec<Example>, Vec<f32>, GvcfCounts) {
+    let (sites, examples, feats, gvcf, _) = discover_longread_candidates_with_phasing(
+        buf,
+        refseq,
+        targets,
+        extract_sm_feats,
+        emit_gvcf,
+        false,
+    );
+    (sites, examples, feats, gvcf)
+}
+
+pub fn discover_longread_candidates_with_phasing(
+    buf: &LongReadBuf,
+    refseq: &[u8],
+    targets: Option<&[(u32, u32)]>,
+    extract_sm_feats: bool,
+    emit_gvcf: bool,
+    phase_reads: bool,
+) -> (Vec<Site>, Vec<Example>, Vec<f32>, GvcfCounts, Option<PartitionHpTable>) {
     let clen = refseq.len() as u32;
     if clen == 0 {
-        return (Vec::new(), Vec::new(), Vec::new(), GvcfCounts::None);
+        return (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            GvcfCounts::None,
+            phase_reads.then(PartitionHpTable::default),
+        );
     }
     if buf.reads.is_empty() {
         let gvcf = if emit_gvcf {
@@ -2132,20 +2907,37 @@ pub fn discover_longread_candidates(
         } else {
             GvcfCounts::None
         };
-        return (Vec::new(), Vec::new(), Vec::new(), gvcf);
+        return (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            gvcf,
+            phase_reads.then(PartitionHpTable::default),
+        );
     }
     let stripes: Vec<LrStripeOut> = map_stripes(clen, LR_STRIPE_BP, |s_lo, s_hi| {
-        discover_longread_stripe(buf, refseq, targets, extract_sm_feats, emit_gvcf, s_lo, s_hi)
+        discover_longread_stripe(
+            buf,
+            refseq,
+            targets,
+            extract_sm_feats,
+            emit_gvcf,
+            phase_reads,
+            s_lo,
+            s_hi,
+        )
     });
 
     let total_sites: usize = stripes.iter().map(|s| s.0.len()).sum();
     let total_ex: usize = stripes.iter().map(|s| s.1.len()).sum();
     let total_feats: usize = stripes.iter().map(|s| s.2.len()).sum();
+    let total_phasing: usize = stripes.iter().map(|s| s.4.len()).sum();
     let mut all_sites = Vec::with_capacity(total_sites);
     let mut all_examples = Vec::with_capacity(total_ex);
     let mut all_feats = Vec::with_capacity(total_feats);
     let mut gvcf_spans: Vec<GvcfSpanCounts> = Vec::new();
-    for (sites, examples, feats, gspans) in stripes {
+    let mut all_phasing_sites: Vec<PhasingSite> = Vec::with_capacity(total_phasing);
+    for (sites, examples, feats, gspans, psites) in stripes {
         let s_off = all_sites.len();
         let e_off = all_examples.len();
         for mut st in sites {
@@ -2158,13 +2950,25 @@ pub fn discover_longread_candidates(
         }
         all_feats.extend_from_slice(&feats);
         gvcf_spans.extend(gspans);
+        all_phasing_sites.extend(psites);
     }
     let gvcf_counts = if emit_gvcf && !gvcf_spans.is_empty() {
         GvcfCounts::Spans(gvcf_spans)
     } else {
         GvcfCounts::None
     };
-    (all_sites, all_examples, all_feats, gvcf_counts)
+
+    let hp_table = if phase_reads {
+        let table = phase_contig_partitions(buf, refseq, &all_sites, &all_phasing_sites);
+        if extract_sm_feats && !all_sites.is_empty() {
+            fill_sm_hp_features(&all_sites, &all_examples, &mut all_feats, buf, refseq, &table);
+        }
+        Some(table)
+    } else {
+        None
+    };
+
+    (all_sites, all_examples, all_feats, gvcf_counts, hp_table)
 }
 
 // ---------------- Read trimming & alt-haplotype alignment ----------------
@@ -2192,6 +2996,7 @@ struct TrimmedRead {
 fn trim_read_to_region(
     read_idx: usize,
     rd: &LongRead,
+    hp: u8,
     seq_slice: &[u8],
     qual_slice: &[u8],
     cig: &[u32],
@@ -2278,7 +3083,7 @@ fn trim_read_to_region(
         read_idx,
         orig_pos: rd.pos,
         trim_pos: effective_start,
-        hp: rd.hp,
+        hp,
         mq: rd.mq,
         is_rev: rd.is_rev,
         is_supp: rd.is_supp,
@@ -2778,12 +3583,26 @@ fn render_alt_diff_channel(
 }
 
 /// Render one `100 x 147 x 10` DeepVariant 1.10.0 PacBio HiFi pileup tensor
-/// (`channels = [1, 2, 3, 4, 5, 6, 7, 26, 9, 10]`).
+/// (`channels = [1, 2, 3, 4, 5, 6, 7, 26, 9, 10]`) using pre-existing BAM `HP` tags.
 pub fn render_pacbio_pileup_image(
     site: &Site,
     ex: &Example,
     refseq: &[u8],
     buf: &LongReadBuf,
+    img: &mut [u8],
+) {
+    render_pacbio_pileup_image_with_hp(site, ex, refseq, buf, None, img);
+}
+
+/// Render one `100 x 147 x 10` DeepVariant 1.10.0 PacBio HiFi pileup tensor
+/// (`channels = [1, 2, 3, 4, 5, 6, 7, 26, 9, 10]`), using DirectPhasing
+/// per-partition `HP` tags when `hp_table` is `Some(...)` or BAM `rd.hp` when `None`.
+pub fn render_pacbio_pileup_image_with_hp(
+    site: &Site,
+    ex: &Example,
+    refseq: &[u8],
+    buf: &LongReadBuf,
+    hp_table: Option<&PartitionHpTable>,
     img: &mut [u8],
 ) {
     debug_assert_eq!(img.len(), LR_IMG_BYTES);
@@ -2845,9 +3664,14 @@ pub fn render_pacbio_pileup_image(
                 &site.alts[ex.a2 as usize],
             );
         }
+        let hp = match hp_table {
+            Some(t) => t.hp_for_site_read(site.pos, ri),
+            None => rd.hp,
+        };
         if let Some(tr) = trim_read_to_region(
             ri,
             rd,
+            hp,
             seq_slice,
             qual_slice,
             cig,
@@ -3311,6 +4135,7 @@ struct PreparedLongReadContig {
     examples: Vec<Example>,
     feats: Vec<f32>,
     gvcf_counts: GvcfCounts,
+    hp_table: Option<PartitionHpTable>,
     prep_s: f64,
 }
 
@@ -3411,11 +4236,12 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
     })?;
     drop(verified_models);
     eprintln!(
-        "[bmb-lr] initialized DeepVariant 1.10.0 {} {} engine (batch={}, small_model={}) in {:.2} s",
+        "[bmb-lr] initialized DeepVariant 1.10.0 {} {} engine (batch={}, small_model={}, phase_reads={}) in {:.2} s",
         cfg.preset.label(),
         engine.backend_label(),
         engine.batch_size(),
         use_small_model,
+        cfg.phase_reads,
         t_eng.elapsed().as_secs_f64()
     );
 
@@ -3540,6 +4366,9 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
         .build()
         .map_err(|e| io::Error::other(e.to_string()))?;
 
+    let parse_bam_hp = !cfg.phase_reads;
+    let phase_reads = cfg.phase_reads;
+
     let mut unindexed_bufs: Option<Vec<LongReadBuf>> = if !bam_has_bai {
         let t_u = Instant::now();
         let bufs = load_all_contigs_unindexed(
@@ -3547,6 +4376,7 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
             &active_contigs,
             targets_map.as_ref(),
             cfg.threads.min(8),
+            parse_bam_hp,
         )?;
         eprintln!(
             "[bmb-lr] streamed unindexed BAM {} in {:.2} s",
@@ -3573,6 +4403,7 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
     let mut total_lowqual = 0usize;
     let mut total_refcall = 0usize;
     let mut total_nocall = 0usize;
+    let mut total_phase_s = 0.0f64;
     let mut total_infer_s = 0.0f64;
 
     let fasta_ref = &fasta;
@@ -3597,17 +4428,19 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
                         tid,
                         *clen,
                         contig_targets.as_deref(),
+                        parse_bam_hp,
                     )
                 };
                 let res = read_res.map(|reads| {
                     let refseq = fasta_ref.contig(*fasta_cid);
-                    let (sites, examples, feats, gvcf_counts) = prep_pool.install(|| {
-                        discover_longread_candidates(
+                    let (sites, examples, feats, gvcf_counts, hp_table) = prep_pool.install(|| {
+                        discover_longread_candidates_with_phasing(
                             &reads,
                             refseq,
                             contig_targets.as_deref(),
                             use_small_model,
                             emit_gvcf,
+                            phase_reads,
                         )
                     });
                     (
@@ -3619,6 +4452,7 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
                             examples,
                             feats,
                             gvcf_counts,
+                            hp_table,
                             prep_s: t_c.elapsed().as_secs_f64(),
                         },
                         contig_targets,
@@ -3637,22 +4471,35 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
             let refseq = fasta_ref.contig(pc.fasta_cid);
             if pc.examples.is_empty() {
                 let n_reads = pc.reads.reads.len();
-                let hp_tagged = pc.reads.reads.iter().filter(|r| r.hp == 1 || r.hp == 2).count();
-                let hp_pct = if n_reads > 0 {
-                    100.0 * hp_tagged as f64 / n_reads as f64
-                } else {
-                    0.0
-                };
-                if n_reads > 0 && hp_tagged * 2 < n_reads {
+                if let Some(hp_t) = &pc.hp_table {
+                    let hp_pct = if n_reads > 0 {
+                        100.0 * hp_t.phased_alignments as f64 / n_reads as f64
+                    } else {
+                        0.0
+                    };
+                    total_phase_s += hp_t.phasing_s;
                     eprintln!(
-                        "[bmb-lr] WARNING: {}: only {hp_tagged}/{n_reads} reads ({hp_pct:.1}%) carry BAM HP=1/2 tags; Rung 1 consumes pre-existing BAM HP tags (native DirectPhasing is planned for Rung 2), so untagged BAMs may see reduced accuracy.",
-                        pc.name
+                        "[bmb-lr] {}: reads={} phased_alns={} ({:.1}%) phase={:.2}s sites=0 ex=0 prep={:.2}s",
+                        pc.name, n_reads, hp_t.phased_alignments, hp_pct, hp_t.phasing_s, pc.prep_s
+                    );
+                } else {
+                    let hp_tagged = pc.reads.reads.iter().filter(|r| r.hp == 1 || r.hp == 2).count();
+                    let hp_pct = if n_reads > 0 {
+                        100.0 * hp_tagged as f64 / n_reads as f64
+                    } else {
+                        0.0
+                    };
+                    if n_reads > 0 && hp_tagged * 2 < n_reads {
+                        eprintln!(
+                            "[bmb-lr] WARNING: {}: only {hp_tagged}/{n_reads} reads ({hp_pct:.1}%) carry BAM HP=1/2 tags (--use-bam-hp mode); omit --use-bam-hp to enable native DirectPhasing.",
+                            pc.name
+                        );
+                    }
+                    eprintln!(
+                        "[bmb-lr] {}: reads={} hp_tagged={} ({:.1}%) sites=0 ex=0 prep={:.2}s",
+                        pc.name, n_reads, hp_tagged, hp_pct, pc.prep_s
                     );
                 }
-                eprintln!(
-                    "[bmb-lr] {}: reads={} hp_tagged={} ({:.1}%) sites=0 ex=0 prep={:.2}s",
-                    pc.name, n_reads, hp_tagged, hp_pct, pc.prep_s
-                );
                 if let Some(gvcf_w) = gvcf_out.as_mut() {
                     write_gvcf_contig(&pc.name, refseq, &pc.gvcf_counts, &[], &mut |chunk| {
                         gvcf_w.write_all(chunk.as_bytes())
@@ -3720,7 +4567,14 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
                             let hi = base + bi;
                             let ex = &pc.examples[hard_idx[hi]];
                             let st = &pc.sites[ex.site_idx];
-                            render_pacbio_pileup_image(st, ex, refseq, &pc.reads, img_slice);
+                            render_pacbio_pileup_image_with_hp(
+                                st,
+                                ex,
+                                refseq,
+                                &pc.reads,
+                                pc.hp_table.as_ref(),
+                                img_slice,
+                            );
                         });
                 });
             };
@@ -4011,18 +4865,6 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
 
             let infer_s = tg0.elapsed().as_secs_f64();
             let n_reads = pc.reads.reads.len();
-            let hp_tagged = pc.reads.reads.iter().filter(|r| r.hp == 1 || r.hp == 2).count();
-            let hp_pct = if n_reads > 0 {
-                100.0 * hp_tagged as f64 / n_reads as f64
-            } else {
-                0.0
-            };
-            if n_reads > 0 && hp_tagged * 2 < n_reads {
-                eprintln!(
-                    "[bmb-lr] WARNING: {}: only {hp_tagged}/{n_reads} reads ({hp_pct:.1}%) carry BAM HP=1/2 tags; Rung 1 consumes pre-existing BAM HP tags (native DirectPhasing is planned for Rung 2), so untagged BAMs may see reduced accuracy.",
-                    pc.name
-                );
-            }
             let sm_pct = if n_ex > 0 {
                 100.0 * n_sm_resolved as f64 / n_ex as f64
             } else {
@@ -4033,25 +4875,66 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
             } else {
                 0.0
             };
-            eprintln!(
-                "[bmb-lr] {}: reads={} hp_tagged={} ({:.1}%) sites={} ex={} sm_resolved={} ({:.1}%) cnn={} ({:.0} img/s) PASS={} LowQual={} RefCall={} NoCall={} prep={:.2}s call={:.2}s",
-                pc.name,
-                n_reads,
-                hp_tagged,
-                hp_pct,
-                pc.sites.len(),
-                n_ex,
-                n_sm_resolved,
-                sm_pct,
-                n_hard,
-                img_per_s,
-                c_pass,
-                c_lowqual,
-                c_refcall,
-                c_nocall,
-                pc.prep_s,
-                infer_s
-            );
+            if let Some(hp_t) = &pc.hp_table {
+                let hp_pct = if n_reads > 0 {
+                    100.0 * hp_t.phased_alignments as f64 / n_reads as f64
+                } else {
+                    0.0
+                };
+                total_phase_s += hp_t.phasing_s;
+                eprintln!(
+                    "[bmb-lr] {}: reads={} phased_alns={} ({:.1}%) phase={:.2}s sites={} ex={} sm_resolved={} ({:.1}%) cnn={} ({:.0} img/s) PASS={} LowQual={} RefCall={} NoCall={} prep={:.2}s call={:.2}s",
+                    pc.name,
+                    n_reads,
+                    hp_t.phased_alignments,
+                    hp_pct,
+                    hp_t.phasing_s,
+                    pc.sites.len(),
+                    n_ex,
+                    n_sm_resolved,
+                    sm_pct,
+                    n_hard,
+                    img_per_s,
+                    c_pass,
+                    c_lowqual,
+                    c_refcall,
+                    c_nocall,
+                    pc.prep_s,
+                    infer_s
+                );
+            } else {
+                let hp_tagged = pc.reads.reads.iter().filter(|r| r.hp == 1 || r.hp == 2).count();
+                let hp_pct = if n_reads > 0 {
+                    100.0 * hp_tagged as f64 / n_reads as f64
+                } else {
+                    0.0
+                };
+                if n_reads > 0 && hp_tagged * 2 < n_reads {
+                    eprintln!(
+                        "[bmb-lr] WARNING: {}: only {hp_tagged}/{n_reads} reads ({hp_pct:.1}%) carry BAM HP=1/2 tags (--use-bam-hp mode); omit --use-bam-hp to enable native DirectPhasing.",
+                        pc.name
+                    );
+                }
+                eprintln!(
+                    "[bmb-lr] {}: reads={} hp_tagged={} ({:.1}%) sites={} ex={} sm_resolved={} ({:.1}%) cnn={} ({:.0} img/s) PASS={} LowQual={} RefCall={} NoCall={} prep={:.2}s call={:.2}s",
+                    pc.name,
+                    n_reads,
+                    hp_tagged,
+                    hp_pct,
+                    pc.sites.len(),
+                    n_ex,
+                    n_sm_resolved,
+                    sm_pct,
+                    n_hard,
+                    img_per_s,
+                    c_pass,
+                    c_lowqual,
+                    c_refcall,
+                    c_nocall,
+                    pc.prep_s,
+                    infer_s
+                );
+            }
 
             total_sites += pc.sites.len();
             total_examples += n_ex;
@@ -4109,9 +4992,10 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
         0.0
     };
     eprintln!(
-        "[bmb-lr] DONE ({}): wall={:.2}s infer={:.2}s sites={} ex={} sm_resolved={} ({:.1}%) cnn={} ({:.0} img/s) PASS={} LowQual={} RefCall={} NoCall={} -> {}",
+        "[bmb-lr] DONE ({}): wall={:.2}s phase={:.2}s infer={:.2}s sites={} ex={} sm_resolved={} ({:.1}%) cnn={} ({:.0} img/s) PASS={} LowQual={} RefCall={} NoCall={} -> {}",
         cfg.preset.label(),
         total_wall_s,
+        total_phase_s,
         total_infer_s,
         total_sites,
         total_examples,
@@ -4136,6 +5020,7 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
         total_refcall,
         total_nocall,
         total_wall_s,
+        phasing_wall_s: total_phase_s,
         inference_wall_s: total_infer_s,
     })
 }
@@ -4650,6 +5535,7 @@ mod tests {
         let tr = trim_read_to_region(
             0,
             rd,
+            rd.hp,
             buf.seq_slice(rd),
             buf.qual_slice(rd),
             buf.cig_slice(rd),
@@ -4679,6 +5565,7 @@ mod tests {
             threads: 4,
             batch_size: 64,
             no_small_model: false,
+            phase_reads: true,
             only_pass: false,
         };
         assert!(validate_longread_config(&base).is_ok());
@@ -4876,9 +5763,9 @@ mod tests {
         w.finish().unwrap();
         bmb_io::htsjdk_index::write_bai_htsjdk(&bam_path, &bai_path).unwrap();
 
-        let idx_buf = load_contig_long_reads_indexed(&bam_path, 0, 100_000, None).unwrap();
+        let idx_buf = load_contig_long_reads_indexed(&bam_path, 0, 100_000, None, true).unwrap();
         let active = vec![(0usize, "chr20".to_owned(), 100_000u32)];
-        let unidx_bufs = load_all_contigs_unindexed(&bam_path, &active, None, 2).unwrap();
+        let unidx_bufs = load_all_contigs_unindexed(&bam_path, &active, None, 2, true).unwrap();
 
         for buf in [&idx_buf, &unidx_bufs[0]] {
             assert_eq!(buf.reads.len(), 1);
@@ -4891,6 +5778,11 @@ mod tests {
         }
         assert_eq!(idx_buf.cig_pool, unidx_bufs[0].cig_pool);
 
+        // When `parse_bam_hp = false` (default DirectPhasing), BAM HP tags are ignored (rd.hp == 0).
+        let idx_no_hp =
+            load_contig_long_reads_indexed(&bam_path, 0, 100_000, None, false).unwrap();
+        assert_eq!(idx_no_hp.reads[0].hp, 0);
+
         // Unindexed retained-buffer memory guard MUST trigger even with --targets
         let mut tmap = HashMap::new();
         tmap.insert("chr20".to_owned(), vec![(500, 50_000)]);
@@ -4900,6 +5792,7 @@ mod tests {
             Some(&tmap),
             2,
             1024, // far below ~360 KiB retained for this 66k read
+            true,
         )
         .err()
         .expect("retained byte guard must reject");
@@ -4919,7 +5812,7 @@ mod tests {
         let rec = RecordView::new(&bad_raw).unwrap();
         let mut cig_tmp = Vec::new();
         let mut out = LongReadBuf::default();
-        let err = filter_and_pack_long_read(rec, &mut cig_tmp, &mut out, None).unwrap_err();
+        let err = filter_and_pack_long_read(rec, &mut cig_tmp, &mut out, None, true).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         // Placeholder whose mN reference span disagrees with CG:B,I decoded reference span
@@ -4937,7 +5830,7 @@ mod tests {
         );
         let rec_span = RecordView::new(&bad_span_raw).unwrap();
         let err_span =
-            filter_and_pack_long_read(rec_span, &mut cig_tmp, &mut out, None).unwrap_err();
+            filter_and_pack_long_read(rec_span, &mut cig_tmp, &mut out, None, true).unwrap_err();
         assert_eq!(err_span.kind(), io::ErrorKind::InvalidData);
 
         let _ = fs::remove_dir_all(&dir);
@@ -5111,6 +6004,7 @@ mod tests {
             threads: 4,
             batch_size: 64,
             no_small_model: false,
+            phase_reads: true,
             only_pass: false,
         };
 
@@ -5185,5 +6079,841 @@ mod tests {
 
         quals[50] = 40;
         assert!(!lr_low_bq_at_site(100, &quals, &cig, 149));
+    }
+
+    #[test]
+    fn direct_phasing_end_to_end_populates_sm_features_and_pileup_from_untagged_reads() {
+        // 1,000 bp reference with two linked heterozygous SNPs (pos 200: A->G, pos 600: C->T)
+        // plus a heterozygous 3 bp insertion at pos 400 on Haplotype 2.
+        // Every input read has BAM `hp = 0` (completely untagged!).
+        let mut refseq = vec![b'A'; 1_000];
+        for (i, b) in refseq.iter_mut().enumerate() {
+            *b = b"ACGT"[i % 4];
+        }
+        refseq[200] = b'A';
+        refseq[400] = b'A';
+        refseq[600] = b'C';
+
+        let build_fixture = |input_hp_hap1: u8, input_hp_hap2: u8| -> LongReadBuf {
+            let mut buf = LongReadBuf::default();
+            // 5 reads on Haplotype 1 (REF at 200, REF at 400, REF at 600), starting at pos 100..105
+            for i in 0..5u32 {
+                let start = 100 + i;
+                let seq = refseq[start as usize..(start + 700) as usize].to_vec();
+                push_synthetic_read(
+                    &mut buf,
+                    format!("hap1_{i}").as_bytes(),
+                    start,
+                    &seq,
+                    &vec![80u8; seq.len()],
+                    &[700 << 4],
+                    60,
+                    0,
+                    0,
+                    input_hp_hap1,
+                );
+            }
+            // 5 reads on Haplotype 2 (G at 200, +CCC insertion at anchor 400, T at 600),
+            // starting at pos 90..95 (earlier than hap1 so haplotype sort order is testable!).
+            for i in 0..5u32 {
+                let start = 90 + i;
+                let left_len = (401 - start) as usize;
+                let right_len = 700 - left_len;
+                let mut seq = Vec::with_capacity(703);
+                seq.extend_from_slice(&refseq[start as usize..401]);
+                seq[(200 - start) as usize] = b'G';
+                seq.extend_from_slice(b"CCC");
+                seq.extend_from_slice(&refseq[401..(start + 700) as usize]);
+                seq[(600 - start) as usize + 3] = b'T';
+                push_synthetic_read(
+                    &mut buf,
+                    format!("hap2_{i}").as_bytes(),
+                    start,
+                    &seq,
+                    &vec![80u8; seq.len()],
+                    &[(left_len as u32) << 4, (3 << 4) | 1, (right_len as u32) << 4],
+                    60,
+                    1,
+                    0,
+                    input_hp_hap2,
+                );
+            }
+            finalize_long_read_buf(&mut buf);
+            buf
+        };
+
+        let buf_untagged = build_fixture(0, 0);
+        let (sites_dp, ex_dp, feats_dp, _, hp_opt) = discover_longread_candidates_with_phasing(
+            &buf_untagged,
+            &refseq,
+            None,
+            true,
+            false,
+            true,
+        );
+        let hp_table = hp_opt.expect("DirectPhasing table");
+        assert_eq!(hp_table.phased_alignments, 10);
+        assert_eq!(sites_dp.len(), 3); // SNP@200, INS@400, SNP@600
+
+        // Locate the INDEL at pos 400: DirectPhasing must phase it cleanly via linked SNPs!
+        let ins_idx = sites_dp.iter().position(|s| s.pos == 400).expect("INS@400");
+        let ins_ex = sites_dp[ins_idx].ex_start;
+        let f_ins = &feats_dp[ins_ex * LR_SM_FEATS..(ins_ex + 1) * LR_SM_FEATS];
+        // HP_0 (70..82) must have 0 ref and 0 alt reads
+        assert_eq!(f_ins[70], 0.0);
+        assert_eq!(f_ins[71], 0.0);
+        // HP_1 (82..94) and HP_2 (94..106) must be cleanly separated: (5 ref, 0 alt) vs (0 ref, 5 alt)
+        let hp1_pair = (f_ins[82], f_ins[83]);
+        let hp2_pair = (f_ins[94], f_ins[95]);
+        assert!(
+            (hp1_pair == (5.0, 0.0) && hp2_pair == (0.0, 5.0))
+                || (hp1_pair == (0.0, 5.0) && hp2_pair == (5.0, 0.0)),
+            "expected clean haplotype split on INS@400, got HP_1={hp1_pair:?}, HP_2={hp2_pair:?}"
+        );
+        // Unfiltered total_depth preserved in HP blocks
+        assert_eq!(f_ins[85], 10.0);
+        assert_eq!(f_ins[97], 10.0);
+
+        // Render pileup at INS@400 with DirectPhasing HP table:
+        // rows 5..10 must all have channel 6 = 127 (HP=1), rows 10..15 must all have channel 6 = 254 (HP=2)!
+        let mut img_dp = vec![0u8; LR_IMG_BYTES];
+        render_pacbio_pileup_image_with_hp(
+            &sites_dp[ins_idx],
+            &ex_dp[ins_ex],
+            &refseq,
+            &buf_untagged,
+            Some(&hp_table),
+            &mut img_dp,
+        );
+        let center_col = LR_HALF;
+        for r in 5..10 {
+            let hp_px = img_dp[(r * LR_IMG_W + center_col) * LR_IMG_C + 6];
+            assert_eq!(hp_px, 127, "row {r} should be sorted HP=1 (127)");
+        }
+        for r in 10..15 {
+            let hp_px = img_dp[(r * LR_IMG_W + center_col) * LR_IMG_C + 6];
+            assert_eq!(hp_px, 254, "row {r} should be sorted HP=2 (254)");
+        }
+
+        // Verify `--use-bam-hp` (`phase_reads = false`) preserves pre-existing BAM HP tags:
+        // on untagged fixture, HP_0 gets all 10 reads and HP_1/HP_2 get 0;
+        // on tagged fixture (hap1=2, hap2=1), HP_1 gets alt (5) and HP_2 gets ref (5).
+        let (sites_no_dp, _, feats_no_dp, _, hp_none) = discover_longread_candidates_with_phasing(
+            &buf_untagged,
+            &refseq,
+            None,
+            true,
+            false,
+            false,
+        );
+        assert!(hp_none.is_none());
+        let ins_no_dp = sites_no_dp.iter().position(|s| s.pos == 400).unwrap();
+        let f_no_dp = &feats_no_dp[sites_no_dp[ins_no_dp].ex_start * LR_SM_FEATS..];
+        assert_eq!(f_no_dp[70], 5.0);
+        assert_eq!(f_no_dp[71], 5.0);
+        assert_eq!(f_no_dp[82], 0.0);
+        assert_eq!(f_no_dp[94], 0.0);
+
+        let buf_tagged = build_fixture(2, 1);
+        let (sites_bam_hp, _, feats_bam_hp, _, _) = discover_longread_candidates_with_phasing(
+            &buf_tagged,
+            &refseq,
+            None,
+            true,
+            false,
+            false,
+        );
+        let ins_bam_hp = sites_bam_hp.iter().position(|s| s.pos == 400).unwrap();
+        let f_bam_hp = &feats_bam_hp[sites_bam_hp[ins_bam_hp].ex_start * LR_SM_FEATS..];
+        assert_eq!((f_bam_hp[82], f_bam_hp[83]), (0.0, 5.0)); // HP_1 = hap2 (alt)
+        assert_eq!((f_bam_hp[94], f_bam_hp[95]), (5.0, 0.0)); // HP_2 = hap1 (ref)
+
+        // Verify multi-thread determinism (1 thread vs 4 threads) on DirectPhasing outputs.
+        let pool1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool4 = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let (_, _, f1, _, t1) = pool1.install(|| {
+            discover_longread_candidates_with_phasing(&buf_untagged, &refseq, None, true, false, true)
+        });
+        let (_, _, f4, _, t4) = pool4.install(|| {
+            discover_longread_candidates_with_phasing(&buf_untagged, &refseq, None, true, false, true)
+        });
+        assert_eq!(f1, f4);
+        assert_eq!(t1.unwrap().phases, t4.unwrap().phases);
+    }
+
+    #[test]
+    fn direct_phasing_ignores_flank_only_reads_in_padding_window() {
+        // Partition 1 is `[25_000, 50_000)`, left padding is `[20_000, 25_000)`.
+        // At padding SNP `pos = 22_000`:
+        // - 2 core-overlapping reads (spanning 21_500..27_000) carry REF (`A`)
+        // - 3 core-overlapping reads (spanning 21_500..27_000) carry ALT (`G`)
+        // - 1 flank-only read (spanning 21_500..24_000, ending BEFORE 25_000) carries REF (`A`)
+        // At core SNP `pos = 26_000`:
+        // - the 2 REF reads + 1 more core REF read (starting at 25_100) carry REF (`C`)
+        // - the 3 ALT reads carry ALT (`T`)
+        // Because the flank-only read does NOT overlap `[25_000, 50_000)`, SNP `22_000`
+        // has only 2 core REF reads (< MIN_REF_ALLELE_DEPTH = 3), so `22_000` is filtered
+        // as homozygous; only 1 SNP (`26_000`) remains -> partition 1 MUST NOT phase reads!
+        let mut refseq = vec![b'A'; 52_000];
+        for (i, b) in refseq.iter_mut().enumerate() {
+            *b = b"ACGT"[i % 4];
+        }
+        refseq[22_000] = b'A';
+        refseq[26_000] = b'C';
+
+        let build_buf = |third_ref_reaches_core: bool| -> LongReadBuf {
+            let mut buf = LongReadBuf::default();
+            // 2 core REF reads covering both 22_000 and 26_000
+            for i in 0..2u32 {
+                let start = 21_500 + i;
+                let seq = refseq[start as usize..(start + 5_500) as usize].to_vec();
+                push_synthetic_read(
+                    &mut buf,
+                    format!("core_ref_{i}").as_bytes(),
+                    start,
+                    &seq,
+                    &vec![60u8; seq.len()],
+                    &[5_500 << 4],
+                    60,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            // 3rd REF read: either flank-only (ends at 24_000 < 25_000) or core-overlapping (ends at 27_000)
+            let third_len = if third_ref_reaches_core { 5_500 } else { 2_500 };
+            let third_seq = refseq[21_500..21_500 + third_len].to_vec();
+            push_synthetic_read(
+                &mut buf,
+                b"flank_or_core_ref",
+                21_500,
+                &third_seq,
+                &vec![60u8; third_seq.len()],
+                &[(third_len as u32) << 4],
+                60,
+                0,
+                0,
+                0,
+            );
+            // Extra core-only REF read at 25_100..27_000 so pos 26_000 always has >= 3 REF reads
+            let extra_seq = refseq[25_100..27_000].to_vec();
+            push_synthetic_read(
+                &mut buf,
+                b"core_only_ref",
+                25_100,
+                &extra_seq,
+                &vec![60u8; extra_seq.len()],
+                &[1_900 << 4],
+                60,
+                0,
+                0,
+                0,
+            );
+            // 3 core ALT reads covering both 22_000 (G) and 26_000 (T)
+            for i in 0..3u32 {
+                let start = 21_510 + i;
+                let mut seq = refseq[start as usize..(start + 5_500) as usize].to_vec();
+                seq[(22_000 - start) as usize] = b'G';
+                seq[(26_000 - start) as usize] = b'T';
+                push_synthetic_read(
+                    &mut buf,
+                    format!("core_alt_{i}").as_bytes(),
+                    start,
+                    &seq,
+                    &vec![60u8; seq.len()],
+                    &[5_500 << 4],
+                    60,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            finalize_long_read_buf(&mut buf);
+            buf
+        };
+
+        // Case A: 3rd REF read is flank-only -> SNP 22_000 has only 2 core REF reads -> unphased in partition 1!
+        let buf_flank_only = build_buf(false);
+        let targets = [(25_000u32, 28_000u32)];
+        let (_, _, _, _, hp_flank) = discover_longread_candidates_with_phasing(
+            &buf_flank_only,
+            &refseq,
+            Some(&targets),
+            false,
+            false,
+            true,
+        );
+        let t_flank = hp_flank.unwrap();
+        for ri in 0..buf_flank_only.reads.len() {
+            assert_eq!(
+                t_flank.hp_for_site_read(26_000, ri),
+                0,
+                "flank-only read must not lift padding SNP 22_000 to MIN_REF_ALLELE_DEPTH=3"
+            );
+        }
+
+        // Case B: 3rd REF read overlaps core -> SNP 22_000 has 3 core REF reads -> cleanly phased!
+        let buf_all_core = build_buf(true);
+        let (_, _, _, _, hp_core) = discover_longread_candidates_with_phasing(
+            &buf_all_core,
+            &refseq,
+            Some(&targets),
+            false,
+            false,
+            true,
+        );
+        let t_core = hp_core.unwrap();
+        let phased_in_p1 = (0..buf_all_core.reads.len())
+            .filter(|&ri| matches!(t_core.hp_for_site_read(26_000, ri), 1 | 2))
+            .count();
+        assert!(
+            phased_in_p1 >= 6,
+            "when 3rd REF read overlaps core, partition 1 should phase linked reads (got {phased_in_p1})"
+        );
+    }
+
+    #[test]
+    fn targeted_cross_partition_deletion_matches_unrestricted_phasing_through_bam_loaders() {
+        // Target BED `[250_000, 250_010)` sits at the start of partition 10 (`[250_000, 275_000)`),
+        // while a 20 bp deletion anchored at `249_990` (end = `250_011`) lies in partition 9
+        // (`[225_000, 250_000)`) and is linked to two heterozygous SNPs at `226_000` and `238_000`
+        // plus a left-flank SNP at `222_000` (`[220_000, 225_000)`).
+        const CLEN: u32 = 280_000;
+        let mut refseq = vec![b'A'; CLEN as usize];
+        for (i, b) in refseq.iter_mut().enumerate() {
+            *b = b"ACGT"[i % 4];
+        }
+        refseq[222_000] = b'A';
+        refseq[226_000] = b'C';
+        refseq[238_000] = b'G';
+        refseq[249_990] = b'A';
+
+        let dir = std::env::temp_dir().join(format!(
+            "bmb_lr_xpart_del_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bam_path = dir.join("xpart.bam");
+        let bai_path = dir.join("xpart.bam.bai");
+
+        let hdr = Header {
+            text: b"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr20\tLN:280000\n".to_vec(),
+            refs: vec![Reference {
+                name: b"chr20".to_vec(),
+                len: CLEN,
+            }],
+        };
+        let mut raw_records: Vec<(i32, Vec<u8>)> = Vec::new();
+        // Group A (bridge reads): 4 Hap1 + 4 Hap2 reads spanning 221_500..240_500 (ending BEFORE
+        // 245_000 so they are NOT loaded without `LR_MAX_INDEL_LEN` BED expansion to 220_000!),
+        // carrying linked heterozygous SNPs at 222_000, 226_000, and 238_000.
+        for i in 0..4u32 {
+            let start = 221_500 + i;
+            let seq = refseq[start as usize..(start + 19_000) as usize].to_vec();
+            let quals = vec![60u8; seq.len()];
+            let cig = [19_000u32 << 4];
+            raw_records.push((
+                start as i32,
+                make_raw_bam_record_with_aux(
+                    format!("br_h1_{i}").as_bytes(),
+                    start as i32,
+                    0,
+                    60,
+                    &cig,
+                    &seq,
+                    &quals,
+                    &[],
+                ),
+            ));
+        }
+        for i in 0..4u32 {
+            let start = 221_510 + i;
+            let mut seq = refseq[start as usize..(start + 19_000) as usize].to_vec();
+            seq[(222_000 - start) as usize] = b'T';
+            seq[(226_000 - start) as usize] = b'G';
+            seq[(238_000 - start) as usize] = b'A';
+            let quals = vec![60u8; seq.len()];
+            let cig = [19_000u32 << 4];
+            raw_records.push((
+                start as i32,
+                make_raw_bam_record_with_aux(
+                    format!("br_h2_{i}").as_bytes(),
+                    start as i32,
+                    0,
+                    60,
+                    &cig,
+                    &seq,
+                    &quals,
+                    &[],
+                ),
+            ));
+        }
+        // Group B (deletion reads): 4 Hap1 + 4 Hap2 reads spanning 236_000..251_000 (15 kb),
+        // covering ONLY SNP 238_000 and the 20 bp DEL at 249_990. Without Group A loaded from
+        // [220_000, 245_000), only 1 SNP exists -> 1-vertex block is discarded -> all deletion
+        // reads would get HP=0! With BED expansion, Group A bridges 222k/226k/238k so Group B
+        // is phased into HP=1 / HP=2 identically to an unrestricted whole-contig run.
+        for i in 0..4u32 {
+            let start = 236_000 + i;
+            let seq = refseq[start as usize..(start + 15_000) as usize].to_vec();
+            let quals = vec![60u8; seq.len()];
+            let cig = [15_000u32 << 4];
+            raw_records.push((
+                start as i32,
+                make_raw_bam_record_with_aux(
+                    format!("h1_{i}").as_bytes(),
+                    start as i32,
+                    0,
+                    60,
+                    &cig,
+                    &seq,
+                    &quals,
+                    &[],
+                ),
+            ));
+        }
+        for i in 0..4u32 {
+            let start = 236_010 + i;
+            let left_len = (249_991 - start) as usize;
+            let right_ref_start = 249_991 + 20;
+            let right_len = (start as usize + 15_000) - right_ref_start;
+            let mut seq = Vec::with_capacity(left_len + right_len);
+            seq.extend_from_slice(&refseq[start as usize..249_991]);
+            seq[(238_000 - start) as usize] = b'A';
+            seq.extend_from_slice(&refseq[right_ref_start..start as usize + 15_000]);
+            let quals = vec![60u8; seq.len()];
+            let cig = [
+                (left_len as u32) << 4,
+                (20u32 << 4) | 2, // 20D
+                (right_len as u32) << 4,
+            ];
+            raw_records.push((
+                start as i32,
+                make_raw_bam_record_with_aux(
+                    format!("h2_{i}").as_bytes(),
+                    start as i32,
+                    0,
+                    60,
+                    &cig,
+                    &seq,
+                    &quals,
+                    &[],
+                ),
+            ));
+        }
+        raw_records.sort_by_key(|(pos, _)| *pos);
+
+        let mut w = bmb_io::bgzf::BgzfWriter::new(
+            fs::File::create(&bam_path).unwrap(),
+            bmb_io::bgzf::Stored,
+            bmb_io::bgzf::Profile::HTSJDK,
+        );
+        hdr.write(&mut w).unwrap();
+        for (_, raw) in &raw_records {
+            bmb_io::bam::write_raw_record(&mut w, raw).unwrap();
+        }
+        w.finish().unwrap();
+        bmb_io::htsjdk_index::write_bai_htsjdk(&bam_path, &bai_path).unwrap();
+
+        let targets = vec![(250_000u32, 250_010u32)];
+        let mut tmap = HashMap::new();
+        tmap.insert("chr20".to_owned(), targets.clone());
+        let active = vec![(0usize, "chr20".to_owned(), CLEN)];
+
+        // Load unrestricted whole-contig vs targeted indexed vs targeted unindexed
+        let buf_full = load_contig_long_reads_indexed(&bam_path, 0, CLEN, None, false).unwrap();
+        let buf_idx =
+            load_contig_long_reads_indexed(&bam_path, 0, CLEN, Some(&targets), false).unwrap();
+        let buf_unidx =
+            load_all_contigs_unindexed(&bam_path, &active, Some(&tmap), 2, false)
+                .unwrap()
+                .pop()
+                .unwrap();
+
+        let (s_full, ex_full, f_full, _, hp_full) =
+            discover_longread_candidates_with_phasing(&buf_full, &refseq, None, true, false, true);
+        let (s_idx, ex_idx, f_idx, _, hp_idx) = discover_longread_candidates_with_phasing(
+            &buf_idx,
+            &refseq,
+            Some(&targets),
+            true,
+            false,
+            true,
+        );
+        let (s_unidx, ex_unidx, f_unidx, _, hp_unidx) = discover_longread_candidates_with_phasing(
+            &buf_unidx,
+            &refseq,
+            Some(&targets),
+            true,
+            false,
+            true,
+        );
+
+        let del_full = s_full.iter().position(|s| s.pos == 249_990).expect("full DEL");
+        let del_idx = s_idx.iter().position(|s| s.pos == 249_990).expect("idx DEL");
+        let del_unidx = s_unidx.iter().position(|s| s.pos == 249_990).expect("unidx DEL");
+
+        fn slice_f<'a>(feats: &'a [f32], site: &Site) -> &'a [f32] {
+            &feats[site.ex_start * LR_SM_FEATS..(site.ex_start + 1) * LR_SM_FEATS]
+        }
+        let ff = slice_f(&f_full, &s_full[del_full]);
+        let fi = slice_f(&f_idx, &s_idx[del_idx]);
+        let fu = slice_f(&f_unidx, &s_unidx[del_unidx]);
+
+        // Small Model features (especially HP_0/HP_1/HP_2 at 70..106) must be bit-identical!
+        assert_eq!(fi, ff);
+        assert_eq!(fu, ff);
+        assert_eq!(fi[70], 0.0);
+        assert_eq!(fi[71], 0.0);
+        assert!(
+            (fi[82] == 4.0 && fi[83] == 0.0 && fi[94] == 0.0 && fi[95] == 4.0)
+                || (fi[82] == 0.0 && fi[83] == 4.0 && fi[94] == 4.0 && fi[95] == 0.0),
+            "expected clean 4/0 vs 0/4 haplotype split on cross-partition DEL, got HP1=({}, {}), HP2=({}, {})",
+            fi[82], fi[83], fi[94], fi[95]
+        );
+
+        // Pileup tensors (including channel 6 HP and alt-aligned channels 8/9) must be bit-identical!
+        let mut img_full = vec![0u8; LR_IMG_BYTES];
+        let mut img_idx = vec![0u8; LR_IMG_BYTES];
+        let mut img_unidx = vec![0u8; LR_IMG_BYTES];
+        render_pacbio_pileup_image_with_hp(
+            &s_full[del_full],
+            &ex_full[s_full[del_full].ex_start],
+            &refseq,
+            &buf_full,
+            hp_full.as_ref(),
+            &mut img_full,
+        );
+        render_pacbio_pileup_image_with_hp(
+            &s_idx[del_idx],
+            &ex_idx[s_idx[del_idx].ex_start],
+            &refseq,
+            &buf_idx,
+            hp_idx.as_ref(),
+            &mut img_idx,
+        );
+        render_pacbio_pileup_image_with_hp(
+            &s_unidx[del_unidx],
+            &ex_unidx[s_unidx[del_unidx].ex_start],
+            &refseq,
+            &buf_unidx,
+            hp_unidx.as_ref(),
+            &mut img_unidx,
+        );
+        assert_eq!(img_idx, img_full);
+        assert_eq!(img_unidx, img_full);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_primary_and_supplementary_alignment_deduplicates_and_prefers_hq() {
+        // Two heterozygous SNPs at pos 200 (A->G) and pos 500 (C->T).
+        // Read `split_r` has:
+        // - Primary alignment starting at pos 100 carrying LQ REF (`A`, bq=5) at pos 200 and HQ ALT (`T`, bq=60) at pos 500
+        // - Supplementary alignment (`is_supp=1`, same qname `split_r`) starting at pos 150 carrying HQ ALT (`G`, bq=60) at pos 200!
+        // Because HQ supersedes LQ for canonical key `split_r`, `split_r` supports Hap2 at BOTH SNPs
+        // (and BOTH alignment records receive the exact same Hap2 phase!).
+        let mut refseq = vec![b'A'; 1_000];
+        for (i, b) in refseq.iter_mut().enumerate() {
+            *b = b"ACGT"[i % 4];
+        }
+        refseq[200] = b'A';
+        refseq[500] = b'C';
+
+        let mut buf = LongReadBuf::default();
+        // 4 clean Hap1 REF reads
+        for i in 0..4u32 {
+            let start = 100 + i;
+            let seq = refseq[start as usize..(start + 600) as usize].to_vec();
+            push_synthetic_read(
+                &mut buf,
+                format!("h1_{i}").as_bytes(),
+                start,
+                &seq,
+                &vec![60u8; seq.len()],
+                &[600 << 4],
+                60,
+                0,
+                0,
+                0,
+            );
+        }
+        // 3 clean Hap2 ALT reads
+        for i in 0..3u32 {
+            let start = 110 + i;
+            let mut seq = refseq[start as usize..(start + 600) as usize].to_vec();
+            seq[(200 - start) as usize] = b'G';
+            seq[(500 - start) as usize] = b'T';
+            push_synthetic_read(
+                &mut buf,
+                format!("h2_{i}").as_bytes(),
+                start,
+                &seq,
+                &vec![60u8; seq.len()],
+                &[600 << 4],
+                60,
+                0,
+                0,
+                0,
+            );
+        }
+        // `split_r` primary: LQ REF (bq=5) at 200, HQ ALT (bq=60) at 500
+        {
+            let start = 100u32;
+            let mut seq = refseq[start as usize..(start + 600) as usize].to_vec();
+            seq[(500 - start) as usize] = b'T';
+            let mut quals = vec![60u8; seq.len()];
+            quals[(200 - start) as usize] = 5; // LQ REF at 200
+            push_synthetic_read(&mut buf, b"split_r", start, &seq, &quals, &[600 << 4], 60, 0, 0, 0);
+        }
+        // `split_r` supplementary: HQ ALT (`G`, bq=60) at 200 (only covers 150..350)
+        {
+            let start = 150u32;
+            let mut seq = refseq[start as usize..(start + 200) as usize].to_vec();
+            seq[(200 - start) as usize] = b'G';
+            push_synthetic_read(
+                &mut buf,
+                b"split_r",
+                start,
+                &seq,
+                &vec![60u8; seq.len()],
+                &[200 << 4],
+                60,
+                0,
+                1,
+                0,
+            );
+        }
+        finalize_long_read_buf(&mut buf);
+
+        let (_, _, _, _, hp_opt) =
+            discover_longread_candidates_with_phasing(&buf, &refseq, None, false, false, true);
+        let hp_table = hp_opt.unwrap();
+
+        let mut h1_hp = 0u8;
+        let mut h2_hp = 0u8;
+        let mut split_hps = Vec::new();
+        for ri in 0..buf.reads.len() {
+            let (qn, _) = ReadNameTable::get_from(&buf.names.pool, buf.names.meta[ri]);
+            let hp = hp_table.hp_for_site_read(200, ri);
+            if qn.starts_with(b"h1_") {
+                h1_hp = hp;
+            } else if qn.starts_with(b"h2_") {
+                h2_hp = hp;
+            } else if qn == b"split_r" {
+                split_hps.push(hp);
+            }
+        }
+        assert!(h1_hp == 1 || h1_hp == 2);
+        assert_eq!(h2_hp, 3 - h1_hp);
+        assert_eq!(split_hps, vec![h2_hp, h2_hp]);
+    }
+
+    #[test]
+    fn phase_max_candidates_skips_phasing_when_window_exceeds_limit() {
+        // Create 5,001 heterozygous SNPs inside partition 0 `[0, 25_000)` -> exceeds
+        // `DEFAULT_PHASE_MAX_CANDIDATES = 5_000` -> DirectPhasing MUST skip this window!
+        let refseq = vec![b'A'; 12_000];
+        let mut buf = LongReadBuf::default();
+        for i in 0..3u32 {
+            let seq = vec![b'A'; 11_000];
+            push_synthetic_read(
+                &mut buf,
+                format!("r1_{i}").as_bytes(),
+                100,
+                &seq,
+                &vec![60u8; seq.len()],
+                &[11_000 << 4],
+                60,
+                0,
+                0,
+                0,
+            );
+        }
+        for i in 0..3u32 {
+            let mut seq = vec![b'A'; 11_000];
+            for k in 0..5_001usize {
+                seq[2 * k] = b'G';
+            }
+            push_synthetic_read(
+                &mut buf,
+                format!("r2_{i}").as_bytes(),
+                100,
+                &seq,
+                &vec![60u8; seq.len()],
+                &[11_000 << 4],
+                60,
+                0,
+                0,
+                0,
+            );
+        }
+        finalize_long_read_buf(&mut buf);
+
+        let (sites, _, _, _, hp_opt) =
+            discover_longread_candidates_with_phasing(&buf, &refseq, None, false, false, true);
+        assert_eq!(sites.len(), 5_001);
+        let hp_table = hp_opt.unwrap();
+        assert_eq!(hp_table.phased_alignments, 0);
+        for ri in 0..buf.reads.len() {
+            assert_eq!(hp_table.hp_for_site_read(100, ri), 0);
+        }
+    }
+
+    #[test]
+    fn direct_phasing_multi_partition_multi_word_bitset_determinism_and_alt_diff_channels() {
+        // 55,000 bp contig -> 2 full 25 kb partitions (`[0, 25_000)`, `[25_000, 50_000)`)
+        // plus a partial final partition (`[50_000, 55_000)`).
+        // 70 unique reads (`> 64` -> exercises multi-word `ReadBitSet`!) across the contig,
+        // including a heterozygous 3 bp insertion at `pos = 52_000` inside the partial final
+        // partition linked to heterozygous SNPs at `51_000` and `53_000`.
+        let mut refseq = vec![b'A'; 55_000];
+        for (i, b) in refseq.iter_mut().enumerate() {
+            *b = b"ACGT"[i % 4];
+        }
+        for &p in &[1_000usize, 2_000, 26_000, 27_000, 51_000, 53_000] {
+            refseq[p] = b'A';
+        }
+        refseq[52_000] = b'A';
+
+        let mut buf = LongReadBuf::default();
+        // Partitions 0 and 1: 4 hap1 + 4 hap2 reads each
+        for &(base, p1, p2) in &[(500u32, 1_000u32, 2_000u32), (25_500u32, 26_000u32, 27_000u32)] {
+            for i in 0..4u32 {
+                let start = base + i;
+                let seq = refseq[start as usize..(start + 2_500) as usize].to_vec();
+                push_synthetic_read(
+                    &mut buf,
+                    format!("p{base}_h1_{i}").as_bytes(),
+                    start,
+                    &seq,
+                    &vec![60u8; seq.len()],
+                    &[2_500 << 4],
+                    60,
+                    0,
+                    0,
+                    0,
+                );
+                let mut aseq = refseq[start as usize..(start + 2_500) as usize].to_vec();
+                aseq[(p1 - start) as usize] = b'G';
+                aseq[(p2 - start) as usize] = b'T';
+                push_synthetic_read(
+                    &mut buf,
+                    format!("p{base}_h2_{i}").as_bytes(),
+                    start,
+                    &aseq,
+                    &vec![60u8; aseq.len()],
+                    &[2_500 << 4],
+                    60,
+                    0,
+                    0,
+                    0,
+                );
+            }
+        }
+        // Partial final partition `[50_000, 55_000)`: 35 hap1 + 35 hap2 = 70 reads (> 64!)
+        for i in 0..35u32 {
+            let start = 50_200 + i;
+            let seq = refseq[start as usize..(start + 3_500) as usize].to_vec();
+            push_synthetic_read(
+                &mut buf,
+                format!("tail_h1_{i:02}").as_bytes(),
+                start,
+                &seq,
+                &vec![60u8; seq.len()],
+                &[3_500 << 4],
+                60,
+                0,
+                0,
+                0,
+            );
+            let left_len = (52_001 - start) as usize;
+            let right_len = 3_500 - left_len;
+            let mut aseq = Vec::with_capacity(3_503);
+            aseq.extend_from_slice(&refseq[start as usize..52_001]);
+            aseq[(51_000 - start) as usize] = b'G';
+            aseq.extend_from_slice(b"CCC");
+            aseq.extend_from_slice(&refseq[52_001..(start + 3_500) as usize]);
+            aseq[(53_000 - start) as usize + 3] = b'T';
+            push_synthetic_read(
+                &mut buf,
+                format!("tail_h2_{i:02}").as_bytes(),
+                start,
+                &aseq,
+                &vec![60u8; aseq.len()],
+                &[(left_len as u32) << 4, (3 << 4) | 1, (right_len as u32) << 4],
+                60,
+                1,
+                0,
+                0,
+            );
+        }
+        finalize_long_read_buf(&mut buf);
+
+        let pool1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let pool4 = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let (s1, ex1, f1, _, t1) = pool1.install(|| {
+            discover_longread_candidates_with_phasing(&buf, &refseq, None, true, false, true)
+        });
+        let (s4, ex4, f4, _, t4) = pool4.install(|| {
+            discover_longread_candidates_with_phasing(&buf, &refseq, None, true, false, true)
+        });
+
+        let hp1 = t1.unwrap();
+        let hp4 = t4.unwrap();
+        assert_eq!(s1.len(), s4.len());
+        assert_eq!(f1, f4);
+        assert_eq!(hp1.phases, hp4.phases);
+        // All 16 + 70 = 86 alignments across all 3 partitions (including partial tail) must be phased!
+        assert_eq!(hp1.phased_alignments, 86);
+
+        // Render the INDEL at 52_000 and verify bit-identical pileup + active alt-aligned channels 8 & 9!
+        let ins_i = s1.iter().position(|s| s.pos == 52_000).expect("tail INS@52_000");
+        let mut img1 = vec![0u8; LR_IMG_BYTES];
+        let mut img4 = vec![0u8; LR_IMG_BYTES];
+        render_pacbio_pileup_image_with_hp(
+            &s1[ins_i],
+            &ex1[s1[ins_i].ex_start],
+            &refseq,
+            &buf,
+            Some(&hp1),
+            &mut img1,
+        );
+        render_pacbio_pileup_image_with_hp(
+            &s4[ins_i],
+            &ex4[s4[ins_i].ex_start],
+            &refseq,
+            &buf,
+            Some(&hp4),
+            &mut img4,
+        );
+        assert_eq!(img1, img4);
+
+        // Verify channel 6 (HP) cleanly separates rows 5..40 (HP=1 -> 127) and rows 40..75 (HP=2 -> 254),
+        // AND verify alt-aligned diff channels 8 & 9 are populated and duplicated for biallelic INDEL!
+        for r in 5..40 {
+            assert_eq!(img1[(r * LR_IMG_W + LR_HALF) * LR_IMG_C + 6], 127);
+        }
+        for r in 40..75 {
+            assert_eq!(img1[(r * LR_IMG_W + LR_HALF) * LR_IMG_C + 6], 254);
+        }
+        let ch8_ref_px = img1[LR_HALF * LR_IMG_C + 8];
+        let ch9_ref_px = img1[LR_HALF * LR_IMG_C + 9];
+        assert_eq!(ch8_ref_px, 50);
+        assert_eq!(ch9_ref_px, 50);
+        let mut ch8_diff_254 = 0usize;
+        let mut ch8_match_50 = 0usize;
+        for r in 5..75 {
+            let p = (r * LR_IMG_W + LR_HALF) * LR_IMG_C;
+            assert_eq!(img1[p + 8], img1[p + 9], "biallelic INDEL ch9 must duplicate ch8");
+            if img1[p + 8] == 254 {
+                ch8_diff_254 += 1;
+            } else if img1[p + 8] == 50 {
+                ch8_match_50 += 1;
+            }
+        }
+        assert!(ch8_diff_254 >= 30 && ch8_match_50 >= 30, "expected alt-aligned diff signal in ch8/ch9: match={ch8_match_50}, diff={ch8_diff_254}");
     }
 }

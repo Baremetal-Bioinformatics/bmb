@@ -157,6 +157,9 @@ enum Command {
         /// Disable the 106-feature haplotype Small Model MLP and run all candidates on Inception-v3.
         #[arg(long)]
         no_small_model: bool,
+        /// Disable internal DirectPhasing and use pre-existing BAM `HP` tags instead.
+        #[arg(long)]
+        use_bam_hp: bool,
         /// Emit only `FILTER=PASS` variant records.
         #[arg(long)]
         only_pass: bool,
@@ -971,6 +974,7 @@ fn main() -> ExitCode {
             threads,
             batch_size,
             no_small_model,
+            use_bam_hp,
             only_pass,
         } => {
             let result = bmb_dv::longread::LongReadPreset::parse(&preset).and_then(|preset| {
@@ -986,6 +990,7 @@ fn main() -> ExitCode {
                     threads,
                     batch_size,
                     no_small_model,
+                    phase_reads: !use_bam_hp,
                     only_pass,
                 })
                 .map(|_| ())

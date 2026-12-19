@@ -380,7 +380,7 @@ pub(crate) fn simplify_alleles(ref_s: &mut Vec<u8>, alts: &mut [Vec<u8>]) {
 
 /// Fuse surviving multiallelic CVO probability distributions into diploid genotype
 /// probabilities in standard VCF 4.2 ordering `(g1, g2)` with `0 <= g1 <= g2 <= kept.len()`.
-fn fuse_multiallelic_probs(
+pub(crate) fn fuse_multiallelic_probs(
     surv: &[&Example],
     kept: &[usize],
     mode: MultiallelicMode,
@@ -570,7 +570,7 @@ fn reject_directory_dest(path: &Path) -> io::Result<()> {
 /// rejects any directory destination up front, backs up existing destinations before
 /// replacing them, and rolls back every moved file if any rename fails so mixed
 /// generations (e.g., new VCF paired with old or missing gVCF) are never left behind.
-fn publish_staged_files(pairs: &[(&Path, &Path)]) -> io::Result<()> {
+pub(crate) fn publish_staged_files(pairs: &[(&Path, &Path)]) -> io::Result<()> {
     for &(_, dst) in pairs {
         reject_directory_dest(dst)?;
     }
@@ -631,7 +631,7 @@ pub(crate) fn publish_vcf_pair(
 /// multiallelic candidates anchored just before a target from leaking off-target SNPs
 /// once their spanning deletion allele is pruned.
 #[inline]
-fn simplified_span_overlaps_targets(
+pub(crate) fn simplified_span_overlaps_targets(
     pos: u32,
     ref_len: usize,
     target_intervals: Option<&[(u32, u32)]>,

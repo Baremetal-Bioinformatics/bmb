@@ -13,6 +13,7 @@ pub mod bed;
 pub mod call;
 pub mod gvcf;
 pub mod index;
+pub mod longread;
 pub mod prep;
 pub mod somatic;
 
@@ -335,7 +336,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     if a == b || normalize_lexical(a) == normalize_lexical(b) {
         return true;
     }

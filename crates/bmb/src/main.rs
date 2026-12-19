@@ -122,6 +122,45 @@ enum Command {
     /// FASTQ pairs to VCF (nf-core/sarek germline, or somatic pair with --samplesheet) in one process.
     #[command(visible_alias = "run")]
     Germline(Box<germline::Args>),
+    /// Native GPU DeepVariant 1.10.0 long-read germline caller (PacBio HiFi BAM-in -> VCF/VCF.GZ).
+    Longread {
+        /// Input coordinate-sorted long-read BAM (indexed `.bai` recommended).
+        #[arg(long)]
+        bam: PathBuf,
+        /// Reference genome FASTA (with `.fai`).
+        #[arg(long)]
+        reference: PathBuf,
+        /// Output VCF path (`.vcf.gz` writes BGZF + `.tbi`).
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Optional gVCF output path (`.g.vcf.gz` writes BGZF + `.tbi`).
+        #[arg(long = "emit-gvcf")]
+        emit_gvcf: Option<PathBuf>,
+        /// Optional target regions BED file.
+        #[arg(long, alias = "regions")]
+        targets: Option<PathBuf>,
+        /// Sequencing preset (`pacbio`).
+        #[arg(long, default_value = "pacbio")]
+        preset: String,
+        /// Directory containing exported DeepVariant 1.10.0 long-read model files.
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+        /// Override VCF sample name (defaults to BAM `@RG SM:` tag).
+        #[arg(long)]
+        sample: Option<String>,
+        /// CPU worker threads for BAM loading, candidate discovery, and pileup rendering.
+        #[arg(long, default_value_t = 20)]
+        threads: usize,
+        /// GPU Inception-v3 batch size (multiple of 8 in 8..=256).
+        #[arg(long, default_value_t = 64)]
+        batch_size: usize,
+        /// Disable the 106-feature haplotype Small Model MLP and run all candidates on Inception-v3.
+        #[arg(long)]
+        no_small_model: bool,
+        /// Emit only `FILTER=PASS` variant records.
+        #[arg(long)]
+        only_pass: bool,
+    },
     /// HaplotypeCaller on a recalibrated BAM, with one RNG reset per interval group.
     Hc {
         #[arg(long)]
@@ -914,6 +953,45 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("samtools-bai: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Longread {
+            bam,
+            reference,
+            output,
+            emit_gvcf,
+            targets,
+            preset,
+            model_dir,
+            sample,
+            threads,
+            batch_size,
+            no_small_model,
+            only_pass,
+        } => {
+            let result = bmb_dv::longread::LongReadPreset::parse(&preset).and_then(|preset| {
+                bmb_dv::longread::run_longread_dv(&bmb_dv::longread::LongReadConfig {
+                    bam,
+                    ref_fasta: reference,
+                    out_vcf: output,
+                    out_gvcf: emit_gvcf,
+                    targets,
+                    preset,
+                    model_dir,
+                    sample,
+                    threads,
+                    batch_size,
+                    no_small_model,
+                    only_pass,
+                })
+                .map(|_| ())
+            });
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("longread: {error}");
                     ExitCode::FAILURE
                 }
             }

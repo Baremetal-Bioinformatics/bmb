@@ -54,7 +54,7 @@ impl BaseStat {
     }
 
     #[inline]
-    fn merged(&self, o: &BaseStat) -> BaseStat {
+    pub(crate) fn merged(&self, o: &BaseStat) -> BaseStat {
         BaseStat {
             cnt: self.cnt.saturating_add(o.cnt),
             sum_rev: self.sum_rev.saturating_add(o.sum_rev),
@@ -2856,7 +2856,7 @@ fn small_model_read_feats(ref_s: &BaseStat, alt_s: &BaseStat, total_nonref: u32)
 /// every non-ref observation plus, at candidate positions (`track_ref_reads`), every REF
 /// observation including low-BQ ones; depth adds the BQ >= 10 `ref_supporting_read_count`.
 #[inline]
-fn context_vaf(is_cand: bool, hq_ref: u32, all_ref: u32, nonref_all: u32) -> u32 {
+pub(crate) fn context_vaf(is_cand: bool, hq_ref: u32, all_ref: u32, nonref_all: u32) -> u32 {
     let ra = nonref_all + if is_cand { all_ref } else { 0 };
     (100 * ra).checked_div(hq_ref + ra).unwrap_or(0).min(100)
 }

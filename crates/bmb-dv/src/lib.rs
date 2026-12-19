@@ -11,6 +11,7 @@
 pub mod align;
 pub mod bed;
 pub mod call;
+pub mod direct_phasing;
 pub mod gvcf;
 pub mod index;
 pub mod longread;

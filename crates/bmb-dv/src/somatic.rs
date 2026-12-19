@@ -129,12 +129,14 @@ pub const DS_WES_TO_SCHED_SHA256: &str =
     "76ff67c2d213b2e89e548d1d4ce4e91848e8d83ab91a161a701343ba3039c2bc";
 
 /// Official DeepSomatic 1.10.0 candidate discovery thresholds (`model.example_info.json`).
+/// Tumor-only fractions use `f32`-promoted values (`0.05f32 as f64`, `0.07f32 as f64`)
+/// matching upstream protobuf `float` promoted to `double` in `variant_calling_multisample.cc`.
 pub const DS_MIN_COUNT_SNPS: u16 = 2;
 pub const DS_MIN_COUNT_INDELS: u16 = 2;
 pub const DS_MIN_FRACTION_SNPS: f64 = 0.029;
 pub const DS_MIN_FRACTION_INDELS: f64 = 0.05;
-pub const DS_TO_MIN_FRACTION_SNPS: f64 = 0.05;
-pub const DS_TO_MIN_FRACTION_INDELS: f64 = 0.07;
+pub const DS_TO_MIN_FRACTION_SNPS: f64 = 0.05f32 as f64;
+pub const DS_TO_MIN_FRACTION_INDELS: f64 = 0.07f32 as f64;
 pub const DS_MAX_FRACTION_NON_TARGET_SNPS: f64 = 0.5;
 pub const DS_MAX_FRACTION_NON_TARGET_INDELS: f64 = 0.5;
 pub const DS_QUAL_FILTER: f64 = 1.0;
@@ -150,6 +152,9 @@ const BAM_REJECT_FLAGS: u16 = 0x4 | 0x100 | 0x200 | 0x400 | 0x800;
 /// Maximum unindexed BAM file size (bytes) allowed for multi-contig runs without
 /// a `.bai` index before requiring indexing to prevent unbounded RAM usage.
 const MAX_UNINDEXED_MULTI_CONTIG_BAM_BYTES: u64 = 2 << 30;
+/// Maximum unindexed population/PON VCF file size (bytes) allowed for multi-contig
+/// runs without a `.tbi` tabix index to prevent unbounded RAM usage.
+const MAX_UNINDEXED_MULTI_CONTIG_PON_BYTES: u64 = 2 << 30;
 /// Maximum short-read length supported by `prep` local assembly & realignment.
 const MAX_REALIGN_READ_LEN: usize = 160;
 
@@ -311,7 +316,8 @@ pub struct DeepSomaticModelPaths {
 
 impl DeepSomaticModelPaths {
     /// Resolve and verify DeepSomatic 1.10.0 model files from `--model-dir`,
-    /// `$BMB_DS_MODEL_DIR`, or `$HOME/.cache/bmb/models/{ds110_wgs|ds110_wes}`.
+    /// `$BMB_DS_MODEL_DIR`, or
+    /// `$HOME/.cache/bmb/models/{ds110_wgs|ds110_wes|ds110_wgs_tumor_only|ds110_wes_tumor_only}`.
     ///
     /// Verifies each file's SHA-256 against the pinned DeepSomatic 1.10.0 export
     /// unless `BMB_DV_ALLOW_CUSTOM_MODELS=1` (or `true`) is explicitly set.
@@ -1287,13 +1293,37 @@ impl ContigPonIndex {
             ));
         };
 
-        // Locate INFO/AF field (comma-separated Number=A floats). Missing/`.`/invalid
-        // values safely map to 0.0 per upstream population_vcfs semantics.
-        let af_raw: Option<&[u8]> = rec
+        // Require INFO/AF (comma-separated Number=A floats) with exact cardinality
+        // matching ALT alleles (upstream `allele_frequency.py:43-67`). Explicit `.`
+        // maps to 0.0; malformed strings, negative values, NaN/Inf, or AF > 1.0 fail.
+        let af_raw: &[u8] = rec
             .info
             .split(|&b| b == b';')
-            .find_map(|field| field.strip_prefix(b"AF="));
-        let mut af_iter = af_raw.map(|raw| raw.split(|&b| b == b','));
+            .find_map(|field| field.strip_prefix(b"AF="))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "population VCF record {}:{} is missing required INFO/AF field",
+                        String::from_utf8_lossy(rec.chrom),
+                        rec.pos
+                    ),
+                )
+            })?;
+        let alt_tokens: Vec<&[u8]> = rec.alt.split(|&b| b == b',').collect();
+        let af_tokens: Vec<&[u8]> = af_raw.split(|&b| b == b',').collect();
+        if af_tokens.len() != alt_tokens.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "population VCF record {}:{} INFO/AF cardinality ({}) does not match ALT count ({})",
+                    String::from_utf8_lossy(rec.chrom),
+                    rec.pos,
+                    af_tokens.len(),
+                    alt_tokens.len()
+                ),
+            ));
+        }
 
         let alt_off = u32::try_from(self.alts.len()).map_err(|_| {
             io::Error::new(
@@ -1302,8 +1332,42 @@ impl ContigPonIndex {
             )
         })?;
         let mut alt_count = 0u32;
-        for alt_tok in rec.alt.split(|&b| b == b',') {
-            let af_tok = af_iter.as_mut().and_then(Iterator::next);
+        for (alt_tok, af_tok) in alt_tokens.into_iter().zip(af_tokens) {
+            let af: f32 = if af_tok == b"." {
+                0.0
+            } else {
+                let s = std::str::from_utf8(af_tok).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "population VCF record {}:{} has non-UTF-8 INFO/AF token",
+                            String::from_utf8_lossy(rec.chrom),
+                            rec.pos
+                        ),
+                    )
+                })?;
+                let v = s.parse::<f32>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "population VCF record {}:{} has invalid INFO/AF value '{s}'",
+                            String::from_utf8_lossy(rec.chrom),
+                            rec.pos
+                        ),
+                    )
+                })?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "population VCF record {}:{} has out-of-range INFO/AF value '{s}' (must be finite in [0.0, 1.0])",
+                            String::from_utf8_lossy(rec.chrom),
+                            rec.pos
+                        ),
+                    ));
+                }
+                v
+            };
             if alt_tok.is_empty()
                 || alt_tok == b"."
                 || alt_tok == b"*"
@@ -1311,15 +1375,6 @@ impl ContigPonIndex {
             {
                 continue;
             }
-            let af = af_tok
-                .and_then(|tok| {
-                    if tok.is_empty() || tok == b"." {
-                        return None;
-                    }
-                    std::str::from_utf8(tok).ok()?.parse::<f32>().ok()
-                })
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(0.0);
             let seq_off = u32::try_from(self.seq_pool.len()).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1353,8 +1408,11 @@ impl ContigPonIndex {
     }
 
     fn finalize(&mut self) {
-        // Stable sort preserves VCF file order for records with identical (start, end).
-        self.records.sort_by_key(|r| (r.start, r.end));
+        // Stable sort by `start` alone so records sharing the same `start` preserve
+        // exact VCF file order regardless of REF length, ensuring upstream's
+        // last-matching-record-wins rule (`allele_frequency.py:193-207`) holds even
+        // for non-normalized duplicates (e.g. `AC->GC` vs `A->G`).
+        self.records.sort_by_key(|r| r.start);
         self.prefix_max_end.clear();
         self.prefix_max_end.reserve(self.records.len());
         let mut run_max = 0u32;
@@ -1413,7 +1471,7 @@ impl ContigPonIndex {
 
         // Fast path: when candidate and all overlapping cohort records share the exact
         // same [start, end) span (e.g. SNPs), haplotype equality reduces directly to
-        // alt-sequence equality with zero allocations.
+        // alt-sequence equality and avoids haplotype construction and per-allele allocations.
         if all_same_span {
             for &ri in &ov_indices {
                 let r = self.records[ri];
@@ -1492,9 +1550,77 @@ fn file_is_gzip(path: &Path) -> io::Result<bool> {
     Ok(n == 2 && magic == [0x1f, 0x8b])
 }
 
-/// Validate that a population/PON VCF file is readable, non-empty, and contains a
-/// valid VCF `#CHROM` header line (supports plain `.vcf`, `.vcf.gz` gzip, and BGZF).
-fn validate_population_vcf_header(path: &Path) -> io::Result<()> {
+const VCF_FIXED_HEADER: &[u8] = b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO";
+
+#[derive(Debug, Clone, Default)]
+struct PonVcfHeader {
+    has_af_info: bool,
+    declared_contigs: HashMap<String, Option<u64>>,
+}
+
+fn is_valid_vcf_chrom_header(line: &[u8]) -> bool {
+    line == VCF_FIXED_HEADER
+        || line
+            .strip_prefix(VCF_FIXED_HEADER)
+            .is_some_and(|rest| rest.starts_with(b"\t"))
+}
+
+fn is_info_af_header(line: &[u8]) -> bool {
+    let Some(inner) = line
+        .strip_prefix(b"##INFO=<")
+        .and_then(|s| s.strip_suffix(b">"))
+    else {
+        return false;
+    };
+    inner
+        .split(|&b| b == b',')
+        .any(|field| field.trim_ascii() == b"ID=AF")
+}
+
+fn parse_vcf_contig_header(line: &[u8]) -> io::Result<Option<(String, Option<u64>)>> {
+    let Some(inner) = line
+        .strip_prefix(b"##contig=<")
+        .and_then(|s| s.strip_suffix(b">"))
+    else {
+        return Ok(None);
+    };
+    let mut id: Option<String> = None;
+    let mut len: Option<u64> = None;
+    for field in inner.split(|&b| b == b',') {
+        let field = field.trim_ascii();
+        if let Some(raw_id) = field.strip_prefix(b"ID=") {
+            let s = std::str::from_utf8(raw_id).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-UTF-8 contig ID in population VCF ##contig header",
+                )
+            })?;
+            if !s.is_empty() {
+                id = Some(s.to_owned());
+            }
+        } else if let Some(raw_len) = field.strip_prefix(b"length=") {
+            let s = std::str::from_utf8(raw_len).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-UTF-8 contig length in population VCF ##contig header",
+                )
+            })?;
+            let parsed = s.parse::<u64>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid contig length '{s}' in population VCF ##contig header"),
+                )
+            })?;
+            len = Some(parsed);
+        }
+    }
+    Ok(id.map(|name| (name, len)))
+}
+
+/// Validate that a population/PON VCF file is readable, non-empty, declares
+/// `##INFO=<ID=AF,...>`, and contains a valid 8-column `#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO`
+/// header line; also extracts all `##contig=<ID=...,length=...>` declarations.
+fn parse_population_vcf_header(path: &Path) -> io::Result<PonVcfHeader> {
     let is_gz = file_is_gzip(path)?;
     let mut reader: Box<dyn BufRead> = if is_gz {
         Box::new(BufReader::new(GzReader::open(path)?))
@@ -1503,21 +1629,30 @@ fn validate_population_vcf_header(path: &Path) -> io::Result<()> {
     };
     let mut line = Vec::new();
     let mut saw_chrom_hdr = false;
+    let mut hdr = PonVcfHeader::default();
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line)?;
         if n == 0 {
             break;
         }
-        let trimmed = line
-            .strip_suffix(b"\n")
-            .unwrap_or(&line);
+        let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
         let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with(b"#CHROM\tPOS\t") {
-            saw_chrom_hdr = true;
+        if trimmed.starts_with(b"##") {
+            if is_info_af_header(trimmed) {
+                hdr.has_af_info = true;
+            } else if let Some((cid, clen)) = parse_vcf_contig_header(trimmed)? {
+                hdr.declared_contigs.insert(cid, clen);
+            }
+            continue;
+        }
+        if trimmed.starts_with(b"#CHROM") {
+            if is_valid_vcf_chrom_header(trimmed) {
+                saw_chrom_hdr = true;
+            }
             break;
         }
         if !trimmed.starts_with(b"#") {
@@ -1528,10 +1663,78 @@ fn validate_population_vcf_header(path: &Path) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "population VCF {} is missing a valid '#CHROM\\tPOS\\t...' header line",
+                "population VCF {} is missing a valid '#CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO' header line",
                 path.display()
             ),
         ));
+    }
+    if !hdr.has_af_info {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "population VCF {} header does not declare '##INFO=<ID=AF,...>' (required for Channel 8 allele_frequency)",
+                path.display()
+            ),
+        ));
+    }
+    Ok(hdr)
+}
+
+/// Validate declared PON `##contig` lengths against the reference FASTA and ensure
+/// the PON contig dictionary (tabix sequence names when indexed, or header `##contig`
+/// declarations when unindexed) overlaps at least one active contig.
+fn validate_pon_header_against_contigs(
+    path: &Path,
+    pon_hdr: &PonVcfHeader,
+    fasta_contigs: &[(&str, u64)],
+    active_contigs: &[(usize, String, u32)],
+    tbi_contigs: Option<&[Vec<u8>]>,
+) -> io::Result<()> {
+    let fasta_lens: HashMap<&str, u64> = fasta_contigs.iter().copied().collect();
+    for (name, len_opt) in &pon_hdr.declared_contigs {
+        if let (Some(&pon_len), Some(&fasta_len)) = (len_opt.as_ref(), fasta_lens.get(name.as_str()))
+            && pon_len != fasta_len
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "population VCF {} contig '{name}' length ({pon_len}) mismatches reference FASTA ({fasta_len}); check genome build (e.g. GRCh37 vs GRCh38)",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let active_names: HashSet<&str> = active_contigs.iter().map(|(_, n, _)| n.as_str()).collect();
+    if let Some(tbi_names) = tbi_contigs {
+        let overlaps = tbi_names
+            .iter()
+            .filter_map(|b| std::str::from_utf8(b).ok())
+            .any(|n| active_names.contains(n));
+        if !overlaps {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "population VCF {} tabix index shares no contigs with active contigs (e.g. '{}'); check contig naming (e.g. 'chr1' vs '1')",
+                    path.display(),
+                    active_contigs.first().map_or("", |(_, n, _)| n.as_str())
+                ),
+            ));
+        }
+    } else if !pon_hdr.declared_contigs.is_empty() {
+        let overlaps = pon_hdr
+            .declared_contigs
+            .keys()
+            .any(|n| active_names.contains(n.as_str()));
+        if !overlaps {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "population VCF {} declared ##contig headers share no contigs with active contigs (e.g. '{}'); check contig naming (e.g. 'chr1' vs '1')",
+                    path.display(),
+                    active_contigs.first().map_or("", |(_, n, _)| n.as_str())
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -1550,6 +1753,19 @@ pub fn load_all_contigs_pon_unindexed(
     path: &Path,
     active_contigs: &[(usize, String, u32)],
 ) -> io::Result<HashMap<String, ContigPonIndex>> {
+    if active_contigs.len() > 1 {
+        let file_len = fs::metadata(path)?.len();
+        if file_len > MAX_UNINDEXED_MULTI_CONTIG_PON_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unindexed multi-contig population VCF {} ({:.2} GiB) requires a .tbi tabix index to avoid unbounded memory usage",
+                    path.display(),
+                    file_len as f64 / (1u64 << 30) as f64
+                ),
+            ));
+        }
+    }
     let is_gz = file_is_gzip(path)?;
     let mut reader: Box<dyn BufRead> = if is_gz {
         Box::new(BufReader::new(GzReader::open(path)?))
@@ -1566,6 +1782,9 @@ pub fn load_all_contigs_pon_unindexed(
     }
     let mut line = Vec::with_capacity(256);
     let mut saw_chrom_hdr = false;
+    let mut pon_hdr = PonVcfHeader::default();
+    let mut saw_any_record = false;
+    let mut saw_active_record = false;
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line)?;
@@ -1578,13 +1797,21 @@ pub fn load_all_contigs_pon_unindexed(
             continue;
         }
         if trimmed[0] == b'#' {
-            if trimmed.starts_with(b"#CHROM\tPOS\t") {
+            if trimmed.starts_with(b"##") {
+                if is_info_af_header(trimmed) {
+                    pon_hdr.has_af_info = true;
+                } else if let Some((cid, clen)) = parse_vcf_contig_header(trimmed)? {
+                    pon_hdr.declared_contigs.insert(cid, clen);
+                }
+            } else if trimmed.starts_with(b"#CHROM") && is_valid_vcf_chrom_header(trimmed) {
                 saw_chrom_hdr = true;
             }
             continue;
         }
+        saw_any_record = true;
         let chrom = trimmed.split(|&b| b == b'\t').next().unwrap_or(b"");
         if let Some((_, idx)) = active_map.get_mut(chrom) {
+            saw_active_record = true;
             idx.push_vcf_line(trimmed)?;
         }
     }
@@ -1592,8 +1819,33 @@ pub fn load_all_contigs_pon_unindexed(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "population VCF {} is missing a valid '#CHROM\\tPOS\\t...' header line",
+                "population VCF {} is missing a valid '#CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO' header line",
                 path.display()
+            ),
+        ));
+    }
+    if !pon_hdr.has_af_info {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "population VCF {} header does not declare '##INFO=<ID=AF,...>' (required for Channel 8 allele_frequency)",
+                path.display()
+            ),
+        ));
+    }
+    let declared_overlaps = pon_hdr
+        .declared_contigs
+        .keys()
+        .any(|n| active_map.contains_key(n.as_bytes()));
+    if (!pon_hdr.declared_contigs.is_empty() && !declared_overlaps)
+        || (pon_hdr.declared_contigs.is_empty() && (!saw_any_record || !saw_active_record))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "population VCF {} shares no contigs with active contigs (e.g. '{}'); check contig naming (e.g. 'chr1' vs '1')",
+                path.display(),
+                active_contigs.first().map_or("", |(_, n, _)| n.as_str())
             ),
         ));
     }
@@ -3225,6 +3477,7 @@ pub fn render_tumor_only_pileup_image(
     site_alt_afs: &[f32],
     img: &mut [u8],
 ) {
+    img.fill(0);
     render_tumor_only_pileup_image_with_names(
         site,
         ex,
@@ -3821,6 +4074,57 @@ fn check_backend() -> io::Result<()> {
     Ok(())
 }
 
+fn same_path_or_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ac), Ok(bc)) = (fs::canonicalize(a), fs::canonicalize(b))
+        && ac == bc
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(am), Ok(bm)) = (fs::metadata(a), fs::metadata(b))
+            && am.dev() == bm.dev()
+            && am.ino() == bm.ino()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Protect resolved DeepSomatic model files from being overwritten by `--output`
+/// or its `.tbi` index.
+fn validate_output_not_colliding_with_models(
+    out_vcf: &Path,
+    models: &DeepSomaticModelPaths,
+) -> io::Result<()> {
+    let out_tbi = PathBuf::from(format!("{}.tbi", out_vcf.display()));
+    let mut protected: Vec<(&str, &Path)> = vec![
+        ("Inception-v3 weights", models.inc_weights.as_path()),
+        ("Inception-v3 schedule", models.schedule.as_path()),
+    ];
+    if let Some(sm) = models.sm_weights.as_deref() {
+        protected.push(("Small Model weights", sm));
+    }
+    for (label, mp) in protected {
+        if same_path_or_file(out_vcf, mp) || same_path_or_file(&out_tbi, mp) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--output ({}) or its .tbi index collides with resolved {label} ({})",
+                    out_vcf.display(),
+                    mp.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate CLI / configuration parameters up front before loading reference,
 /// BAMs, population/PON VCF, or GPU weights.
 pub fn validate_deepsomatic_config(cfg: &DeepSomaticConfig) -> io::Result<()> {
@@ -3924,27 +4228,6 @@ pub fn validate_deepsomatic_config(cfg: &DeepSomaticConfig) -> io::Result<()> {
             }
         }
     }
-    let same_path_or_file = |a: &Path, b: &Path| -> bool {
-        if a == b {
-            return true;
-        }
-        if let (Ok(ac), Ok(bc)) = (fs::canonicalize(a), fs::canonicalize(b))
-            && ac == bc
-        {
-            return true;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if let (Ok(am), Ok(bm)) = (fs::metadata(a), fs::metadata(b))
-                && am.dev() == bm.dev()
-                && am.ino() == bm.ino()
-            {
-                return true;
-            }
-        }
-        false
-    };
     let out_tbi = PathBuf::from(format!("{}.tbi", cfg.out_vcf.display()));
     let mut protected_inputs: Vec<(&str, PathBuf)> = vec![
         ("--tumor-bam", cfg.tumor_bam.clone()),
@@ -4173,8 +4456,7 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
     let min_frac_snps = cfg.preset.min_fraction_snps();
     let min_frac_indels = cfg.preset.min_fraction_indels();
 
-    // 1. Acquire output lock and resolve model file paths up front.
-    let _out_lock = acquire_output_lock(&cfg.out_vcf)?;
+    // 1. Resolve model file paths, verify output cannot overwrite them, then acquire output lock.
     let use_small_model = cfg.use_small_model && cfg.preset.has_small_model();
     let model_spec = cfg.preset.model_spec_with_small_model(use_small_model);
     let models = DeepSomaticModelPaths::resolve_paths(
@@ -4182,6 +4464,8 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
         cfg.model_dir.as_deref(),
         use_small_model,
     )?;
+    validate_output_not_colliding_with_models(&cfg.out_vcf, &models)?;
+    let _out_lock = acquire_output_lock(&cfg.out_vcf)?;
 
     // 2. Load reference FASTA + .fai and optional BED targets.
     let t_ref = Instant::now();
@@ -4246,12 +4530,20 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
     }
 
     let pon_tabix: Option<Tabix> = if let Some(pon_path) = &cfg.population_vcf {
-        validate_population_vcf_header(pon_path)?;
-        if has_tbi_index(pon_path) {
+        let pon_hdr = parse_population_vcf_header(pon_path)?;
+        let tbx = if has_tbi_index(pon_path) {
             Some(Tabix::open(pon_path)?)
         } else {
             None
-        }
+        };
+        validate_pon_header_against_contigs(
+            pon_path,
+            &pon_hdr,
+            &fasta_summary,
+            &active_contigs,
+            tbx.as_ref().map(Tabix::contig_names),
+        )?;
+        tbx
     } else {
         None
     };
@@ -6559,7 +6851,8 @@ mod tests {
         assert_eq!(allele_frequency_color(1.5), 254);   // clamped safely
 
         // Haplotype matching test (including right-padded deletion like chr1:10438 AAC->AA
-        // matching candidate chr1:10439 AC->A, plus multi-allelic SNPs and missing AF):
+        // matching candidate chr1:10439 AC->A, multi-allelic SNPs, explicit `.`, and strict
+        // rejection of malformed / missing / wrong-cardinality / out-of-range INFO/AF):
         // Reference: index 9..16 = "GAACGGT"
         //   0-based pos 10: "AAC" (10..13) -> PON 1-based POS=11 REF=AAC ALT=AA AF=0.064187
         //   Candidate at 0-based pos 11: REF="AC" (11..13) ALT="A" -> same haplotype "AA"!
@@ -6568,11 +6861,33 @@ mod tests {
         let mut pon = ContigPonIndex::default();
         pon.push_vcf_line(b"chr1\t11\t.\tAAC\tAA\t11\t.\tAF=0.064187;AQ=11")
             .unwrap();
-        pon.push_vcf_line(b"chr1\t20\t.\tT\tA,C,G\t39\t.\tAF=0.640882,.,bad")
+        pon.push_vcf_line(b"chr1\t20\t.\tT\tA,C,G\t39\t.\tAF=0.640882,.,0.0")
             .unwrap();
         pon.push_vcf_line(b"chr1\t25\t.\tt\tg\t20\t.\tAQ=20;AF=0.25")
             .unwrap();
         pon.finalize();
+
+        // Strict INFO/AF rejection checks (missing AF, cardinality mismatch, bad string,
+        // negative, NaN, Inf, > 1.0) MUST all return InvalidData.
+        for bad_line in [
+            &b"chr1\t30\t.\tT\tA\t20\t.\tAQ=20"[..],               // missing AF=
+            &b"chr1\t30\t.\tT\tA,C\t20\t.\tAF=0.2"[..],            // too few AFs
+            &b"chr1\t30\t.\tT\tA\t20\t.\tAF=0.2,0.3"[..],          // too many AFs
+            &b"chr1\t30\t.\tT\tA\t20\t.\tAF=bad"[..],              // non-numeric
+            &b"chr1\t30\t.\tT\tA\t20\t.\tAF=-0.01"[..],            // negative
+            &b"chr1\t30\t.\tT\tA\t20\t.\tAF=NaN"[..],              // NaN
+            &b"chr1\t30\t.\tT\tA\t20\t.\tAF=inf"[..],              // Inf
+            &b"chr1\t30\t.\tT\tA\t20\t.\tAF=1.01"[..],             // > 1.0
+        ] {
+            let mut bad_pon = ContigPonIndex::default();
+            let err = bad_pon.push_vcf_line(bad_line).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "expected InvalidData for {:?}",
+                String::from_utf8_lossy(bad_line)
+            );
+        }
 
         let make_site = |pos: u32, ref_b: &[u8], alts_b: &[&[u8]]| Site {
             pos,
@@ -6602,7 +6917,7 @@ mod tests {
         let del_afs = pon.lookup_site_alt_afs(&del_site, &refseq);
         assert!((del_afs[0] - 0.064187).abs() < 1e-6);
 
-        // Multi-allelic SNP: A=0.640882, C='.'->0.0, G='bad'->0.0
+        // Multi-allelic SNP: A=0.640882, C='.'->0.0, G=0.0
         let multi_site = make_site(19, b"T", &[b"A", b"C", b"G"]);
         let multi_afs = pon.lookup_site_alt_afs(&multi_site, &refseq);
         assert!((multi_afs[0] - 0.640882).abs() < 1e-6);
@@ -6616,6 +6931,32 @@ mod tests {
         // Absent site returns 0.0
         let miss_site = make_site(30, b"T", &[b"A"]);
         assert_eq!(pon.lookup_site_alt_afs(&miss_site, &refseq), vec![0.0]);
+
+        // Duplicate equivalent haplotypes with different REF lengths at the same `start`:
+        // stable-sort by `start` alone preserves file order so the LAST record wins
+        // in BOTH orderings (matching upstream `allele_frequency.py:193-207`).
+        // refseq[11..13] == "AC"; candidate at pos=11 REF="A" ALT="G" is equivalent to
+        // both (pos=11, REF="AC", ALT="GC") and (pos=11, REF="A", ALT="G").
+        let dup_site = make_site(11, b"A", &[b"G"]);
+        let mut pon_long_first = ContigPonIndex::default();
+        pon_long_first
+            .push_vcf_line(b"chr1\t12\t.\tAC\tGC\t30\t.\tAF=0.8")
+            .unwrap();
+        pon_long_first
+            .push_vcf_line(b"chr1\t12\t.\tA\tG\t30\t.\tAF=0.2")
+            .unwrap();
+        pon_long_first.finalize();
+        assert!((pon_long_first.lookup_site_alt_afs(&dup_site, &refseq)[0] - 0.2).abs() < 1e-6);
+
+        let mut pon_short_first = ContigPonIndex::default();
+        pon_short_first
+            .push_vcf_line(b"chr1\t12\t.\tA\tG\t30\t.\tAF=0.2")
+            .unwrap();
+        pon_short_first
+            .push_vcf_line(b"chr1\t12\t.\tAC\tGC\t30\t.\tAF=0.8")
+            .unwrap();
+        pon_short_first.finalize();
+        assert!((pon_short_first.lookup_site_alt_afs(&dup_site, &refseq)[0] - 0.8).abs() < 1e-6);
     }
 
     #[test]
@@ -6629,10 +6970,13 @@ mod tests {
         let vcf_text = concat!(
             "##fileformat=VCFv4.2\n",
             "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Allele Frequency\">\n",
+            "##contig=<ID=chr1,length=500>\n",
+            "##contig=<ID=chr2,length=500>\n",
+            "##contig=<ID=chr3,length=500>\n",
             "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
             "chr1\t100\t.\tA\tG\t30\tPASS\tAF=0.125;AQ=30\n",
             "chr1\t150\t.\tC\tT,A\t40\tPASS\tAF=0.5,.\n",
-            "chr1\t200\t.\tAT\tA\t25\tPASS\tAQ=25\n",
+            "chr1\t200\t.\tAT\tA\t25\tPASS\tAF=0.0;AQ=25\n",
             "chr2\t100\t.\tG\tC\t30\tPASS\tAF=0.9\n",
         );
 
@@ -6652,15 +6996,86 @@ mod tests {
         let tbi_path = dir.join("pon.vcf.gz.tbi");
         write_tbi_htsjdk_vcf(&bgzf_path, &tbi_path).unwrap();
 
-        validate_population_vcf_header(&plain_path).unwrap();
-        validate_population_vcf_header(&bgzf_path).unwrap();
+        let plain_hdr = parse_population_vcf_header(&plain_path).unwrap();
+        let bgzf_hdr = parse_population_vcf_header(&bgzf_path).unwrap();
+        assert!(plain_hdr.has_af_info);
+        assert_eq!(plain_hdr.declared_contigs.get("chr1"), Some(&Some(500)));
         assert!(has_tbi_index(&bgzf_path));
         assert!(!has_tbi_index(&plain_path));
 
+        let fasta_ok = vec![("chr1", 500u64), ("chr2", 500u64), ("chr3", 500u64)];
         let active = vec![(0usize, "chr1".to_owned(), 500u32)];
+        let tbx = Tabix::open(&bgzf_path).unwrap();
+        validate_pon_header_against_contigs(
+            &bgzf_path,
+            &bgzf_hdr,
+            &fasta_ok,
+            &active,
+            Some(tbx.contig_names()),
+        )
+        .unwrap();
+        validate_pon_header_against_contigs(&plain_path, &plain_hdr, &fasta_ok, &active, None)
+            .unwrap();
+
+        // Contig length mismatch (e.g. GRCh37 vs GRCh38) MUST fail with InvalidData.
+        let fasta_wrong_build = vec![("chr1", 249_250_621u64)];
+        let err_len = validate_pon_header_against_contigs(
+            &bgzf_path,
+            &bgzf_hdr,
+            &fasta_wrong_build,
+            &active,
+            Some(tbx.contig_names()),
+        )
+        .unwrap_err();
+        assert_eq!(err_len.kind(), io::ErrorKind::InvalidData);
+        assert!(err_len.to_string().contains("mismatches reference FASTA"));
+
+        // Globally disjoint contig dictionary (`1` vs `chr1`) MUST fail for both
+        // indexed TBI and unindexed PON VCFs!
+        let active_no_chr = vec![(0usize, "1".to_owned(), 500u32)];
+        let err_tbi_disjoint = validate_pon_header_against_contigs(
+            &bgzf_path,
+            &bgzf_hdr,
+            &[("1", 500u64)],
+            &active_no_chr,
+            Some(tbx.contig_names()),
+        )
+        .unwrap_err();
+        assert_eq!(err_tbi_disjoint.kind(), io::ErrorKind::InvalidData);
+        assert!(err_tbi_disjoint.to_string().contains("shares no contigs"));
+
+        let err_unidx_disjoint =
+            load_all_contigs_pon_unindexed(&plain_path, &active_no_chr).unwrap_err();
+        assert_eq!(err_unidx_disjoint.kind(), io::ErrorKind::InvalidData);
+
+        // Unindexed PON with NO ##contig headers whose records are only on `1`
+        // MUST fail when active contigs are `chr1`.
+        let no_ctg_1_path = dir.join("pon_1.vcf");
+        fs::write(
+            &no_ctg_1_path,
+            concat!(
+                "##fileformat=VCFv4.2\n",
+                "##INFO=<ID=AF,Number=A,Type=Float,Description=\"AF\">\n",
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+                "1\t100\t.\tA\tG\t30\tPASS\tAF=0.2\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            load_all_contigs_pon_unindexed(&no_ctg_1_path, &active)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Individual active contig with legitimately 0 PON records succeeds when dictionary overlaps
+        // (e.g., chr3 declared in ##contig alongside chr1/chr2).
+        let active_chr3 = vec![(2usize, "chr3".to_owned(), 500u32)];
+        let plain_chr3 = load_all_contigs_pon_unindexed(&plain_path, &active_chr3).unwrap();
+        assert!(plain_chr3["chr3"].is_empty());
+
         let plain_map = load_all_contigs_pon_unindexed(&plain_path, &active).unwrap();
         let bgzf_unidx_map = load_all_contigs_pon_unindexed(&bgzf_path, &active).unwrap();
-        let tbx = Tabix::open(&bgzf_path).unwrap();
         let idx_chr1 = load_contig_pon_indexed(&tbx, "chr1").unwrap();
         let idx_chr3 = load_contig_pon_indexed(&tbx, "chr3").unwrap();
 
@@ -6727,19 +7142,27 @@ mod tests {
             assert_eq!(pon.lookup_site_alt_afs(&s150, &refseq), vec![0.0, 0.5]);
         }
 
-        // Empty or headerless PON VCF must fail validation
-        let empty_path = dir.join("empty.vcf");
-        fs::write(&empty_path, b"").unwrap();
-        assert_eq!(
-            validate_population_vcf_header(&empty_path).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        let no_hdr_path = dir.join("nohdr.vcf");
-        fs::write(&no_hdr_path, b"chr1\t10\t.\tA\tG\t30\tPASS\tAF=0.5\n").unwrap();
-        assert_eq!(
-            validate_population_vcf_header(&no_hdr_path).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
+        // Empty, headerless, truncated #CHROM header, and missing ##INFO=<ID=AF> MUST fail.
+        for (name, bytes) in [
+            ("empty.vcf", &b""[..]),
+            ("nohdr.vcf", &b"chr1\t10\t.\tA\tG\t30\tPASS\tAF=0.5\n"[..]),
+            (
+                "short_chrom_hdr.vcf",
+                &b"##INFO=<ID=AF,Number=A,Type=Float,Description=\"AF\">\n#CHROM\tPOS\tREF\n"[..],
+            ),
+            (
+                "no_af_hdr.vcf",
+                &b"##fileformat=VCFv4.2\n##INFO=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t10\t.\tA\tG\t30\tPASS\tDP=50\n"[..],
+            ),
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            assert_eq!(
+                parse_population_vcf_header(&p).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "expected InvalidData for {name}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -6809,7 +7232,9 @@ mod tests {
             resolved_sm: false,
         };
         let alt_afs = [0.5f32, 0.05f32, 0.9f32];
-        let mut img = vec![0u8; DS_TO_IMG_BYTES];
+        // Pre-fill with non-zero sentinel bytes to verify public renderer zeroes
+        // uncovered columns and padding rows cleanly (no stale buffer leakage).
+        let mut img = vec![0xAAu8; DS_TO_IMG_BYTES];
         render_tumor_only_pileup_image(
             &site,
             &ex_pair,
@@ -6991,22 +7416,62 @@ mod tests {
         assert!(to_rec.contains("\tGT:GQ:DP:AD:VAF:PL\t1/1:30:50:35,15:0.3:30,30,0\n"));
         assert!(!to_rec.contains("NDP"));
 
-        // Tumor-only candidate discovery uses 0.05 SNP threshold (rejects 4% VAF SNP that paired 0.029 accepts)
+        // Output-vs-resolved-model collision guard protects inc_weights, schedule, and sm_weights
+        let fake_models = DeepSomaticModelPaths {
+            preset: DeepSomaticPreset::Wgs,
+            inc_weights: PathBuf::from("/tmp/models/inc.bin"),
+            schedule: PathBuf::from("/tmp/models/sched.txt"),
+            sm_weights: Some(PathBuf::from("/tmp/models/sm.bin")),
+        };
+        assert!(
+            validate_output_not_colliding_with_models(Path::new("/tmp/safe.vcf.gz"), &fake_models)
+                .is_ok()
+        );
+        for bad_out in [
+            "/tmp/models/inc.bin",
+            "/tmp/models/sched.txt",
+            "/tmp/models/sm.bin",
+        ] {
+            assert_eq!(
+                validate_output_not_colliding_with_models(Path::new(bad_out), &fake_models)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        // Also reject when `<output>.tbi` would overwrite a model file
+        let tbi_models = DeepSomaticModelPaths {
+            preset: DeepSomaticPreset::WgsTumorOnly,
+            inc_weights: PathBuf::from("/tmp/out.vcf.gz.tbi"),
+            schedule: PathBuf::from("/tmp/models/sched.txt"),
+            sm_weights: None,
+        };
+        assert_eq!(
+            validate_output_not_colliding_with_models(Path::new("/tmp/out.vcf.gz"), &tbi_models)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Tumor-only thresholds match upstream protobuf `float` promoted to `double`:
+        // 0.05f32 as f64 > 0.05 (so exact 2/40 SNP fails), 0.07f32 as f64 > 0.07 (so exact 7/100 INDEL fails).
+        assert_eq!(DS_TO_MIN_FRACTION_SNPS, f64::from(0.05f32));
+        assert_eq!(DS_TO_MIN_FRACTION_INDELS, f64::from(0.07f32));
         let refseq = vec![b'A'; 200];
         let mut packed_pool = Vec::new();
         let mut cig_pool = Vec::new();
-        let mut tumor_reads = Vec::new();
-        for i in 0..50usize {
+        let mut snp_reads_2_of_40 = Vec::new();
+        for i in 0..40usize {
             let mut seq = vec![b'A'; 40];
             if i < 2 {
-                // 2/50 = 0.04 VAF: passes paired (0.029), fails tumor-only (0.05)
+                // 2/40 = 0.05 exact: passes paired (0.029), rejected by f32-promoted tumor-only (0.05f32 as f64)
                 seq[20] = b'C';
             }
             let seq_off = packed_pool.len() as u64;
             let cig_off = cig_pool.len() as u64;
             packed_pool.extend_from_slice(&pack_bases_bq(&seq, 35));
             cig_pool.push(40u32 << 4);
-            tumor_reads.push(CompactRead {
+            snp_reads_2_of_40.push(CompactRead {
                 seq_off,
                 cig_off,
                 pos: 80,
@@ -7019,7 +7484,7 @@ mod tests {
             });
         }
         let (paired_sites, _, _, _) = discover_somatic_candidates_with_thresholds(
-            &tumor_reads,
+            &snp_reads_2_of_40,
             &[],
             &packed_pool,
             &cig_pool,
@@ -7029,8 +7494,8 @@ mod tests {
             DS_MIN_FRACTION_INDELS,
             false,
         );
-        let (to_sites, _, _, _) = discover_somatic_candidates_with_thresholds(
-            &tumor_reads,
+        let (to_snp_reject, _, _, _) = discover_somatic_candidates_with_thresholds(
+            &snp_reads_2_of_40,
             &[],
             &packed_pool,
             &cig_pool,
@@ -7041,6 +7506,66 @@ mod tests {
             false,
         );
         assert_eq!(paired_sites.len(), 1);
-        assert!(to_sites.is_empty());
+        assert!(to_snp_reject.is_empty());
+
+        // Exact 7/100 INDEL (0.07) rejected by f32-promoted tumor-only (0.07f32 as f64); 8/100 accepted
+        let mut indel_packed = Vec::new();
+        let mut indel_cig = Vec::new();
+        let mut indel_reads_7 = Vec::new();
+        let mut indel_reads_8 = Vec::new();
+        for i in 0..100usize {
+            let is_ins_7 = i < 7;
+            let is_ins_8 = i < 8;
+            let push_one = |dst: &mut Vec<CompactRead>, is_ins: bool, pp: &mut Vec<u8>, cp: &mut Vec<u32>| {
+                let (seq, cig): (Vec<u8>, Vec<u32>) = if is_ins {
+                    let mut s = vec![b'A'; 41];
+                    s[20] = b'G';
+                    (s, vec![20u32 << 4, (1u32 << 4) | 1, 20u32 << 4])
+                } else {
+                    (vec![b'A'; 40], vec![40u32 << 4])
+                };
+                let seq_off = pp.len() as u64;
+                let cig_off = cp.len() as u64;
+                pp.extend_from_slice(&pack_bases_bq(&seq, 35));
+                cp.extend_from_slice(&cig);
+                dst.push(CompactRead {
+                    seq_off,
+                    cig_off,
+                    pos: 80,
+                    end_pos: 120,
+                    seq_len: seq.len() as u16,
+                    n_cig: cig.len() as u16,
+                    abs_tlen: 300,
+                    mq: 60,
+                    is_rev: 0,
+                });
+            };
+            push_one(&mut indel_reads_7, is_ins_7, &mut indel_packed, &mut indel_cig);
+            push_one(&mut indel_reads_8, is_ins_8, &mut indel_packed, &mut indel_cig);
+        }
+        let (to_indel_7, _, _, _) = discover_somatic_candidates_with_thresholds(
+            &indel_reads_7,
+            &[],
+            &indel_packed,
+            &indel_cig,
+            &refseq,
+            None,
+            DS_TO_MIN_FRACTION_SNPS,
+            DS_TO_MIN_FRACTION_INDELS,
+            false,
+        );
+        let (to_indel_8, _, _, _) = discover_somatic_candidates_with_thresholds(
+            &indel_reads_8,
+            &[],
+            &indel_packed,
+            &indel_cig,
+            &refseq,
+            None,
+            DS_TO_MIN_FRACTION_SNPS,
+            DS_TO_MIN_FRACTION_INDELS,
+            false,
+        );
+        assert!(to_indel_7.is_empty());
+        assert_eq!(to_indel_8.len(), 1);
     }
 }

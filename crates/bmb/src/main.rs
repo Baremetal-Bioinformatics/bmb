@@ -623,7 +623,7 @@ enum Somatic {
         #[arg(long, conflicts_with = "no_small_model")]
         tumor_only: bool,
         /// Population / Panel-of-Normals VCF(.gz) with INFO/AF for Channel 8 in --tumor-only mode.
-        #[arg(long, alias = "pon", requires = "tumor_only", required_if_eq("tumor_only", "true"))]
+        #[arg(long, alias = "pon", conflicts_with = "normal_bam", required_if_eq("tumor_only", "true"))]
         population_vcf: Option<PathBuf>,
         #[arg(long)] reference: PathBuf,
         #[arg(long)] output: PathBuf,

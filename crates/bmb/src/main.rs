@@ -629,7 +629,7 @@ enum Somatic {
         #[arg(long, alias = "pon", conflicts_with = "normal_bam", required_if_eq("tumor_only", "true"))]
         population_vcf: Option<PathBuf>,
         /// Optional post-calling Panel of Normals (PON) VCF(.gz) to mark matching PASS calls as FILTER=PON.
-        #[arg(long, value_name = "VCF")]
+        #[arg(long, alias = "pon-filtering", value_name = "VCF")]
         pon_filter: Option<PathBuf>,
         #[arg(long)] reference: PathBuf,
         #[arg(long)] output: PathBuf,

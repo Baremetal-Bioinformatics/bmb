@@ -1954,16 +1954,29 @@ struct PonFilterKey {
     sorted_alts: Vec<Vec<u8>>,
 }
 
+/// Normalize one VCF allele to match Nucleus `vcf_conversion.cc` (lines 859-897):
+/// uppercase sequence alleles, leaving symbolic alleles starting with `<` verbatim.
+fn normalize_vcf_allele(allele: &[u8]) -> Vec<u8> {
+    if allele.starts_with(b"<") {
+        allele.to_vec()
+    } else {
+        allele.iter().map(u8::to_ascii_uppercase).collect()
+    }
+}
+
 fn pon_filter_key_from_alleles(
     pos1: u64,
     ref_allele: &[u8],
     alt_alleles: &[Vec<u8>],
 ) -> PonFilterKey {
-    let mut sorted_alts = alt_alleles.to_vec();
+    let mut sorted_alts: Vec<Vec<u8>> = alt_alleles
+        .iter()
+        .map(|a| normalize_vcf_allele(a))
+        .collect();
     sorted_alts.sort();
     PonFilterKey {
         pos1,
-        ref_allele: ref_allele.to_vec(),
+        ref_allele: normalize_vcf_allele(ref_allele),
         sorted_alts,
     }
 }
@@ -2033,11 +2046,14 @@ fn pon_filter_key_from_raw(pos1: u64, ref_allele: &[u8], alt_raw: &[u8]) -> Opti
     if ref_allele == b"." || alt_raw == b"." {
         return None;
     }
-    let mut sorted_alts: Vec<Vec<u8>> = alt_raw.split(|&b| b == b',').map(<[u8]>::to_vec).collect();
+    let mut sorted_alts: Vec<Vec<u8>> = alt_raw
+        .split(|&b| b == b',')
+        .map(normalize_vcf_allele)
+        .collect();
     sorted_alts.sort();
     Some(PonFilterKey {
         pos1,
-        ref_allele: ref_allele.to_vec(),
+        ref_allele: normalize_vcf_allele(ref_allele),
         sorted_alts,
     })
 }
@@ -2071,15 +2087,19 @@ fn apply_pon_filter_contig_indexed(
     pass_positions.dedup();
 
     let mut matched: HashSet<PonFilterKey> = HashSet::new();
-    tabix.for_each_line_at_sorted_positions(contig.as_bytes(), &pass_positions, |line| {
-        let rec = validate_pon_filter_record(line)?;
-        if let Some(key) = pon_filter_key_from_raw(rec.pos1, rec.ref_allele, rec.alt_raw)
-            && pass_keys.contains(&key)
-        {
-            matched.insert(key);
-        }
-        Ok(())
-    })?;
+    let found =
+        tabix.for_each_line_at_sorted_positions(contig.as_bytes(), &pass_positions, |line| {
+            let rec = validate_pon_filter_record(line)?;
+            if let Some(key) = pon_filter_key_from_raw(rec.pos1, rec.ref_allele, rec.alt_raw)
+                && pass_keys.contains(&key)
+            {
+                matched.insert(key);
+            }
+            Ok(())
+        })?;
+    if !found {
+        eprintln!("  note: PON filter VCF index has 0 entries on active contig {contig}");
+    }
     Ok(apply_pon_filter_matches_to_calls(
         positions0, calls, &matched,
     ))
@@ -5750,7 +5770,7 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
                 }
             }
 
-            let gs = tg0.elapsed().as_secs_f64();
+            let gs = (tg0.elapsed().as_secs_f64() - c_pon_s).max(0.0);
             total_sites += pc.sites.len();
             total_examples += n_ex;
             total_sm_resolved += n_sm_resolved;
@@ -8429,6 +8449,113 @@ mod tests {
         for l in &kept_lines {
             assert_eq!(l.split('\t').nth(6), Some("PASS"));
         }
+
+        // 4. Mixed-case REF/ALT normalization (Nucleus vcf_conversion.cc:859-897),
+        //    symbolic alleles (<DEL>, <*>, <custom> keep original case), and two-contig
+        //    deferred unindexed rewrite parity.
+        let mixed_pon_vcf = concat!(
+            "##fileformat=VCFv4.2\n",
+            "##contig=<ID=chr1,length=1000>\n",
+            "##contig=<ID=chr2,length=1000>\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+            "chr1\t100\t.\ta\tg\t.\t.\t.\n",
+            "chr1\t150\t.\tac\tt,g\t.\t.\t.\n",
+            "chr1\t200\t.\ta\t<custom>\t.\t.\t.\n",
+            "chr1\t250\t.\ta\t<*>\t.\t.\t.\n",
+            "chr2\t300\t.\tc\ta\t.\t.\t.\n",
+        );
+        let mixed_plain = dir.join("mixed.vcf");
+        fs::write(&mixed_plain, mixed_pon_vcf).unwrap();
+        let mixed_bgzf = dir.join("mixed.vcf.gz");
+        {
+            let mut w = bmb_io::bgzf::BgzfWriter::new(
+                File::create(&mixed_bgzf).unwrap(),
+                bmb_io::bgzf::Stored,
+                bmb_io::bgzf::Profile::HTSJDK,
+            );
+            w.write_all(mixed_pon_vcf.as_bytes()).unwrap();
+            w.finish().unwrap();
+        }
+        write_tbi_htsjdk_vcf(&mixed_bgzf, &dir.join("mixed.vcf.gz.tbi")).unwrap();
+        let mixed_tbx = Tabix::open(&mixed_bgzf).unwrap();
+
+        let mixed_pos0_c1 = vec![99u32, 149, 199, 199, 249];
+        let mixed_calls_c1 = vec![
+            make_call(b"A", &[b"G"], "PASS"),          // matches lowercase a->g
+            make_call(b"AC", &[b"G", b"T"], "PASS"),   // matches lowercase ac->t,g (unsorted)
+            make_call(b"A", &[b"<custom>"], "PASS"),   // symbolic exact case matches
+            make_call(b"A", &[b"<CUSTOM>"], "PASS"),   // symbolic case preserved -> no match
+            make_call(b"A", &[b"<*>"], "PASS"),        // symbolic <*> matches
+        ];
+        let mixed_pos0_c2 = [299u32];
+        let mixed_calls_c2 = [make_call(b"C", &[b"A"], "PASS")];
+
+        let mut c1_idx = mixed_calls_c1.clone();
+        assert_eq!(
+            apply_pon_filter_contig_indexed(&mixed_tbx, "chr1", &mixed_pos0_c1, &mut c1_idx)
+                .unwrap(),
+            4
+        );
+        let c1_filters: Vec<&str> = c1_idx.iter().map(|c| c.filter).collect();
+        assert_eq!(c1_filters, vec!["PON", "PON", "PON", "PASS", "PON"]);
+
+        let active_two = vec![
+            (0usize, "chr1".to_owned(), 1000u32),
+            (1usize, "chr2".to_owned(), 1000u32),
+        ];
+        let mut wanted_two: HashMap<String, HashSet<PonFilterKey>> = HashMap::new();
+        for (&pos0, c) in mixed_pos0_c1.iter().zip(mixed_calls_c1.iter()) {
+            wanted_two
+                .entry("chr1".to_owned())
+                .or_default()
+                .insert(pon_filter_key_from_alleles(
+                    u64::from(pos0) + 1,
+                    &c.ref_allele,
+                    &c.alt_alleles,
+                ));
+        }
+        wanted_two
+            .entry("chr2".to_owned())
+            .or_default()
+            .insert(pon_filter_key_from_alleles(300, b"C", &[b"A".to_vec()]));
+        let matched_two =
+            match_pon_filter_unindexed(&mixed_plain, &active_two, &wanted_two).unwrap();
+        let mut staged_two = String::new();
+        for (&pos0, c) in mixed_pos0_c1.iter().zip(mixed_calls_c1.iter()) {
+            write_somatic_vcf_record(&mut staged_two, "chr1", pos0, c, false);
+        }
+        for (&pos0, c) in mixed_pos0_c2.iter().zip(mixed_calls_c2.iter()) {
+            write_somatic_vcf_record(&mut staged_two, "chr2", pos0, c, false);
+        }
+        let mut rw_two = Vec::new();
+        assert_eq!(
+            rewrite_pre_pon_vcf_stream(
+                staged_two.as_bytes(),
+                |b| {
+                    rw_two.extend_from_slice(b);
+                    Ok(())
+                },
+                &matched_two,
+                false,
+            )
+            .unwrap(),
+            5
+        );
+        let rw_two_str = String::from_utf8(rw_two).unwrap();
+        let rw_two_filters: Vec<&str> = rw_two_str
+            .lines()
+            .map(|l| l.split('\t').nth(6).unwrap())
+            .collect();
+        assert_eq!(
+            rw_two_filters,
+            vec!["PON", "PON", "PON", "PASS", "PON", "PON"]
+        );
+
+        // Truncated unindexed .vcf.gz PON MUST fail cleanly (no silent partial filtering).
+        let trunc_gz = dir.join("trunc_unidx.vcf.gz");
+        let full_gz = fs::read(&mixed_bgzf).unwrap();
+        fs::write(&trunc_gz, &full_gz[..full_gz.len() / 2]).unwrap();
+        assert!(match_pon_filter_unindexed(&trunc_gz, &active_two, &wanted_two).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -338,6 +338,9 @@ impl Tabix {
                 bins.push((bin, chunks));
             }
             bins.sort_unstable_by_key(|(b, _)| *b);
+            if bins.windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err(invalid("duplicate TBI bin id"));
+            }
             let n_intv = c.i32()? as usize;
             let linear = (0..n_intv).map(|_| c.u64()).collect::<io::Result<_>>()?;
             refs.push(RefIndex { bins, linear });
@@ -394,6 +397,7 @@ impl Tabix {
         let r = &self.refs[tid];
         let max_col = self.col_seq.max(self.col_beg);
         let mut raw = Vec::new();
+        let mut probe_block = Vec::new();
         let mut carry = Vec::new();
         let mut cache_coff: Option<u64> = None;
         let mut cache_next_coff: u64 = 0;
@@ -549,6 +553,11 @@ impl Tabix {
                     if start > stop || start > cache_block.len() {
                         return Err(invalid("invalid TBI chunk virtual offset"));
                     }
+                    if coff == beg_coff && start > 0 && cache_block[start - 1] != b'\n' {
+                        return Err(invalid(
+                            "TBI chunk start does not align with line boundary",
+                        ));
+                    }
                     let mut rest = &cache_block[start..stop];
                     if !carry.is_empty() {
                         if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
@@ -588,12 +597,54 @@ impl Tabix {
                     coff = cache_next_coff;
                 }
                 if !done && !carry.is_empty() {
+                    // Distinguish a genuine unterminated final record at EOF from a corrupt
+                    // chunk end that truncates a record before the end of the stream.
+                    let truncated_mid_file = if end_uoff > 0 && end_uoff < cache_block.len() {
+                        true
+                    } else {
+                        let next_coff = if end_uoff == 0 {
+                            end_coff
+                        } else {
+                            cache_next_coff
+                        };
+                        self.has_more_bgzf_data(next_coff, &mut raw, &mut probe_block)?
+                    };
+                    if truncated_mid_file {
+                        return Err(invalid(
+                            "TBI chunk end does not align with line boundary",
+                        ));
+                    }
                     handle_line(&carry, &mut qi, &mut done)?;
                     carry.clear();
                 }
             }
         }
         Ok(true)
+    }
+
+    /// Return `true` if any non-empty BGZF payload exists at or after `coff`.
+    fn has_more_bgzf_data(
+        &self,
+        mut coff: u64,
+        raw: &mut Vec<u8>,
+        tmp_block: &mut Vec<u8>,
+    ) -> io::Result<bool> {
+        let mut reader = BufReader::with_capacity(
+            4 * 1024,
+            At {
+                file: &self.file,
+                pos: coff,
+            },
+        );
+        while read_raw_block(&mut reader, raw, coff).map_err(bgzf_err)? {
+            tmp_block.clear();
+            decode_block(raw, coff, tmp_block).map_err(bgzf_err)?;
+            if !tmp_block.is_empty() {
+                return Ok(true);
+            }
+            coff += raw.len() as u64;
+        }
+        Ok(false)
     }
 
     /// Lines (without newline) whose sequence is `contig` and whose start
@@ -1002,7 +1053,16 @@ mod overlap_tests {
             .for_each_line_at_sorted_positions(b"chr1", &[], |_| Ok(()))
             .unwrap());
 
-        // Invalid inputs: pos=0, unsorted positions.
+        // Invalid inputs: pos=0, pos > 2^29, unsorted positions; pos == 2^29 is valid.
+        assert!(q
+            .for_each_line_at_sorted_positions(b"chr1", &[1 << 29], |_| Ok(()))
+            .unwrap());
+        assert_eq!(
+            q.for_each_line_at_sorted_positions(b"chr1", &[(1 << 29) + 1], |_| Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
         assert_eq!(
             q.for_each_line_at_sorted_positions(b"chr1", &[0], |_| Ok(()))
                 .unwrap_err()
@@ -1046,11 +1106,75 @@ mod overlap_tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
-        q.refs[0].bins = orig_bins;
 
-        // Truncated BGZF file MUST return UnexpectedEof.
+        // Corrupt mid-line chunk start (1 byte into `chr1\t10...`) MUST fail with InvalidData.
+        q.refs[0].bins = vec![(4681, vec![(first_b + 1, first_e)])];
+        assert_eq!(
+            q.for_each_line_at_sorted_positions(b"chr1", &[10], |_| Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Corrupt mid-line chunk end inside the same block MUST fail with InvalidData.
+        q.refs[0].bins = vec![(4681, vec![(first_b, first_b + 8)])];
+        assert_eq!(
+            q.for_each_line_at_sorted_positions(b"chr1", &[10], |_| Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Corrupt chunk end at a block boundary that cuts a cross-block line MUST fail with InvalidData.
         let full_bytes = std::fs::read(&p).unwrap();
         let first_bsize = u16::from_le_bytes([full_bytes[16], full_bytes[17]]) as usize + 1;
+        q.refs[0].bins = vec![(4681, vec![(first_b, (first_bsize as u64) << 16)])];
+        assert_eq!(
+            q.for_each_line_at_sorted_positions(b"chr1", &[10], |_| Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        q.refs[0].bins = orig_bins;
+
+        // Duplicate TBI bin IDs MUST be rejected by Tabix::open with InvalidData.
+        let dup_p = dir.join("dup_bin.vcf.gz");
+        std::fs::copy(&p, &dup_p).unwrap();
+        let dup_tbi = dir.join("dup_bin.vcf.gz.tbi");
+        {
+            let mut raw_tbi = Vec::new();
+            raw_tbi.extend_from_slice(b"TBI\x01");
+            raw_tbi.extend_from_slice(&1i32.to_le_bytes()); // n_ref
+            raw_tbi.extend_from_slice(&2i32.to_le_bytes()); // format VCF
+            raw_tbi.extend_from_slice(&1i32.to_le_bytes()); // col_seq
+            raw_tbi.extend_from_slice(&2i32.to_le_bytes()); // col_beg
+            raw_tbi.extend_from_slice(&0i32.to_le_bytes()); // col_end
+            raw_tbi.extend_from_slice(&(b'#' as i32).to_le_bytes()); // meta
+            raw_tbi.extend_from_slice(&0i32.to_le_bytes()); // skip
+            raw_tbi.extend_from_slice(&5i32.to_le_bytes()); // l_nm ("chr1\0")
+            raw_tbi.extend_from_slice(b"chr1\0");
+            raw_tbi.extend_from_slice(&2i32.to_le_bytes()); // n_bin = 2 (duplicate bin 4681)
+            for _ in 0..2 {
+                raw_tbi.extend_from_slice(&4681u32.to_le_bytes());
+                raw_tbi.extend_from_slice(&1i32.to_le_bytes());
+                raw_tbi.extend_from_slice(&first_b.to_le_bytes());
+                raw_tbi.extend_from_slice(&first_e.to_le_bytes());
+            }
+            raw_tbi.extend_from_slice(&0i32.to_le_bytes()); // n_intv
+            let mut tw = crate::bgzf::BgzfWriter::new(
+                File::create(&dup_tbi).unwrap(),
+                crate::bgzf::Stored,
+                crate::bgzf::Profile::HTSJDK,
+            );
+            tw.write_all(&raw_tbi).unwrap();
+            tw.finish().unwrap();
+        }
+        assert_eq!(
+            Tabix::open(&dup_p).err().expect("duplicate bin must fail").kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Truncated BGZF file MUST return UnexpectedEof.
         let trunc_p = dir.join("trunc.vcf.gz");
         std::fs::write(&trunc_p, &full_bytes[..first_bsize]).unwrap();
         std::fs::copy(&tbi, dir.join("trunc.vcf.gz.tbi")).unwrap();

@@ -628,6 +628,9 @@ enum Somatic {
         /// Population / Panel-of-Normals VCF(.gz) with INFO/AF for Channel 8 in --tumor-only mode.
         #[arg(long, alias = "pon", conflicts_with = "normal_bam", required_if_eq("tumor_only", "true"))]
         population_vcf: Option<PathBuf>,
+        /// Optional post-calling Panel of Normals (PON) VCF(.gz) to mark matching PASS calls as FILTER=PON.
+        #[arg(long, alias = "pon-filtering", value_name = "VCF")]
+        pon_filter: Option<PathBuf>,
         #[arg(long)] reference: PathBuf,
         #[arg(long)] output: PathBuf,
         #[arg(long, alias = "regions")] targets: Option<PathBuf>,
@@ -1018,6 +1021,7 @@ fn main() -> ExitCode {
                     normal_bam,
                     tumor_only,
                     population_vcf,
+                    pon_filter,
                     reference,
                     output,
                     targets,
@@ -1032,6 +1036,7 @@ fn main() -> ExitCode {
                     tumor_bam,
                     normal_bam,
                     population_vcf,
+                    pon_filter,
                     ref_fasta: reference,
                     out_vcf: output,
                     targets,

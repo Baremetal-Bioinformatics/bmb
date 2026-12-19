@@ -2772,24 +2772,11 @@ fn realign_windows(
 
 /// Run VARIANT_READS window detection, De Bruijn haplotype assembly, and
 /// read-to-haplotype realignment on coordinate-sorted `reads`, applying CIGAR
-/// updates in place (caller re-sorts if needed). Returns `(n_windows, n_assembled, n_updated)`.
-pub(crate) fn realign_sorted_reads_in_place(
+fn apply_realign_updates(
+    updates: Vec<RealignUpdate>,
     reads: &mut [CompactRead],
-    packed_pool: &[u8],
     cig_pool: &mut Vec<u32>,
-    refseq: &[u8],
-) -> (usize, usize, usize) {
-    let clen = refseq.len() as u32;
-    if reads.is_empty() || clen == 0 {
-        return (0, 0, 0);
-    }
-    let hot_per_stripe: Vec<Vec<u32>> = map_stripes(clen, stripe_width(reads), |s_lo, s_hi| {
-        variant_reads_hot_positions(reads, packed_pool, cig_pool, refseq, s_lo, s_hi)
-    });
-    let hot: Vec<u32> = hot_per_stripe.concat();
-    let windows = build_windows(&hot, clen);
-    drop(hot);
-    let (updates, n_assembled) = realign_windows(&windows, reads, packed_pool, cig_pool, refseq);
+) -> usize {
     let mut n_updated = 0usize;
     if !updates.is_empty() {
         let mut umask = vec![0u8; reads.len()];
@@ -2809,6 +2796,28 @@ pub(crate) fn realign_sorted_reads_in_place(
             n_updated += 1;
         }
     }
+    n_updated
+}
+
+/// updates in place (caller re-sorts if needed). Returns `(n_windows, n_assembled, n_updated)`.
+pub(crate) fn realign_sorted_reads_in_place(
+    reads: &mut [CompactRead],
+    packed_pool: &[u8],
+    cig_pool: &mut Vec<u32>,
+    refseq: &[u8],
+) -> (usize, usize, usize) {
+    let clen = refseq.len() as u32;
+    if reads.is_empty() || clen == 0 {
+        return (0, 0, 0);
+    }
+    let hot_per_stripe: Vec<Vec<u32>> = map_stripes(clen, stripe_width(reads), |s_lo, s_hi| {
+        variant_reads_hot_positions(reads, packed_pool, cig_pool, refseq, s_lo, s_hi)
+    });
+    let hot: Vec<u32> = hot_per_stripe.concat();
+    let windows = build_windows(&hot, clen);
+    drop(hot);
+    let (updates, n_assembled) = realign_windows(&windows, reads, packed_pool, cig_pool, refseq);
+    let n_updated = apply_realign_updates(updates, reads, cig_pool);
     (windows.len(), n_assembled, n_updated)
 }
 
@@ -3709,21 +3718,7 @@ pub fn prepare_contig(
     let dt_realign = t_s6.elapsed().as_secs_f64();
     let t_s7 = Instant::now();
     if !updates.is_empty() {
-        let mut umask = vec![0u8; reads.len()];
-        for u in updates {
-            if umask[u.read_idx] != 0 {
-                continue;
-            }
-            umask[u.read_idx] = 1;
-            let rd = &mut reads[u.read_idx];
-            rd.pos = u.new_pos;
-            rd.end_pos = u.new_end;
-            rd.cig_off = cig_pool.len() as u64;
-            rd.n_cig = u.cig.len() as u16;
-            for c in u.cig {
-                cig_pool.push((c.len << 4) | u32::from(c.op));
-            }
-        }
+        apply_realign_updates(updates, &mut reads, &mut cig_pool);
         parallel_sort_reads(&mut reads, clen);
     }
     let dt_sort2 = t_s7.elapsed().as_secs_f64();

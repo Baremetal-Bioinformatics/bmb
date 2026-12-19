@@ -1353,8 +1353,9 @@ struct SomaticIndelKey {
 }
 
 /// Compute upstream `variant_utils.{is_snp, variant_is_insertion, variant_is_deletion}`
-/// plus `insertion_length` and `deletion_length` directly from the canonical VCF `site_ref`
-/// and selected `vcf_alt` strings for a Small Model example.
+/// plus `insertion_length` and `deletion_length` (`make_small_model_examples.py:368-383`,
+/// taking `max(0, max(len(alt) - len(ref)))` / `max(0, max(len(ref) - len(alt)))` across
+/// the selected `alt_allele_indices`) directly from canonical VCF `site_ref` and `vcf_alt`.
 #[inline]
 fn somatic_variant_predicates(site_ref: &[u8], sel_alts: &[&[u8]]) -> (bool, bool, bool, i32, i32) {
     let ref_len = site_ref.len();
@@ -3198,9 +3199,11 @@ pub fn validate_deepsomatic_config(cfg: &DeepSomaticConfig) -> io::Result<()> {
     let out_tbi = PathBuf::from(format!("{}.tbi", cfg.out_vcf.display()));
     let mut protected_inputs: Vec<(&str, PathBuf)> = vec![
         ("--tumor-bam", cfg.tumor_bam.clone()),
-        ("tumor .bai", PathBuf::from(format!("{}.bai", cfg.tumor_bam.display()))),
+        ("tumor .bam.bai", PathBuf::from(format!("{}.bai", cfg.tumor_bam.display()))),
+        ("tumor sibling .bai", cfg.tumor_bam.with_extension("bai")),
         ("--normal-bam", cfg.normal_bam.clone()),
-        ("normal .bai", PathBuf::from(format!("{}.bai", cfg.normal_bam.display()))),
+        ("normal .bam.bai", PathBuf::from(format!("{}.bai", cfg.normal_bam.display()))),
+        ("normal sibling .bai", cfg.normal_bam.with_extension("bai")),
         ("--reference", cfg.ref_fasta.clone()),
         ("reference .fai", PathBuf::from(format!("{}.fai", cfg.ref_fasta.display()))),
     ];
@@ -4667,7 +4670,7 @@ mod tests {
         // Neighboring non-candidate mismatch at pos 985 (offset -5): 1/11 tumor non-ref (cnt=1 < 2).
         // Neighboring normal-excluded germline site at pos 980 (offset -10): 3/11 tumor 'C'
         //   AND 4/5 normal 'C' (normal VAF 0.80 > 0.50 -> excluded -> is_cand_pos=false!).
-        // Cross-tile TUMOR mismatches at pos 1005 (offset +15, tile 1): 5/11 tumor 'C' -> must mask to 0!
+        // Cross-tile TUMOR mismatch at pos 1005 (offset +15, tile 1): 1/11 tumor 'C' -> must mask to 0!
         //
         // Tumor reads over [950, 1030):
         // - 5 HQ REF reads (BQ=30, MQ=60, rev=0)
@@ -4759,6 +4762,24 @@ mod tests {
         assert_eq!(sites.len(), sites_off.len());
         assert_eq!(examples.len(), exs_off.len());
         assert_eq!(normals, norms_off);
+        for (s_on, s_off) in sites.iter().zip(sites_off.iter()) {
+            assert_eq!(s_on.pos, s_off.pos);
+            assert_eq!(s_on.end_pos, s_off.end_pos);
+            assert_eq!(s_on.ref_seq, s_off.ref_seq);
+            assert_eq!(s_on.dp, s_off.dp);
+            assert_eq!(s_on.ref_cnt, s_off.ref_cnt);
+            assert_eq!(s_on.ex_start, s_off.ex_start);
+            assert_eq!(s_on.ex_count, s_off.ex_count);
+            let alts_on: Vec<&[u8]> = s_on.alts.iter().map(|a| a.vcf_alt.as_slice()).collect();
+            let alts_off: Vec<&[u8]> = s_off.alts.iter().map(|a| a.vcf_alt.as_slice()).collect();
+            assert_eq!(alts_on, alts_off);
+        }
+        for (e_on, e_off) in examples.iter().zip(exs_off.iter()) {
+            assert_eq!(e_on.site_idx, e_off.site_idx);
+            assert_eq!(e_on.a1, e_off.a1);
+            assert_eq!(e_on.a2, e_off.a2);
+            assert_eq!(e_on.is_snp_only, e_off.is_snp_only);
+        }
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].pos, 990);
         assert_eq!(examples.len(), 1);
@@ -4943,6 +4964,38 @@ mod tests {
 
         // 4. Two SNPs: canonical REF="A", ALTs=["C", "G"]
         assert_eq!(somatic_variant_predicates(b"A", &[b"C", b"G"]), (true, false, false, 0, 0));
+
+        // 5. Output-vs-input collision guard protects both `.bam.bai` and sibling `.bai`
+        let base_cfg = DeepSomaticConfig {
+            tumor_bam: PathBuf::from("/tmp/sample_t.bam"),
+            normal_bam: PathBuf::from("/tmp/sample_n.bam"),
+            ref_fasta: PathBuf::from("/tmp/ref.fa"),
+            out_vcf: PathBuf::from("/tmp/safe.vcf.gz"),
+            targets: None,
+            preset: DeepSomaticPreset::Wgs,
+            model_dir: None,
+            sample: None,
+            threads: 4,
+            batch_size: 64,
+            only_pass: false,
+            use_small_model: true,
+        };
+        assert!(validate_deepsomatic_config(&base_cfg).is_ok());
+        for bad_out in [
+            "/tmp/sample_t.bam",
+            "/tmp/sample_t.bam.bai",
+            "/tmp/sample_t.bai",
+            "/tmp/sample_n.bam.bai",
+            "/tmp/sample_n.bai",
+            "/tmp/ref.fa.fai",
+        ] {
+            let mut c = base_cfg.clone();
+            c.out_vcf = PathBuf::from(bad_out);
+            assert_eq!(
+                validate_deepsomatic_config(&c).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[test]

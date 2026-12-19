@@ -1,9 +1,10 @@
-//! Track 2 Native Somatic DeepSomatic 1.10.0 caller (Rung 1: BAM-in paired
-//! tumor-normal `200x221x7` Inception-v3 caller, zero `unsafe`).
+//! Track 2 Native Somatic DeepSomatic 1.10.0 caller (BAM-in paired
+//! tumor-normal `200x221x7` Inception-v3 + WGS 94-feature Small Model MLP, zero `unsafe`).
 //!
 //! Invoked via `bmb somatic deepsomatic`:
-//! 1. Resolves DeepSomatic 1.10.0 folded WGS/WES model weights, verifies their
-//!    SHA-256 digests in a single pass into a private (`0o700`) staging
+//! 1. Resolves DeepSomatic 1.10.0 folded WGS/WES model weights (plus the
+//!    94-feature WGS Small Model MLP unless `--no-small-model` is set), verifies
+//!    their SHA-256 digests in a single pass into a private (`0o700`) staging
 //!    snapshot, and loads them into [`bmb_gpu::dv::DvEngine::load_with_spec`].
 //! 2. Validates tumor BAM, normal BAM, reference FASTA, and optional target BED
 //!    headers (matching contig names/lengths, non-empty target intersection,
@@ -13,15 +14,18 @@
 //! 3. Runs joint tumor + normal De Bruijn haplotype assembly and banded
 //!    Smith-Waterman local realignment (reusing [`crate::prep`]).
 //! 4. Discovers candidate sites on tumor reads (`min_count=2`,
-//!    `min_fraction_snps=0.029`, `min_fraction_indels=0.05`) and applies
+//!    `min_fraction_snps=0.029`, `min_fraction_indels=0.05`), applies
 //!    DeepSomatic's normal non-target filter (`max_fraction=0.5` at positive
-//!    normal depth `DP >= 1`), capturing paired-normal `NDP`/`NAD`/`NAF`.
-//! 5. Renders exact `200 x 221 x 7` stacked pileup tensors (rows `0..100`
-//!    NORMAL, rows `100..200` TUMOR, channels `[1, 2, 3, 4, 5, 6, 19]`,
-//!    `'N'`-padded contig-edge reference band, `mt19937_64` downsampling,
+//!    normal depth `DP >= 1`), captures paired-normal `NDP`/`NAD`/`NAF`, and
+//!    extracts exact 94-feature Small Model vectors when enabled.
+//! 5. Runs the GPU Small Model MLP (WGS default) to resolve high-confidence
+//!    candidates (`GQ >= 31` SNP, `GQ >= 29` INDEL), then renders exact
+//!    `200 x 221 x 7` stacked pileup tensors (rows `0..100` NORMAL, rows
+//!    `100..200` TUMOR, channels `[1, 2, 3, 4, 5, 6, 19]`, `'N'`-padded
+//!    contig-edge reference band, `mt19937_64` downsampling,
 //!    `(group, pos, fragment_name, read_number)` ordering, with
 //!    `sort_by_alt_allele_support` enabled for WGS and disabled for WES) and
-//!    runs double-buffered async GPU Inception-v3 inference.
+//!    runs double-buffered async GPU Inception-v3 inference on unresolved sites.
 //! 6. Applies upstream `r1.10` `WriteSomatic` 3-class postprocessing
 //!    (`0/0 -> 0/0 RefCall`, `1/1 -> 1/1 PASS/LowQual`, all other non-missing
 //!    genotypes including `0/1`, `1/2`, `2/2` -> `0/0 GERMLINE`) with
@@ -65,10 +69,24 @@ pub const DS_IMG_BYTES: usize = DS_IMG_H * DS_IMG_W * DS_IMG_C;
 
 pub const DS_WGS_INC_FILE: &str = "ds110_wgs_inception_v3_folded.bin";
 pub const DS_WGS_SCHED_FILE: &str = "ds110_wgs_schedule.txt";
+pub const DS_WGS_SM_FILE: &str = "small_model_deepsomatic_wgs_1.10.0.bin";
 pub const DS_WGS_INC_SHA256: &str =
     "ba1573ce7844817e14d3b6b650661baf0875ce61acc4cf49db12579fbafd2ce7";
 pub const DS_WGS_SCHED_SHA256: &str =
     "76ff67c2d213b2e89e548d1d4ce4e91848e8d83ab91a161a701343ba3039c2bc";
+pub const DS_WGS_SM_SHA256: &str =
+    "dddd12095ec58ec8a37355b806e73137e0ab07bcb3a4517a44a399ec6d8a6037";
+pub const DS_WGS_SM_FEATS: usize = 94;
+pub const DS_WGS_SM_HIDDEN1: usize = 750;
+pub const DS_WGS_SM_HIDDEN2: usize = 750;
+/// Official DeepSomatic 1.10.0 WGS Small Model GQ thresholds (`model.example_info.json`).
+pub const DS_WGS_SM_SNP_GQ_THRESHOLD: f64 = 31.0;
+pub const DS_WGS_SM_INDEL_GQ_THRESHOLD: f64 = 29.0;
+/// Official DeepSomatic 1.10.0 WGS Small Model VAF context window (`-25..=+25` = 51 bp).
+pub const DS_SM_VAF_CONTEXT_WINDOW: usize = 51;
+const DS_SM_PILE_HALO: u32 = 25;
+/// DeepVariant/DeepSomatic `partition_size` (1000 bp tile boundary for VAF context).
+const DS_PARTITION_BP: u32 = 1000;
 
 pub const DS_WES_INC_FILE: &str = "ds110_wes_inception_v3_folded.bin";
 pub const DS_WES_SCHED_FILE: &str = "ds110_wes_schedule.txt";
@@ -107,16 +125,29 @@ pub enum DeepSomaticPreset {
 }
 
 impl DeepSomaticPreset {
-    /// Rung 1 runs all candidates directly through Inception-v3 (`sm_in_feats = 0`).
+    /// Whether this preset ships an official DeepSomatic 1.10.0 Small Model MLP.
+    pub const fn has_small_model(self) -> bool {
+        matches!(self, Self::Wgs)
+    }
+
+    /// Default model geometry for this preset (WGS enables the 94-feature Small Model;
+    /// WES has no Small Model).
     pub const fn model_spec(self) -> DvModelSpec {
+        self.model_spec_with_small_model(true)
+    }
+
+    /// Model geometry with explicit Small Model toggle (`use_small_model = false`
+    /// disables the WGS Small Model for `--no-small-model` full Inception-v3 mode).
+    pub const fn model_spec_with_small_model(self, use_small_model: bool) -> DvModelSpec {
+        let enable_sm = use_small_model && self.has_small_model();
         DvModelSpec {
             img_h: DS_IMG_H,
             img_w: DS_IMG_W,
             img_c: DS_IMG_C,
             n_classes: 3,
-            sm_in_feats: 0,
-            sm_hidden1: 0,
-            sm_hidden2: 0,
+            sm_in_feats: if enable_sm { DS_WGS_SM_FEATS } else { 0 },
+            sm_hidden1: if enable_sm { DS_WGS_SM_HIDDEN1 } else { 0 },
+            sm_hidden2: if enable_sm { DS_WGS_SM_HIDDEN2 } else { 0 },
         }
     }
 
@@ -142,6 +173,13 @@ impl DeepSomaticPreset {
         }
     }
 
+    pub const fn sm_file(self) -> Option<&'static str> {
+        match self {
+            Self::Wgs => Some(DS_WGS_SM_FILE),
+            Self::Wes => None,
+        }
+    }
+
     pub const fn inc_sha256(self) -> &'static str {
         match self {
             Self::Wgs => DS_WGS_INC_SHA256,
@@ -153,6 +191,13 @@ impl DeepSomaticPreset {
         match self {
             Self::Wgs => DS_WGS_SCHED_SHA256,
             Self::Wes => DS_WES_SCHED_SHA256,
+        }
+    }
+
+    pub const fn sm_sha256(self) -> Option<&'static str> {
+        match self {
+            Self::Wgs => Some(DS_WGS_SM_SHA256),
+            Self::Wes => None,
         }
     }
 
@@ -176,6 +221,7 @@ pub struct DeepSomaticModelPaths {
     pub preset: DeepSomaticPreset,
     pub inc_weights: PathBuf,
     pub schedule: PathBuf,
+    pub sm_weights: Option<PathBuf>,
 }
 
 impl DeepSomaticModelPaths {
@@ -185,13 +231,26 @@ impl DeepSomaticModelPaths {
     /// Verifies each file's SHA-256 against the pinned DeepSomatic 1.10.0 export
     /// unless `BMB_DV_ALLOW_CUSTOM_MODELS=1` (or `true`) is explicitly set.
     pub fn resolve(preset: DeepSomaticPreset, model_dir: Option<&Path>) -> io::Result<Self> {
+        Self::resolve_with_small_model(preset, model_dir, true)
+    }
+
+    /// Resolve and verify DeepSomatic 1.10.0 model files with explicit Small Model toggle.
+    pub fn resolve_with_small_model(
+        preset: DeepSomaticPreset,
+        model_dir: Option<&Path>,
+        use_small_model: bool,
+    ) -> io::Result<Self> {
         let allow_custom = custom_models_allowed();
-        Self::resolve_with_policy(preset, model_dir, allow_custom)
+        Self::resolve_with_policy(preset, model_dir, use_small_model, allow_custom)
     }
 
     /// Locate DeepSomatic 1.10.0 model files without hashing (used before
     /// single-pass verified snapshot creation).
-    fn resolve_paths(preset: DeepSomaticPreset, model_dir: Option<&Path>) -> io::Result<Self> {
+    fn resolve_paths(
+        preset: DeepSomaticPreset,
+        model_dir: Option<&Path>,
+        use_small_model: bool,
+    ) -> io::Result<Self> {
         let dir = if let Some(d) = model_dir {
             d.to_path_buf()
         } else if let Ok(env_d) = std::env::var("BMB_DS_MODEL_DIR") {
@@ -211,6 +270,11 @@ impl DeepSomaticModelPaths {
         };
         let inc_weights = dir.join(preset.inc_file());
         let schedule = dir.join(preset.sched_file());
+        let sm_weights = if use_small_model {
+            preset.sm_file().map(|f| dir.join(f))
+        } else {
+            None
+        };
         for (label, p) in [
             ("Inception-v3 weights", &inc_weights),
             ("Inception-v3 schedule", &schedule),
@@ -226,19 +290,33 @@ impl DeepSomaticModelPaths {
                 ));
             }
         }
+        if let Some(sm) = &sm_weights
+            && !sm.exists()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "missing DeepSomatic 1.10.0 {} Small Model weights: {} (pass --model-dir, set BMB_DS_MODEL_DIR, or pass --no-small-model)",
+                    preset.label(),
+                    sm.display()
+                ),
+            ));
+        }
         Ok(Self {
             preset,
             inc_weights,
             schedule,
+            sm_weights,
         })
     }
 
     fn resolve_with_policy(
         preset: DeepSomaticPreset,
         model_dir: Option<&Path>,
+        use_small_model: bool,
         allow_custom: bool,
     ) -> io::Result<Self> {
-        let resolved = Self::resolve_paths(preset, model_dir)?;
+        let resolved = Self::resolve_paths(preset, model_dir, use_small_model)?;
         if !allow_custom {
             for (label, p, expected_sha) in [
                 ("Inception-v3 weights", &resolved.inc_weights, preset.inc_sha256()),
@@ -252,6 +330,19 @@ impl DeepSomaticModelPaths {
                             "DeepSomatic 1.10.0 {} {label} SHA-256 mismatch for {}: got {actual}, expected {expected_sha} (set BMB_DV_ALLOW_CUSTOM_MODELS=1 to override)",
                             preset.label(),
                             p.display()
+                        ),
+                    ));
+                }
+            }
+            if let (Some(sm), Some(expected_sha)) = (&resolved.sm_weights, preset.sm_sha256()) {
+                let actual = digest_hex(&compute_fasta_sha256(sm)?);
+                if actual != expected_sha {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "DeepSomatic 1.10.0 {} Small Model weights SHA-256 mismatch for {}: got {actual}, expected {expected_sha} (set BMB_DV_ALLOW_CUSTOM_MODELS=1 to override)",
+                            preset.label(),
+                            sm.display()
                         ),
                     ));
                 }
@@ -328,6 +419,12 @@ impl VerifiedSomaticModelSnapshot {
                 Ok(dst)
             };
         let res = (|| -> io::Result<DeepSomaticModelPaths> {
+            let sm_weights = match (&models.sm_weights, preset.sm_file(), preset.sm_sha256()) {
+                (Some(src), Some(name), Some(expected_sha)) => {
+                    Some(stage_one("Small Model weights", src, name, expected_sha)?)
+                }
+                _ => None,
+            };
             Ok(DeepSomaticModelPaths {
                 preset,
                 inc_weights: stage_one(
@@ -342,6 +439,7 @@ impl VerifiedSomaticModelSnapshot {
                     preset.sched_file(),
                     preset.sched_sha256(),
                 )?,
+                sm_weights,
             })
         })();
         match res {
@@ -373,12 +471,14 @@ pub struct DeepSomaticConfig {
     pub threads: usize,
     pub batch_size: usize,
     pub only_pass: bool,
+    pub use_small_model: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct DeepSomaticReport {
     pub total_sites: usize,
     pub total_examples: usize,
+    pub total_sm_resolved: usize,
     pub somatic_pass: usize,
     pub somatic_lowqual: usize,
     pub germline: usize,
@@ -1137,10 +1237,94 @@ fn joint_realign_contig(
 
 // ---------------- DeepSomatic candidate discovery & normal non-target filter ----------------
 
+/// Compact tally of low-BQ (`< 10`) observations of one base, saturating at 255 reads.
+#[derive(Debug, Clone, Copy, Default)]
+struct SomaticLoStat {
+    cnt: u8,
+    rev: u8,
+    sum_mq: u16,
+    sum_bq: u16,
+}
+
+impl SomaticLoStat {
+    #[inline]
+    fn add(&mut self, mq: u8, bq: u8, is_rev: u8) {
+        if self.cnt < u8::MAX {
+            self.cnt += 1;
+            self.rev += is_rev;
+            self.sum_mq += u16::from(mq);
+            self.sum_bq += u16::from(bq);
+        }
+    }
+}
+
+#[inline]
+fn base_stat_plus_lo(hq: &BaseStat, lo: &SomaticLoStat) -> BaseStat {
+    BaseStat {
+        cnt: hq.cnt.saturating_add(u16::from(lo.cnt)),
+        sum_rev: hq.sum_rev.saturating_add(u16::from(lo.rev)),
+        sum_mq: hq.sum_mq + u32::from(lo.sum_mq),
+        sum_bq: hq.sum_bq + u32::from(lo.sum_bq),
+    }
+}
+
+#[inline]
+fn merge_base_stat(a: &BaseStat, b: &BaseStat) -> BaseStat {
+    BaseStat {
+        cnt: a.cnt.saturating_add(b.cnt),
+        sum_rev: a.sum_rev.saturating_add(b.sum_rev),
+        sum_mq: a.sum_mq + b.sum_mq,
+        sum_bq: a.sum_bq + b.sum_bq,
+    }
+}
+
+/// Encode the 12 `BaseFeature`s of upstream `make_small_model_examples.py::FeatureEncoder`
+/// (`NUM_READS_SUPPORTS_REF`, `NUM_READS_SUPPORTS_ALT`, `ALT_INDICES_DEPTH`, `TOTAL_DEPTH`,
+/// `VARIANT_ALLELE_FREQUENCY`, `ALT_INDICES_VARIANT_ALLELE_FREQUENCY`,
+/// `REF_MAPPING_QUALITY`, `ALT_MAPPING_QUALITY`, `REF_BASE_QUALITY`, `ALT_BASE_QUALITY`,
+/// `REF_REVERSE_STRAND_RATIO`, `ALT_REVERSE_STRAND_RATIO`).
+///
+/// Crucially, upstream `FeatureEncoder._get_total_depth()` ALWAYS returns the combined
+/// total depth across ALL samples and ALL alleles (both ref and non-ref, including low-BQ
+/// and uncalled alleles), even for per-sample encoders (`NORMAL` and `TUMOR`).
+#[inline]
+fn somatic_sm_base_feats(ref_s: &BaseStat, alt_s: &BaseStat, combined_tot_dp: u32) -> [f32; 12] {
+    let n_ref = u32::from(ref_s.cnt);
+    let n_alt = u32::from(alt_s.cnt);
+    let alt_idx_dp = n_ref + n_alt;
+    let mean = |sum: u32, n: u32| sum.checked_div(n).unwrap_or(0) as f32;
+    [
+        n_ref as f32,
+        n_alt as f32,
+        alt_idx_dp as f32,
+        combined_tot_dp as f32,
+        mean(100 * n_alt, combined_tot_dp),
+        mean(100 * n_alt, alt_idx_dp),
+        mean(ref_s.sum_mq, n_ref),
+        mean(alt_s.sum_mq, n_alt),
+        mean(ref_s.sum_bq, n_ref),
+        mean(alt_s.sum_bq, n_alt),
+        mean(100 * u32::from(ref_s.sum_rev), n_ref),
+        mean(100 * u32::from(alt_s.sum_rev), n_alt),
+    ]
+}
+
+/// Upstream `AddAdjacentAlleleFractionsAtPosition` (`variant_calling_multisample.cc:1288-1314`)
+/// at one tumor context position: `read_alleles` holds every non-ref observation plus, at
+/// candidate positions (`track_ref_reads`), every REF observation including low-BQ ones;
+/// depth adds the BQ >= 10 `ref_supporting_read_count`.
+#[inline]
+fn somatic_context_vaf(is_cand: bool, hq_ref: u32, all_ref: u32, nonref_all: u32) -> u32 {
+    let ra = nonref_all + if is_cand { all_ref } else { 0 };
+    (100 * ra).checked_div(hq_ref + ra).unwrap_or(0).min(100)
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct SomaticPosTally {
     dp_hq: u16,
+    nonref_all: u16,
     b: [BaseStat; 4],
+    lo: [SomaticLoStat; 4],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1160,21 +1344,43 @@ fn read_lookback_for(reads: &[CompactRead]) -> u32 {
         .max(READ_LOOKBACK)
 }
 
-/// Tally normal HQ allele depth and counts for candidate SNP/indel alleles at `pos`.
+struct NormalSiteTally {
+    dp_hq: u16,
+    nonref_all: u16,
+    snp_hq: [u16; 4],
+    snp_all: [BaseStat; 4],
+    indel_hq: Vec<u16>,
+    indel_all: Vec<BaseStat>,
+}
+
+/// Tally normal HQ (`BQ >= 10`) and all-reads (`MQ >= 5`, including `BQ < 10`) allele
+/// depth and read stats for candidate SNP/indel alleles at `pos`.
+#[allow(clippy::too_many_arguments)]
 fn tally_normal_at_site(
     pos: u32,
+    rbi: u8,
     cand_alts: &[AltAllele],
     normal_reads: &[CompactRead],
     packed_pool: &[u8],
     cig_pool: &[u32],
     refseq: &[u8],
     normal_lookback: u32,
-) -> (u16, [u16; 4], Vec<u16>) {
+) -> NormalSiteTally {
     let mut dp_hq = 0u16;
-    let mut snp_cnt = [0u16; 4];
-    let mut indel_cnt = vec![0u16; cand_alts.len()];
+    let mut nonref_all = 0u16;
+    let mut snp_hq = [0u16; 4];
+    let mut snp_all = [BaseStat::default(); 4];
+    let mut indel_hq = vec![0u16; cand_alts.len()];
+    let mut indel_all = vec![BaseStat::default(); cand_alts.len()];
     if normal_reads.is_empty() {
-        return (dp_hq, snp_cnt, indel_cnt);
+        return NormalSiteTally {
+            dp_hq,
+            nonref_all,
+            snp_hq,
+            snp_all,
+            indel_hq,
+            indel_all,
+        };
     }
     let q_lo = pos.saturating_sub(normal_lookback);
     let r_lo = normal_reads.partition_point(|r| r.pos < q_lo);
@@ -1208,10 +1414,14 @@ fn tally_normal_at_site(
                         let v = pslice[qpos + (pos - rpos) as usize];
                         if v != 0x3F {
                             let (bi, bq) = (v >> 6, v & 0x3F);
+                            if bi != rbi {
+                                nonref_all = nonref_all.saturating_add(1);
+                            }
+                            snp_all[usize::from(bi)].add(rd.mq, u32::from(bq), rd.is_rev);
                             if bq >= 10 {
                                 dp_hq = dp_hq.saturating_add(1);
-                                snp_cnt[usize::from(bi)] =
-                                    snp_cnt[usize::from(bi)].saturating_add(1);
+                                snp_hq[usize::from(bi)] =
+                                    snp_hq[usize::from(bi)].saturating_add(1);
                             }
                         }
                     }
@@ -1224,17 +1434,23 @@ fn tally_normal_at_site(
                     {
                         let s = &pslice[qpos..qpos + len];
                         let bsum: u32 = s.iter().map(|&v| u32::from(unpack_bq(v))).sum();
-                        if bsum / (len as u32) >= 10 {
+                        let mean_bq = bsum / (len as u32);
+                        let hq = mean_bq >= 10;
+                        nonref_all = nonref_all.saturating_add(1);
+                        if hq {
                             dp_hq = dp_hq.saturating_add(1);
-                            for (ai, al) in cand_alts.iter().enumerate() {
-                                if al.kind == 1
-                                    && al.indel_len as usize == len
-                                    && al.anchor == anchor_b
-                                    && s.iter()
-                                        .zip(&al.ins_seq)
-                                        .all(|(&v, &b)| unpack_base_ascii(v) == b)
-                                {
-                                    indel_cnt[ai] = indel_cnt[ai].saturating_add(1);
+                        }
+                        for (ai, al) in cand_alts.iter().enumerate() {
+                            if al.kind == 1
+                                && al.indel_len as usize == len
+                                && al.anchor == anchor_b
+                                && s.iter()
+                                    .zip(&al.ins_seq)
+                                    .all(|(&v, &b)| unpack_base_ascii(v) == b)
+                            {
+                                indel_all[ai].add(rd.mq, mean_bq, rd.is_rev);
+                                if hq {
+                                    indel_hq[ai] = indel_hq[ai].saturating_add(1);
                                 }
                             }
                         }
@@ -1245,13 +1461,16 @@ fn tally_normal_at_site(
                     if rpos == pos + 1
                         && let Some(anchor_b) = indel_allele_anchor(pslice, qpos, rpos, cw, refseq)
                     {
+                        let bq_l = u32::from(unpack_bq(pslice[qpos.saturating_sub(1)]));
+                        nonref_all = nonref_all.saturating_add(1);
                         dp_hq = dp_hq.saturating_add(1);
                         for (ai, al) in cand_alts.iter().enumerate() {
                             if al.kind == 2
                                 && (-al.indel_len) as usize == len
                                 && al.anchor == anchor_b
                             {
-                                indel_cnt[ai] = indel_cnt[ai].saturating_add(1);
+                                indel_all[ai].add(rd.mq, bq_l, rd.is_rev);
+                                indel_hq[ai] = indel_hq[ai].saturating_add(1);
                             }
                         }
                     }
@@ -1261,6 +1480,7 @@ fn tally_normal_at_site(
                     if rpos == pos + 1
                         && indel_allele_anchor(pslice, qpos, rpos, cw, refseq).is_some()
                     {
+                        nonref_all = nonref_all.saturating_add(1);
                         let bsum: u32 = pslice[qpos..qpos + len]
                             .iter()
                             .map(|&v| u32::from(unpack_bq(v)))
@@ -1276,7 +1496,14 @@ fn tally_normal_at_site(
             }
         }
     }
-    (dp_hq, snp_cnt, indel_cnt)
+    NormalSiteTally {
+        dp_hq,
+        nonref_all,
+        snp_hq,
+        snp_all,
+        indel_hq,
+        indel_all,
+    }
 }
 
 /// Paired-normal depth and allele counts corresponding 1-to-1 with a [`Site`].
@@ -1287,7 +1514,9 @@ pub struct SomaticSiteNormal {
     pub alt_cnts: Vec<u16>,
 }
 
-#[allow(clippy::too_many_arguments)]
+type SomaticStripeOut = (Vec<Site>, Vec<Example>, Vec<SomaticSiteNormal>, Vec<f32>);
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn discover_somatic_stripe(
     tumor_reads: &[CompactRead],
     normal_reads: &[CompactRead],
@@ -1299,31 +1528,41 @@ fn discover_somatic_stripe(
     normal_lookback: u32,
     s_lo: u32,
     s_hi: u32,
-) -> (Vec<Site>, Vec<Example>, Vec<SomaticSiteNormal>) {
+    extract_sm_feats: bool,
+) -> SomaticStripeOut {
     let clen = refseq.len() as u32;
     let s_hi = s_hi.min(clen);
     if s_lo >= s_hi || tumor_reads.is_empty() {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
     if let Some(ivs) = targets
         && !intervals_overlap_range(ivs, s_lo, s_hi)
     {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
 
-    let q_lo = s_lo.saturating_sub(tumor_lookback);
+    let halo = if extract_sm_feats { DS_SM_PILE_HALO } else { 0 };
+    let h_lo = s_lo.saturating_sub(halo);
+    let h_hi = (s_hi + halo).min(clen);
+
+    let q_lo = h_lo.saturating_sub(tumor_lookback);
     let r_lo = tumor_reads.partition_point(|r| r.pos < q_lo);
-    let r_hi = r_lo + tumor_reads[r_lo..].partition_point(|r| r.pos <= s_hi);
+    let r_hi = r_lo + tumor_reads[r_lo..].partition_point(|r| r.pos <= h_hi);
     if r_lo >= r_hi {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
 
-    let s_len = (s_hi - s_lo) as usize;
-    let mut pile = vec![SomaticPosTally::default(); s_len];
-    let mut ind_map: HashMap<SomaticIndelKey, BaseStat> = HashMap::new();
+    let h_len = (h_hi - h_lo) as usize;
+    let mut pile = vec![SomaticPosTally::default(); h_len];
+    let ref2: Vec<u8> = refseq[h_lo as usize..h_hi as usize]
+        .iter()
+        .map(|&b| base_to_2bit(b))
+        .collect();
+    // [BQ >= 10 support, all-reads support]
+    let mut ind_map: HashMap<SomaticIndelKey, [BaseStat; 2]> = HashMap::new();
 
     for rd in &tumor_reads[r_lo..r_hi] {
-        if rd.end_pos <= s_lo || rd.mq < 5 {
+        if rd.end_pos <= h_lo || rd.mq < 5 {
             continue;
         }
         let slen = rd.seq_len as usize;
@@ -1347,23 +1586,29 @@ fn discover_somatic_stripe(
                             refseq,
                         );
                     let m_end = if superseded { len - 1 } else { len };
-                    let i0 = s_lo.saturating_sub(rpos) as usize;
-                    let i1 = (s_hi.saturating_sub(rpos) as usize).min(m_end);
+                    let i0 = h_lo.saturating_sub(rpos) as usize;
+                    let i1 = (h_hi.saturating_sub(rpos) as usize).min(m_end);
                     if i0 < i1 {
-                        let p0 = (rpos as usize + i0) - s_lo as usize;
+                        let p0 = (rpos as usize + i0) - h_lo as usize;
                         let n = i1 - i0;
                         let (mq, rev) = (rd.mq, rd.is_rev);
-                        for (&v, pp) in pslice[qpos + i0..qpos + i1]
+                        for ((&v, &ref_bi), pp) in pslice[qpos + i0..qpos + i1]
                             .iter()
+                            .zip(&ref2[p0..p0 + n])
                             .zip(&mut pile[p0..p0 + n])
                         {
                             if v == 0x3F {
                                 continue;
                             }
                             let (bi, bq) = (v >> 6, v & 0x3F);
+                            if bi != ref_bi {
+                                pp.nonref_all = pp.nonref_all.saturating_add(1);
+                            }
                             if bq >= 10 {
                                 pp.dp_hq = pp.dp_hq.saturating_add(1);
                                 pp.b[usize::from(bi)].add(mq, u32::from(bq), rev);
+                            } else {
+                                pp.lo[usize::from(bi)].add(mq, bq, rev);
                             }
                         }
                     }
@@ -1373,24 +1618,27 @@ fn discover_somatic_stripe(
                 1 => {
                     if let Some(anchor_b) = indel_allele_anchor(pslice, qpos, rpos, cw, refseq) {
                         let anchor = rpos - 1;
-                        if anchor >= s_lo && anchor < s_hi {
+                        if anchor >= h_lo && anchor < h_hi {
                             let s = &pslice[qpos..qpos + len];
                             let bsum: u32 = s.iter().map(|&v| u32::from(unpack_bq(v))).sum();
                             let mean_bq = bsum / (len as u32);
-                            if mean_bq >= 10 {
-                                let pp = &mut pile[(anchor - s_lo) as usize];
+                            let hq = mean_bq >= 10;
+                            let pp = &mut pile[(anchor - h_lo) as usize];
+                            pp.nonref_all = pp.nonref_all.saturating_add(1);
+                            if hq {
                                 pp.dp_hq = pp.dp_hq.saturating_add(1);
-                                let ik = SomaticIndelKey {
-                                    pos: anchor,
-                                    len: len as i16,
-                                    anchor: anchor_b,
-                                    seq: s.iter().map(|&v| unpack_base_ascii(v)).collect(),
-                                };
-                                ind_map
-                                    .entry(ik)
-                                    .or_default()
-                                    .add(rd.mq, mean_bq, rd.is_rev);
                             }
+                            let ik = SomaticIndelKey {
+                                pos: anchor,
+                                len: len as i16,
+                                anchor: anchor_b,
+                                seq: s.iter().map(|&v| unpack_base_ascii(v)).collect(),
+                            };
+                            let e = ind_map.entry(ik).or_default();
+                            if hq {
+                                e[0].add(rd.mq, mean_bq, rd.is_rev);
+                            }
+                            e[1].add(rd.mq, mean_bq, rd.is_rev);
                         }
                     }
                     qpos += len;
@@ -1398,9 +1646,10 @@ fn discover_somatic_stripe(
                 2 => {
                     if let Some(anchor_b) = indel_allele_anchor(pslice, qpos, rpos, cw, refseq) {
                         let anchor = rpos - 1;
-                        if anchor >= s_lo && anchor < s_hi {
+                        if anchor >= h_lo && anchor < h_hi {
                             let bq_l = u32::from(unpack_bq(pslice[qpos.saturating_sub(1)]));
-                            let pp = &mut pile[(anchor - s_lo) as usize];
+                            let pp = &mut pile[(anchor - h_lo) as usize];
+                            pp.nonref_all = pp.nonref_all.saturating_add(1);
                             pp.dp_hq = pp.dp_hq.saturating_add(1);
                             let ik = SomaticIndelKey {
                                 pos: anchor,
@@ -1408,10 +1657,9 @@ fn discover_somatic_stripe(
                                 anchor: anchor_b,
                                 seq: Vec::new(),
                             };
-                            ind_map
-                                .entry(ik)
-                                .or_default()
-                                .add(rd.mq, bq_l, rd.is_rev);
+                            let e = ind_map.entry(ik).or_default();
+                            e[0].add(rd.mq, bq_l, rd.is_rev);
+                            e[1].add(rd.mq, bq_l, rd.is_rev);
                         }
                     }
                     rpos += len as u32;
@@ -1419,13 +1667,14 @@ fn discover_somatic_stripe(
                 3 => {
                     if indel_allele_anchor(pslice, qpos, rpos, cw, refseq).is_some() {
                         let anchor = rpos - 1;
-                        if anchor >= s_lo && anchor < s_hi {
+                        if anchor >= h_lo && anchor < h_hi {
                             let bsum: u32 = pslice[qpos..qpos + len]
                                 .iter()
                                 .map(|&v| u32::from(unpack_bq(v)))
                                 .sum();
+                            let pp = &mut pile[(anchor - h_lo) as usize];
+                            pp.nonref_all = pp.nonref_all.saturating_add(1);
                             if bsum / (len as u32) >= 10 {
-                                let pp = &mut pile[(anchor - s_lo) as usize];
                                 pp.dp_hq = pp.dp_hq.saturating_add(1);
                             }
                         }
@@ -1438,22 +1687,121 @@ fn discover_somatic_stripe(
         }
     }
 
-    let mut indels_at: HashMap<u32, Vec<(SomaticIndelKey, BaseStat)>> = HashMap::new();
-    let mut has_ind = vec![false; s_len];
+    let mut indels_at: HashMap<u32, Vec<(SomaticIndelKey, [BaseStat; 2])>> = HashMap::new();
+    let mut has_ind = vec![false; h_len];
     for (k, st) in ind_map {
-        let dp = pile[(k.pos - s_lo) as usize].dp_hq;
-        if st.cnt >= DS_MIN_COUNT_INDELS
+        let dp = pile[(k.pos - h_lo) as usize].dp_hq;
+        if st[0].cnt >= DS_MIN_COUNT_INDELS
             && dp > 0
-            && (f64::from(st.cnt) / f64::from(dp)) >= DS_MIN_FRACTION_INDELS
+            && (f64::from(st[0].cnt) / f64::from(dp)) >= DS_MIN_FRACTION_INDELS
         {
-            has_ind[(k.pos - s_lo) as usize] = true;
+            has_ind[(k.pos - h_lo) as usize] = true;
             indels_at.entry(k.pos).or_default().push((k, st));
         }
     }
 
+    // Mark tumor candidate positions across the halo so Small Model `context_vaf`
+    // matches upstream `track_ref_reads` semantics (including `offset == 0`).
+    let is_cand_pos: Vec<bool> = if extract_sm_feats {
+        let mut flags = vec![false; h_len];
+        for (idx, pp) in pile.iter().enumerate() {
+            if pp.dp_hq < DS_MIN_COUNT_SNPS.min(DS_MIN_COUNT_INDELS) {
+                continue;
+            }
+            let rbi = ref2[idx];
+            if rbi >= 4 {
+                continue;
+            }
+            let snp_ok = (0..4u8).any(|b| {
+                b != rbi
+                    && pp.b[usize::from(b)].cnt >= DS_MIN_COUNT_SNPS
+                    && (f64::from(pp.b[usize::from(b)].cnt) / f64::from(pp.dp_hq))
+                        >= DS_MIN_FRACTION_SNPS
+            });
+            if snp_ok || has_ind[idx] {
+                flags[idx] = true;
+            }
+        }
+        flags
+    } else {
+        Vec::new()
+    };
+
     let mut sites: Vec<Site> = Vec::new();
     let mut examples: Vec<Example> = Vec::new();
     let mut normals: Vec<SomaticSiteNormal> = Vec::new();
+    let mut feats: Vec<f32> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    let push_somatic_feat = |feats: &mut Vec<f32>,
+                             pos: u32,
+                             norm_ref_all: &BaseStat,
+                             norm_alt_all: &BaseStat,
+                             tumor_ref_all: &BaseStat,
+                             tumor_alt_all: &BaseStat,
+                             combined_tot_dp: u32,
+                             is_snp: bool,
+                             is_ins: bool,
+                             is_del: bool,
+                             ins_len: i32,
+                             del_len: i32,
+                             is_multi: bool,
+                             is_multi_alts: bool| {
+        let comb_ref = merge_base_stat(norm_ref_all, tumor_ref_all);
+        let comb_alt = merge_base_stat(norm_alt_all, tumor_alt_all);
+        // 0..12: Combined (NORMAL + TUMOR) BaseFeatures
+        feats.extend_from_slice(&somatic_sm_base_feats(&comb_ref, &comb_alt, combined_tot_dp));
+        // 12..24: Sample 0 (NORMAL) BaseFeatures
+        feats.extend_from_slice(&somatic_sm_base_feats(
+            norm_ref_all,
+            norm_alt_all,
+            combined_tot_dp,
+        ));
+        // 24..36: Sample 1 (TUMOR) BaseFeatures
+        feats.extend_from_slice(&somatic_sm_base_feats(
+            tumor_ref_all,
+            tumor_alt_all,
+            combined_tot_dp,
+        ));
+        // 36..43: 7 VariantFeatures
+        feats.push(if is_snp { 1.0 } else { 0.0 });
+        feats.push(if is_ins { 1.0 } else { 0.0 });
+        feats.push(if is_del { 1.0 } else { 0.0 });
+        feats.push(ins_len as f32);
+        feats.push(del_len as f32);
+        feats.push(if is_multi { 1.0 } else { 0.0 });
+        feats.push(if is_multi_alts { 1.0 } else { 0.0 });
+        // 43..94: 51 tumor VAF-context features (-25..=+25 within 1000 bp partition tile)
+        let tile = pos / DS_PARTITION_BP;
+        for delta in -25i64..=25i64 {
+            let p2 = i64::from(pos) + delta;
+            let mut cv = 0u32;
+            if p2 >= i64::from(h_lo)
+                && p2 < i64::from(h_hi)
+                && (p2 as u32) / DS_PARTITION_BP == tile
+            {
+                let idx2 = (p2 - i64::from(h_lo)) as usize;
+                let pp2 = &pile[idx2];
+                let rbi2 = ref2[idx2];
+                let (hq_ref, all_ref) = if rbi2 < 4 {
+                    let r = usize::from(rbi2);
+                    (
+                        u32::from(pp2.b[r].cnt),
+                        u32::from(pp2.b[r].cnt) + u32::from(pp2.lo[r].cnt),
+                    )
+                } else {
+                    (0, 0)
+                };
+                cv = somatic_context_vaf(
+                    is_cand_pos[idx2],
+                    hq_ref,
+                    all_ref,
+                    u32::from(pp2.nonref_all),
+                );
+            }
+            feats.push(cv as f32);
+        }
+    };
 
     for pos in s_lo..s_hi {
         if let Some(ivs) = targets
@@ -1461,12 +1809,12 @@ fn discover_somatic_stripe(
         {
             continue;
         }
-        let idx = (pos - s_lo) as usize;
+        let idx = (pos - h_lo) as usize;
         let pp = &pile[idx];
         if pp.dp_hq < DS_MIN_COUNT_SNPS.min(DS_MIN_COUNT_INDELS) {
             continue;
         }
-        let rbi = base_to_2bit(refseq[pos as usize]);
+        let rbi = ref2[idx];
         if rbi >= 4 {
             continue;
         }
@@ -1491,7 +1839,7 @@ fn discover_somatic_stripe(
                     ins_seq: Vec::new(),
                     vcf_alt: Vec::new(),
                     stat: bs,
-                    stat_all: bs,
+                    stat_all: base_stat_plus_lo(&bs, &pp.lo[usize::from(b)]),
                 });
             }
         }
@@ -1509,8 +1857,8 @@ fn discover_somatic_stripe(
                     anchor: ik.anchor,
                     ins_seq,
                     vcf_alt: Vec::new(),
-                    stat: *st,
-                    stat_all: *st,
+                    stat: st[0],
+                    stat_all: st[1],
                 });
             }
         }
@@ -1521,8 +1869,9 @@ fn discover_somatic_stripe(
         // Apply DeepSomatic non-target (normal) filter:
         // drop any allele where normal DP >= 1 and normal VAF > 0.5
         // (matches upstream `variant_calling_multisample.cc::AlleleFilter`).
-        let (norm_dp, norm_snps, norm_indels) = tally_normal_at_site(
+        let norm = tally_normal_at_site(
             pos,
+            rbi,
             &cand_alts,
             normal_reads,
             packed_pool,
@@ -1530,16 +1879,17 @@ fn discover_somatic_stripe(
             refseq,
             normal_lookback,
         );
-        let norm_ref_cnt = norm_snps[usize::from(rbi)];
-        let mut kept_pairs: Vec<(AltAllele, u16)> = Vec::with_capacity(cand_alts.len());
+        let norm_ref_cnt = norm.snp_hq[usize::from(rbi)];
+        let mut kept_pairs: Vec<(AltAllele, u16, BaseStat)> = Vec::with_capacity(cand_alts.len());
         for (ai, al) in cand_alts.into_iter().enumerate() {
-            let norm_alt_cnt = if al.kind == 0 {
-                norm_snps[usize::from(base_to_2bit(al.snp_base))]
+            let (norm_alt_cnt, norm_alt_all) = if al.kind == 0 {
+                let bi = usize::from(base_to_2bit(al.snp_base));
+                (norm.snp_hq[bi], norm.snp_all[bi])
             } else {
-                norm_indels[ai]
+                (norm.indel_hq[ai], norm.indel_all[ai])
             };
-            if norm_dp >= 1 {
-                let norm_vaf = f64::from(norm_alt_cnt) / f64::from(norm_dp);
+            if norm.dp_hq >= 1 {
+                let norm_vaf = f64::from(norm_alt_cnt) / f64::from(norm.dp_hq);
                 let max_frac = if al.kind == 0 {
                     DS_MAX_FRACTION_NON_TARGET_SNPS
                 } else {
@@ -1549,7 +1899,7 @@ fn discover_somatic_stripe(
                     continue;
                 }
             }
-            kept_pairs.push((al, norm_alt_cnt));
+            kept_pairs.push((al, norm_alt_cnt, norm_alt_all));
         }
         if kept_pairs.is_empty() {
             continue;
@@ -1559,7 +1909,7 @@ fn discover_somatic_stripe(
         // build canonical VCF allele strings and sort lexicographically by
         // `vcf_alt` (matching upstream `variant_calling_multisample.cc`).
         if kept_pairs.len() > 8 {
-            kept_pairs.sort_unstable_by(|(a, _), (b, _)| {
+            kept_pairs.sort_unstable_by(|(a, _, _), (b, _, _)| {
                 b.stat
                     .cnt
                     .cmp(&a.stat.cnt)
@@ -1574,8 +1924,8 @@ fn discover_somatic_stripe(
 
         let max_del = kept_pairs
             .iter()
-            .filter(|(a, _)| a.kind == 2)
-            .map(|(a, _)| (-a.indel_len) as usize)
+            .filter(|(a, _, _)| a.kind == 2)
+            .map(|(a, _, _)| (-a.indel_len) as usize)
             .max()
             .unwrap_or(0);
         if (pos as usize) + 1 + max_del > clen as usize {
@@ -1583,7 +1933,7 @@ fn discover_somatic_stripe(
         }
         let site_ref = refseq[pos as usize..pos as usize + 1 + max_del].to_vec();
         let suffix = &site_ref[1..];
-        for (al, _) in &mut kept_pairs {
+        for (al, _, _) in &mut kept_pairs {
             let mut v = Vec::with_capacity(1 + al.ins_seq.len() + suffix.len());
             match al.kind {
                 0 => {
@@ -1602,7 +1952,7 @@ fn discover_somatic_stripe(
             }
             al.vcf_alt = v;
         }
-        kept_pairs.sort_unstable_by(|(a, _), (b, _)| {
+        kept_pairs.sort_unstable_by(|(a, _, _), (b, _, _)| {
             a.vcf_alt
                 .cmp(&b.vcf_alt)
                 .then_with(|| a.kind.cmp(&b.kind))
@@ -1611,14 +1961,26 @@ fn discover_somatic_stripe(
 
         let mut alts: Vec<AltAllele> = Vec::with_capacity(kept_pairs.len());
         let mut norm_alt_cnts: Vec<u16> = Vec::with_capacity(kept_pairs.len());
-        for (al, nc) in kept_pairs {
+        let mut norm_alt_all_stats: Vec<BaseStat> = Vec::with_capacity(kept_pairs.len());
+        for (al, nc, ns) in kept_pairs {
             alts.push(al);
             norm_alt_cnts.push(nc);
+            norm_alt_all_stats.push(ns);
         }
+
+        let tumor_ref_all = base_stat_plus_lo(&pp.b[usize::from(rbi)], &pp.lo[usize::from(rbi)]);
+        let norm_ref_all = norm.snp_all[usize::from(rbi)];
+        let combined_tot_dp = u32::from(norm_ref_all.cnt)
+            + u32::from(norm.nonref_all)
+            + u32::from(tumor_ref_all.cnt)
+            + u32::from(pp.nonref_all);
 
         let sidx = sites.len();
         let ex_start = examples.len();
         let k_alts = alts.len();
+        let is_multi = k_alts > 1;
+        let ins_len = |a: &AltAllele| if a.kind == 1 { i32::from(a.indel_len) } else { 0 };
+        let del_len = |a: &AltAllele| if a.kind == 2 { i32::from(-a.indel_len) } else { 0 };
         for (i, al) in alts.iter().enumerate() {
             examples.push(Example {
                 site_idx: sidx,
@@ -1628,17 +1990,56 @@ fn discover_somatic_stripe(
                 p: [0.0; 3],
                 resolved_sm: false,
             });
+            if extract_sm_feats {
+                push_somatic_feat(
+                    &mut feats,
+                    pos,
+                    &norm_ref_all,
+                    &norm_alt_all_stats[i],
+                    &tumor_ref_all,
+                    &al.stat_all,
+                    combined_tot_dp,
+                    al.kind == 0,
+                    al.kind == 1,
+                    al.kind == 2,
+                    ins_len(al),
+                    del_len(al),
+                    is_multi,
+                    false,
+                );
+            }
         }
         for i in 0..k_alts {
             for j in i + 1..k_alts {
+                let (a1, a2) = (&alts[i], &alts[j]);
                 examples.push(Example {
                     site_idx: sidx,
                     a1: i,
                     a2: j as i32,
-                    is_snp_only: alts[i].kind == 0 && alts[j].kind == 0,
+                    is_snp_only: a1.kind == 0 && a2.kind == 0,
                     p: [0.0; 3],
                     resolved_sm: false,
                 });
+                if extract_sm_feats {
+                    let norm_pair = merge_base_stat(&norm_alt_all_stats[i], &norm_alt_all_stats[j]);
+                    let tumor_pair = merge_base_stat(&a1.stat_all, &a2.stat_all);
+                    push_somatic_feat(
+                        &mut feats,
+                        pos,
+                        &norm_ref_all,
+                        &norm_pair,
+                        &tumor_ref_all,
+                        &tumor_pair,
+                        combined_tot_dp,
+                        a1.kind == 0 || a2.kind == 0,
+                        a1.kind == 1 || a2.kind == 1,
+                        a1.kind == 2 || a2.kind == 2,
+                        ins_len(a1).max(ins_len(a2)),
+                        del_len(a1).max(del_len(a2)),
+                        true,
+                        true,
+                    );
+                }
             }
         }
         let ex_count = examples.len() - ex_start;
@@ -1653,53 +2054,57 @@ fn discover_somatic_stripe(
             ex_count,
         });
         normals.push(SomaticSiteNormal {
-            dp: norm_dp,
+            dp: norm.dp_hq,
             ref_cnt: norm_ref_cnt,
             alt_cnts: norm_alt_cnts,
         });
     }
 
-    (sites, examples, normals)
+    (sites, examples, normals, feats)
 }
 
-/// Discover DeepSomatic candidate sites across a full contig in parallel stripes.
-pub fn discover_somatic_candidates(
+/// Discover DeepSomatic candidate sites across a full contig in parallel stripes,
+/// optionally extracting 94-feature Small Model vectors per example.
+pub fn discover_somatic_candidates_with_feats(
     tumor_reads: &[CompactRead],
     normal_reads: &[CompactRead],
     packed_pool: &[u8],
     cig_pool: &[u32],
     refseq: &[u8],
     targets: Option<&[(u32, u32)]>,
-) -> (Vec<Site>, Vec<Example>, Vec<SomaticSiteNormal>) {
+    extract_sm_feats: bool,
+) -> (Vec<Site>, Vec<Example>, Vec<SomaticSiteNormal>, Vec<f32>) {
     let clen = refseq.len() as u32;
     if clen == 0 || tumor_reads.is_empty() {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
     let tumor_lookback = read_lookback_for(tumor_reads);
     let normal_lookback = read_lookback_for(normal_reads);
     let width = stripe_width(tumor_reads);
-    let stripes: Vec<(Vec<Site>, Vec<Example>, Vec<SomaticSiteNormal>)> =
-        map_stripes(clen, width, |s_lo, s_hi| {
-            discover_somatic_stripe(
-                tumor_reads,
-                normal_reads,
-                packed_pool,
-                cig_pool,
-                refseq,
-                targets,
-                tumor_lookback,
-                normal_lookback,
-                s_lo,
-                s_hi,
-            )
-        });
+    let stripes: Vec<SomaticStripeOut> = map_stripes(clen, width, |s_lo, s_hi| {
+        discover_somatic_stripe(
+            tumor_reads,
+            normal_reads,
+            packed_pool,
+            cig_pool,
+            refseq,
+            targets,
+            tumor_lookback,
+            normal_lookback,
+            s_lo,
+            s_hi,
+            extract_sm_feats,
+        )
+    });
 
-    let total_sites: usize = stripes.iter().map(|(s, _, _)| s.len()).sum();
-    let total_examples: usize = stripes.iter().map(|(_, e, _)| e.len()).sum();
+    let total_sites: usize = stripes.iter().map(|(s, _, _, _)| s.len()).sum();
+    let total_examples: usize = stripes.iter().map(|(_, e, _, _)| e.len()).sum();
+    let total_feats: usize = stripes.iter().map(|(_, _, _, f)| f.len()).sum();
     let mut all_sites = Vec::with_capacity(total_sites);
     let mut all_examples = Vec::with_capacity(total_examples);
     let mut all_normals = Vec::with_capacity(total_sites);
-    for (sites, examples, normals) in stripes {
+    let mut all_feats = Vec::with_capacity(total_feats);
+    for (sites, examples, normals, feats) in stripes {
         let s_off = all_sites.len();
         let e_off = all_examples.len();
         for mut st in sites {
@@ -1711,8 +2116,30 @@ pub fn discover_somatic_candidates(
             all_examples.push(ex);
         }
         all_normals.extend(normals);
+        all_feats.extend_from_slice(&feats);
     }
-    (all_sites, all_examples, all_normals)
+    (all_sites, all_examples, all_normals, all_feats)
+}
+
+/// Discover DeepSomatic candidate sites across a full contig in parallel stripes.
+pub fn discover_somatic_candidates(
+    tumor_reads: &[CompactRead],
+    normal_reads: &[CompactRead],
+    packed_pool: &[u8],
+    cig_pool: &[u32],
+    refseq: &[u8],
+    targets: Option<&[(u32, u32)]>,
+) -> (Vec<Site>, Vec<Example>, Vec<SomaticSiteNormal>) {
+    let (sites, examples, normals, _) = discover_somatic_candidates_with_feats(
+        tumor_reads,
+        normal_reads,
+        packed_pool,
+        cig_pool,
+        refseq,
+        targets,
+        false,
+    );
+    (sites, examples, normals)
 }
 
 // ---------------- 200 x 221 x 7 stacked tumor-normal pileup renderer ----------------
@@ -2333,10 +2760,62 @@ struct PreparedSomaticContig {
     sites: Vec<Site>,
     examples: Vec<Example>,
     normals: Vec<SomaticSiteNormal>,
+    feats: Vec<f32>,
     prep_s: f64,
     n_windows: usize,
     n_assembled: usize,
     n_realigned: usize,
+}
+
+/// Decide whether the DeepSomatic 1.10.0 WGS Small Model resolves one example
+/// without needing Inception-v3 pileup inference.
+#[inline]
+fn small_model_resolves_example(ex: &Example, p: [f64; 3]) -> bool {
+    let pmax = p[0].max(p[1]).max(p[2]).min(1.0 - 1.25e-10);
+    let gq = -10.0 * (1.0 - pmax).log10();
+    let thresh = if ex.is_snp_only {
+        DS_WGS_SM_SNP_GQ_THRESHOLD
+    } else {
+        DS_WGS_SM_INDEL_GQ_THRESHOLD
+    };
+    gq >= thresh
+}
+
+/// Resolve an entire site via Small Model only when every example of the site
+/// passes the Small Model confidence threshold (matching upstream
+/// `small_model_call_multiallelics = True` site-level gating so multiallelic
+/// fusion never mixes Small Model and Inception-v3 probabilities).
+///
+/// Somatic safety guard: DeepSomatic's Small Model MLP under-calls high-depth
+/// and low-VAF somatic variants as `RefCall` even with clean read support. When
+/// Small Model would short-circuit an example to `RefCall` (`argmax == 0`)
+/// despite clean tumor-only support (`alt_cnt >= 3` and `norm_alt == 0`), defer
+/// the site to Inception-v3.
+fn resolve_site_small_model(
+    site: &Site,
+    normal: &SomaticSiteNormal,
+    site_examples: &mut [Example],
+) -> bool {
+    let all_pass = site_examples.iter().all(|ex| {
+        if !small_model_resolves_example(ex, ex.p) {
+            return false;
+        }
+        if ex.p[0] >= ex.p[1] && ex.p[0] >= ex.p[2] {
+            let clean_a1 = site.alts[ex.a1].stat.cnt >= 3
+                && normal.alt_cnts.get(ex.a1).copied().unwrap_or(0) == 0;
+            let clean_a2 = ex.a2 >= 0
+                && site.alts[ex.a2 as usize].stat.cnt >= 3
+                && normal.alt_cnts.get(ex.a2 as usize).copied().unwrap_or(0) == 0;
+            if clean_a1 || clean_a2 {
+                return false;
+            }
+        }
+        true
+    });
+    for ex in site_examples.iter_mut() {
+        ex.resolved_sm = all_pass;
+    }
+    all_pass
 }
 
 fn check_backend() -> io::Result<()> {
@@ -2567,7 +3046,13 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
 
     // 1. Acquire output lock and resolve model file paths up front.
     let _out_lock = acquire_output_lock(&cfg.out_vcf)?;
-    let models = DeepSomaticModelPaths::resolve_paths(cfg.preset, cfg.model_dir.as_deref())?;
+    let use_small_model = cfg.use_small_model && cfg.preset.has_small_model();
+    let model_spec = cfg.preset.model_spec_with_small_model(use_small_model);
+    let models = DeepSomaticModelPaths::resolve_paths(
+        cfg.preset,
+        cfg.model_dir.as_deref(),
+        use_small_model,
+    )?;
 
     // 2. Load reference FASTA + .fai and optional BED targets.
     let t_ref = Instant::now();
@@ -2649,10 +3134,10 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
         Err(first_err) => return Err(first_err),
     };
     let mut engine = DvEngine::load_with_spec(
-        None,
+        snapshot.paths.sm_weights.as_deref(),
         &snapshot.paths.inc_weights,
         &snapshot.paths.schedule,
-        cfg.preset.model_spec(),
+        model_spec,
         cfg.batch_size,
     )
     .map_err(|e| io::Error::other(format!("failed to initialize DeepSomatic GPU engine: {e}")))?;
@@ -2660,12 +3145,22 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
     let backend_label = engine.backend_label();
     let batch = engine.batch_size();
     let sort_by_alt = cfg.preset.sort_by_alt_allele_support();
+    let extract_sm_feats = engine.has_small_model();
+    let sm_label = if extract_sm_feats {
+        format!(
+            "{}->{}-{}->3",
+            model_spec.sm_in_feats, model_spec.sm_hidden1, model_spec.sm_hidden2
+        )
+    } else {
+        "off".to_owned()
+    };
     eprintln!(
-        "[bmb-ds] initialized DeepSomatic 1.10.0 {} {} engine (200x221x7, batch={}, sort_by_alt={}) in {:.2} s",
+        "[bmb-ds] initialized DeepSomatic 1.10.0 {} {} engine (200x221x7, batch={}, sort_by_alt={}, sm={}) in {:.2} s",
         cfg.preset.label(),
         backend_label,
         batch,
         sort_by_alt,
+        sm_label,
         t_eng.elapsed().as_secs_f64()
     );
 
@@ -2788,6 +3283,7 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
 
     let mut total_sites = 0usize;
     let mut total_examples = 0usize;
+    let mut total_sm_resolved = 0usize;
     let mut somatic_pass = 0usize;
     let mut somatic_lowqual = 0usize;
     let mut germline = 0usize;
@@ -2849,14 +3345,15 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
                 let res = load_res.map(|(t_buf, n_buf)| {
                     let refseq = fasta_ref.contig(cid);
                     let joint = prep_pool.install(|| joint_realign_contig(t_buf, n_buf, refseq));
-                    let (sites, examples, normals) = prep_pool.install(|| {
-                        discover_somatic_candidates(
+                    let (sites, examples, normals, feats) = prep_pool.install(|| {
+                        discover_somatic_candidates_with_feats(
                             &joint.tumor_reads,
                             &joint.normal_reads,
                             &joint.packed_pool,
                             &joint.cig_pool,
                             refseq,
                             target_ivs,
+                            extract_sm_feats,
                         )
                     });
                     PreparedSomaticContig {
@@ -2872,6 +3369,7 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
                         sites,
                         examples,
                         normals,
+                        feats,
                         prep_s: tp0.elapsed().as_secs_f64(),
                         n_windows: joint.n_windows,
                         n_assembled: joint.n_assembled,
@@ -2901,105 +3399,156 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
             let tg0 = Instant::now();
             let refseq = fasta_ref.contig(pc.fasta_cid);
             let n_ex = pc.examples.len();
-            let t_lookback = read_lookback_for(&pc.tumor_reads);
-            let n_lookback = read_lookback_for(&pc.normal_reads);
 
-            let rd_ranges: Vec<((usize, usize), (usize, usize))> = render_pool.install(|| {
-                pc.examples
-                    .par_iter()
-                    .map(|ex| {
-                        let st = &pc.sites[ex.site_idx];
-                        let t_lo_pos = st.pos.saturating_sub(t_lookback);
-                        let n_lo_pos = st.pos.saturating_sub(n_lookback);
-                        let hi_pos = st.end_pos.saturating_add(6);
-                        let t_lo = pc.tumor_reads.partition_point(|r| r.pos < t_lo_pos);
-                        let t_hi =
-                            t_lo + pc.tumor_reads[t_lo..].partition_point(|r| r.pos < hi_pos);
-                        let n_lo = pc.normal_reads.partition_point(|r| r.pos < n_lo_pos);
-                        let n_hi =
-                            n_lo + pc.normal_reads[n_lo..].partition_point(|r| r.pos < hi_pos);
-                        ((n_lo, n_hi), (t_lo, t_hi))
-                    })
-                    .collect()
-            });
-
-            let n_batches = n_ex.div_ceil(batch);
-            let render_into = |base: usize, cur_b: usize, dst: &mut [u8]| {
-                let (live, tail) = dst.split_at_mut(cur_b * DS_IMG_BYTES);
-                tail.fill(0);
-                render_pool.install(|| {
-                    live.par_chunks_mut(DS_IMG_BYTES)
-                        .enumerate()
-                        .for_each(|(bi, img_slice)| {
-                            img_slice.fill(0);
-                            let ei = base + bi;
-                            let ex = &pc.examples[ei];
-                            let st = &pc.sites[ex.site_idx];
-                            let ((n_lo, n_hi), (t_lo, t_hi)) = rd_ranges[ei];
-                            render_somatic_pileup_image_with_names(
-                                st,
-                                ex,
-                                refseq,
-                                &pc.normal_reads,
-                                n_lo,
-                                n_hi,
-                                &pc.tumor_reads,
-                                t_lo,
-                                t_hi,
-                                &pc.name_pool,
-                                &pc.normal_name_meta,
-                                &pc.tumor_name_meta,
-                                &pc.packed_pool,
-                                &pc.cig_pool,
-                                sort_by_alt,
-                                img_slice,
-                            );
-                        });
-                });
-            };
-
-            let mut all_probs = vec![[0.0f64; 3]; n_ex];
-            for bi in 0..=n_batches {
-                if bi < n_batches {
-                    let slot = bi & 1;
-                    let base = bi * batch;
-                    let count = batch.min(n_ex - base);
-                    render_into(base, count, &mut img_slots[slot]);
-                    engine
-                        .inception_submit(slot, &img_slots[slot])
-                        .map_err(|e| io::Error::other(format!("GPU inception submit: {e}")))?;
-                }
-                if bi == 0 {
-                    continue;
-                }
-                let cur = (bi - 1) & 1;
-                let base = (bi - 1) * batch;
-                let cur_b = batch.min(n_ex - base);
+            // 1. Small Model MLP on GPU (WGS default; skipped for WES or --no-small-model).
+            let hard_idx: Vec<usize> = if engine.has_small_model() {
+                let mut sm_probs = vec![0.0f32; n_ex * 3];
                 engine
-                    .inception_sync(cur, &mut prob_slots[cur])
-                    .map_err(|e| io::Error::other(format!("GPU inception sync: {e}")))?;
-                for i in 0..cur_b {
+                    .small_model_batch(&pc.feats, n_ex, &mut sm_probs)
+                    .map_err(|e| io::Error::other(format!("GPU small model: {e}")))?;
+                pc.feats.clear();
+                pc.feats.shrink_to_fit();
+
+                let mut hard = Vec::with_capacity(n_ex / 2);
+                for i in 0..n_ex {
                     let p = [
-                        f64::from(prob_slots[cur][3 * i]),
-                        f64::from(prob_slots[cur][3 * i + 1]),
-                        f64::from(prob_slots[cur][3 * i + 2]),
+                        f64::from(sm_probs[3 * i]),
+                        f64::from(sm_probs[3 * i + 1]),
+                        f64::from(sm_probs[3 * i + 2]),
                     ];
                     if p.iter().any(|&v| !v.is_finite() || v < -1e-4 || v > 1.0 + 1e-3) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
-                                "invalid GPU probability output {:?} at contig {} example {}",
-                                p,
-                                pc.name,
-                                base + i
+                                "invalid GPU small model probability output {:?} at contig {} example {}",
+                                p, pc.name, i
                             ),
                         ));
                     }
-                    all_probs[base + i] = [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0), p[2].clamp(0.0, 1.0)];
+                    pc.examples[i].p = [
+                        p[0].clamp(0.0, 1.0),
+                        p[1].clamp(0.0, 1.0),
+                        p[2].clamp(0.0, 1.0),
+                    ];
                 }
-            }
-            for (ex, probs) in pc.examples.iter_mut().zip(all_probs) {
-                ex.p = probs;
+                for (si, st) in pc.sites.iter().enumerate() {
+                    let slice = &mut pc.examples[st.ex_start..st.ex_start + st.ex_count];
+                    if !resolve_site_small_model(st, &pc.normals[si], slice) {
+                        hard.extend(st.ex_start..st.ex_start + st.ex_count);
+                    }
+                }
+                hard
+            } else {
+                pc.feats.clear();
+                pc.feats.shrink_to_fit();
+                (0..n_ex).collect()
+            };
+            let n_hard = hard_idx.len();
+            let n_sm_resolved = n_ex - n_hard;
+
+            // 2. Double-buffered async pileup render || Inception-v3 GPU inference for unresolved sites.
+            if !hard_idx.is_empty() {
+                let t_lookback = read_lookback_for(&pc.tumor_reads);
+                let n_lookback = read_lookback_for(&pc.normal_reads);
+
+                let rd_ranges: Vec<((usize, usize), (usize, usize))> = render_pool.install(|| {
+                    hard_idx
+                        .par_iter()
+                        .map(|&ei| {
+                            let st = &pc.sites[pc.examples[ei].site_idx];
+                            let t_lo_pos = st.pos.saturating_sub(t_lookback);
+                            let n_lo_pos = st.pos.saturating_sub(n_lookback);
+                            let hi_pos = st.end_pos.saturating_add(6);
+                            let t_lo = pc.tumor_reads.partition_point(|r| r.pos < t_lo_pos);
+                            let t_hi =
+                                t_lo + pc.tumor_reads[t_lo..].partition_point(|r| r.pos < hi_pos);
+                            let n_lo = pc.normal_reads.partition_point(|r| r.pos < n_lo_pos);
+                            let n_hi =
+                                n_lo + pc.normal_reads[n_lo..].partition_point(|r| r.pos < hi_pos);
+                            ((n_lo, n_hi), (t_lo, t_hi))
+                        })
+                        .collect()
+                });
+
+                let n_batches = n_hard.div_ceil(batch);
+                let render_into = |base: usize, cur_b: usize, dst: &mut [u8]| {
+                    let (live, tail) = dst.split_at_mut(cur_b * DS_IMG_BYTES);
+                    tail.fill(0);
+                    render_pool.install(|| {
+                        live.par_chunks_mut(DS_IMG_BYTES)
+                            .enumerate()
+                            .for_each(|(bi, img_slice)| {
+                                img_slice.fill(0);
+                                let hi = base + bi;
+                                let ex = &pc.examples[hard_idx[hi]];
+                                let st = &pc.sites[ex.site_idx];
+                                let ((n_lo, n_hi), (t_lo, t_hi)) = rd_ranges[hi];
+                                render_somatic_pileup_image_with_names(
+                                    st,
+                                    ex,
+                                    refseq,
+                                    &pc.normal_reads,
+                                    n_lo,
+                                    n_hi,
+                                    &pc.tumor_reads,
+                                    t_lo,
+                                    t_hi,
+                                    &pc.name_pool,
+                                    &pc.normal_name_meta,
+                                    &pc.tumor_name_meta,
+                                    &pc.packed_pool,
+                                    &pc.cig_pool,
+                                    sort_by_alt,
+                                    img_slice,
+                                );
+                            });
+                    });
+                };
+
+                let mut hard_probs = vec![[0.0f64; 3]; n_hard];
+                for bi in 0..=n_batches {
+                    if bi < n_batches {
+                        let slot = bi & 1;
+                        let base = bi * batch;
+                        let count = batch.min(n_hard - base);
+                        render_into(base, count, &mut img_slots[slot]);
+                        engine
+                            .inception_submit(slot, &img_slots[slot])
+                            .map_err(|e| io::Error::other(format!("GPU inception submit: {e}")))?;
+                    }
+                    if bi == 0 {
+                        continue;
+                    }
+                    let cur = (bi - 1) & 1;
+                    let base = (bi - 1) * batch;
+                    let cur_b = batch.min(n_hard - base);
+                    engine
+                        .inception_sync(cur, &mut prob_slots[cur])
+                        .map_err(|e| io::Error::other(format!("GPU inception sync: {e}")))?;
+                    for i in 0..cur_b {
+                        let p = [
+                            f64::from(prob_slots[cur][3 * i]),
+                            f64::from(prob_slots[cur][3 * i + 1]),
+                            f64::from(prob_slots[cur][3 * i + 2]),
+                        ];
+                        if p.iter().any(|&v| !v.is_finite() || v < -1e-4 || v > 1.0 + 1e-3) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "invalid GPU probability output {:?} at contig {} example {}",
+                                    p,
+                                    pc.name,
+                                    hard_idx[base + i]
+                                ),
+                            ));
+                        }
+                        hard_probs[base + i] =
+                            [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0), p[2].clamp(0.0, 1.0)];
+                    }
+                }
+                for (hi, probs) in hard_probs.into_iter().enumerate() {
+                    pc.examples[hard_idx[hi]].p = probs;
+                }
             }
 
             let mut out_buf = String::with_capacity(4 << 20);
@@ -3038,9 +3587,11 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
             let gs = tg0.elapsed().as_secs_f64();
             total_sites += pc.sites.len();
             total_examples += n_ex;
+            total_sm_resolved += n_sm_resolved;
             inference_wall_s += gs;
+            let sm_pct = 100.0 * (n_sm_resolved as f64) / (n_ex.max(1) as f64);
             eprintln!(
-                "[bmb-ds] [{:>5}] t_reads={:8} n_reads={:8} | realign={}/{}/{} | sites={:6} ex={:6} | PASS={:5} GERMLINE={:6} | prep={:.1}s call={:.1}s ({:.0} img/s)",
+                "[bmb-ds] [{:>5}] t_reads={:8} n_reads={:8} | realign={}/{}/{} | sites={:6} ex={:6} sm={:.1}% hard={:6} | PASS={:5} GERMLINE={:6} | prep={:.1}s call={:.1}s ({:.0} ex/s)",
                 pc.name,
                 pc.tumor_reads.len(),
                 pc.normal_reads.len(),
@@ -3049,6 +3600,8 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
                 pc.n_realigned,
                 pc.sites.len(),
                 n_ex,
+                sm_pct,
+                n_hard,
                 c_pass,
                 c_germ,
                 pc.prep_s,
@@ -3073,8 +3626,9 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
     }
 
     let total_wall_s = t0.elapsed().as_secs_f64();
+    let total_sm_pct = 100.0 * (total_sm_resolved as f64) / (total_examples.max(1) as f64);
     eprintln!(
-        "[bmb-ds] COMPLETE ({}, {}): PASS={somatic_pass} LowQual={somatic_lowqual} GERMLINE={germline} RefCall={ref_calls} NoCall={no_calls} ({total_sites} sites, {total_examples} examples) in {total_wall_s:.2} s (call={inference_wall_s:.2} s, {:.0} img/s) -> {}",
+        "[bmb-ds] COMPLETE ({}, {}): PASS={somatic_pass} LowQual={somatic_lowqual} GERMLINE={germline} RefCall={ref_calls} NoCall={no_calls} ({total_sites} sites, {total_examples} examples, sm={total_sm_resolved} [{total_sm_pct:.1}%]) in {total_wall_s:.2} s (call={inference_wall_s:.2} s, {:.0} ex/s) -> {}",
         cfg.preset.label(),
         backend_label,
         total_examples as f64 / inference_wall_s.max(0.01),
@@ -3084,6 +3638,7 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
     Ok(DeepSomaticReport {
         total_sites,
         total_examples,
+        total_sm_resolved,
         somatic_pass,
         somatic_lowqual,
         germline,
@@ -3660,15 +4215,36 @@ mod tests {
 
     #[test]
     fn model_sha256_verification_covers_wgs_and_wes_presets() {
-        for preset in [DeepSomaticPreset::Wgs, DeepSomaticPreset::Wes] {
-            let spec = preset.model_spec();
-            assert_eq!(spec.img_h, 200);
-            assert_eq!(spec.img_w, 221);
-            assert_eq!(spec.img_c, 7);
-            assert_eq!(spec.n_classes, 3);
-            assert_eq!(spec.sm_in_feats, 0);
-            assert!(spec.validate(false).is_ok());
+        // WGS default spec uses 94->750->750->3 Small Model; --no-small-model and WES use 0.
+        let wgs_sm = DeepSomaticPreset::Wgs.model_spec();
+        assert_eq!(wgs_sm.img_h, 200);
+        assert_eq!(wgs_sm.img_w, 221);
+        assert_eq!(wgs_sm.img_c, 7);
+        assert_eq!(wgs_sm.n_classes, 3);
+        assert_eq!(wgs_sm.sm_in_feats, DS_WGS_SM_FEATS);
+        assert_eq!(wgs_sm.sm_hidden1, DS_WGS_SM_HIDDEN1);
+        assert_eq!(wgs_sm.sm_hidden2, DS_WGS_SM_HIDDEN2);
+        assert!(wgs_sm.has_small_model());
+        assert!(wgs_sm.validate(true).is_ok());
+        assert!(wgs_sm.validate(false).is_err());
 
+        let wgs_nosm = DeepSomaticPreset::Wgs.model_spec_with_small_model(false);
+        assert_eq!(wgs_nosm.sm_in_feats, 0);
+        assert_eq!(wgs_nosm.sm_hidden1, 0);
+        assert_eq!(wgs_nosm.sm_hidden2, 0);
+        assert!(!wgs_nosm.has_small_model());
+        assert!(wgs_nosm.validate(false).is_ok());
+        assert!(wgs_nosm.validate(true).is_err());
+
+        let wes_spec = DeepSomaticPreset::Wes.model_spec();
+        assert_eq!(wes_spec.sm_in_feats, 0);
+        assert_eq!(wes_spec.sm_hidden1, 0);
+        assert_eq!(wes_spec.sm_hidden2, 0);
+        assert!(!wes_spec.has_small_model());
+        assert!(wes_spec.validate(false).is_ok());
+        assert!(wes_spec.validate(true).is_err());
+
+        for preset in [DeepSomaticPreset::Wgs, DeepSomaticPreset::Wes] {
             let dir = std::env::temp_dir().join(format!(
                 "bmb_ds_model_test_{}_{}",
                 preset.label(),
@@ -3679,14 +4255,33 @@ mod tests {
             fs::write(dir.join(preset.inc_file()), b"bogus_inc_weights").unwrap();
             fs::write(dir.join(preset.sched_file()), b"bogus_schedule").unwrap();
 
+            // WGS with Small Model enabled MUST reject missing Small Model file, while
+            // --no-small-model bypasses Small Model resolution completely.
+            if let Some(sm_file) = preset.sm_file() {
+                let missing_sm =
+                    DeepSomaticModelPaths::resolve_with_policy(preset, Some(&dir), true, true)
+                        .unwrap_err();
+                assert_eq!(missing_sm.kind(), io::ErrorKind::NotFound);
+
+                let bypass =
+                    DeepSomaticModelPaths::resolve_with_policy(preset, Some(&dir), false, true)
+                        .unwrap();
+                assert!(bypass.sm_weights.is_none());
+
+                fs::write(dir.join(sm_file), b"bogus_sm_weights").unwrap();
+            }
+
             // Strict SHA-256 must reject mismatched bytes
-            let err = DeepSomaticModelPaths::resolve_with_policy(preset, Some(&dir), false)
-                .unwrap_err();
+            let err =
+                DeepSomaticModelPaths::resolve_with_policy(preset, Some(&dir), true, false)
+                    .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert!(err.to_string().contains("SHA-256 mismatch"));
 
             // Custom override allows resolution, and snapshot enforces policy too
-            let ok = DeepSomaticModelPaths::resolve_with_policy(preset, Some(&dir), true).unwrap();
+            let ok =
+                DeepSomaticModelPaths::resolve_with_policy(preset, Some(&dir), true, true).unwrap();
+            assert_eq!(ok.sm_weights.is_some(), preset.has_small_model());
             let snap_err =
                 VerifiedSomaticModelSnapshot::create_with_policy(&ok, &dir, false).unwrap_err();
             assert_eq!(snap_err.kind(), io::ErrorKind::InvalidData);
@@ -3695,6 +4290,11 @@ mod tests {
             let snap_dir = snap.dir.clone();
             assert!(snap.paths.inc_weights.exists());
             assert!(snap.paths.schedule.exists());
+            if preset.has_small_model() {
+                assert!(snap.paths.sm_weights.as_ref().is_some_and(|p| p.exists()));
+            } else {
+                assert!(snap.paths.sm_weights.is_none());
+            }
             drop(snap);
             assert!(!snap_dir.exists());
 
@@ -3704,6 +4304,215 @@ mod tests {
         // Verify WGS vs WES sort_by_alt_allele_support
         assert!(DeepSomaticPreset::Wgs.sort_by_alt_allele_support());
         assert!(!DeepSomaticPreset::Wes.sort_by_alt_allele_support());
+    }
+
+    #[test]
+    fn small_model_94_feature_layout_and_threshold_rules() {
+        // Build a 1200 bp contig crossing the 1000 bp partition boundary so we test:
+        // - Combined (0..12), Normal (12..24), Tumor (24..36) BaseFeatures
+        // - Low-BQ reads (< 10) included in Small Model BaseFeatures (all-reads)
+        // - Combined total_depth used in ALL 3 BaseFeature blocks (upstream lines 292-296)
+        // - 7 VariantFeatures (36..43)
+        // - 51 tumor VAF context features (43..94) with 1000 bp tile boundary masking
+        let refseq = vec![b'A'; 1200];
+        let mut packed_pool = Vec::new();
+        let mut cig_pool = Vec::new();
+        let mut tumor_reads = Vec::new();
+        let mut normal_reads = Vec::new();
+
+        let mut push_read =
+            |dst: &mut Vec<CompactRead>, pos: u32, seq: &[u8], bqs: &[u8], mq: u8, is_rev: u8| {
+                let seq_off = packed_pool.len() as u64;
+                let cig_off = cig_pool.len() as u64;
+                for (&b, &q) in seq.iter().zip(bqs.iter()) {
+                    let b2 = base_to_2bit(b);
+                    packed_pool.push(if b2 < 4 { (b2 << 6) | q.min(62) } else { 0x3F });
+                }
+                cig_pool.push((seq.len() as u32) << 4);
+                dst.push(CompactRead {
+                    seq_off,
+                    cig_off,
+                    pos,
+                    end_pos: pos + seq.len() as u32,
+                    seq_len: seq.len() as u16,
+                    n_cig: 1,
+                    abs_tlen: 300,
+                    mq,
+                    is_rev,
+                });
+            };
+
+        // Site at pos 990 (inside tile 0 = [0, 1000), so offsets +10..=+25 cross tile 1 -> 0).
+        // Neighboring non-candidate mismatch at pos 985 (offset -5): 1/10 = 10% VAF (cnt=1 < 2).
+        // Tumor reads over [950, 1030):
+        // - 5 HQ REF reads (BQ=30, MQ=60, rev=0)
+        // - 1 low-BQ REF read (BQ=5, MQ=40, rev=1)
+        // - 3 HQ ALT 'G' reads (BQ=36, MQ=50, rev=1)
+        // - 1 low-BQ ALT 'G' read (BQ=4, MQ=30, rev=0)
+        // - 1 HQ uncalled 'T' read (BQ=20, MQ=50, rev=0) -> enters total_depth & nonref_all!
+        // Total tumor at 990: ref_all=6 (hq=5, lo=1), alt_all=4 (hq=3, lo=1), nonref_all=5 (4 G + 1 T), tot_tumor=11.
+        // Normal reads over [950, 1030):
+        // - 4 HQ REF reads (BQ=32, MQ=60, rev=0)
+        // - 1 HQ ALT 'G' read (BQ=20, MQ=40, rev=1) -> normal VAF = 1/5 = 0.20 <= 0.50 (kept)
+        // Total normal at 990: ref_all=4, alt_all=1, nonref_all=1, tot_normal=5.
+        // Combined total_depth = 11 + 5 = 16!
+        let base_bqs = vec![30u8; 80];
+        for i in 0..5 {
+            let mut seq = vec![b'A'; 80];
+            if i == 0 {
+                seq[35] = b'C'; // pos 985 (offset -5): 1 non-ref read out of 11 tumor reads
+            }
+            push_read(&mut tumor_reads, 950, &seq, &base_bqs, 60, 0);
+        }
+        {
+            let seq = vec![b'A'; 80];
+            let mut bqs = base_bqs.clone();
+            bqs[40] = 5; // pos 990 low-BQ REF
+            push_read(&mut tumor_reads, 950, &seq, &bqs, 40, 1);
+        }
+        for _ in 0..3 {
+            let mut seq = vec![b'A'; 80];
+            seq[40] = b'G';
+            let mut bqs = base_bqs.clone();
+            bqs[40] = 36;
+            push_read(&mut tumor_reads, 950, &seq, &bqs, 50, 1);
+        }
+        {
+            let mut seq = vec![b'A'; 80];
+            seq[40] = b'G';
+            let mut bqs = base_bqs.clone();
+            bqs[40] = 4; // low-BQ ALT
+            push_read(&mut tumor_reads, 950, &seq, &bqs, 30, 0);
+        }
+        {
+            let mut seq = vec![b'A'; 80];
+            seq[40] = b'T'; // uncalled SNP allele (cnt=1 < 2)
+            let mut bqs = base_bqs.clone();
+            bqs[40] = 20;
+            push_read(&mut tumor_reads, 950, &seq, &bqs, 50, 0);
+        }
+        // Put mismatches at pos 1005 (offset +15, tile 1) to verify tile boundary masks them to 0!
+        for _ in 0..4 {
+            let mut seq = vec![b'A'; 80];
+            seq[55] = b'C'; // pos 1005 in tile 1
+            let mut bqs = base_bqs.clone();
+            bqs[40] = 32;
+            push_read(&mut normal_reads, 950, &seq, &bqs, 60, 0);
+        }
+        {
+            let mut seq = vec![b'A'; 80];
+            seq[40] = b'G';
+            let mut bqs = base_bqs.clone();
+            bqs[40] = 20;
+            push_read(&mut normal_reads, 950, &seq, &bqs, 40, 1);
+        }
+
+        let (sites, examples, normals, feats) = discover_somatic_candidates_with_feats(
+            &tumor_reads,
+            &normal_reads,
+            &packed_pool,
+            &cig_pool,
+            &refseq,
+            None,
+            true,
+        );
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].pos, 990);
+        assert_eq!(examples.len(), 1);
+        assert_eq!(normals[0], SomaticSiteNormal { dp: 5, ref_cnt: 4, alt_cnts: vec![1] });
+        assert_eq!(feats.len(), DS_WGS_SM_FEATS);
+
+        // 0..12 Combined: n_ref=10, n_alt=5, aid=15, tot=16
+        assert_eq!(feats[0], 10.0); // num_reads_supports_ref (6 tumor + 4 normal)
+        assert_eq!(feats[1], 5.0);  // num_reads_supports_alt (4 tumor + 1 normal)
+        assert_eq!(feats[2], 15.0); // alt_indices_depth
+        assert_eq!(feats[3], 16.0); // total_depth (11 tumor + 5 normal)
+        assert_eq!(feats[4], (100 * 5 / 16) as f32); // VAF = 31
+        assert_eq!(feats[5], (100 * 5 / 15) as f32); // alt_indices VAF = 33
+        assert_eq!(feats[6], ((5 * 60 + 40 + 4 * 60) / 10) as f32); // ref MQ = 58
+        assert_eq!(feats[7], ((3 * 50 + 30 + 40) / 5) as f32);      // alt MQ = 44
+        assert_eq!(feats[8], ((5 * 30 + 5 + 4 * 32) / 10) as f32);  // ref BQ = 28
+        assert_eq!(feats[9], ((3 * 36 + 4 + 20) / 5) as f32);       // alt BQ = 26
+        assert_eq!(feats[10], (100 / 10) as f32);                    // ref rev ratio = 10
+        assert_eq!(feats[11], (100 * 4 / 5) as f32);                 // alt rev ratio = 80
+
+        // 12..24 Normal (sample 0): n_ref=4, n_alt=1, aid=5, tot=16 (COMBINED!)
+        assert_eq!(feats[12], 4.0);
+        assert_eq!(feats[13], 1.0);
+        assert_eq!(feats[14], 5.0);
+        assert_eq!(feats[15], 16.0); // combined total_depth per upstream lines 292-296
+        assert_eq!(feats[16], (100 / 16) as f32); // 6
+        assert_eq!(feats[17], (100 / 5) as f32);  // 20
+        assert_eq!(feats[18], 60.0);
+        assert_eq!(feats[19], 40.0);
+        assert_eq!(feats[20], 32.0);
+        assert_eq!(feats[21], 20.0);
+        assert_eq!(feats[22], 0.0);
+        assert_eq!(feats[23], 100.0);
+
+        // 24..36 Tumor (sample 1): n_ref=6, n_alt=4, aid=10, tot=16 (COMBINED!)
+        assert_eq!(feats[24], 6.0);
+        assert_eq!(feats[25], 4.0);
+        assert_eq!(feats[26], 10.0);
+        assert_eq!(feats[27], 16.0); // combined total_depth per upstream lines 292-296
+        assert_eq!(feats[28], (100 * 4 / 16) as f32); // 25
+        assert_eq!(feats[29], (100 * 4 / 10) as f32); // 40
+        assert_eq!(feats[30], ((5 * 60 + 40) / 6) as f32); // 56
+        assert_eq!(feats[31], ((3 * 50 + 30) / 4) as f32); // 45
+        assert_eq!(feats[32], ((5 * 30 + 5) / 6) as f32);  // 25
+        assert_eq!(feats[33], ((3 * 36 + 4) / 4) as f32);  // 28
+        assert_eq!(feats[34], (100 / 6) as f32);           // 16
+        assert_eq!(feats[35], (100 * 3 / 4) as f32);       // 75
+
+        // 36..43 VariantFeatures: biallelic SNP
+        assert_eq!(&feats[36..43], &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+
+        // 43..94 Tumor VAF context (-25..=+25):
+        // offset -5 (idx 43 + 20 = 63): pos 985, non-candidate, 1 non-ref / (10 hq_ref + 1) = 9
+        assert_eq!(feats[43 + 20], (100 / 11) as f32);
+        // offset 0 (idx 43 + 25 = 68): pos 990, candidate (is_cand=true):
+        // ra = nonref_all(5) + all_ref(6) = 11, denom = hq_ref(5) + 11 = 16 -> 68
+        assert_eq!(feats[43 + 25], (100 * 11 / 16) as f32);
+        // offsets +10..=+25 cross into tile 1 (>= 1000) -> must all be 0.0
+        for delta in 10..=25usize {
+            assert_eq!(feats[43 + 25 + delta], 0.0);
+        }
+
+        // Threshold rules: SNP GQ >= 31, INDEL GQ >= 29, site-level gating for multiallelics,
+        // and clean tumor-only RefCall bypass (`alt >= 3 && norm_alt == 0`).
+        let ex_snp = &examples[0];
+        assert!(!small_model_resolves_example(ex_snp, [0.999, 0.0005, 0.0005])); // GQ 30 < 31
+        assert!(small_model_resolves_example(ex_snp, [0.9993, 0.0004, 0.0003])); // GQ 31.5 >= 31
+        let mut ex_indel = ex_snp.clone();
+        ex_indel.is_snp_only = false;
+        assert!(!small_model_resolves_example(&ex_indel, [0.9985, 0.001, 0.0005])); // GQ 28.2 < 29
+        assert!(small_model_resolves_example(&ex_indel, [0.999, 0.0005, 0.0005])); // GQ 30 >= 29
+        let mut multi_exs = vec![
+            Example {
+                p: [0.9999, 0.00005, 0.00005],
+                ..ex_snp.clone()
+            },
+            Example {
+                p: [0.99, 0.005, 0.005], // GQ 20 < 31 fails -> whole site goes to CNN
+                ..ex_snp.clone()
+            },
+        ];
+        // Normal has 1 alt read -> not clean tumor-only, so passes once all examples clear GQ.
+        assert!(!resolve_site_small_model(&sites[0], &normals[0], &mut multi_exs));
+        assert!(multi_exs.iter().all(|e| !e.resolved_sm));
+        multi_exs[1].p = [0.9999, 0.00005, 0.00005];
+        assert!(resolve_site_small_model(&sites[0], &normals[0], &mut multi_exs));
+        assert!(multi_exs.iter().all(|e| e.resolved_sm));
+
+        // Clean tumor-only allele (tumor HQ alt=3, normal alt=0): RefCall defers to CNN,
+        // while high-GQ Somatic/Germline still resolves via Small Model.
+        let clean_norm = SomaticSiteNormal { dp: 5, ref_cnt: 5, alt_cnts: vec![0] };
+        let mut ref_ex = vec![Example { p: [0.9999, 0.00005, 0.00005], ..ex_snp.clone() }];
+        assert!(!resolve_site_small_model(&sites[0], &clean_norm, &mut ref_ex));
+        assert!(!ref_ex[0].resolved_sm);
+        let mut som_ex = vec![Example { p: [0.00005, 0.00005, 0.9999], ..ex_snp.clone() }];
+        assert!(resolve_site_small_model(&sites[0], &clean_norm, &mut som_ex));
+        assert!(som_ex[0].resolved_sm);
     }
 
     #[test]
@@ -4081,6 +4890,7 @@ mod tests {
             threads: 4,
             batch_size: 64,
             only_pass: false,
+            use_small_model: true,
         };
         assert!(validate_deepsomatic_config(&base_cfg).is_ok());
 
@@ -4170,6 +4980,7 @@ mod tests {
                 threads: 4,
                 batch_size: 64,
                 only_pass: false,
+                use_small_model: true,
             };
             let hl_err = validate_deepsomatic_config(&hl_cfg).unwrap_err();
             assert_eq!(hl_err.kind(), io::ErrorKind::InvalidInput);

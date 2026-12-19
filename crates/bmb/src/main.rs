@@ -588,6 +588,8 @@ enum Somatic {
         #[arg(long, default_value_t = 20)] threads: usize,
         #[arg(long, default_value_t = 64)] batch_size: usize,
         #[arg(long)] only_pass: bool,
+        /// Disable the WGS Small Model MLP and run Inception-v3 on all candidates.
+        #[arg(long)] no_small_model: bool,
     },
     /// Call tumour-normal somatic variants (experimental raw VCF port).
     Mutect2 {
@@ -933,6 +935,7 @@ fn main() -> ExitCode {
                     threads,
                     batch_size,
                     only_pass,
+                    no_small_model,
                 } => bmb_dv::somatic::run_deepsomatic(&bmb_dv::somatic::DeepSomaticConfig {
                     tumor_bam,
                     normal_bam,
@@ -949,6 +952,7 @@ fn main() -> ExitCode {
                     threads,
                     batch_size,
                     only_pass,
+                    use_small_model: !no_small_model,
                 })
                 .map(|_| ()),
                 Somatic::Mutect2 { input, normal_sample, reference, intervals, panel_of_normals, germline_resource, output, f1r2_tar_gz } => {

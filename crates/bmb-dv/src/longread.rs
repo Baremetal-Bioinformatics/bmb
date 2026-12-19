@@ -3428,20 +3428,19 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
     impl PrivateStageDir {
         fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
             fs::create_dir_all(parent)?;
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
             let pid = std::process::id();
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             for _ in 0..1024 {
                 let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
                 let dir = parent.join(format!(".{prefix}.{pid}.{seq}"));
-                match fs::create_dir(&dir) {
-                    Ok(()) => {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-                        }
-                        return Ok(Self { dir });
-                    }
+                match builder.create(&dir) {
+                    Ok(()) => return Ok(Self { dir }),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(e),
                 }

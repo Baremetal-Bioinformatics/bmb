@@ -909,33 +909,33 @@ mod tests {
 
     #[test]
     fn all_scores_are_the_same_restarts_phasing_and_not_phasable_position() {
-        // Upstream `NotPhasablePosition` / `AllScoresAreTheSame` (max - min <= 1):
-        // Position 100: REF=[0,1,2], G=[3,4,5].
-        // Position 200 (ambiguous/unphasable): reads [0,3] support REF, [1,4] support T,
-        //   reads [2,5] don't cover pos 200. Every (from1->to1, from2->to2) pair has
-        //   at most 1 overlapping read per phase (< 2 on BOTH phases -> stagnation ->
-        //   all scores tied at prev_score, diff <= 1 -> restarts phasing at pos 200!).
-        // Position 300: linked cleanly to pos 200 via [0,3] (REF) vs [1,4] (C).
+        // Upstream `NotPhasablePosition` / `AllScoresAreTheSame` (max - min <= 1)
+        // WITHOUT hitting the `< 2 && < 2` stagnation short-circuit:
+        // Position 100: REF=[0,1,2,3], G=[4,5,6,7] (4 reads each -> prev_score = 8).
+        // Position 200: REF=[0,1,4,5], T=[2,3,6,7].
+        //   Both orientations (REF->REF, G->T) and (REF->T, G->REF) have 2 overlapping
+        //   reads on BOTH phases (`>= 2`, so stagnation does NOT trigger!) and both score
+        //   `8 + 4 + 0 = 12` (max - min = 0 <= 1 -> `AllScoresAreTheSame` restarts at 200!).
+        // Position 300: linked cleanly to pos 200 via [0,1,4,5] (REF) vs [2,3,6,7] (C).
         let cands = vec![
-            snp_cand(100, &[0, 1, 2], &[("G", &[3, 4, 5])]),
-            snp_cand(200, &[0, 3, 6], &[("T", &[1, 4, 7])]),
-            snp_cand(300, &[0, 3, 6], &[("C", &[1, 4, 7])]),
+            snp_cand(100, &[0, 1, 2, 3], &[("G", &[4, 5, 6, 7])]),
+            snp_cand(200, &[0, 1, 4, 5], &[("T", &[2, 3, 6, 7])]),
+            snp_cand(300, &[0, 1, 4, 5], &[("C", &[2, 3, 6, 7])]),
         ];
         let read_ids: Vec<usize> = (0..8).collect();
         let mut dp = DirectPhasing::new(DirectPhasingOptions::default());
         let phases = dp.phase_reads(&cands, 8, &read_ids);
 
-        // Pos 200 + 300 form a restarted 2-SNP phase block separating [0,3,6] vs [1,4,7],
-        // while pos 100 becomes an isolated 1-vertex block (phase 0), leaving reads 2 & 5 unphased!
+        // Pos 200 + 300 form a restarted 2-SNP phase block separating [0,1,4,5] vs [2,3,6,7],
+        // while pos 100 becomes an isolated 1-vertex block and is discarded!
         let pv = dp.phased_variants();
         assert_eq!(pv.len(), 2);
         assert_eq!(pv[0].position, 200);
         assert_eq!(pv[1].position, 300);
         assert!(pv[0].is_first_in_block);
-        assert_eq!(phases[2], 0);
-        assert_eq!(phases[5], 0);
-        assert_eq!([phases[0], phases[3], phases[6]], [phases[0]; 3]);
-        assert_eq!([phases[1], phases[4], phases[7]], [3 - phases[0]; 3]);
+        assert_ne!(phases[0], 0);
+        assert_eq!([phases[0], phases[1], phases[4], phases[5]], [phases[0]; 4]);
+        assert_eq!([phases[2], phases[3], phases[6], phases[7]], [3 - phases[0]; 4]);
     }
 
     #[test]

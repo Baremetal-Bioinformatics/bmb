@@ -1910,18 +1910,14 @@ fn phase_contig_partitions(
                 return (r_lo, r_hi, vec![0u8; r_hi - r_lo]);
             }
 
-            // Recompute padding candidates strictly from `core_reads`; inside
-            // `[p_start, p_end)`, every overlapping read is guaranteed to be in
-            // `core_reads`, so slicing `all_phasing_sites` is exact.
-            let left_cands =
-                discover_flank_phasing_sites(&core_reads, buf, refseq, e_start, p_start);
-            let c_lo = all_phasing_sites.partition_point(|c| c.pos < p_start);
-            let c_hi = c_lo + all_phasing_sites[c_lo..].partition_point(|c| c.pos < p_end);
-            let core_cands = &all_phasing_sites[c_lo..c_hi];
-            let right_cands =
-                discover_flank_phasing_sites(&core_reads, buf, refseq, p_end, e_end);
+            // Recompute ALL phasing candidates across `[e_start, e_end)` strictly
+            // from `core_reads` so even a non-core read starting at `p_end` with
+            // a leading soft clip cannot leak depth into `p_end - 1`.
+            let _ = all_phasing_sites;
+            let window_cands =
+                discover_flank_phasing_sites(&core_reads, buf, refseq, e_start, e_end);
 
-            let total_cands = left_cands.len() + core_cands.len() + right_cands.len();
+            let total_cands = window_cands.len();
             if total_cands == 0 || total_cands > DEFAULT_PHASE_MAX_CANDIDATES {
                 return (r_lo, r_hi, vec![0u8; r_hi - r_lo]);
             }
@@ -1955,11 +1951,7 @@ fn phase_contig_partitions(
             let mut cur_gen = 0u32;
             const BASE_STR: [&str; 4] = ["A", "C", "G", "T"];
 
-            for ps in left_cands
-                .iter()
-                .chain(core_cands.iter())
-                .chain(right_cands.iter())
-            {
+            for ps in &window_cands {
                 cur_gen = cur_gen.wrapping_add(1);
                 if cur_gen == 0 {
                     for slot in &mut key_obs {
@@ -1975,17 +1967,14 @@ fn phase_contig_partitions(
                     ov_lo + core_reads[ov_lo..].partition_point(|&ri| buf.reads[ri].pos <= ps.pos);
 
                 if !ps.is_pure_snp {
-                    // Count canonical-key-deduplicated REF support from core reads only
-                    // and pass `ref_total` directly (zero dummy ReadSupport allocations).
-                    let mut canon_ref_total = 0usize;
+                    // Count canonical-key-deduplicated REF support from core reads only,
+                    // resolving conflicting HQ non-ref vs LQ REF observations per canonical
+                    // key (matching the SNP canonical-key HQ-over-LQ preference), and pass
+                    // `ref_total` directly (zero dummy ReadSupport allocations).
                     for ci in ov_lo..ov_hi {
                         let ri = core_reads[ci];
                         let rd = &buf.reads[ri];
                         if rd.end_pos <= ps.pos {
-                            continue;
-                        }
-                        let key_id = core_key_ids[ci];
-                        if key_obs[key_id].0 == cur_gen {
                             continue;
                         }
                         let obs = classify_read_at_site(
@@ -1996,13 +1985,28 @@ fn phase_contig_partitions(
                             refseq,
                             ps.pos,
                         );
-                        if let ReadSiteObs::Base { base, .. } = obs
-                            && base == ref_base
-                        {
-                            key_obs[key_id].0 = cur_gen;
-                            canon_ref_total += 1;
+                        let (slot, is_hq) = match obs {
+                            ReadSiteObs::None => continue,
+                            ReadSiteObs::Base { base, bq } => {
+                                (if base == ref_base { 0u8 } else { 1u8 }, bq >= LR_MIN_BQ)
+                            }
+                            ReadSiteObs::Ins { mean_bq, .. } => {
+                                (1u8, mean_bq >= u32::from(LR_MIN_BQ))
+                            }
+                            ReadSiteObs::Del { .. } | ReadSiteObs::SoftClip => (1u8, true),
+                        };
+                        let key_id = core_key_ids[ci];
+                        if key_obs[key_id].0 != cur_gen {
+                            key_obs[key_id] = (cur_gen, slot, is_hq);
+                            touched_keys.push(key_id);
+                        } else if !key_obs[key_id].2 && is_hq {
+                            key_obs[key_id] = (cur_gen, slot, true);
                         }
                     }
+                    let canon_ref_total = touched_keys
+                        .iter()
+                        .filter(|&&key_id| key_obs[key_id].1 == 0)
+                        .count();
 
                     let ref_span = ps.end_pos.saturating_sub(ps.pos) as usize;
                     let marker_pair: [&str; 2] = if ref_span == 1 {
@@ -2330,9 +2334,10 @@ fn discover_longread_stripe(
     // A deletion of up to `LR_MAX_INDEL_LEN` bp anchored near the end of this
     // stripe (`pos < s_hi`) has `site_end <= pos + 1 + LR_MAX_INDEL_LEN`, so
     // it can overlap a target starting in the next stripe (`< s_hi + LR_MAX_INDEL_LEN`).
-    // When internal DirectPhasing is active with `--targets`, also retain stripes
-    // within `LR_PARTITION_BP + TARGET_READ_PAD_PHASE` of targets so flanking SNPs
-    // in the ±5 kb phasing window are discovered.
+    // When internal DirectPhasing is active with `--targets`, retain stripes within
+    // `[-LR_PARTITION_BP, +LR_PARTITION_BP + LR_MAX_INDEL_LEN]` so any partition that
+    // contains a target-overlapping site (including left-anchored deletions) is kept;
+    // phasing candidates inside each partition are recomputed directly from `core_reads`.
     let cand_lo = if phase_reads {
         s_lo.saturating_sub(LR_PARTITION_BP)
     } else {
@@ -6400,12 +6405,60 @@ mod tests {
             }],
         };
         let mut raw_records: Vec<(i32, Vec<u8>)> = Vec::new();
-        // 4 reads on Hap1 (REF everywhere), spanning 221_500..251_500 (30 kb)
+        // Group A (bridge reads): 4 Hap1 + 4 Hap2 reads spanning 221_500..240_500 (ending BEFORE
+        // 245_000 so they are NOT loaded without `LR_MAX_INDEL_LEN` BED expansion to 220_000!),
+        // carrying linked heterozygous SNPs at 222_000, 226_000, and 238_000.
         for i in 0..4u32 {
             let start = 221_500 + i;
-            let seq = refseq[start as usize..(start + 30_000) as usize].to_vec();
+            let seq = refseq[start as usize..(start + 19_000) as usize].to_vec();
             let quals = vec![60u8; seq.len()];
-            let cig = [30_000u32 << 4];
+            let cig = [19_000u32 << 4];
+            raw_records.push((
+                start as i32,
+                make_raw_bam_record_with_aux(
+                    format!("br_h1_{i}").as_bytes(),
+                    start as i32,
+                    0,
+                    60,
+                    &cig,
+                    &seq,
+                    &quals,
+                    &[],
+                ),
+            ));
+        }
+        for i in 0..4u32 {
+            let start = 221_510 + i;
+            let mut seq = refseq[start as usize..(start + 19_000) as usize].to_vec();
+            seq[(222_000 - start) as usize] = b'T';
+            seq[(226_000 - start) as usize] = b'G';
+            seq[(238_000 - start) as usize] = b'A';
+            let quals = vec![60u8; seq.len()];
+            let cig = [19_000u32 << 4];
+            raw_records.push((
+                start as i32,
+                make_raw_bam_record_with_aux(
+                    format!("br_h2_{i}").as_bytes(),
+                    start as i32,
+                    0,
+                    60,
+                    &cig,
+                    &seq,
+                    &quals,
+                    &[],
+                ),
+            ));
+        }
+        // Group B (deletion reads): 4 Hap1 + 4 Hap2 reads spanning 236_000..251_000 (15 kb),
+        // covering ONLY SNP 238_000 and the 20 bp DEL at 249_990. Without Group A loaded from
+        // [220_000, 245_000), only 1 SNP exists -> 1-vertex block is discarded -> all deletion
+        // reads would get HP=0! With BED expansion, Group A bridges 222k/226k/238k so Group B
+        // is phased into HP=1 / HP=2 identically to an unrestricted whole-contig run.
+        for i in 0..4u32 {
+            let start = 236_000 + i;
+            let seq = refseq[start as usize..(start + 15_000) as usize].to_vec();
+            let quals = vec![60u8; seq.len()];
+            let cig = [15_000u32 << 4];
             raw_records.push((
                 start as i32,
                 make_raw_bam_record_with_aux(
@@ -6420,19 +6473,15 @@ mod tests {
                 ),
             ));
         }
-        // 4 reads on Hap2 (SNPs at 222_000->T, 226_000->G, 238_000->A, and 20 bp DEL anchored at 249_990),
-        // spanning 221_510..251_510 (30 kb ref span -> 29_980 bp read seq)
         for i in 0..4u32 {
-            let start = 221_510 + i;
+            let start = 236_010 + i;
             let left_len = (249_991 - start) as usize;
             let right_ref_start = 249_991 + 20;
-            let right_len = (start as usize + 30_000) - right_ref_start;
+            let right_len = (start as usize + 15_000) - right_ref_start;
             let mut seq = Vec::with_capacity(left_len + right_len);
             seq.extend_from_slice(&refseq[start as usize..249_991]);
-            seq[(222_000 - start) as usize] = b'T';
-            seq[(226_000 - start) as usize] = b'G';
             seq[(238_000 - start) as usize] = b'A';
-            seq.extend_from_slice(&refseq[right_ref_start..start as usize + 30_000]);
+            seq.extend_from_slice(&refseq[right_ref_start..start as usize + 15_000]);
             let quals = vec![60u8; seq.len()];
             let cig = [
                 (left_len as u32) << 4,

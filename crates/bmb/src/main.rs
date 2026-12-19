@@ -589,7 +589,7 @@ enum Somatic {
         #[arg(long, default_value_t = 64)] batch_size: usize,
         #[arg(long)] only_pass: bool,
         /// Disable the WGS Small Model MLP and run Inception-v3 on all candidates.
-        #[arg(long)] no_small_model: bool,
+        #[arg(long, conflicts_with = "wes")] no_small_model: bool,
     },
     /// Call tumour-normal somatic variants (experimental raw VCF port).
     Mutect2 {

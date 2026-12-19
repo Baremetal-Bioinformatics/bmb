@@ -84,7 +84,9 @@ pub const DS_WGS_SM_SNP_GQ_THRESHOLD: f64 = 31.0;
 pub const DS_WGS_SM_INDEL_GQ_THRESHOLD: f64 = 29.0;
 /// Official DeepSomatic 1.10.0 WGS Small Model VAF context window (`-25..=+25` = 51 bp).
 pub const DS_SM_VAF_CONTEXT_WINDOW: usize = 51;
-const DS_SM_PILE_HALO: u32 = 25;
+const DS_SM_PILE_HALO: u32 = (DS_SM_VAF_CONTEXT_WINDOW / 2) as u32;
+const _: () = assert!(DS_SM_VAF_CONTEXT_WINDOW % 2 == 1);
+const _: () = assert!(DS_WGS_SM_FEATS == 43 + DS_SM_VAF_CONTEXT_WINDOW);
 /// DeepVariant/DeepSomatic `partition_size` (1000 bp tile boundary for VAF context).
 const DS_PARTITION_BP: u32 = 1000;
 
@@ -606,8 +608,17 @@ fn merge_intervals(ivs: &mut Vec<(u32, u32)>) {
 
 #[inline]
 fn intervals_contain_pos(ivs: &[(u32, u32)], pos: u32) -> bool {
+    intervals_find_pos(ivs, pos).is_some()
+}
+
+#[inline]
+fn intervals_find_pos(ivs: &[(u32, u32)], pos: u32) -> Option<(u32, u32)> {
     let idx = ivs.partition_point(|&(_, e)| e <= pos);
-    idx < ivs.len() && ivs[idx].0 <= pos
+    if idx < ivs.len() && ivs[idx].0 <= pos {
+        Some(ivs[idx])
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -1237,23 +1248,23 @@ fn joint_realign_contig(
 
 // ---------------- DeepSomatic candidate discovery & normal non-target filter ----------------
 
-/// Compact tally of low-BQ (`< 10`) observations of one base, saturating at 255 reads.
+/// Compact tally of low-BQ (`< 10`) observations of one base, saturating at `u16::MAX` reads.
 #[derive(Debug, Clone, Copy, Default)]
 struct SomaticLoStat {
-    cnt: u8,
-    rev: u8,
-    sum_mq: u16,
-    sum_bq: u16,
+    cnt: u16,
+    rev: u16,
+    sum_mq: u32,
+    sum_bq: u32,
 }
 
 impl SomaticLoStat {
     #[inline]
     fn add(&mut self, mq: u8, bq: u8, is_rev: u8) {
-        if self.cnt < u8::MAX {
+        if self.cnt < u16::MAX {
             self.cnt += 1;
-            self.rev += is_rev;
-            self.sum_mq += u16::from(mq);
-            self.sum_bq += u16::from(bq);
+            self.rev += u16::from(is_rev);
+            self.sum_mq += u32::from(mq);
+            self.sum_bq += u32::from(bq);
         }
     }
 }
@@ -1261,10 +1272,10 @@ impl SomaticLoStat {
 #[inline]
 fn base_stat_plus_lo(hq: &BaseStat, lo: &SomaticLoStat) -> BaseStat {
     BaseStat {
-        cnt: hq.cnt.saturating_add(u16::from(lo.cnt)),
-        sum_rev: hq.sum_rev.saturating_add(u16::from(lo.rev)),
-        sum_mq: hq.sum_mq + u32::from(lo.sum_mq),
-        sum_bq: hq.sum_bq + u32::from(lo.sum_bq),
+        cnt: hq.cnt.saturating_add(lo.cnt),
+        sum_rev: hq.sum_rev.saturating_add(lo.rev),
+        sum_mq: hq.sum_mq + lo.sum_mq,
+        sum_bq: hq.sum_bq + lo.sum_bq,
     }
 }
 
@@ -1322,8 +1333,14 @@ fn somatic_context_vaf(is_cand: bool, hq_ref: u32, all_ref: u32, nonref_all: u32
 #[derive(Debug, Clone, Copy, Default)]
 struct SomaticPosTally {
     dp_hq: u16,
-    nonref_all: u16,
     b: [BaseStat; 4],
+}
+
+/// Optional per-position Small Model tally (allocated only when `extract_sm_feats == true`,
+/// keeping `--wes` and `--no-small-model` free of extra allocations and per-base work).
+#[derive(Debug, Clone, Copy, Default)]
+struct SomaticSmPosTally {
+    nonref_all: u16,
     lo: [SomaticLoStat; 4],
 }
 
@@ -1333,6 +1350,30 @@ struct SomaticIndelKey {
     len: i16,
     anchor: u8,
     seq: Vec<u8>,
+}
+
+/// Compute upstream `variant_utils.{is_snp, variant_is_insertion, variant_is_deletion}`
+/// plus `insertion_length` and `deletion_length` directly from the canonical VCF `site_ref`
+/// and selected `vcf_alt` strings for a Small Model example.
+#[inline]
+fn somatic_variant_predicates(site_ref: &[u8], sel_alts: &[&[u8]]) -> (bool, bool, bool, i32, i32) {
+    let ref_len = site_ref.len();
+    let is_snp = ref_len == 1 && !sel_alts.is_empty() && sel_alts.iter().all(|a| a.len() == 1);
+    let is_ins = !sel_alts.is_empty() && sel_alts.iter().all(|a| a.len() > ref_len);
+    let is_del = !sel_alts.is_empty() && sel_alts.iter().all(|a| a.len() < ref_len);
+    let ins_len = sel_alts
+        .iter()
+        .map(|a| a.len() as i32 - ref_len as i32)
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    let del_len = sel_alts
+        .iter()
+        .map(|a| ref_len as i32 - a.len() as i32)
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    (is_snp, is_ins, is_del, ins_len, del_len)
 }
 
 fn read_lookback_for(reads: &[CompactRead]) -> u32 {
@@ -1351,10 +1392,13 @@ struct NormalSiteTally {
     snp_all: [BaseStat; 4],
     indel_hq: Vec<u16>,
     indel_all: Vec<BaseStat>,
+    /// All HQ normal indels observed at `pos` (populated only when `collect_sm_stats == true`)
+    /// so we can evaluate upstream `normal.variant_caller.get_candidate_positions()` accurately.
+    all_indels_hq: Vec<(SomaticIndelKey, u16)>,
 }
 
-/// Tally normal HQ (`BQ >= 10`) and all-reads (`MQ >= 5`, including `BQ < 10`) allele
-/// depth and read stats for candidate SNP/indel alleles at `pos`.
+/// Tally normal HQ (`BQ >= 10`) and, when `collect_sm_stats` is true, all-reads
+/// (`MQ >= 5`, including `BQ < 10`) allele depth and read stats at `pos`.
 #[allow(clippy::too_many_arguments)]
 fn tally_normal_at_site(
     pos: u32,
@@ -1365,13 +1409,19 @@ fn tally_normal_at_site(
     cig_pool: &[u32],
     refseq: &[u8],
     normal_lookback: u32,
+    collect_sm_stats: bool,
 ) -> NormalSiteTally {
     let mut dp_hq = 0u16;
     let mut nonref_all = 0u16;
     let mut snp_hq = [0u16; 4];
     let mut snp_all = [BaseStat::default(); 4];
     let mut indel_hq = vec![0u16; cand_alts.len()];
-    let mut indel_all = vec![BaseStat::default(); cand_alts.len()];
+    let mut indel_all = if collect_sm_stats {
+        vec![BaseStat::default(); cand_alts.len()]
+    } else {
+        Vec::new()
+    };
+    let mut all_indels_hq: Vec<(SomaticIndelKey, u16)> = Vec::new();
     if normal_reads.is_empty() {
         return NormalSiteTally {
             dp_hq,
@@ -1380,6 +1430,7 @@ fn tally_normal_at_site(
             snp_all,
             indel_hq,
             indel_all,
+            all_indels_hq,
         };
     }
     let q_lo = pos.saturating_sub(normal_lookback);
@@ -1414,10 +1465,12 @@ fn tally_normal_at_site(
                         let v = pslice[qpos + (pos - rpos) as usize];
                         if v != 0x3F {
                             let (bi, bq) = (v >> 6, v & 0x3F);
-                            if bi != rbi {
-                                nonref_all = nonref_all.saturating_add(1);
+                            if collect_sm_stats {
+                                if bi != rbi {
+                                    nonref_all = nonref_all.saturating_add(1);
+                                }
+                                snp_all[usize::from(bi)].add(rd.mq, u32::from(bq), rd.is_rev);
                             }
-                            snp_all[usize::from(bi)].add(rd.mq, u32::from(bq), rd.is_rev);
                             if bq >= 10 {
                                 dp_hq = dp_hq.saturating_add(1);
                                 snp_hq[usize::from(bi)] =
@@ -1436,9 +1489,33 @@ fn tally_normal_at_site(
                         let bsum: u32 = s.iter().map(|&v| u32::from(unpack_bq(v))).sum();
                         let mean_bq = bsum / (len as u32);
                         let hq = mean_bq >= 10;
-                        nonref_all = nonref_all.saturating_add(1);
+                        if collect_sm_stats {
+                            nonref_all = nonref_all.saturating_add(1);
+                        }
                         if hq {
                             dp_hq = dp_hq.saturating_add(1);
+                            if collect_sm_stats {
+                                let ins_len = len as i16;
+                                if let Some(entry) = all_indels_hq.iter_mut().find(|(k, _)| {
+                                    k.len == ins_len
+                                        && k.anchor == anchor_b
+                                        && s.iter()
+                                            .zip(&k.seq)
+                                            .all(|(&v, &b)| unpack_base_ascii(v) == b)
+                                }) {
+                                    entry.1 = entry.1.saturating_add(1);
+                                } else {
+                                    all_indels_hq.push((
+                                        SomaticIndelKey {
+                                            pos,
+                                            len: ins_len,
+                                            anchor: anchor_b,
+                                            seq: s.iter().map(|&v| unpack_base_ascii(v)).collect(),
+                                        },
+                                        1,
+                                    ));
+                                }
+                            }
                         }
                         for (ai, al) in cand_alts.iter().enumerate() {
                             if al.kind == 1
@@ -1448,7 +1525,9 @@ fn tally_normal_at_site(
                                     .zip(&al.ins_seq)
                                     .all(|(&v, &b)| unpack_base_ascii(v) == b)
                             {
-                                indel_all[ai].add(rd.mq, mean_bq, rd.is_rev);
+                                if collect_sm_stats {
+                                    indel_all[ai].add(rd.mq, mean_bq, rd.is_rev);
+                                }
                                 if hq {
                                     indel_hq[ai] = indel_hq[ai].saturating_add(1);
                                 }
@@ -1462,14 +1541,35 @@ fn tally_normal_at_site(
                         && let Some(anchor_b) = indel_allele_anchor(pslice, qpos, rpos, cw, refseq)
                     {
                         let bq_l = u32::from(unpack_bq(pslice[qpos.saturating_sub(1)]));
-                        nonref_all = nonref_all.saturating_add(1);
+                        if collect_sm_stats {
+                            nonref_all = nonref_all.saturating_add(1);
+                            let del_len = -(len as i16);
+                            if let Some(entry) = all_indels_hq
+                                .iter_mut()
+                                .find(|(k, _)| k.len == del_len && k.anchor == anchor_b)
+                            {
+                                entry.1 = entry.1.saturating_add(1);
+                            } else {
+                                all_indels_hq.push((
+                                    SomaticIndelKey {
+                                        pos,
+                                        len: del_len,
+                                        anchor: anchor_b,
+                                        seq: Vec::new(),
+                                    },
+                                    1,
+                                ));
+                            }
+                        }
                         dp_hq = dp_hq.saturating_add(1);
                         for (ai, al) in cand_alts.iter().enumerate() {
                             if al.kind == 2
                                 && (-al.indel_len) as usize == len
                                 && al.anchor == anchor_b
                             {
-                                indel_all[ai].add(rd.mq, bq_l, rd.is_rev);
+                                if collect_sm_stats {
+                                    indel_all[ai].add(rd.mq, bq_l, rd.is_rev);
+                                }
                                 indel_hq[ai] = indel_hq[ai].saturating_add(1);
                             }
                         }
@@ -1480,7 +1580,9 @@ fn tally_normal_at_site(
                     if rpos == pos + 1
                         && indel_allele_anchor(pslice, qpos, rpos, cw, refseq).is_some()
                     {
-                        nonref_all = nonref_all.saturating_add(1);
+                        if collect_sm_stats {
+                            nonref_all = nonref_all.saturating_add(1);
+                        }
                         let bsum: u32 = pslice[qpos..qpos + len]
                             .iter()
                             .map(|&v| u32::from(unpack_bq(v)))
@@ -1503,6 +1605,7 @@ fn tally_normal_at_site(
         snp_all,
         indel_hq,
         indel_all,
+        all_indels_hq,
     }
 }
 
@@ -1554,6 +1657,11 @@ fn discover_somatic_stripe(
 
     let h_len = (h_hi - h_lo) as usize;
     let mut pile = vec![SomaticPosTally::default(); h_len];
+    let mut sm_pile: Vec<SomaticSmPosTally> = if extract_sm_feats {
+        vec![SomaticSmPosTally::default(); h_len]
+    } else {
+        Vec::new()
+    };
     let ref2: Vec<u8> = refseq[h_lo as usize..h_hi as usize]
         .iter()
         .map(|&b| base_to_2bit(b))
@@ -1592,23 +1700,40 @@ fn discover_somatic_stripe(
                         let p0 = (rpos as usize + i0) - h_lo as usize;
                         let n = i1 - i0;
                         let (mq, rev) = (rd.mq, rd.is_rev);
-                        for ((&v, &ref_bi), pp) in pslice[qpos + i0..qpos + i1]
-                            .iter()
-                            .zip(&ref2[p0..p0 + n])
-                            .zip(&mut pile[p0..p0 + n])
-                        {
-                            if v == 0x3F {
-                                continue;
+                        if extract_sm_feats {
+                            for (((&v, &ref_bi), pp), smp) in pslice[qpos + i0..qpos + i1]
+                                .iter()
+                                .zip(&ref2[p0..p0 + n])
+                                .zip(&mut pile[p0..p0 + n])
+                                .zip(&mut sm_pile[p0..p0 + n])
+                            {
+                                if v == 0x3F {
+                                    continue;
+                                }
+                                let (bi, bq) = (v >> 6, v & 0x3F);
+                                if bi != ref_bi {
+                                    smp.nonref_all = smp.nonref_all.saturating_add(1);
+                                }
+                                if bq >= 10 {
+                                    pp.dp_hq = pp.dp_hq.saturating_add(1);
+                                    pp.b[usize::from(bi)].add(mq, u32::from(bq), rev);
+                                } else {
+                                    smp.lo[usize::from(bi)].add(mq, bq, rev);
+                                }
                             }
-                            let (bi, bq) = (v >> 6, v & 0x3F);
-                            if bi != ref_bi {
-                                pp.nonref_all = pp.nonref_all.saturating_add(1);
-                            }
-                            if bq >= 10 {
-                                pp.dp_hq = pp.dp_hq.saturating_add(1);
-                                pp.b[usize::from(bi)].add(mq, u32::from(bq), rev);
-                            } else {
-                                pp.lo[usize::from(bi)].add(mq, bq, rev);
+                        } else {
+                            for (&v, pp) in pslice[qpos + i0..qpos + i1]
+                                .iter()
+                                .zip(&mut pile[p0..p0 + n])
+                            {
+                                if v == 0x3F {
+                                    continue;
+                                }
+                                let (bi, bq) = (v >> 6, v & 0x3F);
+                                if bq >= 10 {
+                                    pp.dp_hq = pp.dp_hq.saturating_add(1);
+                                    pp.b[usize::from(bi)].add(mq, u32::from(bq), rev);
+                                }
                             }
                         }
                     }
@@ -1623,22 +1748,29 @@ fn discover_somatic_stripe(
                             let bsum: u32 = s.iter().map(|&v| u32::from(unpack_bq(v))).sum();
                             let mean_bq = bsum / (len as u32);
                             let hq = mean_bq >= 10;
-                            let pp = &mut pile[(anchor - h_lo) as usize];
-                            pp.nonref_all = pp.nonref_all.saturating_add(1);
-                            if hq {
-                                pp.dp_hq = pp.dp_hq.saturating_add(1);
+                            let idx = (anchor - h_lo) as usize;
+                            if extract_sm_feats {
+                                sm_pile[idx].nonref_all =
+                                    sm_pile[idx].nonref_all.saturating_add(1);
                             }
-                            let ik = SomaticIndelKey {
-                                pos: anchor,
-                                len: len as i16,
-                                anchor: anchor_b,
-                                seq: s.iter().map(|&v| unpack_base_ascii(v)).collect(),
-                            };
-                            let e = ind_map.entry(ik).or_default();
                             if hq {
-                                e[0].add(rd.mq, mean_bq, rd.is_rev);
+                                pile[idx].dp_hq = pile[idx].dp_hq.saturating_add(1);
                             }
-                            e[1].add(rd.mq, mean_bq, rd.is_rev);
+                            if hq || extract_sm_feats {
+                                let ik = SomaticIndelKey {
+                                    pos: anchor,
+                                    len: len as i16,
+                                    anchor: anchor_b,
+                                    seq: s.iter().map(|&v| unpack_base_ascii(v)).collect(),
+                                };
+                                let e = ind_map.entry(ik).or_default();
+                                if hq {
+                                    e[0].add(rd.mq, mean_bq, rd.is_rev);
+                                }
+                                if extract_sm_feats {
+                                    e[1].add(rd.mq, mean_bq, rd.is_rev);
+                                }
+                            }
                         }
                     }
                     qpos += len;
@@ -1648,9 +1780,12 @@ fn discover_somatic_stripe(
                         let anchor = rpos - 1;
                         if anchor >= h_lo && anchor < h_hi {
                             let bq_l = u32::from(unpack_bq(pslice[qpos.saturating_sub(1)]));
-                            let pp = &mut pile[(anchor - h_lo) as usize];
-                            pp.nonref_all = pp.nonref_all.saturating_add(1);
-                            pp.dp_hq = pp.dp_hq.saturating_add(1);
+                            let idx = (anchor - h_lo) as usize;
+                            if extract_sm_feats {
+                                sm_pile[idx].nonref_all =
+                                    sm_pile[idx].nonref_all.saturating_add(1);
+                            }
+                            pile[idx].dp_hq = pile[idx].dp_hq.saturating_add(1);
                             let ik = SomaticIndelKey {
                                 pos: anchor,
                                 len: -(len as i16),
@@ -1659,7 +1794,9 @@ fn discover_somatic_stripe(
                             };
                             let e = ind_map.entry(ik).or_default();
                             e[0].add(rd.mq, bq_l, rd.is_rev);
-                            e[1].add(rd.mq, bq_l, rd.is_rev);
+                            if extract_sm_feats {
+                                e[1].add(rd.mq, bq_l, rd.is_rev);
+                            }
                         }
                     }
                     rpos += len as u32;
@@ -1672,10 +1809,13 @@ fn discover_somatic_stripe(
                                 .iter()
                                 .map(|&v| u32::from(unpack_bq(v)))
                                 .sum();
-                            let pp = &mut pile[(anchor - h_lo) as usize];
-                            pp.nonref_all = pp.nonref_all.saturating_add(1);
+                            let idx = (anchor - h_lo) as usize;
+                            if extract_sm_feats {
+                                sm_pile[idx].nonref_all =
+                                    sm_pile[idx].nonref_all.saturating_add(1);
+                            }
                             if bsum / (len as u32) >= 10 {
-                                pp.dp_hq = pp.dp_hq.saturating_add(1);
+                                pile[idx].dp_hq = pile[idx].dp_hq.saturating_add(1);
                             }
                         }
                     }
@@ -1688,9 +1828,17 @@ fn discover_somatic_stripe(
     }
 
     let mut indels_at: HashMap<u32, Vec<(SomaticIndelKey, [BaseStat; 2])>> = HashMap::new();
+    let mut tumor_ind_hq: HashMap<SomaticIndelKey, u16> = if extract_sm_feats {
+        HashMap::with_capacity(ind_map.len())
+    } else {
+        HashMap::new()
+    };
     let mut has_ind = vec![false; h_len];
     for (k, st) in ind_map {
         let dp = pile[(k.pos - h_lo) as usize].dp_hq;
+        if extract_sm_feats && st[0].cnt > 0 {
+            tumor_ind_hq.insert(k.clone(), st[0].cnt);
+        }
         if st[0].cnt >= DS_MIN_COUNT_INDELS
             && dp > 0
             && (f64::from(st[0].cnt) / f64::from(dp)) >= DS_MIN_FRACTION_INDELS
@@ -1700,11 +1848,75 @@ fn discover_somatic_stripe(
         }
     }
 
-    // Mark tumor candidate positions across the halo so Small Model `context_vaf`
-    // matches upstream `track_ref_reads` semantics (including `offset == 0`).
-    let is_cand_pos: Vec<bool> = if extract_sm_feats {
-        let mut flags = vec![false; h_len];
-        for (idx, pp) in pile.iter().enumerate() {
+    let build_tumor_cand_alts = |pos: u32, idx: usize, rbi: u8| -> Vec<AltAllele> {
+        let pp = &pile[idx];
+        let mut cand_alts: Vec<AltAllele> = Vec::new();
+        for b in 0..4u8 {
+            if b == rbi {
+                continue;
+            }
+            let bs = pp.b[usize::from(b)];
+            if bs.cnt >= DS_MIN_COUNT_SNPS
+                && (f64::from(bs.cnt) / f64::from(pp.dp_hq)) >= DS_MIN_FRACTION_SNPS
+            {
+                let stat_all = if extract_sm_feats {
+                    base_stat_plus_lo(&bs, &sm_pile[idx].lo[usize::from(b)])
+                } else {
+                    bs
+                };
+                cand_alts.push(AltAllele {
+                    kind: 0,
+                    snp_base: bit2_to_ascii(b),
+                    indel_len: 0,
+                    anchor: 0,
+                    ins_seq: Vec::new(),
+                    vcf_alt: Vec::new(),
+                    stat: bs,
+                    stat_all,
+                });
+            }
+        }
+        if let Some(ivec) = indels_at.get(&pos).filter(|_| has_ind[idx]) {
+            for (ik, st) in ivec {
+                let (kind, ins_seq) = if ik.len > 0 {
+                    (1u8, ik.seq.clone())
+                } else {
+                    (2u8, Vec::new())
+                };
+                cand_alts.push(AltAllele {
+                    kind,
+                    snp_base: 0,
+                    indel_len: ik.len,
+                    anchor: ik.anchor,
+                    ins_seq,
+                    vcf_alt: Vec::new(),
+                    stat: st[0],
+                    stat_all: st[1],
+                });
+            }
+        }
+        cand_alts
+    };
+
+    // Upstream `make_examples_core.py:2880-2932` computes tumor candidate positions
+    // AFTER non-target (normal) exclusion (`AlleleFilter`) before `track_ref_reads`.
+    // Evaluating each halo candidate once also populates `cached_sites` for `s_lo..s_hi`
+    // so `tally_normal_at_site` is never called twice for the same position.
+    let mut is_cand_pos: Vec<bool> = if extract_sm_feats {
+        vec![false; h_len]
+    } else {
+        Vec::new()
+    };
+    let mut cached_sites: Vec<(u32, u8, Vec<AltAllele>, NormalSiteTally)> = Vec::new();
+    if extract_sm_feats {
+        for idx in 0..h_len {
+            let pos = h_lo + idx as u32;
+            if let Some(ivs) = targets
+                && !intervals_contain_pos(ivs, pos)
+            {
+                continue;
+            }
+            let pp = &pile[idx];
             if pp.dp_hq < DS_MIN_COUNT_SNPS.min(DS_MIN_COUNT_INDELS) {
                 continue;
             }
@@ -1712,20 +1924,53 @@ fn discover_somatic_stripe(
             if rbi >= 4 {
                 continue;
             }
-            let snp_ok = (0..4u8).any(|b| {
-                b != rbi
-                    && pp.b[usize::from(b)].cnt >= DS_MIN_COUNT_SNPS
-                    && (f64::from(pp.b[usize::from(b)].cnt) / f64::from(pp.dp_hq))
-                        >= DS_MIN_FRACTION_SNPS
+            if !has_ind[idx]
+                && !(0..4).any(|b| b != rbi && pp.b[usize::from(b)].cnt >= DS_MIN_COUNT_SNPS)
+            {
+                continue;
+            }
+            let cand_alts = build_tumor_cand_alts(pos, idx, rbi);
+            if cand_alts.is_empty() {
+                continue;
+            }
+            let in_stripe = pos >= s_lo && pos < s_hi;
+            let norm = tally_normal_at_site(
+                pos,
+                rbi,
+                &cand_alts,
+                normal_reads,
+                packed_pool,
+                cig_pool,
+                refseq,
+                normal_lookback,
+                in_stripe,
+            );
+            let survives_normal = cand_alts.iter().enumerate().any(|(ai, al)| {
+                let norm_alt_cnt = if al.kind == 0 {
+                    norm.snp_hq[usize::from(base_to_2bit(al.snp_base))]
+                } else {
+                    norm.indel_hq[ai]
+                };
+                if norm.dp_hq >= 1 {
+                    let norm_vaf = f64::from(norm_alt_cnt) / f64::from(norm.dp_hq);
+                    let max_frac = if al.kind == 0 {
+                        DS_MAX_FRACTION_NON_TARGET_SNPS
+                    } else {
+                        DS_MAX_FRACTION_NON_TARGET_INDELS
+                    };
+                    norm_vaf <= max_frac
+                } else {
+                    true
+                }
             });
-            if snp_ok || has_ind[idx] {
-                flags[idx] = true;
+            if survives_normal {
+                is_cand_pos[idx] = true;
+                if in_stripe {
+                    cached_sites.push((pos, rbi, cand_alts, norm));
+                }
             }
         }
-        flags
-    } else {
-        Vec::new()
-    };
+    }
 
     let mut sites: Vec<Site> = Vec::new();
     let mut examples: Vec<Example> = Vec::new();
@@ -1771,23 +2016,31 @@ fn discover_somatic_stripe(
         feats.push(del_len as f32);
         feats.push(if is_multi { 1.0 } else { 0.0 });
         feats.push(if is_multi_alts { 1.0 } else { 0.0 });
-        // 43..94: 51 tumor VAF-context features (-25..=+25 within 1000 bp partition tile)
-        let tile = pos / DS_PARTITION_BP;
-        for delta in -25i64..=25i64 {
+        // 43..94: 51 tumor VAF-context features (-half..=+half within 1000 bp partition tile,
+        // anchored at the containing target interval start when `--targets` is supplied).
+        let (iv_lo, iv_hi) = targets
+            .and_then(|ivs| intervals_find_pos(ivs, pos))
+            .unwrap_or((0, clen));
+        let bound_lo = i64::from(iv_lo.max(h_lo));
+        let bound_hi = i64::from(iv_hi.min(h_hi));
+        let tile = (pos - iv_lo) / DS_PARTITION_BP;
+        let half = i64::from(DS_SM_PILE_HALO);
+        for delta in -half..=half {
             let p2 = i64::from(pos) + delta;
             let mut cv = 0u32;
-            if p2 >= i64::from(h_lo)
-                && p2 < i64::from(h_hi)
-                && (p2 as u32) / DS_PARTITION_BP == tile
+            if p2 >= bound_lo
+                && p2 < bound_hi
+                && ((p2 as u32) - iv_lo) / DS_PARTITION_BP == tile
             {
                 let idx2 = (p2 - i64::from(h_lo)) as usize;
                 let pp2 = &pile[idx2];
+                let smp2 = &sm_pile[idx2];
                 let rbi2 = ref2[idx2];
                 let (hq_ref, all_ref) = if rbi2 < 4 {
                     let r = usize::from(rbi2);
                     (
                         u32::from(pp2.b[r].cnt),
-                        u32::from(pp2.b[r].cnt) + u32::from(pp2.lo[r].cnt),
+                        u32::from(pp2.b[r].cnt) + u32::from(smp2.lo[r].cnt),
                     )
                 } else {
                     (0, 0)
@@ -1796,97 +2049,38 @@ fn discover_somatic_stripe(
                     is_cand_pos[idx2],
                     hq_ref,
                     all_ref,
-                    u32::from(pp2.nonref_all),
+                    u32::from(smp2.nonref_all),
                 );
             }
             feats.push(cv as f32);
         }
     };
 
-    for pos in s_lo..s_hi {
-        if let Some(ivs) = targets
-            && !intervals_contain_pos(ivs, pos)
-        {
-            continue;
-        }
+    let mut process_site = |pos: u32, rbi: u8, cand_alts: Vec<AltAllele>, norm: NormalSiteTally| {
         let idx = (pos - h_lo) as usize;
         let pp = &pile[idx];
-        if pp.dp_hq < DS_MIN_COUNT_SNPS.min(DS_MIN_COUNT_INDELS) {
-            continue;
-        }
-        let rbi = ref2[idx];
-        if rbi >= 4 {
-            continue;
-        }
-        if !has_ind[idx] && !(0..4).any(|b| b != rbi && pp.b[usize::from(b)].cnt >= DS_MIN_COUNT_SNPS) {
-            continue;
-        }
-
-        let mut cand_alts: Vec<AltAllele> = Vec::new();
-        for b in 0..4u8 {
-            if b == rbi {
-                continue;
-            }
-            let bs = pp.b[usize::from(b)];
-            if bs.cnt >= DS_MIN_COUNT_SNPS
-                && (f64::from(bs.cnt) / f64::from(pp.dp_hq)) >= DS_MIN_FRACTION_SNPS
-            {
-                cand_alts.push(AltAllele {
-                    kind: 0,
-                    snp_base: bit2_to_ascii(b),
-                    indel_len: 0,
-                    anchor: 0,
-                    ins_seq: Vec::new(),
-                    vcf_alt: Vec::new(),
-                    stat: bs,
-                    stat_all: base_stat_plus_lo(&bs, &pp.lo[usize::from(b)]),
-                });
-            }
-        }
-        if let Some(ivec) = indels_at.get(&pos).filter(|_| has_ind[idx]) {
-            for (ik, st) in ivec {
-                let (kind, ins_seq) = if ik.len > 0 {
-                    (1u8, ik.seq.clone())
-                } else {
-                    (2u8, Vec::new())
-                };
-                cand_alts.push(AltAllele {
-                    kind,
-                    snp_base: 0,
-                    indel_len: ik.len,
-                    anchor: ik.anchor,
-                    ins_seq,
-                    vcf_alt: Vec::new(),
-                    stat: st[0],
-                    stat_all: st[1],
-                });
-            }
-        }
-        if cand_alts.is_empty() {
-            continue;
-        }
-
-        // Apply DeepSomatic non-target (normal) filter:
-        // drop any allele where normal DP >= 1 and normal VAF > 0.5
-        // (matches upstream `variant_calling_multisample.cc::AlleleFilter`).
-        let norm = tally_normal_at_site(
-            pos,
-            rbi,
-            &cand_alts,
-            normal_reads,
-            packed_pool,
-            cig_pool,
-            refseq,
-            normal_lookback,
-        );
         let norm_ref_cnt = norm.snp_hq[usize::from(rbi)];
         let mut kept_pairs: Vec<(AltAllele, u16, BaseStat)> = Vec::with_capacity(cand_alts.len());
         for (ai, al) in cand_alts.into_iter().enumerate() {
             let (norm_alt_cnt, norm_alt_all) = if al.kind == 0 {
                 let bi = usize::from(base_to_2bit(al.snp_base));
-                (norm.snp_hq[bi], norm.snp_all[bi])
+                (
+                    norm.snp_hq[bi],
+                    if extract_sm_feats {
+                        norm.snp_all[bi]
+                    } else {
+                        BaseStat::default()
+                    },
+                )
             } else {
-                (norm.indel_hq[ai], norm.indel_all[ai])
+                (
+                    norm.indel_hq[ai],
+                    if extract_sm_feats {
+                        norm.indel_all[ai]
+                    } else {
+                        BaseStat::default()
+                    },
+                )
             };
             if norm.dp_hq >= 1 {
                 let norm_vaf = f64::from(norm_alt_cnt) / f64::from(norm.dp_hq);
@@ -1902,7 +2096,7 @@ fn discover_somatic_stripe(
             kept_pairs.push((al, norm_alt_cnt, norm_alt_all));
         }
         if kept_pairs.is_empty() {
-            continue;
+            return;
         }
 
         // If >8 alts pass, retain the top 8 by tumor support count first, then
@@ -1929,7 +2123,7 @@ fn discover_somatic_stripe(
             .max()
             .unwrap_or(0);
         if (pos as usize) + 1 + max_del > clen as usize {
-            continue;
+            return;
         }
         let site_ref = refseq[pos as usize..pos as usize + 1 + max_del].to_vec();
         let suffix = &site_ref[1..];
@@ -1961,32 +2155,71 @@ fn discover_somatic_stripe(
 
         let mut alts: Vec<AltAllele> = Vec::with_capacity(kept_pairs.len());
         let mut norm_alt_cnts: Vec<u16> = Vec::with_capacity(kept_pairs.len());
-        let mut norm_alt_all_stats: Vec<BaseStat> = Vec::with_capacity(kept_pairs.len());
+        let mut norm_alt_all_stats: Vec<BaseStat> = if extract_sm_feats {
+            Vec::with_capacity(kept_pairs.len())
+        } else {
+            Vec::new()
+        };
         for (al, nc, ns) in kept_pairs {
             alts.push(al);
             norm_alt_cnts.push(nc);
-            norm_alt_all_stats.push(ns);
+            if extract_sm_feats {
+                norm_alt_all_stats.push(ns);
+            }
         }
 
-        let tumor_ref_all = base_stat_plus_lo(&pp.b[usize::from(rbi)], &pp.lo[usize::from(rbi)]);
-        let norm_ref_all = norm.snp_all[usize::from(rbi)];
-        let combined_tot_dp = u32::from(norm_ref_all.cnt)
-            + u32::from(norm.nonref_all)
-            + u32::from(tumor_ref_all.cnt)
-            + u32::from(pp.nonref_all);
+        // Per-sample `track_ref_reads` (upstream `make_examples_core.py:2880-2932`,
+        // `allelecounter.cc:503-513`, `variant_calling_multisample.cc:956-1004`):
+        // Tumor tracks ref reads at every tumor candidate site; Normal tracks ref
+        // reads at `pos` ONLY if `pos` is also a Normal candidate position (normal
+        // has a non-ref allele passing count/fraction thresholds and not exceeding
+        // `0.5` fraction in the non-target Tumor sample).
+        let (tumor_ref_all, norm_ref_all, combined_tot_dp) = if extract_sm_feats {
+            let smp = &sm_pile[idx];
+            let t_ref = base_stat_plus_lo(&pp.b[usize::from(rbi)], &smp.lo[usize::from(rbi)]);
+            let norm_is_cand = norm.dp_hq >= DS_MIN_COUNT_SNPS.min(DS_MIN_COUNT_INDELS)
+                && ((0..4u8).any(|b| {
+                    b != rbi
+                        && norm.snp_hq[usize::from(b)] >= DS_MIN_COUNT_SNPS
+                        && (f64::from(norm.snp_hq[usize::from(b)]) / f64::from(norm.dp_hq))
+                            >= DS_MIN_FRACTION_SNPS
+                        && !(pp.dp_hq >= 1
+                            && (f64::from(pp.b[usize::from(b)].cnt) / f64::from(pp.dp_hq))
+                                > DS_MAX_FRACTION_NON_TARGET_SNPS)
+                }) || norm.all_indels_hq.iter().any(|(nk, ncnt)| {
+                    *ncnt >= DS_MIN_COUNT_INDELS
+                        && (f64::from(*ncnt) / f64::from(norm.dp_hq)) >= DS_MIN_FRACTION_INDELS
+                        && !(pp.dp_hq >= 1
+                            && (f64::from(tumor_ind_hq.get(nk).copied().unwrap_or(0))
+                                / f64::from(pp.dp_hq))
+                                > DS_MAX_FRACTION_NON_TARGET_INDELS)
+                }));
+            let n_ref = if norm_is_cand {
+                norm.snp_all[usize::from(rbi)]
+            } else {
+                BaseStat::default()
+            };
+            let tot = u32::from(n_ref.cnt)
+                + u32::from(norm.nonref_all)
+                + u32::from(t_ref.cnt)
+                + u32::from(smp.nonref_all);
+            (t_ref, n_ref, tot)
+        } else {
+            (BaseStat::default(), BaseStat::default(), 0)
+        };
 
         let sidx = sites.len();
         let ex_start = examples.len();
         let k_alts = alts.len();
         let is_multi = k_alts > 1;
-        let ins_len = |a: &AltAllele| if a.kind == 1 { i32::from(a.indel_len) } else { 0 };
-        let del_len = |a: &AltAllele| if a.kind == 2 { i32::from(-a.indel_len) } else { 0 };
         for (i, al) in alts.iter().enumerate() {
+            let (is_snp, is_ins, is_del, ins_l, del_l) =
+                somatic_variant_predicates(&site_ref, &[al.vcf_alt.as_slice()]);
             examples.push(Example {
                 site_idx: sidx,
                 a1: i,
                 a2: -1,
-                is_snp_only: al.kind == 0,
+                is_snp_only: is_snp,
                 p: [0.0; 3],
                 resolved_sm: false,
             });
@@ -1999,11 +2232,11 @@ fn discover_somatic_stripe(
                     &tumor_ref_all,
                     &al.stat_all,
                     combined_tot_dp,
-                    al.kind == 0,
-                    al.kind == 1,
-                    al.kind == 2,
-                    ins_len(al),
-                    del_len(al),
+                    is_snp,
+                    is_ins,
+                    is_del,
+                    ins_l,
+                    del_l,
                     is_multi,
                     false,
                 );
@@ -2012,11 +2245,15 @@ fn discover_somatic_stripe(
         for i in 0..k_alts {
             for j in i + 1..k_alts {
                 let (a1, a2) = (&alts[i], &alts[j]);
+                let (is_snp, is_ins, is_del, ins_l, del_l) = somatic_variant_predicates(
+                    &site_ref,
+                    &[a1.vcf_alt.as_slice(), a2.vcf_alt.as_slice()],
+                );
                 examples.push(Example {
                     site_idx: sidx,
                     a1: i,
                     a2: j as i32,
-                    is_snp_only: a1.kind == 0 && a2.kind == 0,
+                    is_snp_only: is_snp,
                     p: [0.0; 3],
                     resolved_sm: false,
                 });
@@ -2031,11 +2268,11 @@ fn discover_somatic_stripe(
                         &tumor_ref_all,
                         &tumor_pair,
                         combined_tot_dp,
-                        a1.kind == 0 || a2.kind == 0,
-                        a1.kind == 1 || a2.kind == 1,
-                        a1.kind == 2 || a2.kind == 2,
-                        ins_len(a1).max(ins_len(a2)),
-                        del_len(a1).max(del_len(a2)),
+                        is_snp,
+                        is_ins,
+                        is_del,
+                        ins_l,
+                        del_l,
                         true,
                         true,
                     );
@@ -2058,6 +2295,50 @@ fn discover_somatic_stripe(
             ref_cnt: norm_ref_cnt,
             alt_cnts: norm_alt_cnts,
         });
+    };
+
+    if extract_sm_feats {
+        for (pos, rbi, cand_alts, norm) in cached_sites {
+            process_site(pos, rbi, cand_alts, norm);
+        }
+    } else {
+        for pos in s_lo..s_hi {
+            if let Some(ivs) = targets
+                && !intervals_contain_pos(ivs, pos)
+            {
+                continue;
+            }
+            let idx = (pos - h_lo) as usize;
+            let pp = &pile[idx];
+            if pp.dp_hq < DS_MIN_COUNT_SNPS.min(DS_MIN_COUNT_INDELS) {
+                continue;
+            }
+            let rbi = ref2[idx];
+            if rbi >= 4 {
+                continue;
+            }
+            if !has_ind[idx]
+                && !(0..4).any(|b| b != rbi && pp.b[usize::from(b)].cnt >= DS_MIN_COUNT_SNPS)
+            {
+                continue;
+            }
+            let cand_alts = build_tumor_cand_alts(pos, idx, rbi);
+            if cand_alts.is_empty() {
+                continue;
+            }
+            let norm = tally_normal_at_site(
+                pos,
+                rbi,
+                &cand_alts,
+                normal_reads,
+                packed_pool,
+                cig_pool,
+                refseq,
+                normal_lookback,
+                false,
+            );
+            process_site(pos, rbi, cand_alts, norm);
+        }
     }
 
     (sites, examples, normals, feats)
@@ -2767,6 +3048,27 @@ struct PreparedSomaticContig {
     n_realigned: usize,
 }
 
+/// Validate a 3-class probability triple returned by GPU inference (Small Model or
+/// Inception-v3): every entry must be finite within `[-1e-4, 1.0 + 1e-3]` and the
+/// row sum must lie within `1.0 ± 1e-2` before clamping to `[0.0, 1.0]`.
+#[inline]
+fn validate_gpu_prob_triple(p: [f64; 3], label: &str, contig: &str, ex_idx: usize) -> io::Result<[f64; 3]> {
+    let sum = p[0] + p[1] + p[2];
+    if p.iter().any(|&v| !v.is_finite() || v < -1e-4 || v > 1.0 + 1e-3)
+        || !sum.is_finite()
+        || (sum - 1.0).abs() > 1e-2
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid GPU {label} probability output {:?} (sum={sum}) at contig {contig} example {ex_idx}",
+                p
+            ),
+        ));
+    }
+    Ok([p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0), p[2].clamp(0.0, 1.0)])
+}
+
 /// Decide whether the DeepSomatic 1.10.0 WGS Small Model resolves one example
 /// without needing Inception-v3 pileup inference.
 #[inline]
@@ -2781,37 +3083,14 @@ fn small_model_resolves_example(ex: &Example, p: [f64; 3]) -> bool {
     gq >= thresh
 }
 
-/// Resolve an entire site via Small Model only when every example of the site
-/// passes the Small Model confidence threshold (matching upstream
-/// `small_model_call_multiallelics = True` site-level gating so multiallelic
-/// fusion never mixes Small Model and Inception-v3 probabilities).
-///
-/// Somatic safety guard: DeepSomatic's Small Model MLP under-calls high-depth
-/// and low-VAF somatic variants as `RefCall` even with clean read support. When
-/// Small Model would short-circuit an example to `RefCall` (`argmax == 0`)
-/// despite clean tumor-only support (`alt_cnt >= 3` and `norm_alt == 0`), defer
-/// the site to Inception-v3.
-fn resolve_site_small_model(
-    site: &Site,
-    normal: &SomaticSiteNormal,
-    site_examples: &mut [Example],
-) -> bool {
-    let all_pass = site_examples.iter().all(|ex| {
-        if !small_model_resolves_example(ex, ex.p) {
-            return false;
-        }
-        if ex.p[0] >= ex.p[1] && ex.p[0] >= ex.p[2] {
-            let clean_a1 = site.alts[ex.a1].stat.cnt >= 3
-                && normal.alt_cnts.get(ex.a1).copied().unwrap_or(0) == 0;
-            let clean_a2 = ex.a2 >= 0
-                && site.alts[ex.a2 as usize].stat.cnt >= 3
-                && normal.alt_cnts.get(ex.a2 as usize).copied().unwrap_or(0) == 0;
-            if clean_a1 || clean_a2 {
-                return false;
-            }
-        }
-        true
-    });
+/// Intentional conservative native policy: resolve an entire site via Small Model
+/// only when every example of the site clears its confidence threshold (avoiding
+/// mixed Small Model + Inception-v3 probabilities in multiallelic fusion; upstream
+/// `small_model/inference.py` gates individual allele combinations independently).
+fn resolve_site_small_model(site_examples: &mut [Example]) -> bool {
+    let all_pass = site_examples
+        .iter()
+        .all(|ex| small_model_resolves_example(ex, ex.p));
     for ex in site_examples.iter_mut() {
         ex.resolved_sm = all_pass;
     }
@@ -2891,6 +3170,51 @@ pub fn validate_deepsomatic_config(cfg: &DeepSomaticConfig) -> io::Result<()> {
                     cfg.tumor_bam.display(),
                     cfg.normal_bam.display(),
                     tm.ino()
+                ),
+            ));
+        }
+    }
+    let same_path_or_file = |a: &Path, b: &Path| -> bool {
+        if a == b {
+            return true;
+        }
+        if let (Ok(ac), Ok(bc)) = (fs::canonicalize(a), fs::canonicalize(b))
+            && ac == bc
+        {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let (Ok(am), Ok(bm)) = (fs::metadata(a), fs::metadata(b))
+                && am.dev() == bm.dev()
+                && am.ino() == bm.ino()
+            {
+                return true;
+            }
+        }
+        false
+    };
+    let out_tbi = PathBuf::from(format!("{}.tbi", cfg.out_vcf.display()));
+    let mut protected_inputs: Vec<(&str, PathBuf)> = vec![
+        ("--tumor-bam", cfg.tumor_bam.clone()),
+        ("tumor .bai", PathBuf::from(format!("{}.bai", cfg.tumor_bam.display()))),
+        ("--normal-bam", cfg.normal_bam.clone()),
+        ("normal .bai", PathBuf::from(format!("{}.bai", cfg.normal_bam.display()))),
+        ("--reference", cfg.ref_fasta.clone()),
+        ("reference .fai", PathBuf::from(format!("{}.fai", cfg.ref_fasta.display()))),
+    ];
+    if let Some(t) = &cfg.targets {
+        protected_inputs.push(("--targets", t.clone()));
+    }
+    for (label, inp) in &protected_inputs {
+        if same_path_or_file(&cfg.out_vcf, inp) || same_path_or_file(&out_tbi, inp) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--output ({}) or its .tbi index collides with input {label} ({})",
+                    cfg.out_vcf.display(),
+                    inp.display()
                 ),
             ));
         }
@@ -3402,6 +3726,20 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
 
             // 1. Small Model MLP on GPU (WGS default; skipped for WES or --no-small-model).
             let hard_idx: Vec<usize> = if engine.has_small_model() {
+                let expected_feats = n_ex * model_spec.sm_in_feats;
+                if pc.feats.len() != expected_feats {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Small Model feature buffer length mismatch at contig {}: got {}, expected {} ({} examples x {} features)",
+                            pc.name,
+                            pc.feats.len(),
+                            expected_feats,
+                            n_ex,
+                            model_spec.sm_in_feats
+                        ),
+                    ));
+                }
                 let mut sm_probs = vec![0.0f32; n_ex * 3];
                 engine
                     .small_model_batch(&pc.feats, n_ex, &mut sm_probs)
@@ -3416,24 +3754,11 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
                         f64::from(sm_probs[3 * i + 1]),
                         f64::from(sm_probs[3 * i + 2]),
                     ];
-                    if p.iter().any(|&v| !v.is_finite() || v < -1e-4 || v > 1.0 + 1e-3) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "invalid GPU small model probability output {:?} at contig {} example {}",
-                                p, pc.name, i
-                            ),
-                        ));
-                    }
-                    pc.examples[i].p = [
-                        p[0].clamp(0.0, 1.0),
-                        p[1].clamp(0.0, 1.0),
-                        p[2].clamp(0.0, 1.0),
-                    ];
+                    pc.examples[i].p = validate_gpu_prob_triple(p, "small model", &pc.name, i)?;
                 }
-                for (si, st) in pc.sites.iter().enumerate() {
+                for st in &pc.sites {
                     let slice = &mut pc.examples[st.ex_start..st.ex_start + st.ex_count];
-                    if !resolve_site_small_model(st, &pc.normals[si], slice) {
+                    if !resolve_site_small_model(slice) {
                         hard.extend(st.ex_start..st.ex_start + st.ex_count);
                     }
                 }
@@ -3531,19 +3856,12 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
                             f64::from(prob_slots[cur][3 * i + 1]),
                             f64::from(prob_slots[cur][3 * i + 2]),
                         ];
-                        if p.iter().any(|&v| !v.is_finite() || v < -1e-4 || v > 1.0 + 1e-3) {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "invalid GPU probability output {:?} at contig {} example {}",
-                                    p,
-                                    pc.name,
-                                    hard_idx[base + i]
-                                ),
-                            ));
-                        }
-                        hard_probs[base + i] =
-                            [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0), p[2].clamp(0.0, 1.0)];
+                        hard_probs[base + i] = validate_gpu_prob_triple(
+                            p,
+                            "inception",
+                            &pc.name,
+                            hard_idx[base + i],
+                        )?;
                     }
                 }
                 for (hi, probs) in hard_probs.into_iter().enumerate() {
@@ -4310,10 +4628,13 @@ mod tests {
     fn small_model_94_feature_layout_and_threshold_rules() {
         // Build a 1200 bp contig crossing the 1000 bp partition boundary so we test:
         // - Combined (0..12), Normal (12..24), Tumor (24..36) BaseFeatures
+        // - Per-sample `track_ref_reads` (Normal REF reads tracked ONLY when Normal itself
+        //   passes candidate discovery & non-target Tumor <= 0.5 filter)
+        // - Tumor context `is_cand_pos` evaluated AFTER Normal <= 0.5 exclusion
         // - Low-BQ reads (< 10) included in Small Model BaseFeatures (all-reads)
         // - Combined total_depth used in ALL 3 BaseFeature blocks (upstream lines 292-296)
         // - 7 VariantFeatures (36..43)
-        // - 51 tumor VAF context features (43..94) with 1000 bp tile boundary masking
+        // - 51 tumor VAF context features (43..94) with real TUMOR cross-tile mismatches masked
         let refseq = vec![b'A'; 1200];
         let mut packed_pool = Vec::new();
         let mut cig_pool = Vec::new();
@@ -4343,7 +4664,11 @@ mod tests {
             };
 
         // Site at pos 990 (inside tile 0 = [0, 1000), so offsets +10..=+25 cross tile 1 -> 0).
-        // Neighboring non-candidate mismatch at pos 985 (offset -5): 1/10 = 10% VAF (cnt=1 < 2).
+        // Neighboring non-candidate mismatch at pos 985 (offset -5): 1/11 tumor non-ref (cnt=1 < 2).
+        // Neighboring normal-excluded germline site at pos 980 (offset -10): 3/11 tumor 'C'
+        //   AND 4/5 normal 'C' (normal VAF 0.80 > 0.50 -> excluded -> is_cand_pos=false!).
+        // Cross-tile TUMOR mismatches at pos 1005 (offset +15, tile 1): 5/11 tumor 'C' -> must mask to 0!
+        //
         // Tumor reads over [950, 1030):
         // - 5 HQ REF reads (BQ=30, MQ=60, rev=0)
         // - 1 low-BQ REF read (BQ=5, MQ=40, rev=1)
@@ -4353,14 +4678,18 @@ mod tests {
         // Total tumor at 990: ref_all=6 (hq=5, lo=1), alt_all=4 (hq=3, lo=1), nonref_all=5 (4 G + 1 T), tot_tumor=11.
         // Normal reads over [950, 1030):
         // - 4 HQ REF reads (BQ=32, MQ=60, rev=0)
-        // - 1 HQ ALT 'G' read (BQ=20, MQ=40, rev=1) -> normal VAF = 1/5 = 0.20 <= 0.50 (kept)
-        // Total normal at 990: ref_all=4, alt_all=1, nonref_all=1, tot_normal=5.
-        // Combined total_depth = 11 + 5 = 16!
+        // - 1 HQ ALT 'G' read (BQ=20, MQ=40, rev=1) -> cnt=1 < DS_MIN_COUNT_SNPS=2, so Normal is NOT
+        //   a candidate position at 990 -> upstream `track_ref_reads` tracks 0 Normal REF reads!
+        // Total tracked Normal at 990: ref_all=0, alt_all=1, nonref_all=1 -> combined_tot_dp = 11 + 1 = 12!
         let base_bqs = vec![30u8; 80];
         for i in 0..5 {
             let mut seq = vec![b'A'; 80];
             if i == 0 {
                 seq[35] = b'C'; // pos 985 (offset -5): 1 non-ref read out of 11 tumor reads
+                seq[55] = b'C'; // pos 1005 (offset +15, tile 1): 1/11 tumor non-ref (must mask to 0!)
+            }
+            if i < 3 {
+                seq[30] = b'C'; // pos 980 (offset -10): 3/11 tumor 'C' (excluded by normal 4/5)
             }
             push_read(&mut tumor_reads, 950, &seq, &base_bqs, 60, 0);
         }
@@ -4378,7 +4707,7 @@ mod tests {
             push_read(&mut tumor_reads, 950, &seq, &bqs, 50, 1);
         }
         {
-            let mut seq = vec![b'A'; 80];
+            let mut seq = [b'A'; 80];
             seq[40] = b'G';
             let mut bqs = base_bqs.clone();
             bqs[40] = 4; // low-BQ ALT
@@ -4391,21 +4720,32 @@ mod tests {
             bqs[40] = 20;
             push_read(&mut tumor_reads, 950, &seq, &bqs, 50, 0);
         }
-        // Put mismatches at pos 1005 (offset +15, tile 1) to verify tile boundary masks them to 0!
         for _ in 0..4 {
             let mut seq = vec![b'A'; 80];
-            seq[55] = b'C'; // pos 1005 in tile 1
+            seq[30] = b'C'; // pos 980: 4/5 normal 'C' -> VAF 0.80 > 0.50 excludes pos 980
             let mut bqs = base_bqs.clone();
             bqs[40] = 32;
             push_read(&mut normal_reads, 950, &seq, &bqs, 60, 0);
         }
         {
-            let mut seq = vec![b'A'; 80];
+            let mut seq = [b'A'; 80];
             seq[40] = b'G';
             let mut bqs = base_bqs.clone();
             bqs[40] = 20;
             push_read(&mut normal_reads, 950, &seq, &bqs, 40, 1);
         }
+
+        // Verify parity between extract_sm_feats=false and extract_sm_feats=true.
+        let (sites_off, exs_off, norms_off, feats_off) = discover_somatic_candidates_with_feats(
+            &tumor_reads,
+            &normal_reads,
+            &packed_pool,
+            &cig_pool,
+            &refseq,
+            None,
+            false,
+        );
+        assert!(feats_off.is_empty());
 
         let (sites, examples, normals, feats) = discover_somatic_candidates_with_feats(
             &tumor_reads,
@@ -4416,70 +4756,127 @@ mod tests {
             None,
             true,
         );
+        assert_eq!(sites.len(), sites_off.len());
+        assert_eq!(examples.len(), exs_off.len());
+        assert_eq!(normals, norms_off);
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].pos, 990);
         assert_eq!(examples.len(), 1);
         assert_eq!(normals[0], SomaticSiteNormal { dp: 5, ref_cnt: 4, alt_cnts: vec![1] });
         assert_eq!(feats.len(), DS_WGS_SM_FEATS);
 
-        // 0..12 Combined: n_ref=10, n_alt=5, aid=15, tot=16
-        assert_eq!(feats[0], 10.0); // num_reads_supports_ref (6 tumor + 4 normal)
-        assert_eq!(feats[1], 5.0);  // num_reads_supports_alt (4 tumor + 1 normal)
-        assert_eq!(feats[2], 15.0); // alt_indices_depth
-        assert_eq!(feats[3], 16.0); // total_depth (11 tumor + 5 normal)
-        assert_eq!(feats[4], (100 * 5 / 16) as f32); // VAF = 31
-        assert_eq!(feats[5], (100 * 5 / 15) as f32); // alt_indices VAF = 33
-        assert_eq!(feats[6], ((5 * 60 + 40 + 4 * 60) / 10) as f32); // ref MQ = 58
-        assert_eq!(feats[7], ((3 * 50 + 30 + 40) / 5) as f32);      // alt MQ = 44
-        assert_eq!(feats[8], ((5 * 30 + 5 + 4 * 32) / 10) as f32);  // ref BQ = 28
-        assert_eq!(feats[9], ((3 * 36 + 4 + 20) / 5) as f32);       // alt BQ = 26
-        assert_eq!(feats[10], (100 / 10) as f32);                    // ref rev ratio = 10
-        assert_eq!(feats[11], (100 * 4 / 5) as f32);                 // alt rev ratio = 80
+        // 0..12 Combined: n_ref=6 (tumor only; normal not a candidate), n_alt=5, aid=11, tot=12
+        assert_eq!(feats[0], 6.0);
+        assert_eq!(feats[1], 5.0);
+        assert_eq!(feats[2], 11.0);
+        assert_eq!(feats[3], 12.0);
+        assert_eq!(feats[4], (100 * 5 / 12) as f32);
+        assert_eq!(feats[5], (100 * 5 / 11) as f32);
+        assert_eq!(feats[6], ((5 * 60 + 40) / 6) as f32);
+        assert_eq!(feats[7], ((3 * 50 + 30 + 40) / 5) as f32);
+        assert_eq!(feats[8], ((5 * 30 + 5) / 6) as f32);
+        assert_eq!(feats[9], ((3 * 36 + 4 + 20) / 5) as f32);
+        assert_eq!(feats[10], (100 / 6) as f32);
+        assert_eq!(feats[11], (100 * 4 / 5) as f32);
 
-        // 12..24 Normal (sample 0): n_ref=4, n_alt=1, aid=5, tot=16 (COMBINED!)
-        assert_eq!(feats[12], 4.0);
+        // 12..24 Normal (sample 0): n_ref=0 (not tracked), n_alt=1, aid=1, tot=12 (COMBINED!)
+        assert_eq!(feats[12], 0.0);
         assert_eq!(feats[13], 1.0);
-        assert_eq!(feats[14], 5.0);
-        assert_eq!(feats[15], 16.0); // combined total_depth per upstream lines 292-296
-        assert_eq!(feats[16], (100 / 16) as f32); // 6
-        assert_eq!(feats[17], (100 / 5) as f32);  // 20
-        assert_eq!(feats[18], 60.0);
+        assert_eq!(feats[14], 1.0);
+        assert_eq!(feats[15], 12.0);
+        assert_eq!(feats[16], (100 / 12) as f32);
+        assert_eq!(feats[17], 100.0);
+        assert_eq!(feats[18], 0.0);
         assert_eq!(feats[19], 40.0);
-        assert_eq!(feats[20], 32.0);
+        assert_eq!(feats[20], 0.0);
         assert_eq!(feats[21], 20.0);
         assert_eq!(feats[22], 0.0);
         assert_eq!(feats[23], 100.0);
 
-        // 24..36 Tumor (sample 1): n_ref=6, n_alt=4, aid=10, tot=16 (COMBINED!)
+        // 24..36 Tumor (sample 1): n_ref=6, n_alt=4, aid=10, tot=12 (COMBINED!)
         assert_eq!(feats[24], 6.0);
         assert_eq!(feats[25], 4.0);
         assert_eq!(feats[26], 10.0);
-        assert_eq!(feats[27], 16.0); // combined total_depth per upstream lines 292-296
-        assert_eq!(feats[28], (100 * 4 / 16) as f32); // 25
-        assert_eq!(feats[29], (100 * 4 / 10) as f32); // 40
-        assert_eq!(feats[30], ((5 * 60 + 40) / 6) as f32); // 56
-        assert_eq!(feats[31], ((3 * 50 + 30) / 4) as f32); // 45
-        assert_eq!(feats[32], ((5 * 30 + 5) / 6) as f32);  // 25
-        assert_eq!(feats[33], ((3 * 36 + 4) / 4) as f32);  // 28
-        assert_eq!(feats[34], (100 / 6) as f32);           // 16
-        assert_eq!(feats[35], (100 * 3 / 4) as f32);       // 75
+        assert_eq!(feats[27], 12.0);
+        assert_eq!(feats[28], (100 * 4 / 12) as f32);
+        assert_eq!(feats[29], (100 * 4 / 10) as f32);
+        assert_eq!(feats[30], ((5 * 60 + 40) / 6) as f32);
+        assert_eq!(feats[31], ((3 * 50 + 30) / 4) as f32);
+        assert_eq!(feats[32], ((5 * 30 + 5) / 6) as f32);
+        assert_eq!(feats[33], ((3 * 36 + 4) / 4) as f32);
+        assert_eq!(feats[34], (100 / 6) as f32);
+        assert_eq!(feats[35], (100 * 3 / 4) as f32);
 
         // 36..43 VariantFeatures: biallelic SNP
         assert_eq!(&feats[36..43], &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
 
         // 43..94 Tumor VAF context (-25..=+25):
-        // offset -5 (idx 43 + 20 = 63): pos 985, non-candidate, 1 non-ref / (10 hq_ref + 1) = 9
+        // offset -10 (idx 43 + 15): pos 980 was excluded by normal VAF 0.80 -> is_cand=false!
+        // ra = 3 nonref_all, hq_ref = 8 -> 100*3/(8+3) = 27 (NOT (3+8)/(8+11)=57!).
+        assert_eq!(feats[43 + 15], (100 * 3 / 11) as f32);
+        // offset -5 (idx 43 + 20): pos 985, non-candidate, 1 non-ref / (10 hq_ref + 1) = 9
         assert_eq!(feats[43 + 20], (100 / 11) as f32);
-        // offset 0 (idx 43 + 25 = 68): pos 990, candidate (is_cand=true):
+        // offset 0 (idx 43 + 25): pos 990, candidate (is_cand=true):
         // ra = nonref_all(5) + all_ref(6) = 11, denom = hq_ref(5) + 11 = 16 -> 68
         assert_eq!(feats[43 + 25], (100 * 11 / 16) as f32);
-        // offsets +10..=+25 cross into tile 1 (>= 1000) -> must all be 0.0
+        // offsets +10..=+25 cross into tile 1 (>= 1000) -> tumor mismatches at pos 1005 (+15) MUST be 0.0
         for delta in 10..=25usize {
             assert_eq!(feats[43 + 25 + delta], 0.0);
         }
 
-        // Threshold rules: SNP GQ >= 31, INDEL GQ >= 29, site-level gating for multiallelics,
-        // and clean tumor-only RefCall bypass (`alt >= 3 && norm_alt == 0`).
+        // Target-anchored tile check: with target [960, 1020), pos 990 and pos 1005 share
+        // target-anchored tile 0 (`(pos - 960) / 1000 == 0`), so offset +15 is NOW non-zero!
+        let (_, _, _, feats_tgt) = discover_somatic_candidates_with_feats(
+            &tumor_reads,
+            &normal_reads,
+            &packed_pool,
+            &cig_pool,
+            &refseq,
+            Some(&[(960, 1020)]),
+            true,
+        );
+        assert!(feats_tgt[43 + 25 + 15] > 0.0);
+
+        // Now add a 2nd HQ ALT 'G' read to Normal at pos 990 (2/6 = 0.333 <= 0.50; tumor 3/9 = 0.333 <= 0.50):
+        // Normal now passes its own candidate threshold -> Normal REF reads (4) ARE tracked!
+        {
+            let mut seq = [b'A'; 80];
+            seq[40] = b'G';
+            let mut bqs = base_bqs.clone();
+            bqs[40] = 20;
+            let seq_off = packed_pool.len() as u64;
+            let cig_off = cig_pool.len() as u64;
+            for (&b, &q) in seq.iter().zip(bqs.iter()) {
+                let b2 = base_to_2bit(b);
+                packed_pool.push(if b2 < 4 { (b2 << 6) | q.min(62) } else { 0x3F });
+            }
+            cig_pool.push((seq.len() as u32) << 4);
+            normal_reads.push(CompactRead {
+                seq_off,
+                cig_off,
+                pos: 950,
+                end_pos: 1030,
+                seq_len: 80,
+                n_cig: 1,
+                abs_tlen: 300,
+                mq: 40,
+                is_rev: 1,
+            });
+        }
+        let (_, _, _, feats_norm_cand) = discover_somatic_candidates_with_feats(
+            &tumor_reads,
+            &normal_reads,
+            &packed_pool,
+            &cig_pool,
+            &refseq,
+            None,
+            true,
+        );
+        assert_eq!(feats_norm_cand[0], 10.0); // 6 tumor + 4 tracked normal REF
+        assert_eq!(feats_norm_cand[12], 4.0); // Normal tracked REF = 4
+        assert_eq!(feats_norm_cand[15], 17.0); // combined total_depth = 11 tumor + 6 normal
+
+        // Threshold rules + GPU probability validation:
         let ex_snp = &examples[0];
         assert!(!small_model_resolves_example(ex_snp, [0.999, 0.0005, 0.0005])); // GQ 30 < 31
         assert!(small_model_resolves_example(ex_snp, [0.9993, 0.0004, 0.0003])); // GQ 31.5 >= 31
@@ -4487,32 +4884,65 @@ mod tests {
         ex_indel.is_snp_only = false;
         assert!(!small_model_resolves_example(&ex_indel, [0.9985, 0.001, 0.0005])); // GQ 28.2 < 29
         assert!(small_model_resolves_example(&ex_indel, [0.999, 0.0005, 0.0005])); // GQ 30 >= 29
+
+        // Genuine multiallelic site examples (singleton0, singleton1, pair(0,1)):
         let mut multi_exs = vec![
             Example {
+                site_idx: 0,
+                a1: 0,
+                a2: -1,
+                is_snp_only: true,
                 p: [0.9999, 0.00005, 0.00005],
-                ..ex_snp.clone()
+                resolved_sm: false,
             },
             Example {
-                p: [0.99, 0.005, 0.005], // GQ 20 < 31 fails -> whole site goes to CNN
-                ..ex_snp.clone()
+                site_idx: 0,
+                a1: 1,
+                a2: -1,
+                is_snp_only: false,
+                p: [0.9995, 0.00025, 0.00025],
+                resolved_sm: false,
+            },
+            Example {
+                site_idx: 0,
+                a1: 0,
+                a2: 1,
+                is_snp_only: false,
+                p: [0.99, 0.005, 0.005], // GQ 20 < 29 fails -> whole site goes to CNN
+                resolved_sm: false,
             },
         ];
-        // Normal has 1 alt read -> not clean tumor-only, so passes once all examples clear GQ.
-        assert!(!resolve_site_small_model(&sites[0], &normals[0], &mut multi_exs));
+        assert!(!resolve_site_small_model(&mut multi_exs));
         assert!(multi_exs.iter().all(|e| !e.resolved_sm));
-        multi_exs[1].p = [0.9999, 0.00005, 0.00005];
-        assert!(resolve_site_small_model(&sites[0], &normals[0], &mut multi_exs));
+        multi_exs[2].p = [0.9995, 0.00025, 0.00025]; // GQ 33 >= 29
+        assert!(resolve_site_small_model(&mut multi_exs));
         assert!(multi_exs.iter().all(|e| e.resolved_sm));
 
-        // Clean tumor-only allele (tumor HQ alt=3, normal alt=0): RefCall defers to CNN,
-        // while high-GQ Somatic/Germline still resolves via Small Model.
-        let clean_norm = SomaticSiteNormal { dp: 5, ref_cnt: 5, alt_cnts: vec![0] };
-        let mut ref_ex = vec![Example { p: [0.9999, 0.00005, 0.00005], ..ex_snp.clone() }];
-        assert!(!resolve_site_small_model(&sites[0], &clean_norm, &mut ref_ex));
-        assert!(!ref_ex[0].resolved_sm);
-        let mut som_ex = vec![Example { p: [0.00005, 0.00005, 0.9999], ..ex_snp.clone() }];
-        assert!(resolve_site_small_model(&sites[0], &clean_norm, &mut som_ex));
-        assert!(som_ex[0].resolved_sm);
+        // GPU probability validation rejects NaN, out-of-range, and bad row sums.
+        assert!(validate_gpu_prob_triple([0.999, 0.0005, 0.0005], "sm", "chr1", 0).is_ok());
+        assert!(validate_gpu_prob_triple([0.9999, 0.9999, 0.0], "sm", "chr1", 0).is_err());
+        assert!(validate_gpu_prob_triple([1.2, -0.2, 0.0], "sm", "chr1", 0).is_err());
+        assert!(validate_gpu_prob_triple([f64::NAN, 0.5, 0.5], "sm", "chr1", 0).is_err());
+    }
+
+    #[test]
+    fn mixed_multiallelic_variant_predicates_match_upstream() {
+        // 1. SNP + 1bp DEL: canonical REF="AT", ALTs=["A", "CT"]
+        //    Upstream variant_utils requires len(ref)==1 for is_snp and ALL selected alts for is_ins/is_del!
+        assert_eq!(somatic_variant_predicates(b"AT", &[b"CT"]), (false, false, false, 0, 0));
+        assert_eq!(somatic_variant_predicates(b"AT", &[b"A"]), (false, false, true, 0, 1));
+        assert_eq!(somatic_variant_predicates(b"AT", &[b"A", b"CT"]), (false, false, false, 0, 1));
+
+        // 2. SNP + 1bp INS: canonical REF="A", ALTs=["AT", "C"]
+        assert_eq!(somatic_variant_predicates(b"A", &[b"C"]), (true, false, false, 0, 0));
+        assert_eq!(somatic_variant_predicates(b"A", &[b"AT"]), (false, true, false, 1, 0));
+        assert_eq!(somatic_variant_predicates(b"A", &[b"AT", b"C"]), (false, false, false, 1, 0));
+
+        // 3. INS + DEL: canonical REF="AT", ALTs=["A", "AGT"]
+        assert_eq!(somatic_variant_predicates(b"AT", &[b"A", b"AGT"]), (false, false, false, 1, 1));
+
+        // 4. Two SNPs: canonical REF="A", ALTs=["C", "G"]
+        assert_eq!(somatic_variant_predicates(b"A", &[b"C", b"G"]), (true, false, false, 0, 0));
     }
 
     #[test]

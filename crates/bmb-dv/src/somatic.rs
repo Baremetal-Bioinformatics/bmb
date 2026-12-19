@@ -1346,7 +1346,7 @@ impl ContigPonIndex {
                         ),
                     )
                 })?;
-                let v = s.parse::<f32>().map_err(|_| {
+                let v = s.parse::<f64>().map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
@@ -1356,7 +1356,7 @@ impl ContigPonIndex {
                         ),
                     )
                 })?;
-                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                if !v.is_finite() || v < 0.0 || v.is_sign_negative() || v > 1.0 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
@@ -1366,7 +1366,7 @@ impl ContigPonIndex {
                         ),
                     ));
                 }
-                v
+                v as f32
             };
             if alt_tok.is_empty()
                 || alt_tok == b"."
@@ -1565,6 +1565,34 @@ fn is_valid_vcf_chrom_header(line: &[u8]) -> bool {
             .is_some_and(|rest| rest.starts_with(b"\t"))
 }
 
+fn split_vcf_meta_fields(inner: &[u8]) -> Option<Vec<&[u8]>> {
+    let mut fields = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, &b) in inner.iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' {
+            in_quotes = true;
+        } else if b == b',' {
+            fields.push(&inner[start..i]);
+            start = i + 1;
+        }
+    }
+    if in_quotes || escaped {
+        return None;
+    }
+    fields.push(&inner[start..]);
+    Some(fields)
+}
+
 fn is_info_af_header(line: &[u8]) -> bool {
     let Some(inner) = line
         .strip_prefix(b"##INFO=<")
@@ -1572,9 +1600,20 @@ fn is_info_af_header(line: &[u8]) -> bool {
     else {
         return false;
     };
-    inner
-        .split(|&b| b == b',')
-        .any(|field| field.trim_ascii() == b"ID=AF")
+    let Some(fields) = split_vcf_meta_fields(inner) else {
+        return false;
+    };
+    let mut id_val: Option<&[u8]> = None;
+    for field in fields {
+        let field = field.trim_ascii();
+        if let Some(val) = field.strip_prefix(b"ID=") {
+            if id_val.is_some() {
+                return false;
+            }
+            id_val = Some(val);
+        }
+    }
+    id_val == Some(b"AF")
 }
 
 fn parse_vcf_contig_header(line: &[u8]) -> io::Result<Option<(String, Option<u64>)>> {
@@ -1584,9 +1623,15 @@ fn parse_vcf_contig_header(line: &[u8]) -> io::Result<Option<(String, Option<u64
     else {
         return Ok(None);
     };
+    let fields = split_vcf_meta_fields(inner).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unterminated quote in population VCF ##contig header",
+        )
+    })?;
     let mut id: Option<String> = None;
     let mut len: Option<u64> = None;
-    for field in inner.split(|&b| b == b',') {
+    for field in fields {
         let field = field.trim_ascii();
         if let Some(raw_id) = field.strip_prefix(b"ID=") {
             let s = std::str::from_utf8(raw_id).map_err(|_| {
@@ -6875,9 +6920,12 @@ mod tests {
             &b"chr1\t30\t.\tT\tA\t20\t.\tAF=0.2,0.3"[..],          // too many AFs
             &b"chr1\t30\t.\tT\tA\t20\t.\tAF=bad"[..],              // non-numeric
             &b"chr1\t30\t.\tT\tA\t20\t.\tAF=-0.01"[..],            // negative
+            &b"chr1\t30\t.\tT\tA\t20\t.\tAF=-1e-50"[..],           // negative tiny (underflows f32)
+            &b"chr1\t30\t.\tT\tA\t20\t.\tAF=-1e-400"[..],          // negative tiny (underflows f64)
             &b"chr1\t30\t.\tT\tA\t20\t.\tAF=NaN"[..],              // NaN
             &b"chr1\t30\t.\tT\tA\t20\t.\tAF=inf"[..],              // Inf
             &b"chr1\t30\t.\tT\tA\t20\t.\tAF=1.01"[..],             // > 1.0
+            &b"chr1\t30\t.\tT\tA\t20\t.\tAF=1.00000001"[..],       // > 1.0 (rounds to 1.0 in f32)
         ] {
             let mut bad_pon = ContigPonIndex::default();
             let err = bad_pon.push_vcf_line(bad_line).unwrap_err();
@@ -7153,6 +7201,14 @@ mod tests {
             (
                 "no_af_hdr.vcf",
                 &b"##fileformat=VCFv4.2\n##INFO=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t10\t.\tA\tG\t30\tPASS\tDP=50\n"[..],
+            ),
+            (
+                "quoted_af_spoof_hdr.vcf",
+                &b"##fileformat=VCFv4.2\n##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Depth,ID=AF\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t10\t.\tA\tG\t30\tPASS\tDP=50\n"[..],
+            ),
+            (
+                "escaped_quote_af_spoof_hdr.vcf",
+                &b"##fileformat=VCFv4.2\n##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Depth \\\"note\\\",ID=AF\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t10\t.\tA\tG\t30\tPASS\tDP=50\n"[..],
             ),
         ] {
             let p = dir.join(name);

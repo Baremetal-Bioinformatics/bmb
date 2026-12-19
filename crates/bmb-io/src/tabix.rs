@@ -11,7 +11,13 @@ use std::path::Path;
 use crate::bgzf::{BgzfError, decode_block, read_raw_block};
 
 fn bgzf_err(e: BgzfError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}"))
+    match e {
+        BgzfError::Io(err) => err,
+        BgzfError::Truncated { .. } => {
+            io::Error::new(io::ErrorKind::UnexpectedEof, format!("{e:?}"))
+        }
+        other => io::Error::new(io::ErrorKind::InvalidData, format!("{other:?}")),
+    }
 }
 
 fn invalid(msg: &str) -> io::Error {
@@ -629,7 +635,7 @@ mod overlap_tests {
         assert_eq!(bad_range.kind(), io::ErrorKind::InvalidData);
         q.refs[0].bins = orig_bins;
 
-        // 4. Truncated BGZF file before chunk end MUST return UnexpectedEof.
+        // 4a. Truncated BGZF file on a block boundary before chunk end MUST return UnexpectedEof.
         let trunc_p = dir.join("trunc.vcf.gz");
         let full_bytes = std::fs::read(&p).unwrap();
         // Keep only the first BGZF block (truncate before the second block).
@@ -642,6 +648,30 @@ mod overlap_tests {
             .for_each_contig_line(b"chr1", |_| Ok(()))
             .unwrap_err();
         assert_eq!(eof_err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // 4b. Truncated BGZF file mid-block (inside header and inside payload) MUST return UnexpectedEof.
+        let second_bsize =
+            u16::from_le_bytes([full_bytes[first_bsize + 16], full_bytes[first_bsize + 17]])
+                as usize
+                + 1;
+        for (name, cut) in [
+            ("trunc_mid_hdr.vcf.gz", first_bsize + 5),
+            ("trunc_mid_body.vcf.gz", first_bsize + (second_bsize / 2)),
+        ] {
+            let mid_p = dir.join(name);
+            std::fs::write(&mid_p, &full_bytes[..cut]).unwrap();
+            let mid_tbi = dir.join(format!("{name}.tbi"));
+            std::fs::copy(&tbi, &mid_tbi).unwrap();
+            let q_mid = Tabix::open(&mid_p).unwrap();
+            let mid_err = q_mid
+                .for_each_contig_line(b"chr1", |_| Ok(()))
+                .unwrap_err();
+            assert_eq!(
+                mid_err.kind(),
+                io::ErrorKind::UnexpectedEof,
+                "expected UnexpectedEof for {name}"
+            );
+        }
 
         // 5. Chunk ending past uncompressed length of the final block MUST return UnexpectedEof.
         let mut q_short = Tabix::open(&p).unwrap();

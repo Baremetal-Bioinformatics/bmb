@@ -157,6 +157,114 @@ impl Tabix {
         Ok(out)
     }
 
+    /// Stream every non-comment data line belonging to `contig` in file order by
+    /// merging all non-metadata tabix chunks for `contig` and decoding BGZF blocks
+    /// incrementally. Returns `Ok(true)` if `contig` exists in the index, `Ok(false)`
+    /// otherwise.
+    pub fn for_each_contig_line<F>(&self, contig: &[u8], mut f: F) -> io::Result<bool>
+    where
+        F: FnMut(&[u8]) -> io::Result<()>,
+    {
+        const TABIX_META_BIN: u32 = 37450;
+        let Some(tid) = self.names.iter().position(|n| n == contig) else {
+            return Ok(false);
+        };
+        let mut chunks: Vec<(u64, u64)> = self.refs[tid]
+            .bins
+            .iter()
+            .filter(|(b, _)| *b < TABIX_META_BIN)
+            .flat_map(|(_, cs)| cs.iter().copied())
+            .collect();
+        if chunks.is_empty() {
+            return Ok(true);
+        }
+        chunks.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (b, e) in chunks {
+            if let Some(last) = merged.last_mut().filter(|last| b <= last.1) {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((b, e));
+            }
+        }
+        let mut raw = Vec::new();
+        let mut block = Vec::new();
+        let mut carry = Vec::new();
+        for (beg, end) in merged {
+            carry.clear();
+            let mut coff = beg >> 16;
+            let mut file = BufReader::new(At {
+                file: &self.file,
+                pos: coff,
+            });
+            loop {
+                if coff > end >> 16 || (coff == end >> 16 && (end & 0xffff) == 0) {
+                    break;
+                }
+                if !read_raw_block(&mut file, &mut raw, coff).map_err(bgzf_err)? {
+                    break;
+                }
+                block.clear();
+                decode_block(&raw, coff, &mut block).map_err(bgzf_err)?;
+                let start = if coff == beg >> 16 {
+                    (beg & 0xffff) as usize
+                } else {
+                    0
+                };
+                let stop = if coff == end >> 16 {
+                    (end & 0xffff) as usize
+                } else {
+                    block.len()
+                };
+                let slice = block
+                    .get(start..stop)
+                    .ok_or_else(|| invalid("invalid TBI chunk"))?;
+                let mut rest = slice;
+                if !carry.is_empty() {
+                    if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                        carry.extend_from_slice(&rest[..nl]);
+                        self.emit_contig_line(&carry, contig, &mut f)?;
+                        carry.clear();
+                        rest = &rest[nl + 1..];
+                    } else {
+                        carry.extend_from_slice(rest);
+                        coff += raw.len() as u64;
+                        continue;
+                    }
+                }
+                if let Some(last_nl) = rest.iter().rposition(|&b| b == b'\n') {
+                    for line in rest[..last_nl].split(|&b| b == b'\n') {
+                        self.emit_contig_line(line, contig, &mut f)?;
+                    }
+                    carry.extend_from_slice(&rest[last_nl + 1..]);
+                } else {
+                    carry.extend_from_slice(rest);
+                }
+                coff += raw.len() as u64;
+            }
+            if !carry.is_empty() {
+                self.emit_contig_line(&carry, contig, &mut f)?;
+                carry.clear();
+            }
+        }
+        Ok(true)
+    }
+
+    fn emit_contig_line<F>(&self, line: &[u8], contig: &[u8], f: &mut F) -> io::Result<()>
+    where
+        F: FnMut(&[u8]) -> io::Result<()>,
+    {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || line[0] == self.meta {
+            return Ok(());
+        }
+        let seq = line.split(|&b| b == b'\t').nth(self.col_seq);
+        if seq == Some(contig) {
+            f(line)?;
+        }
+        Ok(())
+    }
+
     /// Open `data` with its index at `data` + `.tbi`.
     pub fn open(data: &Path) -> io::Result<Self> {
         let mut tbi = data.as_os_str().to_owned();
@@ -402,6 +510,13 @@ mod overlap_tests {
         );
         assert!(q.vcf_lines_overlapping(b"chr2", 1, 100).unwrap().is_empty());
         assert!(q.vcf_lines_overlapping(b"chr1", 0, 1).is_err());
+        let mut streamed = Vec::new();
+        assert!(q.for_each_contig_line(b"chr1", |line| {
+            streamed.push(line.to_vec());
+            Ok(())
+        }).unwrap());
+        assert_eq!(streamed.len(), 5);
+        assert!(!q.for_each_contig_line(b"chr2", |_| Ok(())).unwrap());
         std::fs::remove_file(p).unwrap();
         std::fs::remove_file(tbi).unwrap();
     }

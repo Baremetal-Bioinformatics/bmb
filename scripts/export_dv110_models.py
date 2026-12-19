@@ -3,7 +3,7 @@
 
 Reads Google DeepVariant 1.10.0 (`wgs`, `wes`, `pacbio`, `ont`), DeepSomatic 1.10.0
 (`deepsomatic_wgs`, `deepsomatic_wgs_tumor_only`, `deepsomatic_wes`,
-`deepsomatic_pacbio`, `deepsomatic_ont`), or `--model-type custom` SavedModels and
+`deepsomatic_wes_tumor_only`, `deepsomatic_pacbio`, `deepsomatic_ont`), or `--model-type custom` SavedModels and
 optional Keras Small Models (downloaded from Google Cloud Storage via `--download`,
 or from local paths) and writes the binary artifacts expected by `bmb`:
 
@@ -138,6 +138,15 @@ MODEL_PRESETS = {
         "sm_out": "small_model_deepsomatic_wes_1.10.0.bin",
         "inc_out": "ds110_wes_inception_v3_folded.bin",
         "sched_out": "ds110_wes_schedule.txt",
+    },
+    "deepsomatic_wes_tumor_only": {
+        "gcs_base": GCS_DEEPSOMATIC_BASE,
+        "savedmodel_rel": "savedmodels/deepsomatic.wes_tumor_only.savedmodel",
+        "smallmodel_rel": None,
+        "default_shape": (100, 221, 8),
+        "sm_out": "small_model_deepsomatic_wes_to_1.10.0.bin",
+        "inc_out": "ds110_wes_to_inception_v3_folded.bin",
+        "sched_out": "ds110_wes_to_schedule.txt",
     },
     "deepsomatic_pacbio": {
         "gcs_base": GCS_DEEPSOMATIC_BASE,

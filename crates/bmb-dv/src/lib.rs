@@ -14,6 +14,7 @@ pub mod call;
 pub mod gvcf;
 pub mod index;
 pub mod prep;
+pub mod somatic;
 
 use std::fs;
 use std::io;

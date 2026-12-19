@@ -390,13 +390,19 @@ pub fn run_germline_dv_with_models(
         .as_deref()
         .map(TargetBed::from_file)
         .transpose()?;
-    if let Some(gvcf_path) = cfg.out_gvcf.as_deref()
-        && paths_refer_to_same_file(&cfg.out_vcf, gvcf_path)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "out_gvcf and out_vcf must be distinct paths",
-        ));
+    if let Some(gvcf_path) = cfg.out_gvcf.as_deref() {
+        let vcf_tbi = PathBuf::from(format!("{}.tbi", cfg.out_vcf.display()));
+        let gvcf_tbi = PathBuf::from(format!("{}.tbi", gvcf_path.display()));
+        if paths_refer_to_same_file(&cfg.out_vcf, gvcf_path)
+            || paths_refer_to_same_file(&cfg.out_vcf, &gvcf_tbi)
+            || paths_refer_to_same_file(gvcf_path, &vcf_tbi)
+            || paths_refer_to_same_file(&vcf_tbi, &gvcf_tbi)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "out_gvcf and out_vcf (and their .tbi indexes) must be distinct paths",
+            ));
+        }
     }
     let out_lock = acquire_output_lock(&cfg.out_vcf)?;
     let _gvcf_lock = cfg

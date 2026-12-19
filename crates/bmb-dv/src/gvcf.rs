@@ -1,7 +1,8 @@
 //! DeepVariant 1.10.0 reference-confidence gVCF block calling and variant interleaving.
 //!
-//! Matches upstream DeepVariant `r1.10` (`make_examples_options.py`, `variant_caller.py`,
-//! and `third_party/nucleus/io/vcf_conversion.cc`):
+//! Per-site reference confidence matches upstream DeepVariant `r1.10`
+//! (`make_examples_options.py`, `variant_caller.py`, and
+//! `third_party/nucleus/io/vcf_conversion.cc`):
 //! - `p_error = 0.001`, `gvcf_gq_binsize = 5`, `max_gq = 50`, depth rescaling above `100x`
 //!   (`ceil(ref_n / total_n * 100)`), cached in an exact 5,151-entry lookup table.
 //! - Floored GQ (`floor`) and truncated zero-shifted Phred PLs (`as i32`).
@@ -9,9 +10,11 @@
 //! - Ambiguous / non-ACGT reference bases (`N`) are skipped and split reference blocks.
 //! - Sites with contradictory likelihoods (where hom-ref is not maximal) are emitted as
 //!   individual 1 bp `./.` records (`variant_caller.py:384-410`).
-//! - Contiguous valid reference sites with matching quantized GQ merge into `0/0` blocks
+//! - Contiguous valid non-variant sites with matching quantized GQ merge into `0/0` blocks
 //!   reporting `QUAL = 0`, `GQ = min(raw_gq)`, `MIN_DP = min(dp)`, and `PL` from the first
-//!   position achieving `min(raw_gq)`.
+//!   position achieving `min(raw_gq)`. Note: unlike upstream `merge_variants.cc` (which
+//!   splits blocks at 1,000 bp partition boundaries and trims pre-built blocks around
+//!   variants), blocks here span contiguous non-variant runs directly.
 //! - Variant rows extend `ALT` with `<*>`, `AD`/`VAF` with `,0`, and `PL` with `num_alts + 2`
 //!   copies of `,990`.
 
@@ -776,21 +779,36 @@ mod tests {
         let l_nm = u32::from_le_bytes(tbi_raw[32..36].try_into().unwrap()) as usize;
         let names = &tbi_raw[36..36 + l_nm];
         assert_eq!(names, b"chr1\0chr2\0");
-        // Verify chr1 linear index has >= 2 16kb windows covering END=20000
+        // Verify chr1 bins include parent bin covering [0, 20000) and linear index has >= 2 windows,
+        // and verify chr2 also has populated bins and linear index.
         let mut off = 36 + l_nm;
-        let n_bin = i32::from_le_bytes(tbi_raw[off..off + 4].try_into().unwrap());
-        off += 4;
-        assert!(n_bin >= 1);
-        for _ in 0..n_bin {
-            off += 4; // bin id
-            let n_chunk = i32::from_le_bytes(tbi_raw[off..off + 4].try_into().unwrap()) as usize;
-            off += 4 + n_chunk * 16;
-        }
-        let n_intv = i32::from_le_bytes(tbi_raw[off..off + 4].try_into().unwrap());
+        let parse_contig_idx = |buf: &[u8], off: &mut usize| -> (Vec<u32>, usize) {
+            let n_bin = i32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap()) as usize;
+            *off += 4;
+            let mut bin_ids = Vec::with_capacity(n_bin);
+            for _ in 0..n_bin {
+                let bin = u32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap());
+                bin_ids.push(bin);
+                *off += 4;
+                let n_chunk = i32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap()) as usize;
+                *off += 4 + n_chunk * 16;
+            }
+            let n_intv = i32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap()) as usize;
+            *off += 4 + n_intv * 8;
+            (bin_ids, n_intv)
+        };
+        let (chr1_bins, chr1_intvs) = parse_contig_idx(&tbi_raw, &mut off);
         assert!(
-            n_intv >= 2,
-            "END=20000 block must populate >= 2 16kb linear-index intervals (got {n_intv})"
+            chr1_bins.contains(&585),
+            "END=20000 spanning [0, 20000) must sit in parent reg2bin=585, got {chr1_bins:?}"
         );
+        assert!(
+            chr1_intvs >= 2,
+            "END=20000 block must populate >= 2 16kb linear-index intervals (got {chr1_intvs})"
+        );
+        let (chr2_bins, chr2_intvs) = parse_contig_idx(&tbi_raw, &mut off);
+        assert!(!chr2_bins.is_empty(), "chr2 must have populated TBI bins");
+        assert!(chr2_intvs >= 1, "chr2 must have >= 1 linear-index interval");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

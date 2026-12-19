@@ -297,6 +297,24 @@ pub(crate) fn deepvariant(
         None
     };
     check_output_path(outdir)?;
+    if cfg.out_gvcf.is_none() {
+        let stale_candidates = [
+            outdir.join(format!("{prefix}.deepvariant.g.vcf.gz")),
+            outdir.join(format!("{prefix}.deepvariant.g.vcf.gz.tbi")),
+        ];
+        let stale: Vec<&PathBuf> = stale_candidates.iter().filter(|p| p.exists()).collect();
+        if !stale.is_empty() {
+            return Err(Error::input(format!(
+                "{} holds an earlier run's outputs that this run would not replace: {}. Use another --outdir, or remove them first",
+                outdir.display(),
+                stale
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
     let fai = with_suffix(&cfg.ref_fasta, ".fai");
     run.inputs([&fai]);
     let contents = std::fs::read_to_string(&fai)

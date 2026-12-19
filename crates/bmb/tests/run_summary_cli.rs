@@ -811,6 +811,39 @@ fn deepvariant_plan_supports_wes_targets_and_emit_gvcf() {
         String::from_utf8_lossy(&wgs_gvcf.stdout)
     );
 
+    // 2e. Reusing an --outdir holding a prior gVCF without --emit-gvcf fails with exit code 3
+    //     before device checks (preserving the output-directory reuse guarantee).
+    let stale_out = scratch.0.join("stale_gvcf_out");
+    fs::create_dir_all(&stale_out).unwrap();
+    fs::write(stale_out.join("HG002.deepvariant.g.vcf.gz"), b"old_gvcf").unwrap();
+    fs::write(stale_out.join("HG002.deepvariant.g.vcf.gz.tbi"), b"old_tbi").unwrap();
+    let stale_res = bmb()
+        .args(["germline", "--caller", "deepvariant", "--wes", "--plan", "--json"])
+        .arg("--targets")
+        .arg(&good_bed)
+        .arg("--fastq1")
+        .arg(&r1)
+        .arg("--fastq2")
+        .arg(&r2)
+        .arg("--reference")
+        .arg(&fasta)
+        .arg("--outdir")
+        .arg(&stale_out)
+        .args(["--sample", "HG002", "--prefix", "HG002"])
+        .arg("--model-dir")
+        .arg(&wes_models)
+        .env("BMB_DV_ALLOW_CUSTOM_MODELS", "1")
+        .output()
+        .unwrap();
+    expect_code(&stale_res, 3);
+    let stale_json: Value = serde_json::from_slice(&stale_res.stdout).unwrap();
+    assert!(
+        stale_json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("HG002.deepvariant.g.vcf.gz") && e.contains("would not replace")),
+        "{stale_json}"
+    );
+
     // 3. Valid --wes --targets --emit-gvcf --plan --json succeeds on GPU builds (0)
     //    listing both VCF and gVCF + TBI outputs, or reports gpu-unavailable on CPU builds (4).
     let ok = base_cmd()

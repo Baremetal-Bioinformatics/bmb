@@ -45,16 +45,35 @@ impl TargetBed {
                     format!("{source_label}:{lineno}: {msg}"),
                 )
             };
-            let mut fields = line.split_whitespace();
-            let chrom = fields
-                .next()
-                .ok_or_else(|| bad("missing contig name".into()))?;
-            let start_s = fields
-                .next()
-                .ok_or_else(|| bad(format!("malformed BED line (expected >= 3 columns): {line}")))?;
-            let end_s = fields
-                .next()
-                .ok_or_else(|| bad(format!("malformed BED line (expected >= 3 columns): {line}")))?;
+            let stripped = raw_line.trim_end_matches(['\r', '\n']);
+            let (chrom, start_s, end_s) = if stripped.contains('\t') {
+                let mut fields = stripped.split('\t');
+                let c = fields.next().unwrap_or("").trim();
+                let s = fields
+                    .next()
+                    .ok_or_else(|| bad(format!("malformed BED line (expected >= 3 columns): {line}")))?
+                    .trim();
+                let e = fields
+                    .next()
+                    .ok_or_else(|| bad(format!("malformed BED line (expected >= 3 columns): {line}")))?
+                    .trim();
+                (c, s, e)
+            } else {
+                let mut fields = line.split_whitespace();
+                let c = fields
+                    .next()
+                    .ok_or_else(|| bad("missing contig name".into()))?;
+                let s = fields
+                    .next()
+                    .ok_or_else(|| bad(format!("malformed BED line (expected >= 3 columns): {line}")))?;
+                let e = fields
+                    .next()
+                    .ok_or_else(|| bad(format!("malformed BED line (expected >= 3 columns): {line}")))?;
+                (c, s, e)
+            };
+            if chrom.is_empty() {
+                return Err(bad("missing contig name".into()));
+            }
             let start: u32 = start_s
                 .parse()
                 .map_err(|e| bad(format!("invalid BED start {start_s:?}: {e}")))?;
@@ -70,6 +89,12 @@ impl TargetBed {
                 .entry(chrom.to_owned())
                 .or_default()
                 .push((start, end));
+        }
+        if by_contig.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{source_label}: target BED contains no callable intervals"),
+            ));
         }
         for ivs in by_contig.values_mut() {
             merge_sorted_intervals(ivs);
@@ -98,6 +123,13 @@ impl TargetBed {
     /// Total number of merged intervals across all contigs.
     pub fn total_intervals(&self) -> usize {
         self.by_contig.values().map(Vec::len).sum()
+    }
+
+    /// Return `true` if at least one interval intersects `[0, len)` of any contig in `contigs`.
+    pub fn intersects_any_contig(&self, contigs: &[(&str, u32)]) -> bool {
+        contigs
+            .iter()
+            .any(|&(name, len)| !self.intervals_for(name, len).is_empty())
     }
 }
 
@@ -173,6 +205,7 @@ track1\t5\t15
     fn parse_bed_rejects_malformed_lines() {
         for bad in [
             "chr1\t100\n",
+            "chr1\t\t100\t200\n",
             "chr1\t-5\t100\n",
             "chr1\tabc\t100\n",
             "chr1\t100\txyz\n",
@@ -182,6 +215,8 @@ track1\t5\t15
             let err = TargetBed::parse_str(bad, "bad.bed").unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "input: {bad:?}");
         }
+        let empty_err = TargetBed::parse_str("# only comment\ntrack name=t\n", "empty.bed").unwrap_err();
+        assert_eq!(empty_err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

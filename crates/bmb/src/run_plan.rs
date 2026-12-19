@@ -290,10 +290,12 @@ pub(crate) fn deepvariant(
     for path in cfg.fastq1.iter().chain(&cfg.fastq2).chain([&cfg.ref_fasta]) {
         readable_file(path).map_err(Error::input)?;
     }
-    if let Some(targets_path) = &cfg.targets {
+    let target_bed = if let Some(targets_path) = &cfg.targets {
         readable_file(targets_path).map_err(Error::input)?;
-        bmb_dv::bed::TargetBed::from_file(targets_path).map_err(Error::input)?;
-    }
+        Some(bmb_dv::bed::TargetBed::from_file(targets_path).map_err(Error::input)?)
+    } else {
+        None
+    };
     check_output_path(outdir)?;
     let fai = with_suffix(&cfg.ref_fasta, ".fai");
     run.inputs([&fai]);
@@ -301,6 +303,26 @@ pub(crate) fn deepvariant(
         .map_err(|e| Error::input(format!("{}: {e}", fai.display())))?;
     let summary = bmb_dv::index::classify_fai(&contents)
         .map_err(|e| Error::input(format!("{}: {e}", fai.display())))?;
+    if let Some(bed) = &target_bed {
+        let called_set: std::collections::HashSet<&str> =
+            summary.called.names.iter().map(String::as_str).collect();
+        let called_contigs: Vec<(&str, u32)> = contents
+            .lines()
+            .filter_map(|line| {
+                let mut cols = line.split('\t');
+                let name = cols.next()?;
+                let len: u32 = cols.next()?.parse().ok()?;
+                called_set.contains(name).then_some((name, len))
+            })
+            .collect();
+        if !bed.intersects_any_contig(&called_contigs) {
+            return Err(Error::input(format!(
+                "{}: target BED has no intervals intersecting any called contig in {} (check contig naming, e.g. 'chr1' vs '1')",
+                cfg.targets.as_ref().unwrap().display(),
+                fai.display()
+            )));
+        }
+    }
     if options.plan && !options.json {
         for (label, group) in [
             ("Called", &summary.called),

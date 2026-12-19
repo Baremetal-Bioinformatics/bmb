@@ -2869,9 +2869,10 @@ fn pileup_stripe(
     s_lo: u32,
     s_hi: u32,
 ) -> StripeOut {
-    pileup_stripe_targeted(reads, packed_pool, cig_pool, refseq, s_lo, s_hi, None)
+    pileup_stripe_targeted(reads, packed_pool, cig_pool, refseq, s_lo, s_hi, None, true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pileup_stripe_targeted(
     reads: &[CompactRead],
     packed_pool: &[u8],
@@ -2880,6 +2881,7 @@ fn pileup_stripe_targeted(
     s_lo: u32,
     s_hi: u32,
     target_intervals: Option<&[(u32, u32)]>,
+    extract_sm_feats: bool,
 ) -> StripeOut {
     const HALO: u32 = PILE_HALO;
     let clen = refseq.len() as u32;
@@ -2904,11 +2906,12 @@ fn pileup_stripe_targeted(
         s_lo.max(f_lo.saturating_sub(1) / PARTITION_BP * PARTITION_BP),
         s_hi.min((f_hi + 1).div_ceil(PARTITION_BP) * PARTITION_BP),
         target_intervals,
+        extract_sm_feats,
     )
 }
 
 /// `pileup_stripe` over exactly `[s_lo, s_hi)`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn pileup_stripe_in(
     reads: &[CompactRead],
     packed_pool: &[u8],
@@ -2917,11 +2920,11 @@ fn pileup_stripe_in(
     s_lo: u32,
     s_hi: u32,
 ) -> StripeOut {
-    pileup_stripe_in_targeted(reads, packed_pool, cig_pool, refseq, s_lo, s_hi, None)
+    pileup_stripe_in_targeted(reads, packed_pool, cig_pool, refseq, s_lo, s_hi, None, true)
 }
 
 /// `pileup_stripe` over exactly `[s_lo, s_hi)`, optionally filtering emitted sites to `target_intervals`.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn pileup_stripe_in_targeted(
     reads: &[CompactRead],
     packed_pool: &[u8],
@@ -2930,6 +2933,7 @@ fn pileup_stripe_in_targeted(
     s_lo: u32,
     s_hi: u32,
     target_intervals: Option<&[(u32, u32)]>,
+    extract_sm_feats: bool,
 ) -> StripeOut {
     const HALO: u32 = PILE_HALO;
     let clen = refseq.len() as u32;
@@ -3324,20 +3328,22 @@ fn pileup_stripe_in_targeted(
                 p: [0.0; 3],
                 resolved_sm: false,
             });
-            push_feat(
-                &mut feats,
-                pos,
-                &ref_all,
-                &al.stat_all,
-                total_nonref,
-                al.kind == 0,
-                al.kind == 1,
-                al.kind == 2,
-                ins_len(al),
-                del_len(al),
-                is_multi,
-                false,
-            );
+            if extract_sm_feats {
+                push_feat(
+                    &mut feats,
+                    pos,
+                    &ref_all,
+                    &al.stat_all,
+                    total_nonref,
+                    al.kind == 0,
+                    al.kind == 1,
+                    al.kind == 2,
+                    ins_len(al),
+                    del_len(al),
+                    is_multi,
+                    false,
+                );
+            }
         }
         for i in 0..k_alts {
             for j in i + 1..k_alts {
@@ -3350,20 +3356,22 @@ fn pileup_stripe_in_targeted(
                     p: [0.0; 3],
                     resolved_sm: false,
                 });
-                push_feat(
-                    &mut feats,
-                    pos,
-                    &ref_all,
-                    &a1.stat_all.merged(&a2.stat_all),
-                    total_nonref,
-                    a1.kind == 0 || a2.kind == 0,
-                    a1.kind == 1 || a2.kind == 1,
-                    a1.kind == 2 || a2.kind == 2,
-                    ins_len(a1).max(ins_len(a2)),
-                    del_len(a1).max(del_len(a2)),
-                    true,
-                    true,
-                );
+                if extract_sm_feats {
+                    push_feat(
+                        &mut feats,
+                        pos,
+                        &ref_all,
+                        &a1.stat_all.merged(&a2.stat_all),
+                        total_nonref,
+                        a1.kind == 0 || a2.kind == 0,
+                        a1.kind == 1 || a2.kind == 1,
+                        a1.kind == 2 || a2.kind == 2,
+                        ins_len(a1).max(ins_len(a2)),
+                        del_len(a1).max(del_len(a2)),
+                        true,
+                        true,
+                    );
+                }
             }
         }
         let ex_count = examples.len() - ex_start;
@@ -3384,6 +3392,15 @@ fn pileup_stripe_in_targeted(
     (sites, examples, feats)
 }
 
+/// Accumulate per-base `(ref_n, total_n)` counts over `[span_start, span_end)` using
+/// DeepVariant `AlleleCounter` (`allelecounter.cc:423-501`) semantics — identical to
+/// `pileup_stripe_in`:
+/// - `M` match bases immediately preceding an INS/DEL/soft-clip anchor are superseded
+///   via `match_end_superseded` (not counted as ref/SNP).
+/// - `I` insertions and `S` soft-clips count as non-ref support at their anchor
+///   (`rpos - 1`) when mean BQ >= 10 and `indel_allele_anchor` succeeds.
+/// - `D` deletions count as non-ref support ONLY at their anchor (`rpos - 1`), NOT
+///   across the deleted bases.
 fn accumulate_gvcf_span(
     reads: &[CompactRead],
     packed_pool: &[u8],
@@ -3398,7 +3415,7 @@ fn accumulate_gvcf_span(
     }
     let q_lo = span_start.saturating_sub(READ_LOOKBACK);
     let r_lo = reads.partition_point(|r| r.pos < q_lo);
-    let r_hi = r_lo + reads[r_lo..].partition_point(|r| r.pos < span_end);
+    let r_hi = r_lo + reads[r_lo..].partition_point(|r| r.pos <= span_end);
     for rd in &reads[r_lo..r_hi] {
         if rd.end_pos <= span_start || rd.mq < 5 {
             continue;
@@ -3408,13 +3425,23 @@ fn accumulate_gvcf_span(
         let cig = &cig_pool[rd.cig_off as usize..rd.cig_off as usize + rd.n_cig as usize];
         let mut rpos = rd.pos;
         let mut qpos = 0usize;
-        for &cw in cig {
+        for (ci, &cw) in cig.iter().enumerate() {
             let len = (cw >> 4) as usize;
             let op = cw & 0xF;
             match op {
                 0 => {
+                    let superseded = len > 0
+                        && match_end_superseded(
+                            pslice,
+                            cig,
+                            ci + 1,
+                            qpos + len,
+                            rpos + len as u32,
+                            refseq,
+                        );
+                    let m_end = if superseded { len - 1 } else { len };
                     let i0 = span_start.saturating_sub(rpos) as usize;
-                    let i1 = (span_end.saturating_sub(rpos) as usize).min(len);
+                    let i1 = (span_end.saturating_sub(rpos) as usize).min(m_end);
                     for i in i0..i1 {
                         let v = pslice[qpos + i];
                         if v == 0x3F || (v & 0x3F) < 10 {
@@ -3434,16 +3461,43 @@ fn accumulate_gvcf_span(
                     rpos += len as u32;
                     qpos += len;
                 }
-                1 | 3 => qpos += len,
+                1 => {
+                    if indel_allele_anchor(pslice, qpos, rpos, cw, refseq).is_some() {
+                        let anchor = rpos - 1;
+                        if anchor >= span_start && anchor < span_end {
+                            let s = &pslice[qpos..qpos + len];
+                            let bsum: u32 = s.iter().map(|&v| u32::from(unpack_bq(v))).sum();
+                            if bsum / (len as u32) >= 10 {
+                                let dst = &mut counts[(anchor - span_start) as usize];
+                                dst.1 = dst.1.saturating_add(1);
+                            }
+                        }
+                    }
+                    qpos += len;
+                }
                 2 => {
-                    let i0 = span_start.saturating_sub(rpos) as usize;
-                    let i1 = (span_end.saturating_sub(rpos) as usize).min(len);
-                    for i in i0..i1 {
-                        let gp = rpos as usize + i;
-                        let dst = &mut counts[gp - span_start as usize];
-                        dst.1 = dst.1.saturating_add(1);
+                    if indel_allele_anchor(pslice, qpos, rpos, cw, refseq).is_some() {
+                        let anchor = rpos - 1;
+                        if anchor >= span_start && anchor < span_end {
+                            let dst = &mut counts[(anchor - span_start) as usize];
+                            dst.1 = dst.1.saturating_add(1);
+                        }
                     }
                     rpos += len as u32;
+                }
+                3 => {
+                    if indel_allele_anchor(pslice, qpos, rpos, cw, refseq).is_some() {
+                        let anchor = rpos - 1;
+                        if anchor >= span_start && anchor < span_end {
+                            let s = &pslice[qpos..qpos + len];
+                            let bsum: u32 = s.iter().map(|&v| u32::from(unpack_bq(v))).sum();
+                            if bsum / (len as u32) >= 10 {
+                                let dst = &mut counts[(anchor - span_start) as usize];
+                                dst.1 = dst.1.saturating_add(1);
+                            }
+                        }
+                    }
+                    qpos += len;
                 }
                 4 => rpos += len as u32,
                 _ => {}
@@ -3527,6 +3581,7 @@ pub fn prepare_contig(
     keep_spill: bool,
     target_intervals: Option<&[(u32, u32)]>,
     emit_gvcf: bool,
+    extract_sm_feats: bool,
 ) -> io::Result<PreparedContig> {
     let tp0 = Instant::now();
     let clen = meta.len;
@@ -3889,7 +3944,7 @@ pub fn prepare_contig(
     let dt_sort2 = t_s7.elapsed().as_secs_f64();
     let t_s8 = Instant::now();
 
-    // 5. Cache-hot striped lock-free pileup (±25 bp halo) + candidate & 70-feature extraction
+    // 5. Cache-hot striped lock-free pileup (±25 bp halo) + candidate & optional 70-feature extraction
     let (all_sites, all_examples, all_feats) =
         merge_stripes(map_stripes(clen, stripe_width(&reads), |s_lo, s_hi| {
             pileup_stripe_targeted(
@@ -3900,6 +3955,7 @@ pub fn prepare_contig(
                 s_lo,
                 s_hi,
                 target_intervals,
+                extract_sm_feats,
             )
         }));
 
@@ -4835,7 +4891,7 @@ mod tests {
     }
 
     #[test]
-    fn gvcf_counts_respect_mq_bq_deletions_and_targets() {
+    fn gvcf_counts_match_allelecounter_for_indels_softclips_mq_bq_and_targets() {
         let mut refseq = b"ACGTACGTACGT".to_vec();
         refseq[9] = b'N';
         let mut p = Pools::new();
@@ -4843,10 +4899,18 @@ mod tests {
         p.push(0, b"ACGTACGTACGT", &[30], 60, 0, &[(12, 0)]);
         // Read 2: MQ=4 (below MQ >= 5) -> completely ignored
         p.push(0, b"ACGTACGTACGT", &[30], 4, 0, &[(12, 0)]);
-        // Read 3: MQ=20, pos 2 mismatch (G->A), pos 3 BQ=5 (skipped), 2D over pos 5..7
-        let seq3 = b"ACATAACGT";
+        // Read 3: MQ=20, pos 2 mismatch (G->A), pos 3 BQ=5 (skipped), 2D anchored at pos 4 over pos 5..7
+        //         Upstream AlleleCounter: pos 4 anchor is superseded (counts as non-ref at pos 4),
+        //         deleted bases pos 5..7 are NOT counted!
+        let seq3 = b"ACATATACG";
         let bq3 = [30, 30, 30, 5, 30, 30, 30, 30, 30];
         p.push(0, seq3, &bq3, 20, 0, &[(5, 0), (2, 2), (4, 0)]);
+        // Read 4: MQ=30, 2bp insertion "GG" anchored at pos 1 (2M 2I 10M) -> pos 1 superseded (non-ref!)
+        let seq4 = b"ACGGGTACGTACGT";
+        p.push(0, seq4, &[30], 30, 0, &[(2, 0), (2, 1), (10, 0)]);
+        // Read 5: MQ=30, trailing 3S soft-clip anchored at pos 7 (8M 3S) -> pos 7 superseded (non-ref!)
+        let seq5 = b"ACGTACGTAAA";
+        p.push(0, seq5, &[30], 30, 0, &[(8, 0), (3, 3)]);
         p.sort();
 
         let counts = compute_gvcf_counts(&p.reads, &p.packed, &p.cigs, &refseq, 12, None);
@@ -4855,23 +4919,24 @@ mod tests {
         };
         assert_eq!(spans.len(), 1);
         let c = &spans[0].counts;
-        assert_eq!(c[0], (2, 2)); // both match A
-        assert_eq!(c[1], (2, 2)); // both match C
-        assert_eq!(c[2], (1, 2)); // Read 1 matches G, Read 3 mismatches A
-        assert_eq!(c[3], (1, 1)); // Read 3 has BQ=5 -> ignored
-        assert_eq!(c[4], (2, 2)); // both match A
-        assert_eq!(c[5], (1, 2)); // Read 1 matches C, Read 3 spans deletion
-        assert_eq!(c[6], (1, 2)); // Read 1 matches G, Read 3 spans deletion
-        assert_eq!(c[9], (0, 2)); // Non-ACGT ref base 'N': total=2, ref=0
+        assert_eq!(c[0], (4, 4)); // Reads 1, 3, 4, 5 all match A
+        assert_eq!(c[1], (3, 4)); // Reads 1, 3, 5 match C; Read 4 insertion supersedes pos 1 -> non-ref!
+        assert_eq!(c[2], (3, 4)); // Reads 1, 4, 5 match G; Read 3 mismatches A
+        assert_eq!(c[3], (3, 3)); // Read 3 has BQ=5 -> ignored; Reads 1, 4, 5 match T
+        assert_eq!(c[4], (3, 4)); // Reads 1, 4, 5 match A; Read 3 2D supersedes anchor pos 4 -> non-ref!
+        assert_eq!(c[5], (3, 3)); // Deleted pos 5: Read 3 NOT counted! Reads 1, 4, 5 match C
+        assert_eq!(c[6], (3, 3)); // Deleted pos 6: Read 3 NOT counted! Reads 1, 4, 5 match G
+        assert_eq!(c[7], (3, 4)); // Reads 1, 3, 4 match T; Read 5 trailing 3S supersedes pos 7 -> non-ref!
+        assert_eq!(c[9], (0, 3)); // Non-ACGT ref base 'N': Reads 1, 3, 4 -> total=3, ref=0
 
-        // Target interval subset [2, 7)
-        let sub = compute_gvcf_counts(&p.reads, &p.packed, &p.cigs, &refseq, 12, Some(&[(2, 7)]));
+        // Target interval subset [2, 8)
+        let sub = compute_gvcf_counts(&p.reads, &p.packed, &p.cigs, &refseq, 12, Some(&[(2, 8)]));
         let GvcfCounts::Spans(sub_spans) = sub else {
             panic!("expected targeted Spans");
         };
         assert_eq!(sub_spans.len(), 1);
-        assert_eq!((sub_spans[0].start, sub_spans[0].end), (2, 7));
-        assert_eq!(sub_spans[0].counts, c[2..7]);
+        assert_eq!((sub_spans[0].start, sub_spans[0].end), (2, 8));
+        assert_eq!(sub_spans[0].counts, c[2..8]);
     }
 
     #[test]
@@ -4890,7 +4955,8 @@ mod tests {
             p.push(1450, &s2, &[30], 60, 0, &[(100, 0)]);
         }
         p.sort();
-        let (all_sites, _, _) = pileup_stripe_targeted(&p.reads, &p.packed, &p.cigs, &refseq, 0, 3000, None);
+        let (all_sites, _, _) =
+            pileup_stripe_targeted(&p.reads, &p.packed, &p.cigs, &refseq, 0, 3000, None, true);
         assert_eq!(all_sites.iter().map(|s| s.pos).collect::<Vec<_>>(), vec![500, 1500]);
 
         let (filt_sites, filt_ex, filt_feats) = pileup_stripe_targeted(
@@ -4901,10 +4967,26 @@ mod tests {
             0,
             3000,
             Some(&[(1490, 1510)]),
+            true,
         );
         assert_eq!(filt_sites.iter().map(|s| s.pos).collect::<Vec<_>>(), vec![1500]);
         assert_eq!(filt_ex.len(), 1);
         assert_eq!(filt_ex[0].site_idx, 0);
         assert_eq!(filt_feats.len(), 70);
+
+        // WES / no-Small-Model mode skips building the 70 Small Model features
+        let (wes_sites, wes_ex, wes_feats) = pileup_stripe_targeted(
+            &p.reads,
+            &p.packed,
+            &p.cigs,
+            &refseq,
+            0,
+            3000,
+            Some(&[(1490, 1510)]),
+            false,
+        );
+        assert_eq!(wes_sites.len(), 1);
+        assert_eq!(wes_ex.len(), 1);
+        assert!(wes_feats.is_empty());
     }
 }

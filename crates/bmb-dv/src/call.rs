@@ -566,42 +566,83 @@ fn reject_directory_dest(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Publish a batch of `(staged_src, final_dst)` files as a single transactional group:
+/// rejects any directory destination up front, backs up existing destinations before
+/// replacing them, and rolls back every moved file if any rename fails so mixed
+/// generations (e.g., new VCF paired with old or missing gVCF) are never left behind.
+fn publish_staged_files(pairs: &[(&Path, &Path)]) -> io::Result<()> {
+    for &(_, dst) in pairs {
+        reject_directory_dest(dst)?;
+    }
+    let pid = std::process::id();
+    let mut moved: Vec<(&Path, Option<PathBuf>)> = Vec::with_capacity(pairs.len());
+    for (idx, &(src, dst)) in pairs.iter().enumerate() {
+        let backup = PathBuf::from(format!("{}.bak.{pid}.{idx}", dst.display()));
+        let had_backup = match std::fs::rename(dst, &backup) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => {
+                rollback_published(&moved);
+                return Err(e);
+            }
+        };
+        if let Err(e) = std::fs::rename(src, dst) {
+            if had_backup {
+                let _ = std::fs::rename(&backup, dst);
+            }
+            rollback_published(&moved);
+            return Err(e);
+        }
+        moved.push((dst, had_backup.then_some(backup)));
+    }
+    for (_, backup) in moved {
+        if let Some(bak) = backup {
+            let _ = std::fs::remove_file(bak);
+        }
+    }
+    Ok(())
+}
+
+fn rollback_published(moved: &[(&Path, Option<PathBuf>)]) {
+    for (dst, backup) in moved.iter().rev() {
+        if let Some(bak) = backup {
+            let _ = std::fs::rename(bak, dst);
+        } else {
+            let _ = std::fs::remove_file(dst);
+        }
+    }
+}
+
 /// Publish staged VCF (and optional TBI) while preserving any prior `(out_vcf, out_tbi)`
 /// pair if the second rename fails, and never moving or overwriting a directory destination.
+#[cfg(test)]
 fn publish_vcf_pair(
     stage_vcf: &Path,
     out_vcf: &Path,
     stage_tbi: Option<(&Path, &Path)>,
 ) -> io::Result<()> {
-    reject_directory_dest(out_vcf)?;
-    let Some((st_tbi, out_tbi)) = stage_tbi else {
-        return std::fs::rename(stage_vcf, out_vcf);
-    };
-    reject_directory_dest(out_tbi)?;
-    let backup_vcf = PathBuf::from(format!("{}.bak.{}", out_vcf.display(), std::process::id()));
-    let had_backup = match std::fs::rename(out_vcf, &backup_vcf) {
-        Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e),
-    };
-    if let Err(e) = std::fs::rename(stage_vcf, out_vcf) {
-        if had_backup {
-            let _ = std::fs::rename(&backup_vcf, out_vcf);
+    match stage_tbi {
+        Some((st_tbi, out_tbi)) => publish_staged_files(&[(stage_vcf, out_vcf), (st_tbi, out_tbi)]),
+        None => publish_staged_files(&[(stage_vcf, out_vcf)]),
+    }
+}
+
+/// Return `true` if a simplified variant spanning `[pos, pos + ref_len)` should be emitted
+/// under optional `target_intervals`. Rechecking after `simplify_alleles` prevents
+/// multiallelic candidates anchored just before a target from leaking off-target SNPs
+/// once their spanning deletion allele is pruned.
+#[inline]
+fn simplified_span_overlaps_targets(
+    pos: u32,
+    ref_len: usize,
+    target_intervals: Option<&[(u32, u32)]>,
+) -> bool {
+    match target_intervals {
+        Some(t_ivs) => {
+            crate::bed::overlaps_intervals(pos, pos.saturating_add(ref_len as u32), t_ivs)
         }
-        return Err(e);
+        None => true,
     }
-    if let Err(e) = std::fs::rename(st_tbi, out_tbi) {
-        if had_backup {
-            let _ = std::fs::rename(&backup_vcf, out_vcf);
-        } else {
-            let _ = std::fs::remove_file(out_vcf);
-        }
-        return Err(e);
-    }
-    if had_backup {
-        let _ = std::fs::remove_file(&backup_vcf);
-    }
-    Ok(())
 }
 
 /// Evaluate the final biallelic representation, including sites reduced to
@@ -722,14 +763,22 @@ pub fn run_pass2_call(
     let _guard = StageGuard { paths: guarded };
 
     let backend_label = engine.backend_label();
+    let is_wes = !engine.has_small_model();
     let mut vcf = VcfOut::create_staged(&stage_vcf, is_bgzf)?;
     {
         let mut hdr = String::with_capacity(4096);
         hdr.push_str("##fileformat=VCFv4.2\n");
-        hdr.push_str(&format!(
-            "##source=bmb-dv (native GPU minimizer + DeepVariant 1.10.0 weights; {} inference)\n",
-            backend_label
-        ));
+        if is_wes {
+            hdr.push_str(&format!(
+                "##source=bmb-dv (native GPU minimizer + DeepVariant 1.10.0 WES weights; {} inference)\n",
+                backend_label
+            ));
+        } else {
+            hdr.push_str(&format!(
+                "##source=bmb-dv (native GPU minimizer + DeepVariant 1.10.0 weights; {} inference)\n",
+                backend_label
+            ));
+        }
         hdr.push_str("##FILTER=<ID=PASS,Description=\"All filters passed\">\n");
         hdr.push_str("##FILTER=<ID=RefCall,Description=\"Genotyping model thinks this site is reference.\">\n");
         hdr.push_str("##FILTER=<ID=LowQual,Description=\"Confidence in this variant being real is below calling threshold.\">\n");
@@ -755,13 +804,21 @@ pub fn run_pass2_call(
         Some((_, g_bgzf, sg, _)) => {
             let mut g = VcfOut::create_staged(sg, *g_bgzf)?;
             let mut ghdr = String::with_capacity(4096);
-            write_gvcf_header(&mut ghdr, backend_label, manifest, sample_name, pcr_filter);
+            write_gvcf_header(
+                &mut ghdr,
+                backend_label,
+                manifest,
+                sample_name,
+                pcr_filter,
+                is_wes,
+            );
             g.write_all(ghdr.as_bytes())?;
             Some(g)
         }
         None => None,
     };
     let emit_gvcf = gvcf_out.is_some();
+    let extract_sm_feats = engine.has_small_model();
 
     struct ContigPlanItem {
         manifest_idx: usize,
@@ -791,6 +848,12 @@ pub fn run_pass2_call(
             }),
         })
         .collect();
+    if targets.is_some() && contig_plan.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target BED has no callable intervals intersecting any reference contig (check contig naming, e.g. 'chr1' vs '1')",
+        ));
+    }
 
     let mut tot_examples = 0usize;
     let mut tot_hard = 0usize;
@@ -810,7 +873,7 @@ pub fn run_pass2_call(
 
     std::thread::scope(|scope| -> io::Result<()> {
         // Bounded 1-contig queue so prep runs 1 contig ahead without blowing peak RAM.
-        let (tx, rx) = sync_channel::<io::Result<PreparedContig>>(1);
+        let (tx, rx) = sync_channel::<io::Result<(PreparedContig, Option<Vec<(u32, u32)>>)>>(1);
         let prep_handle = scope.spawn(move || {
             for (pi, plan_item) in contig_plan.iter().enumerate() {
                 let m = &manifest[plan_item.manifest_idx];
@@ -821,16 +884,19 @@ pub fn run_pass2_call(
                         &spill_dir.join(format!("t{}.bin", manifest[next_item.manifest_idx].cid)),
                     );
                 }
-                let res = prep_pool.install(|| {
-                    prepare_contig(
-                        m,
-                        &primary_refs[m.cid],
-                        spill_dir,
-                        keep_spill,
-                        plan_item.target_intervals.as_deref(),
-                        emit_gvcf,
-                    )
-                });
+                let res = prep_pool
+                    .install(|| {
+                        prepare_contig(
+                            m,
+                            &primary_refs[m.cid],
+                            spill_dir,
+                            keep_spill,
+                            plan_item.target_intervals.as_deref(),
+                            emit_gvcf,
+                            extract_sm_feats,
+                        )
+                    })
+                    .map(|pc| (pc, plan_item.target_intervals.clone()));
                 let is_err = res.is_err();
                 if tx.send(res).is_err() || is_err {
                     break;
@@ -839,7 +905,8 @@ pub fn run_pass2_call(
         });
 
         for item in rx {
-            let mut pc = item?;
+            let (mut pc, contig_targets) = item?;
+            let contig_targets_ref = contig_targets.as_deref();
             let refseq = &primary_refs[pc.cid];
             if pc.examples.is_empty() {
                 if let Some(gvcf_w) = gvcf_out.as_mut() {
@@ -1034,6 +1101,9 @@ pub fn run_pass2_call(
                     let mut ref_s = st.ref_seq.clone();
                     let mut alts = vec![st.alts[0].vcf_alt.clone()];
                     simplify_alleles(&mut ref_s, &mut alts);
+                    if !simplified_span_overlaps_targets(st.pos, ref_s.len(), contig_targets_ref) {
+                        continue;
+                    }
                     let filter = if pcr_filter {
                         pcr_indel_filter(refseq, st.pos as usize, &ref_s, &alts, qual, best == 1, filter)
                     } else {
@@ -1138,6 +1208,9 @@ pub fn run_pass2_call(
                     let mut alts: Vec<Vec<u8>> =
                         kept.iter().map(|&idx| st.alts[idx].vcf_alt.clone()).collect();
                     simplify_alleles(&mut ref_s, &mut alts);
+                    if !simplified_span_overlaps_targets(st.pos, ref_s.len(), contig_targets_ref) {
+                        continue;
+                    }
                     let filter = if pcr_filter {
                         pcr_indel_filter(
                             refseq, st.pos as usize, &ref_s, &alts, qual, gts[best] == (0, 1), filter,
@@ -1256,28 +1329,44 @@ pub fn run_pass2_call(
                 hard_idx.len() as f64 / gs.max(0.001)
             );
         }
-        prep_handle.join().expect("prep thread panicked");
+        prep_handle
+            .join()
+            .map_err(|_| io::Error::other("prep thread panicked"))?;
         Ok(())
     })?;
 
+    // Finish and index ALL staged outputs (VCF + optional gVCF) before publishing
+    // any final destination so a gVCF/TBI error cannot leave mixed generations.
     vcf.finish()?;
+    let vcf_tbi_path = is_bgzf.then(|| PathBuf::from(format!("{}.tbi", out_vcf.display())));
     if is_bgzf {
         write_tbi_htsjdk_vcf(&stage_vcf, &stage_tbi)?;
-        let tbi_path = PathBuf::from(format!("{}.tbi", out_vcf.display()));
-        publish_vcf_pair(&stage_vcf, out_vcf, Some((&stage_tbi, &tbi_path)))?;
-    } else {
-        publish_vcf_pair(&stage_vcf, out_vcf, None)?;
     }
-    if let (Some(gvcf_w), Some((gvcf_path, g_bgzf, sg, st))) = (gvcf_out, gvcf_stage) {
-        gvcf_w.finish()?;
-        if g_bgzf {
-            write_tbi_htsjdk_vcf(&sg, &st)?;
-            let g_tbi = PathBuf::from(format!("{}.tbi", gvcf_path.display()));
-            publish_vcf_pair(&sg, gvcf_path, Some((&st, &g_tbi)))?;
+
+    let gvcf_final: Option<(&Path, bool, PathBuf, PathBuf, Option<PathBuf>)> =
+        if let (Some(gvcf_w), Some((gvcf_path, g_bgzf, sg, st))) = (gvcf_out, gvcf_stage) {
+            gvcf_w.finish()?;
+            let g_tbi = g_bgzf.then(|| PathBuf::from(format!("{}.tbi", gvcf_path.display())));
+            if g_bgzf {
+                write_tbi_htsjdk_vcf(&sg, &st)?;
+            }
+            Some((gvcf_path, g_bgzf, sg, st, g_tbi))
         } else {
-            publish_vcf_pair(&sg, gvcf_path, None)?;
+            None
+        };
+
+    let mut to_publish: Vec<(&Path, &Path)> = Vec::with_capacity(4);
+    to_publish.push((&stage_vcf, out_vcf));
+    if let Some(ref tbi_dst) = vcf_tbi_path {
+        to_publish.push((&stage_tbi, tbi_dst));
+    }
+    if let Some((gvcf_path, _, ref sg, ref st, ref g_tbi)) = gvcf_final {
+        to_publish.push((sg, gvcf_path));
+        if let Some(g_tbi_dst) = g_tbi {
+            to_publish.push((st, g_tbi_dst));
         }
     }
+    publish_staged_files(&to_publish)?;
     let wall_s = t_call0.elapsed().as_secs_f64();
     eprintln!(
         "[bmb-dv] PASS 2 COMPLETE: {tot_emitted} variants emitted ({tot_examples} examples, {tot_hard} {} Inception-v3) in {wall_s:.2} s (consumer wall={tot_gpu_s:.2} s, {:.0} img/s) -> {}",
@@ -1688,6 +1777,79 @@ mod tests {
             for &x in &p {
                 assert!((x - 1.0 / 6.0).abs() < 1e-12);
             }
+        }
+    }
+
+    #[test]
+    fn publish_staged_files_rolls_back_all_four_dual_outputs_on_final_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "bmb_dv_dual_publish_rb_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vcf = dir.join("s.vcf.gz");
+        let vcf_tbi = dir.join("s.vcf.gz.tbi");
+        let gvcf = dir.join("s.g.vcf.gz");
+        let gvcf_tbi = dir.join("s.g.vcf.gz.tbi");
+        std::fs::write(&vcf, b"OLD_VCF").unwrap();
+        std::fs::write(&vcf_tbi, b"OLD_VCF_TBI").unwrap();
+        std::fs::write(&gvcf, b"OLD_GVCF").unwrap();
+        // Make final gVCF TBI destination a directory (pre-check rejects) and also test
+        // missing final staged file so the first 3 renames succeed and then roll back!
+        let s_vcf = dir.join("stage.vcf.gz");
+        let s_vcf_tbi = dir.join("stage.vcf.gz.tbi");
+        let s_gvcf = dir.join("stage.g.vcf.gz");
+        let s_gvcf_tbi = dir.join("stage.g.vcf.gz.tbi");
+        std::fs::write(&s_vcf, b"NEW_VCF").unwrap();
+        std::fs::write(&s_vcf_tbi, b"NEW_VCF_TBI").unwrap();
+        std::fs::write(&s_gvcf, b"NEW_GVCF").unwrap();
+        // Intentionally do NOT create s_gvcf_tbi so the 4th rename fails AFTER the first 3 succeed!
+        std::fs::write(&gvcf_tbi, b"OLD_GVCF_TBI").unwrap();
+
+        let err = publish_staged_files(&[
+            (&s_vcf, &vcf),
+            (&s_vcf_tbi, &vcf_tbi),
+            (&s_gvcf, &gvcf),
+            (&s_gvcf_tbi, &gvcf_tbi),
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        // Every single prior output MUST be restored cleanly — zero mixed generations!
+        assert_eq!(std::fs::read(&vcf).unwrap(), b"OLD_VCF");
+        assert_eq!(std::fs::read(&vcf_tbi).unwrap(), b"OLD_VCF_TBI");
+        assert_eq!(std::fs::read(&gvcf).unwrap(), b"OLD_GVCF");
+        assert_eq!(std::fs::read(&gvcf_tbi).unwrap(), b"OLD_GVCF_TBI");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_pruning_target_recheck_drops_off_target_simplified_snp() {
+        // Multiallelic candidate at pos=99 (1 bp before target [100, 200)) initially has
+        // REF="ACG" ([99, 102)) due to a deletion allele overlapping target [100, 200).
+        // After pruning the deletion, only a SNP REF="A", ALT="T" survives, which
+        // simplifies to REF="A" (len 1 -> [99, 100)) completely outside [100, 200).
+        let targets = [(100u32, 200u32)];
+        let mut ref_s = b"ACG".to_vec();
+        let mut alts = vec![b"TCG".to_vec()];
+        assert!(simplified_span_overlaps_targets(99, ref_s.len(), Some(&targets)));
+        simplify_alleles(&mut ref_s, &mut alts);
+        assert_eq!(ref_s, b"A");
+        assert_eq!(alts, vec![b"T".to_vec()]);
+        assert!(!simplified_span_overlaps_targets(99, ref_s.len(), Some(&targets)));
+    }
+
+    #[test]
+    fn write_pl_supports_maximum_eight_alt_cardinality() {
+        for k in 1..=8usize {
+            let n_gt = (k + 1) * (k + 2) / 2;
+            let mut gprobs = vec![0.01f64; n_gt];
+            gprobs[0] = 0.90;
+            let mut out = String::new();
+            write_pl(&mut out, &gprobs);
+            assert_eq!(out.split(',').count(), n_gt, "k={k} must emit {n_gt} PL values");
         }
     }
 }

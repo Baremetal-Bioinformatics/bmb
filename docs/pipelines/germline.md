@@ -206,12 +206,15 @@ bmb germline --caller deepvariant \
   --sample PATIENT1_S1 --prefix S1 --outdir out-dv/
 ```
 
-- `--model-dir` defaults to `$BMB_DV_MODEL_DIR` or `~/.cache/bmb/models/dv110/`.
+- `--model-dir` defaults to `$BMB_DV_MODEL_DIR` or `~/.cache/bmb/models/dv110/` (`dv110_wes/` with `--wes`).
 - The first run builds a 15.8 GiB minimizer index over the non-ALT GRCh38 contigs and
   caches it under `~/.cache/bmb/index/` (or `--dv-index-cache`). Later runs reuse it.
-- The output is a primary-contig `.vcf.gz` with a `.tbi`. No BAMs are written.
-- `--targets`, `--bwa-mismatch-penalty` and the alignment output modes are rejected with
-  `--caller deepvariant`. Unsupported flags fail loudly; they are never silently ignored.
+- The output is a primary-contig `.vcf.gz` with a `.tbi` (plus `.g.vcf.gz` and `.g.vcf.gz.tbi`
+  when `--emit-gvcf` is passed). No BAMs are written.
+- `--wes` selects the DeepVariant 1.10.0 WES weights (`multiallelic_mode=min`, no Small Model);
+  `--targets <bed>` restricts read loading, candidate calling, and gVCF blocks to target intervals.
+- `--bwa-mismatch-penalty`, `--reports`, `--wes --dv-pcr-filter`, and the alignment output modes
+  are rejected with `--caller deepvariant`. Unsupported flags fail loudly; they are never silently ignored.
 - `--dv-pcr-filter` (experimental, off by default) is for PCR-amplified WGS only. It changes `PASS` to
   `PcrHomopolymer` on heterozygous one-base indels with QUAL below 10 in a reference run of eight or
   more of the same base. No record or genotype is removed. The rule was set on HG003 (20×), where F1 on

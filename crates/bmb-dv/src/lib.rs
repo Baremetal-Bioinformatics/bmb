@@ -45,11 +45,11 @@ pub const SCHEDULE_SHA256: &str =
     "76ff67c2d213b2e89e548d1d4ce4e91848e8d83ab91a161a701343ba3039c2bc";
 
 /// Pinned SHA-256 digests of the official Google DeepVariant 1.10.0 WES export
-/// (`100x221x7`, 3 classes, no Small Model).
+/// (`100x221x7`, 3 classes, no Small Model). The Inception-v3 schedule is
+/// architecture-only and therefore identical across WGS and WES exports.
 pub const WES_INC_WEIGHTS_SHA256: &str =
     "53d760203a7695b8fdc6af1c23ac2b3e09674dea6ea00ae35f60fb79d149fe1c";
-pub const WES_SCHEDULE_SHA256: &str =
-    "76ff67c2d213b2e89e548d1d4ce4e91848e8d83ab91a161a701343ba3039c2bc";
+pub const WES_SCHEDULE_SHA256: &str = SCHEDULE_SHA256;
 
 /// Official DeepVariant 1.10.0 WES tensor geometry (`100x221x7`, 3 classes, no Small Model).
 pub const fn wes_v110_spec() -> DvModelSpec {
@@ -317,6 +317,46 @@ impl Drop for VerifiedModelSnapshot {
     }
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b || normalize_lexical(a) == normalize_lexical(b) {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
+    }
+    if let (Some(fa), Some(fb)) = (a.file_name(), b.file_name())
+        && fa == fb
+    {
+        let pa = a.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let pb = b.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        if let (Ok(ca), Ok(cb)) = (fs::canonicalize(pa), fs::canonicalize(pb))
+            && ca == cb
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_backend() -> io::Result<()> {
     if !dv_is_available() {
         return Err(io::Error::new(
@@ -350,7 +390,9 @@ pub fn run_germline_dv_with_models(
         .as_deref()
         .map(TargetBed::from_file)
         .transpose()?;
-    if cfg.out_gvcf.as_ref() == Some(&cfg.out_vcf) {
+    if let Some(gvcf_path) = cfg.out_gvcf.as_deref()
+        && paths_refer_to_same_file(&cfg.out_vcf, gvcf_path)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "out_gvcf and out_vcf must be distinct paths",

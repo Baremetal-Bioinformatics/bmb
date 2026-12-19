@@ -274,6 +274,11 @@ impl Args {
                     "--dv-pcr-filter requires --caller deepvariant",
                 ));
             }
+            if dv_pcr_filter && wes {
+                return Err(CliError::input(
+                    "--dv-pcr-filter is WGS-only and cannot be combined with --wes",
+                ));
+            }
             if caller == GermlineCaller::Deepvariant {
                 let mut unsupported: Vec<&str> = Vec::new();
                 if matches!(

@@ -51,8 +51,9 @@ example `sm_89`) before building; Track 1 runs on the CPU there, and only
 ## Running germline for a user
 
 These steps are for the default caller (Track 1). `--caller deepvariant` (Track 2) needs a
-CUDA or Metal build and exported model weights, takes a FASTA as `--reference`, and rejects
-`--targets`, `--profile`, `--wes`, `--emit-gvcf`, `--reports` and `--lane`. Use it only when
+CUDA or Metal build and exported model weights, takes a FASTA as `--reference`, supports
+`--wes`, `--targets <bed>`, and `--emit-gvcf`, and rejects `--profile`, `--reports`,
+`--alignments bam|cram`, `--lane`, and `--wes --dv-pcr-filter`. Use it only when
 the user asks for it, follow
 [docs/pipelines/germline.md](docs/pipelines/germline.md#native-deepvariant-track-2), and
 call the result gated, not exact.

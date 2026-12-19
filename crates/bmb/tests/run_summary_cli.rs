@@ -679,6 +679,8 @@ fn deepvariant_plan_supports_wes_targets_and_emit_gvcf() {
     let fai = scratch.0.join("ref.fasta.fai");
     let good_bed = scratch.0.join("targets.bed");
     let bad_bed = scratch.0.join("bad.bed");
+    let empty_bed = scratch.0.join("empty.bed");
+    let mismatch_bed = scratch.0.join("mismatch.bed");
     let wes_models = scratch.0.join("wes_models");
     let out_dir = scratch.0.join("out");
 
@@ -688,6 +690,8 @@ fn deepvariant_plan_supports_wes_targets_and_emit_gvcf() {
     fs::write(&fai, b"chr1\t12\t6\t12\t13\n").unwrap();
     fs::write(&good_bed, b"# header\nchr1\t2\t10\texon1\n").unwrap();
     fs::write(&bad_bed, b"chr1\t10\t5\n").unwrap();
+    fs::write(&empty_bed, b"# comments only\ntrack name=empty\n").unwrap();
+    fs::write(&mismatch_bed, b"1\t2\t10\n").unwrap();
     fs::create_dir_all(&wes_models).unwrap();
     fs::write(wes_models.join(bmb_dv::WES_INC_WEIGHTS_FILE), b"dummy").unwrap();
     fs::write(wes_models.join(bmb_dv::WES_SCHEDULE_FILE), b"CONV 1 0 0 2 2 0\n").unwrap();
@@ -740,6 +744,71 @@ fn deepvariant_plan_supports_wes_targets_and_emit_gvcf() {
             .as_str()
             .is_some_and(|e| e.contains("--reports")),
         "{unsup_json}"
+    );
+
+    // 2b. Comments-only BED and non-overlapping chromosome naming BED fail with exit code 3 before device checks.
+    for (bed_path, needle) in [
+        (&empty_bed, "no callable intervals"),
+        (&mismatch_bed, "no intervals intersecting"),
+    ] {
+        let res = base_cmd()
+            .arg("--targets")
+            .arg(bed_path)
+            .args(["--wes", "--emit-gvcf", "--plan", "--json"])
+            .output()
+            .unwrap();
+        expect_code(&res, 3);
+        let j: Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert!(
+            j["error"].as_str().is_some_and(|e| e.contains(needle)),
+            "expected {needle:?} in {j}"
+        );
+    }
+
+    // 2c. WGS-only --dv-pcr-filter is rejected in --wes mode with exit code 3.
+    let pcr_wes = base_cmd()
+        .arg("--targets")
+        .arg(&good_bed)
+        .args(["--wes", "--dv-pcr-filter", "--plan", "--json"])
+        .output()
+        .unwrap();
+    expect_code(&pcr_wes, 3);
+    let pcr_json: Value = serde_json::from_slice(&pcr_wes.stdout).unwrap();
+    assert!(
+        pcr_json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("--dv-pcr-filter") && e.contains("--wes")),
+        "{pcr_json}"
+    );
+
+    // 2d. --emit-gvcf without --targets is accepted cleanly (WGS gVCF mode).
+    let wgs_models = scratch.0.join("wgs_models");
+    fs::create_dir_all(&wgs_models).unwrap();
+    fs::write(wgs_models.join(bmb_dv::SM_WEIGHTS_FILE), b"dummy").unwrap();
+    fs::write(wgs_models.join(bmb_dv::INC_WEIGHTS_FILE), b"dummy").unwrap();
+    fs::write(wgs_models.join(bmb_dv::SCHEDULE_FILE), b"CONV 1 0 0 2 2 0\n").unwrap();
+    let mut wgs_gvcf_cmd = bmb();
+    let wgs_gvcf = wgs_gvcf_cmd
+        .args(["germline", "--caller", "deepvariant", "--emit-gvcf", "--plan", "--json"])
+        .arg("--fastq1")
+        .arg(&r1)
+        .arg("--fastq2")
+        .arg(&r2)
+        .arg("--reference")
+        .arg(&fasta)
+        .arg("--outdir")
+        .arg(&out_dir)
+        .args(["--sample", "HG002", "--prefix", "HG002"])
+        .arg("--model-dir")
+        .arg(&wgs_models)
+        .env("BMB_DV_ALLOW_CUSTOM_MODELS", "1")
+        .output()
+        .unwrap();
+    let wgs_code = wgs_gvcf.status.code().unwrap_or(-1);
+    assert!(
+        wgs_code == 0 || wgs_code == 4,
+        "WGS --emit-gvcf without --targets must succeed (0) or report gpu-unavailable (4), got {wgs_code}: {}",
+        String::from_utf8_lossy(&wgs_gvcf.stdout)
     );
 
     // 3. Valid --wes --targets --emit-gvcf --plan --json succeeds on GPU builds (0)

@@ -60,10 +60,22 @@ pub struct PhasingCandidate {
     pub start: u32,
     /// 0-based exclusive end coordinate (`variant.end`).
     pub end: u32,
-    /// All REF-supporting reads (including low-quality reads, for `MIN_REF_ALLELE_DEPTH`).
+    /// Total REF-supporting read count (HQ + LQ, canonical-key deduplicated)
+    /// used for `MIN_REF_ALLELE_DEPTH` checks without requiring dummy entries
+    /// when `ref_support` is omitted (e.g. for indel candidates).
+    pub ref_total: usize,
+    /// REF-supporting reads (including optional low-quality reads, which are
+    /// filtered out during vertex construction).
     pub ref_support: Vec<ReadSupport>,
     /// `(allele_bases, supporting_reads)` for alternate alleles (may include `UNCALLED_ALLELE`).
     pub alt_support: Vec<(String, Vec<ReadSupport>)>,
+}
+
+impl PhasingCandidate {
+    #[inline]
+    pub fn effective_ref_total(&self) -> usize {
+        self.ref_total.max(self.ref_support.len())
+    }
 }
 
 /// Phased heterozygous variant summary (`direct_phasing.h::PhasedVariant`).
@@ -167,7 +179,7 @@ pub fn candidate_filter(candidate: &PhasingCandidate, indel_end: &mut u32) -> bo
         .filter(|(allele, _)| allele != UNCALLED_ALLELE)
         .count();
 
-    if num_called_alleles <= 1 && candidate.ref_support.len() < MIN_REF_ALLELE_DEPTH {
+    if num_called_alleles <= 1 && candidate.effective_ref_total() < MIN_REF_ALLELE_DEPTH {
         return false;
     }
 
@@ -382,7 +394,7 @@ impl DirectPhasing {
     }
 
     fn add_candidate(&mut self, pos_idx: usize, candidate: &PhasingCandidate) {
-        if candidate.ref_support.len() >= MIN_REF_ALLELE_DEPTH {
+        if candidate.effective_ref_total() >= MIN_REF_ALLELE_DEPTH {
             self.add_vertex(pos_idx, REF_ALLELE, &candidate.ref_support);
         }
 
@@ -640,6 +652,9 @@ impl DirectPhasing {
             }
         }
 
+        // Track `last_cur` so we safely avoid upstream `direct_phasing.cc:392-397`'s
+        // potentially-`scores_.end()` iterator dereference if the final unwind exits
+        // with `max_score_key == None`.
         if prev_score.is_some()
             && let Some((v1, v2)) = last_cur
         {
@@ -690,6 +705,7 @@ mod tests {
         PhasingCandidate {
             start: pos,
             end: pos + 1,
+            ref_total: ref_reads.len(),
             ref_support: hq(ref_reads),
             alt_support: alts
                 .iter()
@@ -740,6 +756,7 @@ mod tests {
         let del = PhasingCandidate {
             start: 100,
             end: 105,
+            ref_total: 4,
             ref_support: hq(&[0, 1, 2, 3]),
             alt_support: vec![("A".to_owned(), hq(&[4, 5, 6, 7]))],
         };
@@ -749,6 +766,7 @@ mod tests {
         let ins = PhasingCandidate {
             start: 150,
             end: 151,
+            ref_total: 4,
             ref_support: hq(&[0, 1, 2, 3]),
             alt_support: vec![("ATG".to_owned(), hq(&[4, 5, 6, 7]))],
         };
@@ -787,6 +805,7 @@ mod tests {
         let make_mixed = |pos: u32| PhasingCandidate {
             start: pos,
             end: pos + 1,
+            ref_total: 4,
             ref_support: vec![
                 ReadSupport { read_index: 0, is_low_quality: false },
                 ReadSupport { read_index: 1, is_low_quality: false },
@@ -886,5 +905,118 @@ mod tests {
         assert_eq!(p1[0], p1[6]);
         assert_eq!(p1[4], p1[7]);
         assert_ne!(p1[0], p1[4]);
+    }
+
+    #[test]
+    fn all_scores_are_the_same_restarts_phasing_and_not_phasable_position() {
+        // Upstream `NotPhasablePosition` / `AllScoresAreTheSame` (max - min <= 1):
+        // Position 100: REF=[0,1,2], G=[3,4,5].
+        // Position 200 (ambiguous/unphasable): reads [0,3] support REF, [1,4] support T,
+        //   reads [2,5] don't cover pos 200. Every (from1->to1, from2->to2) pair has
+        //   at most 1 overlapping read per phase (< 2 on BOTH phases -> stagnation ->
+        //   all scores tied at prev_score, diff <= 1 -> restarts phasing at pos 200!).
+        // Position 300: linked cleanly to pos 200 via [0,3] (REF) vs [1,4] (C).
+        let cands = vec![
+            snp_cand(100, &[0, 1, 2], &[("G", &[3, 4, 5])]),
+            snp_cand(200, &[0, 3, 6], &[("T", &[1, 4, 7])]),
+            snp_cand(300, &[0, 3, 6], &[("C", &[1, 4, 7])]),
+        ];
+        let read_ids: Vec<usize> = (0..8).collect();
+        let mut dp = DirectPhasing::new(DirectPhasingOptions::default());
+        let phases = dp.phase_reads(&cands, 8, &read_ids);
+
+        // Pos 200 + 300 form a restarted 2-SNP phase block separating [0,3,6] vs [1,4,7],
+        // while pos 100 becomes an isolated 1-vertex block (phase 0), leaving reads 2 & 5 unphased!
+        let pv = dp.phased_variants();
+        assert_eq!(pv.len(), 2);
+        assert_eq!(pv[0].position, 200);
+        assert_eq!(pv[1].position, 300);
+        assert!(pv[0].is_first_in_block);
+        assert_eq!(phases[2], 0);
+        assert_eq!(phases[5], 0);
+        assert_eq!([phases[0], phases[3], phases[6]], [phases[0]; 3]);
+        assert_eq!([phases[1], phases[4], phases[7]], [3 - phases[0]; 3]);
+    }
+
+    #[test]
+    fn stagnation_fewer_than_two_overlapping_reads_does_not_advance_score() {
+        // Only 1 read overlaps per phase between pos 100 and pos 200 -> `< 2 && < 2`
+        // prevents score from advancing (`score == prev_score == 6`).
+        // During backtracking, equal score triggers `direct_phasing.cc:357-366` and breaks
+        // before phasing pos 100, leaving pos 100-only reads (1, 2, 4, 5) unphased (`0`).
+        let cands_stagnant = vec![
+            snp_cand(100, &[0, 1, 2], &[("G", &[3, 4, 5])]),
+            snp_cand(200, &[0, 6, 7], &[("T", &[3, 8, 9])]),
+        ];
+        let mut dp = DirectPhasing::new(DirectPhasingOptions::default());
+        let p_stag = dp.phase_reads(&cands_stagnant, 10, &(0..10).collect::<Vec<_>>());
+        assert_eq!(dp.phased_variants().len(), 1);
+        assert_eq!(dp.phased_variants()[0].position, 200);
+        assert_eq!([p_stag[1], p_stag[2], p_stag[4], p_stag[5]], [0, 0, 0, 0]);
+
+        // When ONE phase has >= 2 overlapping reads ([0,1]) while the other has only 1 ([3]),
+        // upstream `< 2 && < 2` is FALSE so score DOES advance and phases BOTH positions!
+        let cands_one_side = vec![
+            snp_cand(100, &[0, 1, 2], &[("G", &[3, 4, 5])]),
+            snp_cand(200, &[0, 1, 6], &[("T", &[3, 7, 8])]),
+        ];
+        let p_ok = dp.phase_reads(&cands_one_side, 9, &(0..9).collect::<Vec<_>>());
+        assert_eq!(dp.phased_variants().len(), 2);
+        assert_ne!(p_ok[0], 0);
+        assert_eq!([p_ok[0], p_ok[1], p_ok[2], p_ok[6]], [p_ok[0]; 4]);
+        assert_eq!([p_ok[3], p_ok[4], p_ok[5], p_ok[7], p_ok[8]], [3 - p_ok[0]; 5]);
+    }
+
+    #[test]
+    fn phase_read_broken_path_no_connection_starts_new_block() {
+        // Upstream `PhaseReadBrokenPathNoConnection`:
+        // Block 1 (pos 100, 200) uses reads 0..6; Block 2 (pos 300, 400) has ZERO incoming
+        // edges from pos 200 (disjoint reads 6..12) -> starts fresh block with `is_first_in_block`.
+        let cands = vec![
+            snp_cand(100, &[0, 1, 2], &[("G", &[3, 4, 5])]),
+            snp_cand(200, &[0, 1, 2], &[("T", &[3, 4, 5])]),
+            snp_cand(300, &[6, 7, 8], &[("C", &[9, 10, 11])]),
+            snp_cand(400, &[6, 7, 8], &[("A", &[9, 10, 11])]),
+        ];
+        let mut dp = DirectPhasing::new(DirectPhasingOptions::default());
+        let phases = dp.phase_reads(&cands, 12, &(0..12).collect::<Vec<_>>());
+        let pv = dp.phased_variants();
+        assert_eq!(pv.len(), 4);
+        assert!(pv[0].is_first_in_block);
+        assert!(!pv[1].is_first_in_block);
+        assert!(pv[2].is_first_in_block);
+        assert!(!pv[3].is_first_in_block);
+        assert_eq!(&phases[0..3], &[1, 1, 1]);
+        assert_eq!(&phases[3..6], &[2, 2, 2]);
+        assert_eq!(&phases[6..9], &[1, 1, 1]);
+        assert_eq!(&phases[9..12], &[2, 2, 2]);
+    }
+
+    #[test]
+    fn ref_total_override_avoids_dummy_allocations_for_indel_filter() {
+        // Indel with `ref_total = 4` and empty `ref_support` MUST pass the `ref >= 3` check
+        // so it updates `indel_end = 105` and filters the overlapped SNP at 103.
+        let del_het = PhasingCandidate {
+            start: 100,
+            end: 105,
+            ref_total: 4,
+            ref_support: Vec::new(),
+            alt_support: vec![("A".to_owned(), Vec::new())],
+        };
+        let mut indel_end = 0u32;
+        assert!(!candidate_filter(&del_het, &mut indel_end));
+        assert_eq!(indel_end, 105);
+
+        // Homozygous indel (`num_called == 1 && ref_total < 3`) returns false BEFORE updating `indel_end`.
+        let del_hom = PhasingCandidate {
+            start: 200,
+            end: 210,
+            ref_total: 2,
+            ref_support: Vec::new(),
+            alt_support: vec![("A".to_owned(), Vec::new())],
+        };
+        let mut indel_end2 = 0u32;
+        assert!(!candidate_filter(&del_hom, &mut indel_end2));
+        assert_eq!(indel_end2, 0);
     }
 }

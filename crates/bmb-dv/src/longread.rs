@@ -30,6 +30,23 @@
 //!    arbitrary `Number=G` PL formatting, allele simplification) and publishes
 //!    BGZF `.vcf.gz` + `.tbi` (and optional `.g.vcf.gz` + `.tbi`) transactionally
 //!    under an advisory lock.
+//!
+//! ## Rung 1 Disclosures & Tracked Limitations (for Rung 2)
+//! - **Phasing (`HP` tags):** Rung 1 consumes pre-existing BAM `HP` tags (e.g.
+//!   from WhatsHap/HipPhase) and logs per-contig HP-tag coverage, emitting a
+//!   warning when `< 50%` of reads are HP-tagged. Native internal DirectPhasing
+//!   (matching upstream DeepVariant 1.10 PacBio `phase_reads`) is planned for
+//!   Rung 2. Untagged PacBio BAMs (`0%` HP) remain callable with lower INDEL
+//!   accuracy (disclosed in the PR #65 Science Gate: HG002 `chr20` `F1=0.99563`,
+//!   INDEL `F1=0.97180` vs HP-tagged `F1=0.99908`, INDEL `F1=0.99529`).
+//! - **Small Model multiallelic routing:** Conservative native policy routes
+//!   multiallelic sites directly to Inception-v3 with alt-aligned `diff_channels`.
+//! - **Alt-alignment & partition cap:** Uses native full-row semi-global Gotoh
+//!   DP (`+4/-6/-8/-2`) rather than upstream's `FastPassAligner` k-mer/SSW path,
+//!   and does not yet enforce upstream's `max_reads_per_partition=600` reservoir cap.
+//! - **Verification scope:** Rung 1 Science Gate covers GIAB HG002 and held-out
+//!   HG003 `chr20` on Apple Metal; `chr20–22` expansion and Spark CUDA runtime
+//!   verification are tracked follow-ups.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -628,10 +645,16 @@ fn validate_sample_name(sample: &str, source: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Inspect BAM `@RG` header lines to collect distinct `SM:` values.
-/// Rejects multi-sample BAMs (> 1 distinct `SM:` tag) with `InvalidInput` and
-/// validates the inferred sample name when present (falling back to `"SAMPLE"`).
-pub fn infer_sample_name_from_header(header: &Header) -> io::Result<String> {
+/// Inspect BAM `@RG` header lines to enforce single-sample input and resolve
+/// the VCF sample name.
+///
+/// Rejects multi-sample BAMs (> 1 distinct `SM:` tag) with `InvalidInput` even
+/// when `cli_override` is provided. When `cli_override` is `None`, validates the
+/// inferred `SM:` tag (falling back to `"SAMPLE"` if no `@RG SM:` is present).
+pub fn resolve_sample_name_from_header(
+    header: &Header,
+    cli_override: Option<&str>,
+) -> io::Result<String> {
     let mut samples: Vec<String> = Vec::new();
     let text = String::from_utf8_lossy(&header.text);
     for line in text.lines() {
@@ -658,6 +681,10 @@ pub fn infer_sample_name_from_header(header: &Header) -> io::Result<String> {
             ),
         ));
     }
+    if let Some(s) = cli_override {
+        validate_sample_name(s, "--sample")?;
+        return Ok(s.to_owned());
+    }
     match samples.pop() {
         Some(sm) => {
             validate_sample_name(&sm, "BAM @RG SM")?;
@@ -665,6 +692,13 @@ pub fn infer_sample_name_from_header(header: &Header) -> io::Result<String> {
         }
         None => Ok("SAMPLE".to_owned()),
     }
+}
+
+/// Inspect BAM `@RG` header lines to collect distinct `SM:` values.
+/// Rejects multi-sample BAMs (> 1 distinct `SM:` tag) with `InvalidInput` and
+/// validates the inferred sample name when present (falling back to `"SAMPLE"`).
+pub fn infer_sample_name_from_header(header: &Header) -> io::Result<String> {
+    resolve_sample_name_from_header(header, None)
 }
 
 /// Filter one BAM record against DeepVariant 1.10.0 PacBio HiFi
@@ -711,13 +745,16 @@ fn filter_and_pack_long_read(
     // CIGAR in `CG:B,I`. Detect this BEFORE `convert_bam_cigar` because
     // `[kS, mN]` is otherwise syntactically valid!
     let mut raw_cig = rec.cigar();
-    let is_cg_placeholder = match (raw_cig.next(), raw_cig.next(), raw_cig.next()) {
-        (Some(c0), Some(c1), None) => {
-            (c0 & 0xF) == 4 && (c0 >> 4) as usize == l_seq && (c1 & 0xF) == 3 && (c1 >> 4) > 0
+    let cg_placeholder_ref_span: Option<u32> = match (raw_cig.next(), raw_cig.next(), raw_cig.next())
+    {
+        (Some(c0), Some(c1), None)
+            if (c0 & 0xF) == 4 && (c0 >> 4) as usize == l_seq && (c1 & 0xF) == 3 && (c1 >> 4) > 0 =>
+        {
+            Some(c1 >> 4)
         }
-        _ => false,
+        _ => None,
     };
-    let (ref_consumed, q_consumed) = if is_cg_placeholder {
+    let (ref_consumed, q_consumed) = if let Some(expected_ref_span) = cg_placeholder_ref_span {
         let aux = rec.aux().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -736,11 +773,11 @@ fn filter_and_pack_long_read(
                 "BAM record has malformed CG:B,I long CIGAR",
             )
         })?;
-        if qc != l_seq || rc == 0 {
+        if qc != l_seq || rc == 0 || rc != expected_ref_span {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "BAM CG:B,I long CIGAR mismatch: query_consumed={qc} (l_seq={l_seq}), ref_consumed={rc}"
+                    "BAM CG:B,I long CIGAR mismatch: query_consumed={qc} (l_seq={l_seq}), ref_consumed={rc} (placeholder={expected_ref_span})"
                 ),
             ));
         }
@@ -3315,11 +3352,7 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
     // 3. Read BAM header, validate single-sample @RG SM and contig dictionary/lengths,
     //    and select active contigs.
     let bam_hdr = read_bam_header(&cfg.bam)?;
-    let inferred_sample = infer_sample_name_from_header(&bam_hdr)?;
-    let sample_name = match &cfg.sample {
-        Some(s) => s.clone(),
-        None => inferred_sample,
-    };
+    let sample_name = resolve_sample_name_from_header(&bam_hdr, cfg.sample.as_deref())?;
     let bam_has_bai = has_bai_index(&cfg.bam);
     let fasta_summary: Vec<(&str, u64)> = fasta
         .index
@@ -3348,8 +3381,17 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(Path::to_path_buf)
-                .unwrap_or_else(std::env::temp_dir);
-            VerifiedLongReadModelSnapshot::create(&models, &fallback).map_err(|_| first_err)?
+                .unwrap_or_else(|| PathBuf::from("."));
+            VerifiedLongReadModelSnapshot::create(&models, &fallback).map_err(|fb_err| {
+                io::Error::new(
+                    first_err.kind(),
+                    format!(
+                        "failed to stage verified models in {} ({first_err}) and fallback {} ({fb_err})",
+                        stage_parent.display(),
+                        fallback.display()
+                    ),
+                )
+            })?
         }
         Err(first_err) => return Err(first_err),
     };
@@ -3377,51 +3419,76 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
         t_eng.elapsed().as_secs_f64()
     );
 
-    // 5. Set up staged output VCF (and optional gVCF) with cleanup guard.
+    // 5. Set up exclusively created private (0o700) staging directory(ies) on the
+    //    destination filesystem(s) so staging paths can never collide with or
+    //    truncate any existing file (including inputs).
+    struct PrivateStageDir {
+        dir: PathBuf,
+    }
+    impl PrivateStageDir {
+        fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
+            fs::create_dir_all(parent)?;
+            let pid = std::process::id();
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            for _ in 0..1024 {
+                let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let dir = parent.join(format!(".{prefix}.{pid}.{seq}"));
+                match fs::create_dir(&dir) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+                        }
+                        return Ok(Self { dir });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "unable to create unique staging directory under {}",
+                    parent.display()
+                ),
+            ))
+        }
+    }
+    impl Drop for PrivateStageDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
     let is_bgzf = cfg
         .out_vcf
         .to_str()
         .is_some_and(|s| s.ends_with(".gz") || s.ends_with(".bgz"));
-    if let Some(parent) = cfg.out_vcf.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let pid = std::process::id();
-    let stage_vcf = PathBuf::from(format!("{}.tmp.{pid}", cfg.out_vcf.display()));
-    let stage_tbi = PathBuf::from(format!("{}.tbi.tmp.{pid}", cfg.out_vcf.display()));
-    let gvcf_stage = match cfg.out_gvcf.as_deref() {
+    let vcf_parent = cfg
+        .out_vcf
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let vcf_stage_dir = PrivateStageDir::create(vcf_parent, "bmb_lr_stage_vcf")?;
+    let stage_vcf = vcf_stage_dir.dir.join("out.vcf");
+    let stage_tbi = vcf_stage_dir.dir.join("out.vcf.tbi");
+    let (_gvcf_stage_dir, gvcf_stage) = match cfg.out_gvcf.as_deref() {
         Some(gvcf_path) => {
-            if let Some(parent) = gvcf_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent)?;
-            }
+            let gvcf_parent = gvcf_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let gdir = PrivateStageDir::create(gvcf_parent, "bmb_lr_stage_gvcf")?;
             let g_bgzf = gvcf_path
                 .to_str()
                 .is_some_and(|s| s.ends_with(".gz") || s.ends_with(".bgz"));
-            let sg = PathBuf::from(format!("{}.tmp.{pid}", gvcf_path.display()));
-            let st = PathBuf::from(format!("{}.tbi.tmp.{pid}", gvcf_path.display()));
-            Some((gvcf_path, g_bgzf, sg, st))
+            let sg = gdir.dir.join("out.g.vcf");
+            let st = gdir.dir.join("out.g.vcf.tbi");
+            (Some(gdir), Some((gvcf_path, g_bgzf, sg, st)))
         }
-        None => None,
+        None => (None, None),
     };
-    struct StageGuard {
-        paths: Vec<PathBuf>,
-    }
-    impl Drop for StageGuard {
-        fn drop(&mut self) {
-            for p in &self.paths {
-                let _ = fs::remove_file(p);
-            }
-        }
-    }
-    let mut guarded = vec![stage_vcf.clone(), stage_tbi.clone()];
-    if let Some((_, _, sg, st)) = &gvcf_stage {
-        guarded.push(sg.clone());
-        guarded.push(st.clone());
-    }
-    let _guard = StageGuard { paths: guarded };
 
     let mut vcf = VcfOut::create_staged(&stage_vcf, is_bgzf)?;
     {
@@ -3570,6 +3637,23 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
             let contig_targets_ref = contig_targets.as_deref();
             let refseq = fasta_ref.contig(pc.fasta_cid);
             if pc.examples.is_empty() {
+                let n_reads = pc.reads.reads.len();
+                let hp_tagged = pc.reads.reads.iter().filter(|r| r.hp == 1 || r.hp == 2).count();
+                let hp_pct = if n_reads > 0 {
+                    100.0 * hp_tagged as f64 / n_reads as f64
+                } else {
+                    0.0
+                };
+                if n_reads > 0 && hp_tagged * 2 < n_reads {
+                    eprintln!(
+                        "[bmb-lr] WARNING: {}: only {hp_tagged}/{n_reads} reads ({hp_pct:.1}%) carry BAM HP=1/2 tags; Rung 1 consumes pre-existing BAM HP tags (native DirectPhasing is planned for Rung 2), so untagged BAMs may see reduced accuracy.",
+                        pc.name
+                    );
+                }
+                eprintln!(
+                    "[bmb-lr] {}: reads={} hp_tagged={} ({:.1}%) sites=0 ex=0 prep={:.2}s",
+                    pc.name, n_reads, hp_tagged, hp_pct, pc.prep_s
+                );
                 if let Some(gvcf_w) = gvcf_out.as_mut() {
                     write_gvcf_contig(&pc.name, refseq, &pc.gvcf_counts, &[], &mut |chunk| {
                         gvcf_w.write_all(chunk.as_bytes())
@@ -4839,6 +4923,24 @@ mod tests {
         let err = filter_and_pack_long_read(rec, &mut cig_tmp, &mut out, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
+        // Placeholder whose mN reference span disagrees with CG:B,I decoded reference span
+        // (e.g. declares REF_SPAN - 1000 instead of REF_SPAN) must fail with InvalidData.
+        let bad_span_placeholder = [((L_SEQ as u32) << 4) | 4, ((REF_SPAN - 1000) << 4) | 3];
+        let bad_span_raw = make_raw_bam_record_with_aux(
+            b"bad_cg_span",
+            1000,
+            0,
+            60,
+            &bad_span_placeholder,
+            &seq,
+            &quals,
+            &aux,
+        );
+        let rec_span = RecordView::new(&bad_span_raw).unwrap();
+        let err_span =
+            filter_and_pack_long_read(rec_span, &mut cig_tmp, &mut out, None).unwrap_err();
+        assert_eq!(err_span.kind(), io::ErrorKind::InvalidData);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5050,10 +5152,21 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("multi-sample"));
 
-        // Invalid whitespace / control char in inferred SM -> InvalidInput
+        // Invalid whitespace / control char in inferred SM -> InvalidInput,
+        // unless overridden by a valid CLI `--sample` (while multi-sample still rejects!).
         let bad_space = mk_hdr(b"@RG\tID:1\tSM:HG 002\n");
         assert_eq!(
             infer_sample_name_from_header(&bad_space).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            resolve_sample_name_from_header(&bad_space, Some("HG002")).unwrap(),
+            "HG002"
+        );
+        assert_eq!(
+            resolve_sample_name_from_header(&multi, Some("HG002"))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidInput
         );
         let bad_ctrl = mk_hdr(b"@RG\tID:1\tSM:HG\x07002\n");

@@ -31,6 +31,14 @@ pub const DEFAULT_PHASE_MAX_CANDIDATES: usize = 5_000;
 /// (`dv_constants.py::PHASE_READS_REGION_PADDING_PCT = 20`, yielding ±5 kb for 25 kb).
 pub const PHASE_READS_REGION_PADDING_PCT: u32 = 20;
 
+/// Minimum strict excess of supporting reads (`phase_1 - phase_2 > 3`, i.e. `>= 4`)
+/// required to infer an allele's phase (`make_examples_core.py::MIN_DIFF_READS_FOR_ALLELE_PHASE`).
+pub const MIN_DIFF_READS_FOR_ALLELE_PHASE: usize = 3;
+
+/// Maximum supporting reads allowed on the opposite phase when inferring allele phase
+/// (`make_examples_core.py::MAX_NUM_READS_FOR_OPPOSITE_PHASE`).
+pub const MAX_NUM_READS_FOR_OPPOSITE_PHASE: usize = 2;
+
 /// Options controlling `DirectPhasing` (`deepvariant.proto::DirectPhasingOptions`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectPhasingOptions {
@@ -85,6 +93,65 @@ pub struct PhasedVariant {
     pub phase_1_bases: String,
     pub phase_2_bases: String,
     pub is_first_in_block: bool,
+}
+
+/// Exact port of `make_examples_core.py::_get_phased_genotype_from_counts` (L2636-2672).
+///
+/// Assigns `1` or `2` when one phase strictly exceeds the other by more than
+/// `MIN_DIFF_READS_FOR_ALLELE_PHASE` (`> 3`, i.e. `>= 4`) AND the opposite phase
+/// has at most `MAX_NUM_READS_FOR_OPPOSITE_PHASE` (`<= 2`) reads; otherwise `0`.
+#[inline]
+pub fn phased_genotype_from_counts(phase_1_count: usize, phase_2_count: usize) -> u8 {
+    if phase_1_count > phase_2_count
+        && phase_1_count - phase_2_count > MIN_DIFF_READS_FOR_ALLELE_PHASE
+        && phase_2_count <= MAX_NUM_READS_FOR_OPPOSITE_PHASE
+    {
+        1
+    } else if phase_2_count > phase_1_count
+        && phase_2_count - phase_1_count > MIN_DIFF_READS_FOR_ALLELE_PHASE
+        && phase_1_count <= MAX_NUM_READS_FOR_OPPOSITE_PHASE
+    {
+        2
+    } else {
+        0
+    }
+}
+
+/// Exact port of `make_examples_core.py::add_phasing_to_candidate` (L2723-2757)
+/// for a candidate present in `DirectPhasing::phased_variants()`.
+///
+/// Returns `Some(ALT_PS)` of length `1 + alt_alleles.len()` (index `0` is `REF`,
+/// indices `1..` are `alt_alleles`) when BOTH `pv.phase_1_bases` and
+/// `pv.phase_2_bases` match an entry in `["REF", alt_alleles...]`; otherwise
+/// returns `None` (matching upstream omitting `ALT_PS`, which yields all 0s).
+pub fn phased_genotype_from_phased_variant(
+    pv: &PhasedVariant,
+    alt_alleles: &[&[u8]],
+) -> Option<Vec<u8>> {
+    let find_order = |target: &[u8]| -> Option<usize> {
+        if target == REF_ALLELE.as_bytes() {
+            return Some(0);
+        }
+        alt_alleles
+            .iter()
+            .position(|&a| a == target)
+            .map(|i| i + 1)
+    };
+    let alt_1_order = find_order(pv.phase_1_bases.as_bytes())?;
+    let alt_2_order = find_order(pv.phase_2_bases.as_bytes())?;
+    let mut phased_genotype = vec![0u8; 1 + alt_alleles.len()];
+    phased_genotype[alt_1_order] = 1;
+    phased_genotype[alt_2_order] = 2;
+    Some(phased_genotype)
+}
+
+/// Exact port of `make_examples_core.py::infer_allele_phase` (L2674-2703) given
+/// per-allele `(phase_1_count, phase_2_count)` pairs for `[REF, alt_0, ...]`.
+pub fn infer_allele_phases_from_counts(allele_phase_counts: &[(usize, usize)]) -> Vec<u8> {
+    allele_phase_counts
+        .iter()
+        .map(|&(p1, p2)| phased_genotype_from_counts(p1, p2))
+        .collect()
 }
 
 type VertexId = usize;
@@ -1018,5 +1085,66 @@ mod tests {
         let mut indel_end2 = 0u32;
         assert!(!candidate_filter(&del_hom, &mut indel_end2));
         assert_eq!(indel_end2, 0);
+    }
+
+    #[test]
+    fn phased_genotype_from_counts_matches_upstream_strict_thresholds() {
+        // Diff <= 3 -> 0 (note strict `> MIN_DIFF_READS_FOR_ALLELE_PHASE = 3`).
+        assert_eq!(phased_genotype_from_counts(3, 0), 0);
+        assert_eq!(phased_genotype_from_counts(0, 3), 0);
+        assert_eq!(phased_genotype_from_counts(5, 2), 0);
+        assert_eq!(phased_genotype_from_counts(2, 5), 0);
+        assert_eq!(phased_genotype_from_counts(4, 4), 0);
+
+        // Diff >= 4 and opposite <= 2 -> assigned phase 1 or 2.
+        assert_eq!(phased_genotype_from_counts(4, 0), 1);
+        assert_eq!(phased_genotype_from_counts(0, 4), 2);
+        assert_eq!(phased_genotype_from_counts(6, 2), 1);
+        assert_eq!(phased_genotype_from_counts(2, 6), 2);
+
+        // Opposite > 2 -> 0 even when diff >= 4.
+        assert_eq!(phased_genotype_from_counts(10, 3), 0);
+        assert_eq!(phased_genotype_from_counts(3, 10), 0);
+    }
+
+    #[test]
+    fn phased_genotype_from_phased_variant_and_infer_allele_phases() {
+        // DirectPhasing phased REF vs ALT ("G") -> ALT_PS = [1, 2].
+        let pv_ref_alt = PhasedVariant {
+            position: 100,
+            phase_1_bases: "REF".to_owned(),
+            phase_2_bases: "G".to_owned(),
+            is_first_in_block: true,
+        };
+        assert_eq!(
+            phased_genotype_from_phased_variant(&pv_ref_alt, &[b"G"]),
+            Some(vec![1, 2])
+        );
+
+        // Multiallelic phased ALT1 ("C") vs ALT2 ("T") with unphased REF -> ALT_PS = [0, 1, 2].
+        let pv_multi = PhasedVariant {
+            position: 200,
+            phase_1_bases: "C".to_owned(),
+            phase_2_bases: "T".to_owned(),
+            is_first_in_block: false,
+        };
+        assert_eq!(
+            phased_genotype_from_phased_variant(&pv_multi, &[b"C", b"T"]),
+            Some(vec![0, 1, 2])
+        );
+
+        // Missing allele (e.g., indel mismatch) -> None (ALT_PS omitted -> all 0s).
+        assert_eq!(
+            phased_genotype_from_phased_variant(&pv_multi, &[b"C", b"G"]),
+            None
+        );
+
+        // Unphased candidate (e.g. INDEL) uses infer_allele_phases_from_counts.
+        let inferred = infer_allele_phases_from_counts(&[
+            (1, 8), // REF on phase 2
+            (7, 1), // alt0 on phase 1
+            (5, 3), // alt1 ambiguous (opp=3 > 2) -> 0
+        ]);
+        assert_eq!(inferred, vec![2, 1, 0]);
     }
 }

@@ -1,36 +1,37 @@
-//! Track 2 Native Long-Read DeepVariant 1.10.0 PacBio HiFi caller (Rung 2a:
-//! BAM-in germline caller with native internal DirectPhasing, zero `unsafe`).
+//! Track 2 Native Long-Read DeepVariant 1.10.0 germline caller (PacBio HiFi &
+//! ONT R10.4.1, Rung 2b: BAM-in germline caller with native internal
+//! DirectPhasing, zero `unsafe`).
 //!
-//! Invoked via `bmb longread --bam ... --reference ... --output ...`:
-//! 1. Resolves DeepVariant 1.10.0 PacBio HiFi folded Inception-v3 + 106-feature
-//!    haplotype Small Model weights, verifies their SHA-256 digests in a single
-//!    pass into a private (`0o700`) staging snapshot, and loads them into
-//!    [`bmb_gpu::dv::DvEngine::load_with_spec`].
+//! Invoked via `bmb longread --preset pacbio|ont --bam ... --reference ... --output ...`:
+//! 1. Resolves DeepVariant 1.10.0 PacBio HiFi or ONT R10.4.1 folded Inception-v3
+//!    and 106-feature haplotype Small Model weights, verifies their SHA-256 digests
+//!    in a single pass into a private (`0o700`) staging snapshot, and loads them
+//!    into [`bmb_gpu::dv::DvEngine::load_with_spec`].
 //! 2. Validates input BAM, reference FASTA, optional target BED, and CLI flags
 //!    (matching contig names/lengths, no duplicates, non-empty target
 //!    intersection, `<= 2^29` BAI/TBI coordinate limit, distinct VCF/gVCF
 //!    destinations).
 //! 3. Loads long reads per contig cleanly with `u32` sequence/CIGAR lengths,
 //!    4-bit BAM sequence storage, uncapped raw Phred base qualities (`0..=93`),
-//!    and supplementary alignment preservation (`keep_supplementary_alignments = true`,
-//!    `min_mapping_quality = 1`). By default (`phase_reads = true`), BAM `HP`
-//!    aux tags are ignored and replaced by native internal DirectPhasing; pass
-//!    `--use-bam-hp` to opt out and consume pre-existing BAM `HP` tags (`0/1/2`).
-//! 4. Discovers PacBio HiFi candidate sites without local realignment
-//!    (`realign_reads = false`, `min_count = 2`, `vsc_min_fraction_snps = 0.12`,
-//!    `vsc_small_indel_threshold = 1`, `small_indels = 0.12`,
-//!    `large_indels = 0.05`, `min_base_quality = 10`), runs per-25 kb partition
-//!    DirectPhasing (padded ±20% = ±5 kb, matching upstream DeepVariant 1.10.0
-//!    `direct_phasing.cc` + `PHASE_READS_REGION_PADDING_PCT`), and extracts exact
-//!    106-feature haplotype Small Model vectors (`SNP GQ >= 19`, `INDEL GQ >= 22`).
-//! 5. Renders exact `100 x 147 x 10` PacBio pileup tensors (channels
-//!    `[1, 2, 3, 4, 5, 6, 7, 26, 9, 10]`: base, BQ, MQ, strand, allele support,
-//!    base differs from ref, haplotype tag, supplementary alignment, and
-//!    alt-aligned `diff_channels` for indels via full-row semi-global affine-gap
-//!    Gotoh alignment on trimmed reads; `mt19937_64` GCC 12 `std::shuffle`,
-//!    `sort_by_haplotypes = true`, `'N'`-padded contig edges) using the exact
-//!    same per-partition DirectPhasing `HP` assignments, and runs
-//!    double-buffered async GPU Inception-v3 inference.
+//!    and preset-matched supplementary alignment filtering (`PacBio`:
+//!    `keep_supplementary_alignments = true`; `ONT`: `false`, `min_mapping_quality = 1`).
+//!    By default (`phase_reads = true`), BAM `HP` aux tags are ignored and replaced
+//!    by native internal DirectPhasing; pass `--use-bam-hp` to opt out and consume
+//!    pre-existing BAM `HP` tags (`0/1/2`).
+//! 4. Discovers candidate sites without local realignment (`realign_reads = false`,
+//!    `min_count = 2`; PacBio: `min_bq = 10`, `snps = 0.12`, `small_indels = 0.12`,
+//!    `large_indels = 0.05`, SM GQ `(19, 22)`; ONT: `min_bq = 1`, uniform
+//!    `snps/indels = 0.10`, SM GQ `(9, 17)`), runs per-25 kb partition DirectPhasing
+//!    (padded ±20% = ±5 kb, matching upstream DeepVariant 1.10.0 `direct_phasing.cc`
+//!    and `PHASE_READS_REGION_PADDING_PCT`), computes per-candidate `ALT_PS` allele
+//!    phases for ONT (`DirectPhasing::phased_variants()` and `infer_allele_phase()`),
+//!    and extracts exact 106-feature haplotype Small Model vectors.
+//! 5. Renders exact `100 x 147 x 10` PacBio (`[1..=7, 26, 9, 10]`, ch7 =
+//!    `CH_SUPPLEMENTARY_ALIGNMENT`) or `100 x 199 x 10` ONT (`[1..=7, 25, 9, 10]`,
+//!    ch7 = `CH_READ_SUPPORTS_VARIANT_FUZZY`) pileup tensors with alt-aligned
+//!    `diff_channels` for indels via full-row semi-global affine-gap Gotoh
+//!    alignment on trimmed reads, and runs double-buffered async GPU Inception-v3
+//!    inference.
 //! 6. Applies DeepVariant 1.10.0 germline postprocessing (`MultiallelicMode::Product`,
 //!    arbitrary `Number=G` PL formatting, allele simplification) and publishes
 //!    BGZF `.vcf.gz` + `.tbi` (and optional `.g.vcf.gz` + `.tbi`) transactionally
@@ -79,6 +80,7 @@ use crate::call::{
 use crate::direct_phasing::{
     DEFAULT_PHASE_MAX_CANDIDATES, DirectPhasing, DirectPhasingOptions,
     PHASE_READS_REGION_PADDING_PCT, PhasingCandidate, ReadSupport,
+    phased_genotype_from_counts, phased_genotype_from_phased_variant,
 };
 use crate::gvcf::{
     EmittedVariant, GvcfCounts, GvcfSpanCounts, write_gvcf_contig, write_gvcf_nonref_pl_tail,
@@ -93,11 +95,14 @@ use crate::somatic::{
 
 pub const LR_IMG_H: usize = 100;
 pub const LR_IMG_W: usize = 147;
+pub const LR_ONT_IMG_W: usize = 199;
 pub const LR_IMG_C: usize = 10;
 pub const LR_HALF: usize = 73;
+pub const LR_ONT_HALF: usize = 99;
 pub const LR_REF_H: usize = 5;
 pub const LR_MAX_READS: usize = LR_IMG_H - LR_REF_H;
 pub const LR_IMG_BYTES: usize = LR_IMG_H * LR_IMG_W * LR_IMG_C;
+pub const LR_ONT_IMG_BYTES: usize = LR_IMG_H * LR_ONT_IMG_W * LR_IMG_C;
 
 pub const LR_SM_FEATS: usize = 106;
 pub const LR_SM_H1: usize = 750;
@@ -107,12 +112,24 @@ pub const LR_PACBIO_INC_FILE: &str = "dv110_pacbio_inception_v3_folded.bin";
 pub const LR_PACBIO_SM_FILE: &str = "small_model_pacbio_1.10.0.bin";
 pub const LR_PACBIO_SCHED_FILE: &str = "dv110_pacbio_schedule.txt";
 
+pub const LR_ONT_INC_FILE: &str = "dv110_ont_inception_v3_folded.bin";
+pub const LR_ONT_SM_FILE: &str = "small_model_ont_1.10.0.bin";
+pub const LR_ONT_SCHED_FILE: &str = "dv110_ont_schedule.txt";
+
 /// Pinned SHA-256 digests of the official Google DeepVariant 1.10.0 PacBio HiFi export.
 pub const LR_PACBIO_INC_SHA256: &str =
     "1fa64d888d79ae84b6cc0730de8737c378a347d8455c1fc6b83fc0c01d6966f9";
 pub const LR_PACBIO_SM_SHA256: &str =
     "6efb19c4ca674b1e23caa65fa072b6a4534ba31b4643d736d43dfdd884d857b3";
 pub const LR_PACBIO_SCHED_SHA256: &str =
+    "76ff67c2d213b2e89e548d1d4ce4e91848e8d83ab91a161a701343ba3039c2bc";
+
+/// Pinned SHA-256 digests of the official Google DeepVariant 1.10.0 ONT R10.4.1 export.
+pub const LR_ONT_INC_SHA256: &str =
+    "115dd92c177fb0a26ff147dc0a1d3ac753d0cf2affa96829c57afe4545199b13";
+pub const LR_ONT_SM_SHA256: &str =
+    "b668d28d2fbca244cee5706c96d9a02c312b071411dedc16a6071f39a953a495";
+pub const LR_ONT_SCHED_SHA256: &str =
     "76ff67c2d213b2e89e548d1d4ce4e91848e8d83ab91a161a701343ba3039c2bc";
 
 /// Official DeepVariant 1.10.0 PacBio HiFi calling thresholds (`model.example_info.json`).
@@ -127,6 +144,15 @@ pub const LR_MIN_FRACTION_LARGE_INDELS: f64 = 0.05;
 pub const LR_SM_SNP_GQ_THRESHOLD: f64 = 19.0;
 pub const LR_SM_INDEL_GQ_THRESHOLD: f64 = 22.0;
 pub const LR_QUAL_FILTER: f64 = 1.0;
+
+/// Official DeepVariant 1.10.0 ONT R10.4.1 calling thresholds (`model.example_info.json`).
+/// Note: upstream `VariantCallerOptions` stores `min_fraction_*` as protobuf `float`
+/// promoted to `double` in `IsGoodAltAlleleWithReason` (`0.1_f32 as f64`).
+pub const LR_ONT_MIN_BQ: u8 = 1;
+pub const LR_ONT_MIN_FRACTION_SNPS: f64 = 0.1_f32 as f64;
+pub const LR_ONT_MIN_FRACTION_INDELS: f64 = 0.1_f32 as f64;
+pub const LR_ONT_SM_SNP_GQ_THRESHOLD: f64 = 9.0;
+pub const LR_ONT_SM_INDEL_GQ_THRESHOLD: f64 = 17.0;
 
 /// Maximum indel length tracked in long-read candidate discovery (captures GIAB v4.2.1
 /// benchmark indels > 120 bp such as 176 bp chr20 events while staying bounded).
@@ -153,6 +179,8 @@ const BAI_MAX_COORD: u32 = 1 << 29;
 /// unmapped (0x4), secondary (0x100), QC-fail (0x200), duplicate (0x400).
 /// Supplementary alignments (`0x800`) are KEPT (`keep_supplementary_alignments = true`).
 const LR_BAM_REJECT_FLAGS: u16 = 0x4 | 0x100 | 0x200 | 0x400;
+/// BAM flags rejected by ONT R10.4.1 `ReadRequirements` (`keep_supplementary_alignments = false`).
+const LR_ONT_BAM_REJECT_FLAGS: u16 = LR_BAM_REJECT_FLAGS | 0x800;
 /// Maximum unindexed multi-contig BAM size before requiring `.bai` (2 GiB).
 const MAX_UNINDEXED_MULTI_CONTIG_BAM_BYTES: u64 = 2 << 30;
 /// Maximum trimmed read / haplotype length for alt-aligned Gotoh DP.
@@ -166,78 +194,167 @@ const BAM_4BIT_TO_2BIT: [u8; 16] = [4, 0, 1, 4, 2, 4, 4, 4, 3, 4, 4, 4, 4, 4, 4,
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LongReadPreset {
     Pacbio,
+    Ont,
 }
 
 impl LongReadPreset {
     pub fn parse(s: &str) -> io::Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "pacbio" | "hifi" | "pacbio-hifi" | "pacbio_hifi" => Ok(Self::Pacbio),
+            "ont" | "ont_r104" | "ont-r104" => Ok(Self::Ont),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("unsupported long-read preset '{other}' (expected 'pacbio')"),
+                format!("unsupported long-read preset '{other}' (expected 'pacbio' or 'ont')"),
             )),
         }
     }
 
-    pub const fn model_spec(self, use_small_model: bool) -> DvModelSpec {
+    pub const fn canonical_name(self) -> &'static str {
         match self {
-            Self::Pacbio => DvModelSpec {
-                img_h: LR_IMG_H,
-                img_w: LR_IMG_W,
-                img_c: LR_IMG_C,
-                n_classes: 3,
-                sm_in_feats: if use_small_model { LR_SM_FEATS } else { 0 },
-                sm_hidden1: if use_small_model { LR_SM_H1 } else { 0 },
-                sm_hidden2: if use_small_model { LR_SM_H2 } else { 0 },
-            },
+            Self::Pacbio => "pacbio",
+            Self::Ont => "ont",
+        }
+    }
+
+    pub const fn img_w(self) -> usize {
+        match self {
+            Self::Pacbio => LR_IMG_W,
+            Self::Ont => LR_ONT_IMG_W,
+        }
+    }
+
+    pub const fn half_width(self) -> usize {
+        match self {
+            Self::Pacbio => LR_HALF,
+            Self::Ont => LR_ONT_HALF,
+        }
+    }
+
+    pub const fn img_bytes(self) -> usize {
+        LR_IMG_H * self.img_w() * LR_IMG_C
+    }
+
+    pub const fn model_spec(self, use_small_model: bool) -> DvModelSpec {
+        DvModelSpec {
+            img_h: LR_IMG_H,
+            img_w: self.img_w(),
+            img_c: LR_IMG_C,
+            n_classes: 3,
+            sm_in_feats: if use_small_model { LR_SM_FEATS } else { 0 },
+            sm_hidden1: if use_small_model { LR_SM_H1 } else { 0 },
+            sm_hidden2: if use_small_model { LR_SM_H2 } else { 0 },
         }
     }
 
     pub const fn inc_file(self) -> &'static str {
         match self {
             Self::Pacbio => LR_PACBIO_INC_FILE,
+            Self::Ont => LR_ONT_INC_FILE,
         }
     }
 
     pub const fn sm_file(self) -> &'static str {
         match self {
             Self::Pacbio => LR_PACBIO_SM_FILE,
+            Self::Ont => LR_ONT_SM_FILE,
         }
     }
 
     pub const fn sched_file(self) -> &'static str {
         match self {
             Self::Pacbio => LR_PACBIO_SCHED_FILE,
+            Self::Ont => LR_ONT_SCHED_FILE,
         }
     }
 
     pub const fn inc_sha256(self) -> &'static str {
         match self {
             Self::Pacbio => LR_PACBIO_INC_SHA256,
+            Self::Ont => LR_ONT_INC_SHA256,
         }
     }
 
     pub const fn sm_sha256(self) -> &'static str {
         match self {
             Self::Pacbio => LR_PACBIO_SM_SHA256,
+            Self::Ont => LR_ONT_SM_SHA256,
         }
     }
 
     pub const fn sched_sha256(self) -> &'static str {
         match self {
             Self::Pacbio => LR_PACBIO_SCHED_SHA256,
+            Self::Ont => LR_ONT_SCHED_SHA256,
         }
     }
 
     pub const fn default_subdir(self) -> &'static str {
         match self {
             Self::Pacbio => "dv110_pacbio",
+            Self::Ont => "dv110_ont",
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Pacbio => "PacBio HiFi",
+            Self::Ont => "ONT R10.4.1",
+        }
+    }
+
+    pub const fn keep_supplementary_alignments(self) -> bool {
+        match self {
+            Self::Pacbio => true,
+            Self::Ont => false,
+        }
+    }
+
+    pub const fn bam_reject_flags(self) -> u16 {
+        match self {
+            Self::Pacbio => LR_BAM_REJECT_FLAGS,
+            Self::Ont => LR_ONT_BAM_REJECT_FLAGS,
+        }
+    }
+
+    pub const fn min_bq(self) -> u8 {
+        match self {
+            Self::Pacbio => LR_MIN_BQ,
+            Self::Ont => LR_ONT_MIN_BQ,
+        }
+    }
+
+    pub const fn min_fraction_snps(self) -> f64 {
+        match self {
+            Self::Pacbio => LR_MIN_FRACTION_SNPS,
+            Self::Ont => LR_ONT_MIN_FRACTION_SNPS,
+        }
+    }
+
+    pub const fn indel_min_fraction(self, indel_abs_len: usize) -> f64 {
+        match self {
+            Self::Pacbio => pacbio_indel_min_fraction(indel_abs_len),
+            Self::Ont => LR_ONT_MIN_FRACTION_INDELS,
+        }
+    }
+
+    pub const fn sm_snp_gq_threshold(self) -> f64 {
+        match self {
+            Self::Pacbio => LR_SM_SNP_GQ_THRESHOLD,
+            Self::Ont => LR_ONT_SM_SNP_GQ_THRESHOLD,
+        }
+    }
+
+    pub const fn sm_indel_gq_threshold(self) -> f64 {
+        match self {
+            Self::Pacbio => LR_SM_INDEL_GQ_THRESHOLD,
+            Self::Ont => LR_ONT_SM_INDEL_GQ_THRESHOLD,
+        }
+    }
+
+    pub const fn uses_fuzzy_support_channel(self) -> bool {
+        match self {
+            Self::Pacbio => false,
+            Self::Ont => true,
         }
     }
 }
@@ -272,8 +389,16 @@ impl LongReadModelPaths {
         model_dir: Option<&Path>,
         use_small_model: bool,
     ) -> io::Result<Self> {
+        let env_hint = match preset {
+            LongReadPreset::Pacbio => "BMB_DV_LR_MODEL_DIR",
+            LongReadPreset::Ont => "BMB_DV_ONT_MODEL_DIR or BMB_DV_LR_MODEL_DIR",
+        };
         let dir = if let Some(d) = model_dir {
             d.to_path_buf()
+        } else if preset == LongReadPreset::Ont
+            && let Ok(env_d) = std::env::var("BMB_DV_ONT_MODEL_DIR")
+        {
+            PathBuf::from(env_d)
         } else if let Ok(env_d) = std::env::var("BMB_DV_LR_MODEL_DIR") {
             PathBuf::from(env_d)
         } else if let Ok(home) = std::env::var("HOME") {
@@ -284,7 +409,7 @@ impl LongReadModelPaths {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
-                    "cannot locate DeepVariant {} model directory; pass --model-dir or set BMB_DV_LR_MODEL_DIR",
+                    "cannot locate DeepVariant {} model directory; pass --model-dir or set {env_hint}",
                     preset.label()
                 ),
             ));
@@ -298,7 +423,7 @@ impl LongReadModelPaths {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
-                    "missing DeepVariant 1.10.0 {} Small Model weights: {} (pass --model-dir or set BMB_DV_LR_MODEL_DIR)",
+                    "missing DeepVariant 1.10.0 {} Small Model weights: {} (pass --model-dir or set {env_hint})",
                     preset.label(),
                     sm.display()
                 ),
@@ -312,7 +437,7 @@ impl LongReadModelPaths {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!(
-                        "missing DeepVariant 1.10.0 {} {label}: {} (pass --model-dir or set BMB_DV_LR_MODEL_DIR)",
+                        "missing DeepVariant 1.10.0 {} {label}: {} (pass --model-dir or set {env_hint})",
                         preset.label(),
                         p.display()
                     ),
@@ -485,7 +610,7 @@ pub struct LongReadConfig {
     pub batch_size: usize,
     pub no_small_model: bool,
     /// Run native internal DirectPhasing per 25 kb partition (default `true`
-    /// for PacBio HiFi; set to `false` via `--use-bam-hp` to use BAM `HP` tags).
+    /// for PacBio HiFi and ONT R10.4.1; set to `false` via `--use-bam-hp` to use BAM `HP` tags).
     pub phase_reads: bool,
     pub only_pass: bool,
 }
@@ -719,8 +844,9 @@ pub fn infer_sample_name_from_header(header: &Header) -> io::Result<String> {
     resolve_sample_name_from_header(header, None)
 }
 
-/// Filter one BAM record against DeepVariant 1.10.0 PacBio HiFi
-/// `ReadRequirements` and append into `LongReadBuf` if accepted.
+/// Filter one BAM record against DeepVariant 1.10.0 long-read
+/// `ReadRequirements` (PacBio keeps supplementary `0x800`; ONT rejects `0x800`)
+/// and append into `LongReadBuf` if accepted.
 ///
 /// Detects the SAMv1.tex long-CIGAR `[kS, mN]` placeholder (`k == l_seq`, `m > 0`)
 /// first and decodes the real CIGAR from the `CG:B,I` aux tag, returning
@@ -731,9 +857,10 @@ fn filter_and_pack_long_read(
     out: &mut LongReadBuf,
     padded_targets: Option<&[(u32, u32)]>,
     parse_bam_hp: bool,
+    preset: LongReadPreset,
 ) -> io::Result<bool> {
     let flag = rec.flag();
-    if (flag & LR_BAM_REJECT_FLAGS) != 0 {
+    if (flag & preset.bam_reject_flags()) != 0 {
         return Ok(false);
     }
     if rec.mapq() < LR_MIN_MAPQ {
@@ -941,6 +1068,7 @@ fn load_contig_long_reads_indexed(
     clen: u32,
     targets: Option<&[(u32, u32)]>,
     parse_bam_hp: bool,
+    preset: LongReadPreset,
 ) -> io::Result<LongReadBuf> {
     let mut out = LongReadBuf::default();
     if clen == 0 {
@@ -973,7 +1101,7 @@ fn load_contig_long_reads_indexed(
         if rec.ref_id() != tid_i32 {
             continue;
         }
-        filter_and_pack_long_read(rec, &mut cig_tmp, &mut out, padded_ref, parse_bam_hp)?;
+        filter_and_pack_long_read(rec, &mut cig_tmp, &mut out, padded_ref, parse_bam_hp, preset)?;
     }
     finalize_long_read_buf(&mut out);
     Ok(out)
@@ -995,6 +1123,7 @@ fn load_all_contigs_unindexed(
     targets_by_name: Option<&HashMap<String, Vec<(u32, u32)>>>,
     inflate_threads: usize,
     parse_bam_hp: bool,
+    preset: LongReadPreset,
 ) -> io::Result<Vec<LongReadBuf>> {
     load_all_contigs_unindexed_with_limit(
         bam_path,
@@ -1003,6 +1132,7 @@ fn load_all_contigs_unindexed(
         inflate_threads,
         MAX_UNINDEXED_MULTI_CONTIG_BAM_BYTES as usize,
         parse_bam_hp,
+        preset,
     )
 }
 
@@ -1013,6 +1143,7 @@ fn load_all_contigs_unindexed_with_limit(
     inflate_threads: usize,
     max_retained_bytes: usize,
     parse_bam_hp: bool,
+    preset: LongReadPreset,
 ) -> io::Result<Vec<LongReadBuf>> {
     if active_contigs.len() > 1 && targets_by_name.is_none() {
         let file_len = fs::metadata(bam_path)?.len();
@@ -1062,6 +1193,7 @@ fn load_all_contigs_unindexed_with_limit(
                 &mut bufs[slot],
                 padded_by_slot[slot].as_deref(),
                 parse_bam_hp,
+                preset,
             )?;
             if kept {
                 let after = long_read_buf_retained_bytes(&bufs[slot]);
@@ -1234,6 +1366,15 @@ fn classify_read_at_site(
             }
             1 => {
                 if rp == site_pos + 1
+                    && !lr_match_end_superseded(
+                        seq_slice,
+                        slen,
+                        cig,
+                        ci + 1,
+                        qp + len,
+                        rp,
+                        refseq,
+                    )
                     && let Some(anchor) = lr_indel_allele_anchor(seq_slice, slen, qp, rp, cw, refseq)
                 {
                     let bsum: u32 = qual_slice[qp..qp + len]
@@ -1263,6 +1404,15 @@ fn classify_read_at_site(
             }
             3 => {
                 if rp == site_pos + 1
+                    && !lr_match_end_superseded(
+                        seq_slice,
+                        slen,
+                        cig,
+                        ci + 1,
+                        qp + len,
+                        rp,
+                        refseq,
+                    )
                     && lr_indel_allele_anchor(seq_slice, slen, qp, rp, cw, refseq).is_some()
                 {
                     return ReadSiteObs::SoftClip;
@@ -1330,14 +1480,15 @@ fn lr_read_supports_allele(
     }
 }
 
-/// DeepVariant `EncodeRead` (`pileup_channel_lib.cc:217-260`) drops a read if
-/// ANY operation drawn at `site_pos` (both a match base at `site_pos` AND any
-/// immediately following INS/DEL anchored at `site_pos`) has `BQ < 10`.
+/// DeepVariant `EncodeRead` (`pileup_channel_lib.cc:147-149, 217-260`) drops a
+/// read if ANY operation drawn at `site_pos` (both a match base at `site_pos`
+/// AND any immediately following INS/DEL anchored at `site_pos`) has `BQ < min_bq`.
 fn lr_low_bq_at_site(
     rd_pos: u32,
     qual_slice: &[u8],
     cig: &[u32],
     site_pos: u32,
+    min_bq: u8,
 ) -> bool {
     let mut rp = rd_pos;
     let mut qp = 0usize;
@@ -1347,7 +1498,7 @@ fn lr_low_bq_at_site(
             0 => {
                 if site_pos >= rp
                     && site_pos < rp + len as u32
-                    && qual_slice[qp + (site_pos - rp) as usize] < LR_MIN_BQ
+                    && qual_slice[qp + (site_pos - rp) as usize] < min_bq
                 {
                     return true;
                 }
@@ -1358,13 +1509,13 @@ fn lr_low_bq_at_site(
                 }
             }
             1 => {
-                if rp > 0 && rp - 1 == site_pos && qual_slice[qp] < LR_MIN_BQ {
+                if rp > 0 && rp - 1 == site_pos && qual_slice[qp] < min_bq {
                     return true;
                 }
                 qp += len;
             }
             2 => {
-                if rp > 0 && rp - 1 == site_pos && qp > 0 && qual_slice[qp - 1] < LR_MIN_BQ {
+                if rp > 0 && rp - 1 == site_pos && qp > 0 && qual_slice[qp - 1] < min_bq {
                     return true;
                 }
                 rp += len as u32;
@@ -1435,7 +1586,7 @@ struct LrIndelKey {
 /// PacBio HiFi indel allele fraction threshold:
 /// `indel_len <= vsc_small_indel_threshold (1)` -> `0.12`, else `0.05`.
 #[inline]
-pub fn pacbio_indel_min_fraction(indel_abs_len: usize) -> f64 {
+pub const fn pacbio_indel_min_fraction(indel_abs_len: usize) -> f64 {
     if indel_abs_len <= LR_SMALL_INDEL_THRESHOLD {
         LR_MIN_FRACTION_SMALL_INDELS
     } else {
@@ -1479,13 +1630,19 @@ pub fn encode_base_features_12(
 /// For any candidate at `site_pos`, partition `p = site_pos / LR_PARTITION_BP`
 /// stores a contiguous slice of `HP` tags (`0`, `1`, or `2`) covering global
 /// read indices `r_lo..r_hi`, giving `O(1)` lookup with zero hashing for both
-/// 106-feature Small Model extraction and `100 x 147 x 10` pileup rendering.
+/// 106-feature Small Model extraction and pileup rendering. For presets using
+/// `CH_READ_SUPPORTS_VARIANT_FUZZY` (ONT), also stores per-site `ALT_PS[1..]`
+/// alt-allele phase tags (`0`, `1`, or `2`).
 #[derive(Debug, Default, Clone)]
 pub struct PartitionHpTable {
     /// Per-partition `(r_lo, r_hi, data_off)` into `phases`.
     parts: Vec<(usize, usize, usize)>,
     /// Flat array of `0 / 1 / 2` HP tags across all phased partitions.
     phases: Vec<u8>,
+    /// Per-site `(start, len)` slices into `site_alt_phases` (empty for PacBio).
+    site_alt_phase_ranges: Vec<(usize, usize)>,
+    /// Flat array of `ALT_PS[1..]` alt-allele phases (`0 / 1 / 2`) per site.
+    site_alt_phases: Vec<u8>,
     /// Number of alignment records in the contig buffer assigned `HP=1` or
     /// `HP=2` in at least one partition.
     pub phased_alignments: usize,
@@ -1509,6 +1666,18 @@ impl PartitionHpTable {
         }
         0
     }
+
+    /// Look up per-site `ALT_PS[1..]` alt-allele phase tags (`0`, `1`, or `2`)
+    /// computed via `DirectPhasing::phased_variants()` + `infer_allele_phase()`
+    /// (empty slice when unavailable or for presets that don't use Channel 25).
+    #[inline]
+    pub fn alt_phases_for_site(&self, site_idx: usize) -> &[u8] {
+        if let Some(&(off, len)) = self.site_alt_phase_ranges.get(site_idx) {
+            &self.site_alt_phases[off..off + len]
+        } else {
+            &[]
+        }
+    }
 }
 
 /// Compact candidate descriptor retained across stripes for per-partition
@@ -1529,7 +1698,7 @@ struct FlankPileup {
     b_cnt: [u16; 4],
 }
 
-/// Discover PacBio candidate `PhasingSite`s inside padding flank `[win_lo, win_hi)`
+/// Discover long-read candidate `PhasingSite`s inside padding flank `[win_lo, win_hi)`
 /// using **only** `core_reads` (reads overlapping the unpadded 25 kb partition
 /// `[p_start, p_end)`), matching upstream `make_examples_core.py:2264, 2869-2893`.
 fn discover_flank_phasing_sites(
@@ -1538,12 +1707,15 @@ fn discover_flank_phasing_sites(
     refseq: &[u8],
     win_lo: u32,
     win_hi: u32,
+    preset: LongReadPreset,
 ) -> Vec<PhasingSite> {
     let clen = refseq.len() as u32;
     let win_hi = win_hi.min(clen);
     if win_lo >= win_hi || core_reads.is_empty() {
         return Vec::new();
     }
+    let min_bq = preset.min_bq();
+    let min_frac_snps = preset.min_fraction_snps();
     let wlen = (win_hi - win_lo) as usize;
     let mut pile = vec![FlankPileup::default(); wlen];
     let mut ind_map: HashMap<LrIndelKey, u16> = HashMap::new();
@@ -1588,7 +1760,7 @@ fn discover_flank_phasing_sites(
                                 if bi >= 4 {
                                     continue;
                                 }
-                                if qual_slice[qi] >= LR_MIN_BQ {
+                                if qual_slice[qi] >= min_bq {
                                     let pp = &mut pile[p0 + off];
                                     pp.dp_hq = pp.dp_hq.saturating_add(1);
                                     pp.b_cnt[usize::from(bi)] =
@@ -1606,6 +1778,15 @@ fn discover_flank_phasing_sites(
                 1 => {
                     if rpos > win_lo
                         && rpos <= win_hi
+                        && !lr_match_end_superseded(
+                            seq_slice,
+                            slen,
+                            cig,
+                            ci + 1,
+                            qpos + len,
+                            rpos,
+                            refseq,
+                        )
                         && let Some(anchor_b) =
                             lr_indel_allele_anchor(seq_slice, slen, qpos, rpos, cw, refseq)
                     {
@@ -1613,7 +1794,7 @@ fn discover_flank_phasing_sites(
                             .iter()
                             .map(|&q| u32::from(q))
                             .sum();
-                        if bsum / len as u32 >= u32::from(LR_MIN_BQ) {
+                        if bsum / len as u32 >= u32::from(min_bq) {
                             let anchor = rpos - 1;
                             let pp = &mut pile[(anchor - win_lo) as usize];
                             pp.dp_hq = pp.dp_hq.saturating_add(1);
@@ -1659,13 +1840,22 @@ fn discover_flank_phasing_sites(
                 3 => {
                     if rpos > win_lo
                         && rpos <= win_hi
+                        && !lr_match_end_superseded(
+                            seq_slice,
+                            slen,
+                            cig,
+                            ci + 1,
+                            qpos + len,
+                            rpos,
+                            refseq,
+                        )
                         && lr_indel_allele_anchor(seq_slice, slen, qpos, rpos, cw, refseq).is_some()
                     {
                         let bsum: u32 = qual_slice[qpos..qpos + len]
                             .iter()
                             .map(|&q| u32::from(q))
                             .sum();
-                        if bsum / len as u32 >= u32::from(LR_MIN_BQ) {
+                        if bsum / len as u32 >= u32::from(min_bq) {
                             let anchor = rpos - 1;
                             let pp = &mut pile[(anchor - win_lo) as usize];
                             pp.dp_hq = pp.dp_hq.saturating_add(1);
@@ -1691,7 +1881,7 @@ fn discover_flank_phasing_sites(
         let dp = pile[idx].dp_hq;
         if cnt >= LR_MIN_COUNT_INDELS && dp > 0 {
             let vaf = f64::from(cnt) / f64::from(dp);
-            if vaf >= pacbio_indel_min_fraction(usize::from(k.len.unsigned_abs())) {
+            if vaf >= preset.indel_min_fraction(usize::from(k.len.unsigned_abs())) {
                 has_ind[idx] = true;
                 indels_at.entry(k.pos).or_default().push((k, cnt));
             }
@@ -1711,7 +1901,7 @@ fn discover_flank_phasing_sites(
         }
         let snp_ok = |b: u8| {
             let c = pp.b_cnt[usize::from(b)];
-            c >= LR_MIN_COUNT_SNPS && (f64::from(c) / f64::from(pp.dp_hq)) >= LR_MIN_FRACTION_SNPS
+            c >= LR_MIN_COUNT_SNPS && (f64::from(c) / f64::from(pp.dp_hq)) >= min_frac_snps
         };
         if !has_ind[idx] && !(0..4u8).any(|b| b != rbi && snp_ok(b)) {
             continue;
@@ -1845,17 +2035,35 @@ fn compute_site_hp_stats(
     (ref_hp, alt_hp)
 }
 
+/// Match a classified read observation against `alts`, returning the first matching alt index.
+#[inline]
+fn find_matching_alt_idx(obs: ReadSiteObs, seq_slice: &[u8], alts: &[AltAllele]) -> Option<usize> {
+    match obs {
+        ReadSiteObs::Base { base, .. } => alts
+            .iter()
+            .position(|al| al.kind == 0 && al.snp_base == base),
+        ReadSiteObs::Ins { .. } | ReadSiteObs::Del { .. } => alts
+            .iter()
+            .position(|al| obs_matches_alt(obs, seq_slice, al, false)),
+        ReadSiteObs::None | ReadSiteObs::SoftClip => None,
+    }
+}
+
 /// Phase every active 25 kb partition on a contig independently in parallel
 /// using upstream-exact `DirectPhasing` with ±20% (±5 kb) region padding.
 ///
 /// Matches upstream `make_examples_core.py:2264, 2869-2893`: only reads
 /// overlapping the unpadded core partition `[p_start, p_end)` participate in
 /// padding candidate discovery, `ref_total` depth checks, and the phasing graph.
+/// When `preset.uses_fuzzy_support_channel()` (ONT), also computes per-site
+/// `ALT_PS[1..]` allele phases via `DirectPhasing::phased_variants()` and
+/// `infer_allele_phase()` (`make_examples_core.py:2640-2785`).
 fn phase_contig_partitions(
     buf: &LongReadBuf,
     refseq: &[u8],
     all_sites: &[Site],
     all_phasing_sites: &[PhasingSite],
+    preset: LongReadPreset,
 ) -> PartitionHpTable {
     let t_phase = Instant::now();
     let clen = refseq.len() as u32;
@@ -1864,6 +2072,8 @@ fn phase_contig_partitions(
         return PartitionHpTable {
             parts: Vec::new(),
             phases: Vec::new(),
+            site_alt_phase_ranges: Vec::new(),
+            site_alt_phases: Vec::new(),
             phased_alignments: 0,
             total_reads,
             phasing_s: t_phase.elapsed().as_secs_f64(),
@@ -1872,17 +2082,21 @@ fn phase_contig_partitions(
 
     let n_parts = clen.div_ceil(LR_PARTITION_BP) as usize;
     let has_names = buf.names.meta.len() == total_reads;
+    let min_bq = preset.min_bq();
+    let compute_alt_ps = preset.uses_fuzzy_support_channel();
 
-    let part_results: Vec<(usize, usize, Vec<u8>)> = (0..n_parts)
+    type PartPhaseOut = (usize, usize, Vec<u8>, Vec<(usize, Vec<u8>)>);
+    let part_results: Vec<PartPhaseOut> = (0..n_parts)
         .into_par_iter()
         .map(|p| {
             let p_start = (p as u32).saturating_mul(LR_PARTITION_BP);
             let p_end = p_start.saturating_add(LR_PARTITION_BP).min(clen);
             // Skip partitions with zero emitted candidate sites.
-            let s_idx = all_sites.partition_point(|s| s.pos < p_start);
-            if s_idx >= all_sites.len() || all_sites[s_idx].pos >= p_end {
-                return (0usize, 0usize, Vec::new());
+            let s_lo = all_sites.partition_point(|s| s.pos < p_start);
+            if s_lo >= all_sites.len() || all_sites[s_lo].pos >= p_end {
+                return (0usize, 0usize, Vec::new(), Vec::new());
             }
+            let s_hi = s_lo + all_sites[s_lo..].partition_point(|s| s.pos < p_end);
 
             let pad = ((u64::from(p_end - p_start) * u64::from(PHASE_READS_REGION_PADDING_PCT))
                 / 100) as u32;
@@ -1893,7 +2107,7 @@ fn phase_contig_partitions(
             // partition `[p_start, p_end)` (`rd.pos < p_end && rd.end_pos > p_start`).
             let (r_lo, r_hi) = buf.overlap_range(p_start, p_end);
             if r_lo >= r_hi {
-                return (r_lo, r_hi, Vec::new());
+                return (r_lo, r_hi, Vec::new(), Vec::new());
             }
             let mut core_reads: Vec<usize> = Vec::with_capacity(r_hi - r_lo);
             let mut core_max_end: Vec<u32> = Vec::with_capacity(r_hi - r_lo);
@@ -1907,7 +2121,7 @@ fn phase_contig_partitions(
                 }
             }
             if core_reads.is_empty() {
-                return (r_lo, r_hi, vec![0u8; r_hi - r_lo]);
+                return (r_lo, r_hi, vec![0u8; r_hi - r_lo], Vec::new());
             }
 
             // Recompute ALL phasing candidates across `[e_start, e_end)` strictly
@@ -1915,11 +2129,11 @@ fn phase_contig_partitions(
             // a leading soft clip cannot leak depth into `p_end - 1`.
             let _ = all_phasing_sites;
             let window_cands =
-                discover_flank_phasing_sites(&core_reads, buf, refseq, e_start, e_end);
+                discover_flank_phasing_sites(&core_reads, buf, refseq, e_start, e_end, preset);
 
             let total_cands = window_cands.len();
             if total_cands == 0 || total_cands > DEFAULT_PHASE_MAX_CANDIDATES {
-                return (r_lo, r_hi, vec![0u8; r_hi - r_lo]);
+                return (r_lo, r_hi, vec![0u8; r_hi - r_lo], Vec::new());
             }
 
             // Map each core-overlapping alignment to its canonical `(qname, read_num)`
@@ -1988,10 +2202,10 @@ fn phase_contig_partitions(
                         let (slot, is_hq) = match obs {
                             ReadSiteObs::None => continue,
                             ReadSiteObs::Base { base, bq } => {
-                                (if base == ref_base { 0u8 } else { 1u8 }, bq >= LR_MIN_BQ)
+                                (if base == ref_base { 0u8 } else { 1u8 }, bq >= min_bq)
                             }
                             ReadSiteObs::Ins { mean_bq, .. } => {
-                                (1u8, mean_bq >= u32::from(LR_MIN_BQ))
+                                (1u8, mean_bq >= u32::from(min_bq))
                             }
                             ReadSiteObs::Del { .. } | ReadSiteObs::SoftClip => (1u8, true),
                         };
@@ -2030,7 +2244,7 @@ fn phase_contig_partitions(
                 }
 
                 // Pure SNP candidate: deduplicate canonical keys while preferring HQ
-                // (`bq >= LR_MIN_BQ`) over LQ if primary + supplementary overlap `ps.pos`.
+                // (`bq >= min_bq`) over LQ if primary + supplementary overlap `ps.pos`.
                 for ci in ov_lo..ov_hi {
                     let ri = core_reads[ci];
                     let rd = &buf.reads[ri];
@@ -2056,7 +2270,7 @@ fn phase_contig_partitions(
                                 continue;
                             }
                         };
-                        let is_hq = bq >= LR_MIN_BQ;
+                        let is_hq = bq >= min_bq;
                         let key_id = core_key_ids[ci];
                         let entry = &mut key_obs[key_id];
                         if entry.0 != cur_gen {
@@ -2112,34 +2326,129 @@ fn phase_contig_partitions(
             for (&ri, &hp) in core_reads.iter().zip(core_phases.iter()) {
                 phases[ri - r_lo] = hp;
             }
-            (r_lo, r_hi, phases)
+
+            // Compute per-site `ALT_PS[1..]` allele phases for presets using
+            // `CH_READ_SUPPORTS_VARIANT_FUZZY` (`make_examples_core.py:2640-2785`).
+            let site_alt_ps: Vec<(usize, Vec<u8>)> = if compute_alt_ps {
+                let phased_vars = dp.phased_variants();
+                let mut out_ps = Vec::with_capacity(s_hi - s_lo);
+                let mut seen_gen = vec![0u32; num_unique_reads];
+                let mut sgen = 0u32;
+                let mut alt_slices: Vec<&[u8]> = Vec::with_capacity(8);
+
+                for (rel_s, st) in all_sites[s_lo..s_hi].iter().enumerate() {
+                    let site_idx = s_lo + rel_s;
+                    let k_alts = st.alts.len();
+                    if let Ok(pv_i) = phased_vars.binary_search_by_key(&st.pos, |pv| pv.position) {
+                        alt_slices.clear();
+                        for al in &st.alts {
+                            alt_slices.push(al.vcf_alt.as_slice());
+                        }
+                        let alt_phases = phased_genotype_from_phased_variant(
+                            &phased_vars[pv_i],
+                            &alt_slices,
+                        )
+                        .map_or_else(|| vec![0u8; k_alts], |gt| gt[1..].to_vec());
+                        out_ps.push((site_idx, alt_phases));
+                        continue;
+                    }
+
+                    // Candidate not directly phased -> `infer_allele_phase()` from supporting reads.
+                    sgen = sgen.wrapping_add(1);
+                    if sgen == 0 {
+                        seen_gen.fill(0);
+                        sgen = 1;
+                    }
+                    let mut p_counts = vec![[0usize; 2]; k_alts];
+                    let ov_lo = core_max_end.partition_point(|&me| me <= st.pos);
+                    let ov_hi = ov_lo
+                        + core_reads[ov_lo..]
+                            .partition_point(|&ri| buf.reads[ri].pos <= st.pos + 1);
+                    for ci in ov_lo..ov_hi {
+                        let hp = core_phases[ci];
+                        if hp != 1 && hp != 2 {
+                            continue;
+                        }
+                        let key_id = core_key_ids[ci];
+                        if seen_gen[key_id] == sgen {
+                            continue;
+                        }
+                        let ri = core_reads[ci];
+                        let rd = &buf.reads[ri];
+                        if rd.end_pos <= st.pos {
+                            continue;
+                        }
+                        let seq_slice = buf.seq_slice(rd);
+                        let obs = classify_read_at_site(
+                            rd,
+                            seq_slice,
+                            buf.qual_slice(rd),
+                            buf.cig_slice(rd),
+                            refseq,
+                            st.pos,
+                        );
+                        if let Some(ai) = find_matching_alt_idx(obs, seq_slice, &st.alts) {
+                            seen_gen[key_id] = sgen;
+                            p_counts[ai][usize::from(hp - 1)] += 1;
+                        }
+                    }
+                    let alt_phases: Vec<u8> = p_counts
+                        .iter()
+                        .map(|&[p1, p2]| phased_genotype_from_counts(p1, p2))
+                        .collect();
+                    out_ps.push((site_idx, alt_phases));
+                }
+                out_ps
+            } else {
+                Vec::new()
+            };
+
+            (r_lo, r_hi, phases, site_alt_ps)
         })
         .collect();
 
     let total_entries: usize = part_results.iter().map(|p| p.2.len()).sum();
+    let total_alt_ps_entries: usize = part_results
+        .iter()
+        .map(|p| p.3.iter().map(|(_, v)| v.len()).sum::<usize>())
+        .sum();
     let mut parts: Vec<(usize, usize, usize)> = Vec::with_capacity(n_parts);
     let mut phases: Vec<u8> = Vec::with_capacity(total_entries);
+    let mut site_alt_phase_ranges: Vec<(usize, usize)> = if compute_alt_ps {
+        vec![(0, 0); all_sites.len()]
+    } else {
+        Vec::new()
+    };
+    let mut site_alt_phases: Vec<u8> = Vec::with_capacity(total_alt_ps_entries);
     let mut aln_phased = vec![false; total_reads];
 
-    for (r_lo, r_hi, p_phases) in part_results {
+    for (r_lo, r_hi, p_phases, p_site_ps) in part_results {
         let off = phases.len();
         if p_phases.is_empty() {
             parts.push((0, 0, off));
-            continue;
-        }
-        for (rel, &hp) in p_phases.iter().enumerate() {
-            if hp == 1 || hp == 2 {
-                aln_phased[r_lo + rel] = true;
+        } else {
+            for (rel, &hp) in p_phases.iter().enumerate() {
+                if hp == 1 || hp == 2 {
+                    aln_phased[r_lo + rel] = true;
+                }
             }
+            phases.extend_from_slice(&p_phases);
+            parts.push((r_lo, r_hi, off));
         }
-        phases.extend_from_slice(&p_phases);
-        parts.push((r_lo, r_hi, off));
+        for (site_idx, alt_ps) in p_site_ps {
+            let ps_off = site_alt_phases.len();
+            let ps_len = alt_ps.len();
+            site_alt_phases.extend_from_slice(&alt_ps);
+            site_alt_phase_ranges[site_idx] = (ps_off, ps_len);
+        }
     }
 
     let phased_alignments = aln_phased.iter().filter(|&&b| b).count();
     PartitionHpTable {
         parts,
         phases,
+        site_alt_phase_ranges,
+        site_alt_phases,
         phased_alignments,
         total_reads,
         phasing_s: t_phase.elapsed().as_secs_f64(),
@@ -2320,6 +2629,7 @@ fn discover_longread_stripe(
     buf: &LongReadBuf,
     refseq: &[u8],
     targets: Option<&[(u32, u32)]>,
+    preset: LongReadPreset,
     extract_sm_feats: bool,
     emit_gvcf: bool,
     phase_reads: bool,
@@ -2331,6 +2641,8 @@ fn discover_longread_stripe(
     if s_lo >= s_hi {
         return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
+    let min_bq = preset.min_bq();
+    let min_frac_snps = preset.min_fraction_snps();
     // A deletion of up to `LR_MAX_INDEL_LEN` bp anchored near the end of this
     // stripe (`pos < s_hi`) has `site_end <= pos + 1 + LR_MAX_INDEL_LEN`, so
     // it can overlap a target starting in the next stripe (`< s_hi + LR_MAX_INDEL_LEN`).
@@ -2430,7 +2742,7 @@ fn discover_longread_stripe(
                                 if bi != ref2[pi] {
                                     pp.nonref_all = pp.nonref_all.saturating_add(1);
                                 }
-                                if bq >= LR_MIN_BQ {
+                                if bq >= min_bq {
                                     pp.dp_hq = pp.dp_hq.saturating_add(1);
                                     pp.b[usize::from(bi)].add(mq, u32::from(bq), rev);
                                 } else {
@@ -2446,7 +2758,17 @@ fn discover_longread_stripe(
                     }
                 }
                 1 => {
-                    if rpos > h_lo && rpos <= h_hi
+                    if rpos > h_lo
+                        && rpos <= h_hi
+                        && !lr_match_end_superseded(
+                            seq_slice,
+                            slen,
+                            cig,
+                            ci + 1,
+                            qpos + len,
+                            rpos,
+                            refseq,
+                        )
                         && let Some(anchor_b) =
                             lr_indel_allele_anchor(seq_slice, slen, qpos, rpos, cw, refseq)
                     {
@@ -2456,7 +2778,7 @@ fn discover_longread_stripe(
                             .map(|&q| u32::from(q))
                             .sum();
                         let mean_bq = bsum / len as u32;
-                        let hq = mean_bq >= u32::from(LR_MIN_BQ);
+                        let hq = mean_bq >= u32::from(min_bq);
                         let pp = &mut pile[(anchor - h_lo) as usize];
                         pp.nonref_all = pp.nonref_all.saturating_add(1);
                         if hq {
@@ -2506,7 +2828,17 @@ fn discover_longread_stripe(
                     }
                 }
                 3 => {
-                    if rpos > h_lo && rpos <= h_hi
+                    if rpos > h_lo
+                        && rpos <= h_hi
+                        && !lr_match_end_superseded(
+                            seq_slice,
+                            slen,
+                            cig,
+                            ci + 1,
+                            qpos + len,
+                            rpos,
+                            refseq,
+                        )
                         && lr_indel_allele_anchor(seq_slice, slen, qpos, rpos, cw, refseq).is_some()
                     {
                         let anchor = rpos - 1;
@@ -2516,7 +2848,7 @@ fn discover_longread_stripe(
                             .sum();
                         let pp = &mut pile[(anchor - h_lo) as usize];
                         pp.nonref_all = pp.nonref_all.saturating_add(1);
-                        if bsum / len as u32 >= u32::from(LR_MIN_BQ) {
+                        if bsum / len as u32 >= u32::from(min_bq) {
                             pp.dp_hq = pp.dp_hq.saturating_add(1);
                         }
                     }
@@ -2558,7 +2890,7 @@ fn discover_longread_stripe(
         })
         .collect();
 
-    // Filter indels by PacBio small/large indel allele fraction thresholds.
+    // Filter indels by preset allele fraction thresholds (PacBio small/large split; ONT uniform 0.10).
     let mut indels_at: HashMap<u32, Vec<(LrIndelKey, [BaseStat; 2])>> = HashMap::new();
     let mut has_ind = vec![false; h_len];
     for (k, v) in ind_map {
@@ -2566,7 +2898,7 @@ fn discover_longread_stripe(
         let dp = pile[idx].dp_hq;
         if v[0].cnt >= LR_MIN_COUNT_INDELS && dp > 0 {
             let vaf = f64::from(v[0].cnt) / f64::from(dp);
-            let min_frac = pacbio_indel_min_fraction(usize::from(k.len.unsigned_abs()));
+            let min_frac = preset.indel_min_fraction(usize::from(k.len.unsigned_abs()));
             if vaf >= min_frac {
                 has_ind[idx] = true;
                 indels_at.entry(k.pos).or_default().push((k, v));
@@ -2578,7 +2910,7 @@ fn discover_longread_stripe(
     let snp_alt_ok = |pp: &LrPosPileup, b: u8| {
         pp.b[usize::from(b)].cnt >= LR_MIN_COUNT_SNPS
             && pp.dp_hq > 0
-            && (f64::from(pp.b[usize::from(b)].cnt) / f64::from(pp.dp_hq)) >= LR_MIN_FRACTION_SNPS
+            && (f64::from(pp.b[usize::from(b)].cnt) / f64::from(pp.dp_hq)) >= min_frac_snps
     };
     let mut is_cand_pos = vec![false; h_len];
     for (idx, pp) in pile.iter().enumerate() {
@@ -2886,6 +3218,26 @@ pub fn discover_longread_candidates_with_phasing(
     emit_gvcf: bool,
     phase_reads: bool,
 ) -> (Vec<Site>, Vec<Example>, Vec<f32>, GvcfCounts, Option<PartitionHpTable>) {
+    discover_longread_candidates_for_preset(
+        buf,
+        refseq,
+        targets,
+        LongReadPreset::Pacbio,
+        extract_sm_feats,
+        emit_gvcf,
+        phase_reads,
+    )
+}
+
+pub fn discover_longread_candidates_for_preset(
+    buf: &LongReadBuf,
+    refseq: &[u8],
+    targets: Option<&[(u32, u32)]>,
+    preset: LongReadPreset,
+    extract_sm_feats: bool,
+    emit_gvcf: bool,
+    phase_reads: bool,
+) -> (Vec<Site>, Vec<Example>, Vec<f32>, GvcfCounts, Option<PartitionHpTable>) {
     let clen = refseq.len() as u32;
     if clen == 0 {
         return (
@@ -2920,6 +3272,7 @@ pub fn discover_longread_candidates_with_phasing(
             buf,
             refseq,
             targets,
+            preset,
             extract_sm_feats,
             emit_gvcf,
             phase_reads,
@@ -2959,7 +3312,7 @@ pub fn discover_longread_candidates_with_phasing(
     };
 
     let hp_table = if phase_reads {
-        let table = phase_contig_partitions(buf, refseq, &all_sites, &all_phasing_sites);
+        let table = phase_contig_partitions(buf, refseq, &all_sites, &all_phasing_sites, preset);
         if extract_sm_feats && !all_sites.is_empty() {
             fill_sm_hp_features(&all_sites, &all_examples, &mut all_feats, buf, refseq, &table);
         }
@@ -2985,6 +3338,7 @@ struct TrimmedRead {
     is_rev: u8,
     is_supp: u8,
     supports_alt: bool,
+    fuzzy_px: u8,
     seq: Vec<u8>,
     qual: Vec<u8>,
     cigar: Vec<u32>,
@@ -3003,6 +3357,7 @@ fn trim_read_to_region(
     reg_start: u32,
     reg_end: u32,
     supports_alt: bool,
+    fuzzy_px: u8,
 ) -> Option<TrimmedRead> {
     if reg_end <= reg_start || rd.end_pos <= reg_start || rd.pos >= reg_end {
         return None;
@@ -3088,6 +3443,7 @@ fn trim_read_to_region(
         is_rev: rd.is_rev,
         is_supp: rd.is_supp,
         supports_alt,
+        fuzzy_px,
         seq,
         qual,
         cigar: new_cigar,
@@ -3423,18 +3779,100 @@ pub fn align_read_to_haplotype(
     })
 }
 
-// ---------------- 100 x 147 x 10 PacBio pileup tensor renderer ----------------
+// ---------------- Channel 25 (`CH_READ_SUPPORTS_VARIANT_FUZZY`) ----------------
+
+pub const FUZZY_SUPPORT_REF_OR_NONE: u8 = 0;
+pub const FUZZY_SUPPORT_EXACT: u8 = 1;
+pub const FUZZY_SUPPORT_OTHER_ALT: u8 = 2;
+pub const FUZZY_SUPPORT_TWO_BP_DIFF: u8 = 9;
+pub const FUZZY_SUPPORT_ONE_BP_DIFF: u8 = 10;
+
+/// Exact port of `ReadSupportsVariantFuzzyChannel::SupportsAltColor`
+/// (`read_supports_variant_fuzzy_channel.cc:287-309`) with DeepVariant 1.10.0
+/// default `PileupImageOptions` (`allele_supporting_read_alpha = 1.0`,
+/// `allele_unsupporting_read_alpha = 0.6`, `other_allele_supporting_read_alpha = 0.6`).
+#[inline]
+pub fn fuzzy_supports_alt_color(read_supports_alt: u8) -> u8 {
+    let alpha: f32 = match read_supports_alt {
+        FUZZY_SUPPORT_REF_OR_NONE => 0.6,
+        FUZZY_SUPPORT_EXACT => 1.0,
+        FUZZY_SUPPORT_ONE_BP_DIFF => 0.90,
+        FUZZY_SUPPORT_TWO_BP_DIFF => 0.80,
+        8 => 0.70,
+        FUZZY_SUPPORT_OTHER_ALT => 0.6,
+        _ => 0.6,
+    };
+    (254.0_f32 * alpha) as u8
+}
+
+/// Exact port of `ReadSupportsVariantFuzzyChannel::ReadSupportsAlt`
+/// (`read_supports_variant_fuzzy_channel.cc:113-285`, `use_rejected_alleles = false`).
+///
+/// Categorizes a read's support for `image_alt_indices` (`[ex.a1]` or `[ex.a1, ex.a2]`):
+/// - `1` (`FUZZY_SUPPORT_EXACT` -> `254`): read supports one of `image_alt_indices`.
+/// - `10` (`FUZZY_SUPPORT_ONE_BP_DIFF` -> `228`) / `9` (`FUZZY_SUPPORT_TWO_BP_DIFF` -> `203`):
+///   read supports another candidate alt allele OR the REF allele (`supports_ref = true`)
+///   whose length differs by `1` or `2` bp from an image alt allele with compatible phase
+///   (`alt_phase == 0 || read_hp == 0 || alt_phase == read_hp`).
+/// - `0` (`FUZZY_SUPPORT_REF_OR_NONE` -> `152`): reference, non-supporting, or ordinary
+///   non-fuzzy alternate allele (upstream `ReadSupportsAlt` discards `2` for ordinary
+///   alternates when `use_rejected_alleles = false` and returns `0`).
+pub fn compute_fuzzy_read_support(
+    ref_len: usize,
+    all_alt_lens: &[usize],
+    image_alt_indices: &[usize],
+    alt_allele_phases: &[u8],
+    read_hp: u8,
+    matched_alt_idx: Option<usize>,
+    supports_ref: bool,
+) -> u8 {
+    let check_fuzzy_len = |observed_len: usize| -> Option<u8> {
+        for &img_idx in image_alt_indices {
+            let alt_phase = alt_allele_phases.get(img_idx).copied().unwrap_or(0);
+            if alt_phase == 0 || read_hp == 0 || alt_phase == read_hp {
+                let diff = all_alt_lens[img_idx].abs_diff(observed_len);
+                if diff == 1 {
+                    return Some(FUZZY_SUPPORT_ONE_BP_DIFF);
+                }
+                if diff == 2 {
+                    return Some(FUZZY_SUPPORT_TWO_BP_DIFF);
+                }
+            }
+        }
+        None
+    };
+
+    if let Some(ai) = matched_alt_idx {
+        if image_alt_indices.contains(&ai) {
+            return FUZZY_SUPPORT_EXACT;
+        }
+        if let Some(fuzzy) = check_fuzzy_len(all_alt_lens[ai]) {
+            return fuzzy;
+        }
+        return FUZZY_SUPPORT_REF_OR_NONE;
+    }
+
+    if supports_ref
+        && let Some(fuzzy) = check_fuzzy_len(ref_len)
+    {
+        return fuzzy;
+    }
+
+    FUZZY_SUPPORT_REF_OR_NONE
+}
+
+// ---------------- 100 x {147,199} x 10 Long-Read pileup tensor renderer ----------------
 
 /// Build candidate haplotype `ref[ref_start..var_start] + alt + ref[var_end..ref_end]`.
-fn build_alt_haplotype(
+fn build_alt_haplotype<const HALF: usize>(
     site: &Site,
     alt_bases: &[u8],
     refseq: &[u8],
 ) -> (usize, Vec<u8>) {
     let var_start = site.pos as usize;
     let var_end = site.end_pos as usize;
-    let ref_start = var_start.saturating_sub(LR_HALF);
-    let ref_end = (var_end + LR_HALF).min(refseq.len());
+    let ref_start = var_start.saturating_sub(HALF);
+    let ref_end = (var_end + HALF).min(refseq.len());
     let mut hap = Vec::with_capacity((var_start - ref_start) + alt_bases.len() + (ref_end - var_end));
     hap.extend_from_slice(&refseq[ref_start..var_start]);
     hap.extend_from_slice(alt_bases);
@@ -3448,6 +3886,7 @@ fn select_and_sort_rows(
     trimmed: &[TrimmedRead],
     names: &ReadNameTable,
     site_pos: u32,
+    min_bq: u8,
     alt_alignments: Option<&[(u32, Vec<u32>)]>,
 ) -> Vec<usize> {
     let n = trimmed.len();
@@ -3471,7 +3910,7 @@ fn select_and_sort_rows(
             }
             None => (tr.trim_pos, &tr.cigar),
         };
-        if lr_low_bq_at_site(rpos, &tr.qual, cig, site_pos) {
+        if lr_low_bq_at_site(rpos, &tr.qual, cig, site_pos, min_bq) {
             continue;
         }
         kept.push(idx);
@@ -3501,26 +3940,27 @@ fn select_and_sort_rows(
 /// Render channel 5 (`base_differs_from_ref`) of one alt-aligned pileup into
 /// channel `dst_ch` (`8` or `9`) of `img`.
 #[allow(clippy::too_many_arguments)]
-fn render_alt_diff_channel(
+fn render_alt_diff_channel<const W: usize, const HALF: usize>(
     site: &Site,
     alt_bases: &[u8],
     refseq: &[u8],
     trimmed: &[TrimmedRead],
     names: &ReadNameTable,
     img_start: i64,
+    min_bq: u8,
     dst_ch: usize,
     img: &mut [u8],
 ) -> bool {
-    let (hap_ref_start, hap) = build_alt_haplotype(site, alt_bases, refseq);
-    if hap.len() < LR_IMG_W {
+    let (hap_ref_start, hap) = build_alt_haplotype::<HALF>(site, alt_bases, refseq);
+    if hap.len() < W {
         return false;
     }
-    let hap_win = &hap[..LR_IMG_W];
+    let hap_win = &hap[..W];
 
     // Reference band (rows 0..LR_REF_H): channel 5 (`base_differs_from_ref`) is `50`.
-    for col in 0..LR_IMG_W {
+    for col in 0..W {
         for r in 0..LR_REF_H {
-            img[(r * LR_IMG_W + col) * LR_IMG_C + dst_ch] = 50;
+            img[(r * W + col) * LR_IMG_C + dst_ch] = 50;
         }
     }
 
@@ -3536,11 +3976,11 @@ fn render_alt_diff_channel(
         }
     }
 
-    let rows = select_and_sort_rows(trimmed, names, site.pos, Some(&alns));
+    let rows = select_and_sort_rows(trimmed, names, site.pos, min_bq, Some(&alns));
     for (row, &ti) in (LR_REF_H..LR_IMG_H).zip(rows.iter()) {
         let tr = &trimmed[ti];
         let (aln_pos, ref cig) = alns[ti];
-        let row_off = row * LR_IMG_W * LR_IMG_C;
+        let row_off = row * W * LR_IMG_C;
         let mut rp = i64::from(aln_pos);
         let mut qp = 0usize;
         for &cw in cig {
@@ -3550,7 +3990,7 @@ fn render_alt_diff_channel(
                 0 => {
                     for i in 0..len {
                         let col = (rp + i as i64) - img_start;
-                        if col >= 0 && (col as usize) < LR_IMG_W {
+                        if col >= 0 && (col as usize) < W {
                             let c = col as usize;
                             let diff = if tr.seq[qp + i] == hap_win[c] { 50 } else { 254 };
                             img[row_off + c * LR_IMG_C + dst_ch] = diff;
@@ -3561,14 +4001,14 @@ fn render_alt_diff_channel(
                 }
                 1 => {
                     let col = (rp - 1) - img_start;
-                    if col >= 0 && (col as usize) < LR_IMG_W {
+                    if col >= 0 && (col as usize) < W {
                         img[row_off + (col as usize) * LR_IMG_C + dst_ch] = 254;
                     }
                     qp += len;
                 }
                 2 => {
                     let col = (rp - 1) - img_start;
-                    if col >= 0 && (col as usize) < LR_IMG_W {
+                    if col >= 0 && (col as usize) < W {
                         img[row_off + (col as usize) * LR_IMG_C + dst_ch] = 254;
                     }
                     rp += len as i64;
@@ -3580,6 +4020,281 @@ fn render_alt_diff_channel(
         }
     }
     true
+}
+
+/// Const-generic monomorphized long-read pileup tensor renderer:
+/// - PacBio HiFi: `W = 147, HALF = 73, FUZZY_CH7 = false` (channels `[1..=7, 26, 9, 10]`).
+/// - ONT R10.4.1: `W = 199, HALF = 99, FUZZY_CH7 = true`  (channels `[1..=7, 25, 9, 10]`).
+#[allow(clippy::too_many_arguments)]
+fn render_longread_pileup_impl<const W: usize, const HALF: usize, const FUZZY_CH7: bool>(
+    site: &Site,
+    ex: &Example,
+    refseq: &[u8],
+    buf: &LongReadBuf,
+    hp_table: Option<&PartitionHpTable>,
+    alt_allele_phases: &[u8],
+    min_bq: u8,
+    img: &mut [u8],
+) {
+    debug_assert_eq!(img.len(), LR_IMG_H * W * LR_IMG_C);
+    img.fill(0);
+
+    let img_start = i64::from(site.pos) - HALF as i64;
+    let clen = refseq.len() as i64;
+    let ov_start = i64::from(site.pos) - LR_OVERLAP_BUF;
+    let ov_end = i64::from(site.end_pos) + LR_OVERLAP_BUF;
+
+    // Reference band (rows 0..5), 'N'-padded at contig edges:
+    // ch0=base_color, ch1=254, ch2=254, ch3=70, ch4=152, ch5=50, ch6(HP)=0,
+    // ch7 = 0 for PacBio (`SupplementaryAlignmentChannel::FillRefBase`) or
+    //       152 for ONT (`ReadSupportsVariantFuzzyChannel::FillRefBase -> SupportsAltColor(0)`),
+    // ch8(ALT1_DIFF)=0 (filled below if INDEL), ch9(ALT2_DIFF)=0.
+    let ref_ch7 = if FUZZY_CH7 {
+        fuzzy_supports_alt_color(FUZZY_SUPPORT_REF_OR_NONE)
+    } else {
+        0u8
+    };
+    for col in 0..W {
+        let gp = img_start + col as i64;
+        let ref_base = if gp < 0 || gp >= clen {
+            b'N'
+        } else {
+            refseq[gp as usize]
+        };
+        let px = [base_color(ref_base), 254, 254, 70, 152, 50, 0, ref_ch7, 0, 0];
+        for r in 0..LR_REF_H {
+            let dst = (r * W + col) * LR_IMG_C;
+            img[dst..dst + LR_IMG_C].copy_from_slice(&px);
+        }
+    }
+
+    // Gather overlapping candidate reads and trim to `[align_start, align_end)`
+    // (`trim_reads_for_pileup = true`).
+    let align_start = site.pos.saturating_sub(HALF as u32);
+    let align_end = (site.end_pos + HALF as u32).min(refseq.len() as u32);
+    let q_lo = ov_start.max(0) as u32;
+    let q_hi = ov_end.clamp(0, clen) as u32;
+    let (r_lo, r_hi) = buf.overlap_range(q_lo, q_hi);
+
+    let all_alt_lens: [usize; 8] = if FUZZY_CH7 {
+        let mut lens = [0usize; 8];
+        for (i, al) in site.alts.iter().enumerate().take(8) {
+            lens[i] = al.vcf_alt.len();
+        }
+        lens
+    } else {
+        [0usize; 8]
+    };
+    let img_alt_buf = [ex.a1, if ex.a2 >= 0 { ex.a2 as usize } else { 0 }];
+    let img_alt_indices: &[usize] = if ex.a2 >= 0 {
+        &img_alt_buf[..2]
+    } else {
+        &img_alt_buf[..1]
+    };
+    let site_ref_base = refseq[site.pos as usize];
+
+    let mut trimmed: Vec<TrimmedRead> = Vec::with_capacity(64);
+    for (rel, rd) in buf.reads[r_lo..r_hi].iter().enumerate() {
+        if i64::from(rd.pos) >= ov_end {
+            break;
+        }
+        if i64::from(rd.end_pos) <= ov_start || rd.mq < LR_MIN_MAPQ {
+            continue;
+        }
+        let ri = r_lo + rel;
+        let seq_slice = buf.seq_slice(rd);
+        let qual_slice = buf.qual_slice(rd);
+        let cig = buf.cig_slice(rd);
+        let hp = match hp_table {
+            Some(t) => t.hp_for_site_read(site.pos, ri),
+            None => rd.hp,
+        };
+        let (supports, fuzzy_px) = if FUZZY_CH7 {
+            let obs = classify_read_at_site(rd, seq_slice, qual_slice, cig, refseq, site.pos);
+            let matched_alt = find_matching_alt_idx(obs, seq_slice, &site.alts);
+            let supports_ref =
+                matches!(obs, ReadSiteObs::Base { base, .. } if base == site_ref_base);
+            let exact = matched_alt.is_some_and(|ai| img_alt_indices.contains(&ai));
+            let code = compute_fuzzy_read_support(
+                site.ref_seq.len(),
+                &all_alt_lens[..site.alts.len().min(8)],
+                img_alt_indices,
+                alt_allele_phases,
+                hp,
+                matched_alt,
+                supports_ref,
+            );
+            (exact, fuzzy_supports_alt_color(code))
+        } else {
+            let mut s = lr_read_supports_allele(
+                rd,
+                seq_slice,
+                qual_slice,
+                cig,
+                refseq,
+                site.pos,
+                &site.alts[ex.a1],
+            );
+            if !s && ex.a2 >= 0 {
+                s = lr_read_supports_allele(
+                    rd,
+                    seq_slice,
+                    qual_slice,
+                    cig,
+                    refseq,
+                    site.pos,
+                    &site.alts[ex.a2 as usize],
+                );
+            }
+            (s, 0u8)
+        };
+        if let Some(tr) = trim_read_to_region(
+            ri,
+            rd,
+            hp,
+            seq_slice,
+            qual_slice,
+            cig,
+            align_start,
+            align_end,
+            supports,
+            fuzzy_px,
+        ) {
+            trimmed.push(tr);
+        }
+    }
+
+    // Downsample and sort rows for the main pileup (channels 0..8).
+    let rows = select_and_sort_rows(&trimmed, &buf.names, site.pos, min_bq, None);
+    for (row, &ti) in (LR_REF_H..LR_IMG_H).zip(rows.iter()) {
+        let tr = &trimmed[ti];
+        let mq_px = (254.0f32 * (f32::from(tr.mq.min(60)) / 60.0f32)) as u8;
+        let st_px = if tr.is_rev != 0 { 240u8 } else { 70u8 };
+        let sup_px = if tr.supports_alt { 254u8 } else { 152u8 };
+        let hp_px = match tr.hp {
+            1 => 127u8,
+            2 => 254u8,
+            _ => 0u8,
+        };
+        let ch7_px = if FUZZY_CH7 {
+            tr.fuzzy_px
+        } else if tr.is_supp != 0 {
+            254u8
+        } else {
+            152u8
+        };
+        let row_off = row * W * LR_IMG_C;
+
+        let mut rp = i64::from(tr.trim_pos);
+        let mut qp = 0usize;
+        for &cw in &tr.cigar {
+            let len = (cw >> 4) as usize;
+            let op = cw & 0xF;
+            match op {
+                0 => {
+                    for i in 0..len {
+                        let gp = rp + i as i64;
+                        let col = gp - img_start;
+                        if col >= 0 && (col as usize) < W && gp >= 0 && gp < clen {
+                            let rb = tr.seq[qp + i];
+                            let bq = tr.qual[qp + i].min(40);
+                            let bq_px = (254.0f32 * (f32::from(bq) / 40.0f32)) as u8;
+                            let p = row_off + (col as usize) * LR_IMG_C;
+                            img[p] = base_color(rb);
+                            img[p + 1] = bq_px;
+                            img[p + 2] = mq_px;
+                            img[p + 3] = st_px;
+                            img[p + 4] = sup_px;
+                            img[p + 5] = if rb == refseq[gp as usize] { 50 } else { 254 };
+                            img[p + 6] = hp_px;
+                            img[p + 7] = ch7_px;
+                        }
+                    }
+                    rp += len as i64;
+                    qp += len;
+                }
+                1 => {
+                    let gp = rp - 1;
+                    let col = gp - img_start;
+                    if col >= 0 && (col as usize) < W && gp >= 0 && gp < clen {
+                        let bq = tr.qual[qp].min(40);
+                        let bq_px = (254.0f32 * (f32::from(bq) / 40.0f32)) as u8;
+                        let p = row_off + (col as usize) * LR_IMG_C;
+                        img[p] = 0;
+                        img[p + 1] = bq_px;
+                        img[p + 2] = mq_px;
+                        img[p + 3] = st_px;
+                        img[p + 4] = sup_px;
+                        img[p + 5] = 254;
+                        img[p + 6] = hp_px;
+                        img[p + 7] = ch7_px;
+                    }
+                    qp += len;
+                }
+                2 => {
+                    let gp = rp - 1;
+                    let col = gp - img_start;
+                    if col >= 0 && (col as usize) < W && gp >= 0 && gp < clen {
+                        let bq_val = if qp > 0 { tr.qual[qp - 1] } else { 20 };
+                        let bq_px = (254.0f32 * (f32::from(bq_val.min(40)) / 40.0f32)) as u8;
+                        let p = row_off + (col as usize) * LR_IMG_C;
+                        img[p] = 0;
+                        img[p + 1] = bq_px;
+                        img[p + 2] = mq_px;
+                        img[p + 3] = st_px;
+                        img[p + 4] = sup_px;
+                        img[p + 5] = 254;
+                        img[p + 6] = hp_px;
+                        img[p + 7] = ch7_px;
+                    }
+                    rp += len as i64;
+                }
+                3 => qp += len,
+                4 => rp += len as i64,
+                _ => {}
+            }
+        }
+    }
+
+    // Alt-aligned diff channels (channels 8 & 9) for INDEL sites
+    // (`alt_aligned_pileup = "diff_channels"`, `types_to_alt_align = "indels"`).
+    let needs_alt_align =
+        site.ref_seq.len() > 1 || site.alts.iter().any(|a| a.vcf_alt.len() > 1);
+    if needs_alt_align {
+        let rendered_a1 = render_alt_diff_channel::<W, HALF>(
+            site,
+            &site.alts[ex.a1].vcf_alt,
+            refseq,
+            &trimmed,
+            &buf.names,
+            img_start,
+            min_bq,
+            8,
+            img,
+        );
+        if rendered_a1 {
+            if ex.a2 >= 0 {
+                let rendered_a2 = render_alt_diff_channel::<W, HALF>(
+                    site,
+                    &site.alts[ex.a2 as usize].vcf_alt,
+                    refseq,
+                    &trimmed,
+                    &buf.names,
+                    img_start,
+                    min_bq,
+                    9,
+                    img,
+                );
+                if !rendered_a2 {
+                    copy_channel_8_to_9(img);
+                }
+            } else {
+                // Upstream `pileup_image_native.h::FillPileupArray`: when alt2 is empty
+                // (biallelic example), channel 9 duplicates channel 8.
+                copy_channel_8_to_9(img);
+            }
+        }
+    }
 }
 
 /// Render one `100 x 147 x 10` DeepVariant 1.10.0 PacBio HiFi pileup tensor
@@ -3605,207 +4320,53 @@ pub fn render_pacbio_pileup_image_with_hp(
     hp_table: Option<&PartitionHpTable>,
     img: &mut [u8],
 ) {
-    debug_assert_eq!(img.len(), LR_IMG_BYTES);
-    img.fill(0);
+    render_longread_pileup_impl::<LR_IMG_W, LR_HALF, false>(
+        site,
+        ex,
+        refseq,
+        buf,
+        hp_table,
+        &[],
+        LR_MIN_BQ,
+        img,
+    );
+}
 
-    let img_start = i64::from(site.pos) - LR_HALF as i64;
-    let clen = refseq.len() as i64;
-    let ov_start = i64::from(site.pos) - LR_OVERLAP_BUF;
-    let ov_end = i64::from(site.end_pos) + LR_OVERLAP_BUF;
+/// Render one `100 x 199 x 10` DeepVariant 1.10.0 ONT R10.4.1 pileup tensor
+/// (`channels = [1, 2, 3, 4, 5, 6, 7, 25, 9, 10]`) using pre-existing BAM `HP` tags
+/// and unphased (`ALT_PS` = all 0s) fuzzy allele support.
+pub fn render_ont_pileup_image(
+    site: &Site,
+    ex: &Example,
+    refseq: &[u8],
+    buf: &LongReadBuf,
+    img: &mut [u8],
+) {
+    render_ont_pileup_image_with_phasing(site, ex, refseq, buf, None, &[], img);
+}
 
-    // Reference band (rows 0..5), 'N'-padded at contig edges:
-    // ch0=base_color, ch1=254, ch2=254, ch3=70, ch4=152, ch5=50,
-    // ch6(HP)=0, ch7(SUPP)=0 (exact `SupplementaryAlignmentChannel::FillRefBase`),
-    // ch8(ALT1_DIFF)=0 (filled below if INDEL), ch9(ALT2_DIFF)=0.
-    for col in 0..LR_IMG_W {
-        let gp = img_start + col as i64;
-        let ref_base = if gp < 0 || gp >= clen {
-            b'N'
-        } else {
-            refseq[gp as usize]
-        };
-        let px = [base_color(ref_base), 254, 254, 70, 152, 50, 0, 0, 0, 0];
-        for r in 0..LR_REF_H {
-            let dst = (r * LR_IMG_W + col) * LR_IMG_C;
-            img[dst..dst + LR_IMG_C].copy_from_slice(&px);
-        }
-    }
-
-    // Gather overlapping candidate reads and trim to `[align_start, align_end)`
-    // (`trim_reads_for_pileup = true`).
-    let align_start = site.pos.saturating_sub(LR_HALF as u32);
-    let align_end = (site.end_pos + LR_HALF as u32).min(refseq.len() as u32);
-    let q_lo = ov_start.max(0) as u32;
-    let q_hi = ov_end.clamp(0, clen) as u32;
-    let (r_lo, r_hi) = buf.overlap_range(q_lo, q_hi);
-
-    let mut trimmed: Vec<TrimmedRead> = Vec::with_capacity(64);
-    for (rel, rd) in buf.reads[r_lo..r_hi].iter().enumerate() {
-        if i64::from(rd.pos) >= ov_end {
-            break;
-        }
-        if i64::from(rd.end_pos) <= ov_start || rd.mq < LR_MIN_MAPQ {
-            continue;
-        }
-        let ri = r_lo + rel;
-        let seq_slice = buf.seq_slice(rd);
-        let qual_slice = buf.qual_slice(rd);
-        let cig = buf.cig_slice(rd);
-        let mut supports =
-            lr_read_supports_allele(rd, seq_slice, qual_slice, cig, refseq, site.pos, &site.alts[ex.a1]);
-        if !supports && ex.a2 >= 0 {
-            supports = lr_read_supports_allele(
-                rd,
-                seq_slice,
-                qual_slice,
-                cig,
-                refseq,
-                site.pos,
-                &site.alts[ex.a2 as usize],
-            );
-        }
-        let hp = match hp_table {
-            Some(t) => t.hp_for_site_read(site.pos, ri),
-            None => rd.hp,
-        };
-        if let Some(tr) = trim_read_to_region(
-            ri,
-            rd,
-            hp,
-            seq_slice,
-            qual_slice,
-            cig,
-            align_start,
-            align_end,
-            supports,
-        ) {
-            trimmed.push(tr);
-        }
-    }
-
-    // Downsample and sort rows for the main pileup (channels 0..8).
-    let rows = select_and_sort_rows(&trimmed, &buf.names, site.pos, None);
-    for (row, &ti) in (LR_REF_H..LR_IMG_H).zip(rows.iter()) {
-        let tr = &trimmed[ti];
-        let mq_px = (254.0f32 * (f32::from(tr.mq.min(60)) / 60.0f32)) as u8;
-        let st_px = if tr.is_rev != 0 { 240u8 } else { 70u8 };
-        let sup_px = if tr.supports_alt { 254u8 } else { 152u8 };
-        let hp_px = match tr.hp {
-            1 => 127u8,
-            2 => 254u8,
-            _ => 0u8,
-        };
-        let supp_px = if tr.is_supp != 0 { 254u8 } else { 152u8 };
-        let row_off = row * LR_IMG_W * LR_IMG_C;
-
-        let mut rp = i64::from(tr.trim_pos);
-        let mut qp = 0usize;
-        for &cw in &tr.cigar {
-            let len = (cw >> 4) as usize;
-            let op = cw & 0xF;
-            match op {
-                0 => {
-                    for i in 0..len {
-                        let gp = rp + i as i64;
-                        let col = gp - img_start;
-                        if col >= 0 && (col as usize) < LR_IMG_W && gp >= 0 && gp < clen {
-                            let rb = tr.seq[qp + i];
-                            let bq = tr.qual[qp + i].min(40);
-                            let bq_px = (254.0f32 * (f32::from(bq) / 40.0f32)) as u8;
-                            let p = row_off + (col as usize) * LR_IMG_C;
-                            img[p] = base_color(rb);
-                            img[p + 1] = bq_px;
-                            img[p + 2] = mq_px;
-                            img[p + 3] = st_px;
-                            img[p + 4] = sup_px;
-                            img[p + 5] = if rb == refseq[gp as usize] { 50 } else { 254 };
-                            img[p + 6] = hp_px;
-                            img[p + 7] = supp_px;
-                        }
-                    }
-                    rp += len as i64;
-                    qp += len;
-                }
-                1 => {
-                    let gp = rp - 1;
-                    let col = gp - img_start;
-                    if col >= 0 && (col as usize) < LR_IMG_W && gp >= 0 && gp < clen {
-                        let bq = tr.qual[qp].min(40);
-                        let bq_px = (254.0f32 * (f32::from(bq) / 40.0f32)) as u8;
-                        let p = row_off + (col as usize) * LR_IMG_C;
-                        img[p] = 0;
-                        img[p + 1] = bq_px;
-                        img[p + 2] = mq_px;
-                        img[p + 3] = st_px;
-                        img[p + 4] = sup_px;
-                        img[p + 5] = 254;
-                        img[p + 6] = hp_px;
-                        img[p + 7] = supp_px;
-                    }
-                    qp += len;
-                }
-                2 => {
-                    let gp = rp - 1;
-                    let col = gp - img_start;
-                    if col >= 0 && (col as usize) < LR_IMG_W && gp >= 0 && gp < clen {
-                        let bq_val = if qp > 0 { tr.qual[qp - 1] } else { 20 };
-                        let bq_px = (254.0f32 * (f32::from(bq_val.min(40)) / 40.0f32)) as u8;
-                        let p = row_off + (col as usize) * LR_IMG_C;
-                        img[p] = 0;
-                        img[p + 1] = bq_px;
-                        img[p + 2] = mq_px;
-                        img[p + 3] = st_px;
-                        img[p + 4] = sup_px;
-                        img[p + 5] = 254;
-                        img[p + 6] = hp_px;
-                        img[p + 7] = supp_px;
-                    }
-                    rp += len as i64;
-                }
-                3 => qp += len,
-                4 => rp += len as i64,
-                _ => {}
-            }
-        }
-    }
-
-    // Alt-aligned diff channels (channels 8 & 9) for INDEL sites
-    // (`alt_aligned_pileup = "diff_channels"`, `types_to_alt_align = "indels"`).
-    let needs_alt_align =
-        site.ref_seq.len() > 1 || site.alts.iter().any(|a| a.vcf_alt.len() > 1);
-    if needs_alt_align {
-        let rendered_a1 = render_alt_diff_channel(
-            site,
-            &site.alts[ex.a1].vcf_alt,
-            refseq,
-            &trimmed,
-            &buf.names,
-            img_start,
-            8,
-            img,
-        );
-        if rendered_a1 {
-            if ex.a2 >= 0 {
-                let rendered_a2 = render_alt_diff_channel(
-                    site,
-                    &site.alts[ex.a2 as usize].vcf_alt,
-                    refseq,
-                    &trimmed,
-                    &buf.names,
-                    img_start,
-                    9,
-                    img,
-                );
-                if !rendered_a2 {
-                    copy_channel_8_to_9(img);
-                }
-            } else {
-                // Upstream `pileup_image_native.h::FillPileupArray`: when alt2 is empty
-                // (biallelic example), channel 9 duplicates channel 8.
-                copy_channel_8_to_9(img);
-            }
-        }
-    }
+/// Render one `100 x 199 x 10` DeepVariant 1.10.0 ONT R10.4.1 pileup tensor
+/// (`channels = [1, 2, 3, 4, 5, 6, 7, 25, 9, 10]`), using DirectPhasing
+/// per-partition `HP` tags and per-candidate `ALT_PS[1..]` allele phases.
+pub fn render_ont_pileup_image_with_phasing(
+    site: &Site,
+    ex: &Example,
+    refseq: &[u8],
+    buf: &LongReadBuf,
+    hp_table: Option<&PartitionHpTable>,
+    alt_allele_phases: &[u8],
+    img: &mut [u8],
+) {
+    render_longread_pileup_impl::<LR_ONT_IMG_W, LR_ONT_HALF, true>(
+        site,
+        ex,
+        refseq,
+        buf,
+        hp_table,
+        alt_allele_phases,
+        LR_ONT_MIN_BQ,
+        img,
+    );
 }
 
 #[inline]
@@ -4368,6 +4929,10 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
 
     let parse_bam_hp = !cfg.phase_reads;
     let phase_reads = cfg.phase_reads;
+    let preset = cfg.preset;
+    let img_bytes = preset.img_bytes();
+    let sm_snp_gq_thresh = preset.sm_snp_gq_threshold();
+    let sm_indel_gq_thresh = preset.sm_indel_gq_threshold();
 
     let mut unindexed_bufs: Option<Vec<LongReadBuf>> = if !bam_has_bai {
         let t_u = Instant::now();
@@ -4377,6 +4942,7 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
             targets_map.as_ref(),
             cfg.threads.min(8),
             parse_bam_hp,
+            preset,
         )?;
         eprintln!(
             "[bmb-lr] streamed unindexed BAM {} in {:.2} s",
@@ -4390,8 +4956,8 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
 
     let batch = engine.batch_size();
     let mut img_slots = [
-        vec![0u8; batch * LR_IMG_BYTES],
-        vec![0u8; batch * LR_IMG_BYTES],
+        vec![0u8; batch * img_bytes],
+        vec![0u8; batch * img_bytes],
     ];
     let mut prob_slots = [vec![0.0f32; batch * 3], vec![0.0f32; batch * 3]];
 
@@ -4429,15 +4995,17 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
                         *clen,
                         contig_targets.as_deref(),
                         parse_bam_hp,
+                        preset,
                     )
                 };
                 let res = read_res.map(|reads| {
                     let refseq = fasta_ref.contig(*fasta_cid);
                     let (sites, examples, feats, gvcf_counts, hp_table) = prep_pool.install(|| {
-                        discover_longread_candidates_with_phasing(
+                        discover_longread_candidates_for_preset(
                             &reads,
                             refseq,
                             contig_targets.as_deref(),
+                            preset,
                             use_small_model,
                             emit_gvcf,
                             phase_reads,
@@ -4532,9 +5100,9 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
                     let st_i = &pc.sites[pc.examples[i].site_idx];
                     let is_multi = st_i.alts.len() > 1;
                     let thresh = if pc.examples[i].is_snp_only {
-                        LR_SM_SNP_GQ_THRESHOLD
+                        sm_snp_gq_thresh
                     } else {
-                        LR_SM_INDEL_GQ_THRESHOLD
+                        sm_indel_gq_thresh
                     };
                     // Intentional conservative native policy: route all multiallelic
                     // candidates directly to Inception-v3 (with full alt-aligned diff
@@ -4558,23 +5126,40 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
             // 2. Double-buffered async 10-channel pileup rendering || Inception-v3 GPU inference
             let n_batches = n_hard.div_ceil(batch);
             let render_into = |base: usize, cur_b: usize, dst: &mut [u8]| {
-                let (live, tail) = dst.split_at_mut(cur_b * LR_IMG_BYTES);
+                let (live, tail) = dst.split_at_mut(cur_b * img_bytes);
                 tail.fill(0);
                 render_pool.install(|| {
-                    live.par_chunks_mut(LR_IMG_BYTES)
+                    live.par_chunks_mut(img_bytes)
                         .enumerate()
                         .for_each(|(bi, img_slice)| {
                             let hi = base + bi;
                             let ex = &pc.examples[hard_idx[hi]];
                             let st = &pc.sites[ex.site_idx];
-                            render_pacbio_pileup_image_with_hp(
-                                st,
-                                ex,
-                                refseq,
-                                &pc.reads,
-                                pc.hp_table.as_ref(),
-                                img_slice,
-                            );
+                            match preset {
+                                LongReadPreset::Pacbio => render_pacbio_pileup_image_with_hp(
+                                    st,
+                                    ex,
+                                    refseq,
+                                    &pc.reads,
+                                    pc.hp_table.as_ref(),
+                                    img_slice,
+                                ),
+                                LongReadPreset::Ont => {
+                                    let alt_phases = pc
+                                        .hp_table
+                                        .as_ref()
+                                        .map_or(&[][..], |t| t.alt_phases_for_site(ex.site_idx));
+                                    render_ont_pileup_image_with_phasing(
+                                        st,
+                                        ex,
+                                        refseq,
+                                        &pc.reads,
+                                        pc.hp_table.as_ref(),
+                                        alt_phases,
+                                        img_slice,
+                                    );
+                                }
+                            }
                         });
                 });
             };
@@ -5542,6 +6127,7 @@ mod tests {
             10_000,
             10_147,
             false,
+            0,
         )
         .expect("trimmed slice");
         assert_eq!(tr.orig_pos, 1000);
@@ -5763,9 +6349,25 @@ mod tests {
         w.finish().unwrap();
         bmb_io::htsjdk_index::write_bai_htsjdk(&bam_path, &bai_path).unwrap();
 
-        let idx_buf = load_contig_long_reads_indexed(&bam_path, 0, 100_000, None, true).unwrap();
+        let idx_buf = load_contig_long_reads_indexed(
+            &bam_path,
+            0,
+            100_000,
+            None,
+            true,
+            LongReadPreset::Pacbio,
+        )
+        .unwrap();
         let active = vec![(0usize, "chr20".to_owned(), 100_000u32)];
-        let unidx_bufs = load_all_contigs_unindexed(&bam_path, &active, None, 2, true).unwrap();
+        let unidx_bufs = load_all_contigs_unindexed(
+            &bam_path,
+            &active,
+            None,
+            2,
+            true,
+            LongReadPreset::Pacbio,
+        )
+        .unwrap();
 
         for buf in [&idx_buf, &unidx_bufs[0]] {
             assert_eq!(buf.reads.len(), 1);
@@ -5779,8 +6381,15 @@ mod tests {
         assert_eq!(idx_buf.cig_pool, unidx_bufs[0].cig_pool);
 
         // When `parse_bam_hp = false` (default DirectPhasing), BAM HP tags are ignored (rd.hp == 0).
-        let idx_no_hp =
-            load_contig_long_reads_indexed(&bam_path, 0, 100_000, None, false).unwrap();
+        let idx_no_hp = load_contig_long_reads_indexed(
+            &bam_path,
+            0,
+            100_000,
+            None,
+            false,
+            LongReadPreset::Pacbio,
+        )
+        .unwrap();
         assert_eq!(idx_no_hp.reads[0].hp, 0);
 
         // Unindexed retained-buffer memory guard MUST trigger even with --targets
@@ -5793,6 +6402,7 @@ mod tests {
             2,
             1024, // far below ~360 KiB retained for this 66k read
             true,
+            LongReadPreset::Pacbio,
         )
         .err()
         .expect("retained byte guard must reject");
@@ -5812,7 +6422,15 @@ mod tests {
         let rec = RecordView::new(&bad_raw).unwrap();
         let mut cig_tmp = Vec::new();
         let mut out = LongReadBuf::default();
-        let err = filter_and_pack_long_read(rec, &mut cig_tmp, &mut out, None, true).unwrap_err();
+        let err = filter_and_pack_long_read(
+            rec,
+            &mut cig_tmp,
+            &mut out,
+            None,
+            true,
+            LongReadPreset::Pacbio,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         // Placeholder whose mN reference span disagrees with CG:B,I decoded reference span
@@ -5829,8 +6447,15 @@ mod tests {
             &aux,
         );
         let rec_span = RecordView::new(&bad_span_raw).unwrap();
-        let err_span =
-            filter_and_pack_long_read(rec_span, &mut cig_tmp, &mut out, None, true).unwrap_err();
+        let err_span = filter_and_pack_long_read(
+            rec_span,
+            &mut cig_tmp,
+            &mut out,
+            None,
+            true,
+            LongReadPreset::Pacbio,
+        )
+        .unwrap_err();
         assert_eq!(err_span.kind(), io::ErrorKind::InvalidData);
 
         let _ = fs::remove_dir_all(&dir);
@@ -6075,10 +6700,11 @@ mod tests {
         let cig = [50u32 << 4, (1u32 << 4) | 1, 50u32 << 4];
         let mut quals = vec![40u8; 101];
         quals[50] = 5; // Q40 at match anchor (idx 49), Q5 at inserted base (idx 50)
-        assert!(lr_low_bq_at_site(100, &quals, &cig, 149));
+        assert!(lr_low_bq_at_site(100, &quals, &cig, 149, LR_MIN_BQ));
+        assert!(!lr_low_bq_at_site(100, &quals, &cig, 149, LR_ONT_MIN_BQ));
 
         quals[50] = 40;
-        assert!(!lr_low_bq_at_site(100, &quals, &cig, 149));
+        assert!(!lr_low_bq_at_site(100, &quals, &cig, 149, LR_MIN_BQ));
     }
 
     #[test]
@@ -6522,14 +7148,35 @@ mod tests {
         let active = vec![(0usize, "chr20".to_owned(), CLEN)];
 
         // Load unrestricted whole-contig vs targeted indexed vs targeted unindexed
-        let buf_full = load_contig_long_reads_indexed(&bam_path, 0, CLEN, None, false).unwrap();
-        let buf_idx =
-            load_contig_long_reads_indexed(&bam_path, 0, CLEN, Some(&targets), false).unwrap();
-        let buf_unidx =
-            load_all_contigs_unindexed(&bam_path, &active, Some(&tmap), 2, false)
-                .unwrap()
-                .pop()
-                .unwrap();
+        let buf_full = load_contig_long_reads_indexed(
+            &bam_path,
+            0,
+            CLEN,
+            None,
+            false,
+            LongReadPreset::Pacbio,
+        )
+        .unwrap();
+        let buf_idx = load_contig_long_reads_indexed(
+            &bam_path,
+            0,
+            CLEN,
+            Some(&targets),
+            false,
+            LongReadPreset::Pacbio,
+        )
+        .unwrap();
+        let buf_unidx = load_all_contigs_unindexed(
+            &bam_path,
+            &active,
+            Some(&tmap),
+            2,
+            false,
+            LongReadPreset::Pacbio,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
 
         let (s_full, ex_full, f_full, _, hp_full) =
             discover_longread_candidates_with_phasing(&buf_full, &refseq, None, true, false, true);
@@ -6915,5 +7562,453 @@ mod tests {
             }
         }
         assert!(ch8_diff_254 >= 30 && ch8_match_50 >= 30, "expected alt-aligned diff signal in ch8/ch9: match={ch8_match_50}, diff={ch8_diff_254}");
+    }
+
+    #[test]
+    fn ont_preset_spec_sha256_and_thresholds_match_dv110() {
+        assert_eq!(LongReadPreset::parse("ont").unwrap(), LongReadPreset::Ont);
+        assert_eq!(LongReadPreset::parse("ont_r104").unwrap(), LongReadPreset::Ont);
+        assert_eq!(LongReadPreset::parse("ONT-R104").unwrap(), LongReadPreset::Ont);
+        assert_eq!(LongReadPreset::Ont.canonical_name(), "ont");
+        assert_eq!(LongReadPreset::Ont.default_subdir(), "dv110_ont");
+        assert!(!LongReadPreset::Ont.keep_supplementary_alignments());
+        assert!(LongReadPreset::Pacbio.keep_supplementary_alignments());
+        assert_eq!(LongReadPreset::Ont.min_bq(), 1);
+        assert_eq!(LongReadPreset::Pacbio.min_bq(), 10);
+        assert_eq!(LongReadPreset::Ont.min_fraction_snps(), 0.1_f32 as f64);
+        assert_eq!(LongReadPreset::Ont.indel_min_fraction(1), 0.1_f32 as f64);
+        assert_eq!(LongReadPreset::Ont.indel_min_fraction(2), 0.1_f32 as f64);
+        assert_eq!(LongReadPreset::Ont.indel_min_fraction(50), 0.1_f32 as f64);
+        assert_eq!(LongReadPreset::Ont.sm_snp_gq_threshold(), 9.0);
+        assert_eq!(LongReadPreset::Ont.sm_indel_gq_threshold(), 17.0);
+        assert!(LongReadPreset::Ont.uses_fuzzy_support_channel());
+        assert!(!LongReadPreset::Pacbio.uses_fuzzy_support_channel());
+
+        let spec = LongReadPreset::Ont.model_spec(true);
+        assert_eq!(spec.img_h, 100);
+        assert_eq!(spec.img_w, 199);
+        assert_eq!(spec.img_c, 10);
+        assert_eq!(spec.n_classes, 3);
+        assert_eq!(spec.sm_in_feats, 106);
+        assert_eq!(spec.sm_hidden1, 750);
+        assert_eq!(spec.sm_hidden2, 750);
+        assert_eq!(LongReadPreset::Ont.img_bytes(), 199_000);
+
+        // Verify pinned SHA-256 constants match official DeepVariant 1.10.0 ONT export
+        assert_eq!(
+            LongReadPreset::Ont.inc_sha256(),
+            "115dd92c177fb0a26ff147dc0a1d3ac753d0cf2affa96829c57afe4545199b13"
+        );
+        assert_eq!(
+            LongReadPreset::Ont.sched_sha256(),
+            "76ff67c2d213b2e89e548d1d4ce4e91848e8d83ab91a161a701343ba3039c2bc"
+        );
+        assert_eq!(
+            LongReadPreset::Ont.sm_sha256(),
+            "b668d28d2fbca244cee5706c96d9a02c312b071411dedc16a6071f39a953a495"
+        );
+
+        // SHA-256 verification rejects tampered ONT model files
+        let dir = std::env::temp_dir().join(format!("bmb_ont_sha_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(LR_ONT_INC_FILE), b"tampered_inc").unwrap();
+        fs::write(dir.join(LR_ONT_SCHED_FILE), b"tampered_sched").unwrap();
+        fs::write(dir.join(LR_ONT_SM_FILE), b"tampered_sm").unwrap();
+        let err = LongReadModelPaths::resolve_with_policy(
+            LongReadPreset::Ont,
+            Some(&dir),
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ont_filters_supplementary_reads_and_applies_uniform_vaf_and_min_bq_1() {
+        // 1. Supplementary alignment (`0x800`) is KEPT in PacBio, REJECTED in ONT.
+        let seq = vec![b'A'; 100];
+        let quals = vec![15u8; 100];
+        let cig = [(100u32) << 4];
+        let raw_prim = make_raw_bam_record_with_aux(b"r_prim", 100, 0, 60, &cig, &seq, &quals, &[]);
+        let raw_supp =
+            make_raw_bam_record_with_aux(b"r_supp", 100, 0x800, 60, &cig, &seq, &quals, &[]);
+        let mut cig_tmp = Vec::new();
+        let mut pb_buf = LongReadBuf::default();
+        let mut ont_buf = LongReadBuf::default();
+        for raw in [&raw_prim, &raw_supp] {
+            let rec = RecordView::new(raw).unwrap();
+            filter_and_pack_long_read(rec, &mut cig_tmp, &mut pb_buf, None, false, LongReadPreset::Pacbio)
+                .unwrap();
+            let rec2 = RecordView::new(raw).unwrap();
+            filter_and_pack_long_read(rec2, &mut cig_tmp, &mut ont_buf, None, false, LongReadPreset::Ont)
+                .unwrap();
+        }
+        assert_eq!(pb_buf.reads.len(), 2, "PacBio must keep supplementary 0x800");
+        assert_eq!(ont_buf.reads.len(), 1, "ONT must filter out supplementary 0x800");
+
+        // 2. Uniform 0.10 SNP/INDEL VAF threshold + min_bq = 1:
+        // Build 29 reads over 300 bp ref ('A' everywhere):
+        // - Pos 80: 3 reads with BQ=5 SNP 'C' (VAF = 3/29 = 0.1034 >= 0.10, BQ=5 >= 1 -> ONT accepts; PacBio rejects BQ<10)
+        // - Pos 140: 2 reads with 3 bp INS (VAF = 2/29 = 0.0690 < 0.10 -> ONT rejects; PacBio accepts >= 0.05!)
+        // - Pos 200: 3 reads with 1 bp INS (VAF = 3/29 = 0.1034 >= 0.10 -> ONT accepts; PacBio rejects < 0.12!)
+        let refseq = vec![b'A'; 300];
+        let mut buf = LongReadBuf::default();
+        for i in 0..29 {
+            let mut seq = vec![b'A'; 260];
+            let mut q = vec![20u8; 260];
+            let mut c = vec![260u32 << 4];
+            if i < 3 {
+                // Pos 80 -> offset 60 (pos starts at 20), low BQ = 5
+                seq[60] = b'C';
+                q[60] = 5;
+            } else if i < 5 {
+                // Pos 140 -> 3bp INS (2/29 = 0.069: < 0.10 ONT, >= 0.05 PacBio)
+                seq.insert(121, b'G');
+                seq.insert(122, b'T');
+                seq.insert(123, b'C');
+                q.splice(121..121, [20u8; 3]);
+                c = vec![121 << 4, (3 << 4) | 1, 139 << 4];
+            } else if i < 8 {
+                // Pos 200 -> 1bp INS (3/29 = 0.1034: >= 0.10 ONT, < 0.12 PacBio)
+                seq.insert(181, b'G');
+                q.insert(181, 20);
+                c = vec![181 << 4, (1 << 4) | 1, 79 << 4];
+            }
+            push_synthetic_read(
+                &mut buf,
+                format!("ont_r{i}").as_bytes(),
+                20,
+                &seq,
+                &q,
+                &c,
+                60,
+                0,
+                0,
+                0,
+            );
+        }
+        finalize_long_read_buf(&mut buf);
+
+        let (ont_sites, _, _, _, _) = discover_longread_candidates_for_preset(
+            &buf,
+            &refseq,
+            None,
+            LongReadPreset::Ont,
+            false,
+            false,
+            false,
+        );
+        let ont_pos: Vec<u32> = ont_sites.iter().map(|s| s.pos).collect();
+        assert_eq!(ont_pos, vec![80, 200], "ONT keeps BQ=5 SNP@80 and 10.3% 1bp INS@200, drops 6.9% 3bp INS@140");
+
+        let (pb_sites, _, _, _, _) = discover_longread_candidates_for_preset(
+            &buf,
+            &refseq,
+            None,
+            LongReadPreset::Pacbio,
+            false,
+            false,
+            false,
+        );
+        let pb_pos: Vec<u32> = pb_sites.iter().map(|s| s.pos).collect();
+        assert_eq!(pb_pos, vec![140], "PacBio keeps 6.9% 3bp INS@140, drops BQ=5 SNP@80 and 10.3% 1bp INS@200");
+    }
+
+    #[test]
+    fn fuzzy_support_channel_matches_upstream_exact_fuzzy_ref_and_phase_rules() {
+        // Color mapping check (`SupportsAltColor` with default alphas 1.0/0.6/0.6)
+        assert_eq!(fuzzy_supports_alt_color(FUZZY_SUPPORT_REF_OR_NONE), 152);
+        assert_eq!(fuzzy_supports_alt_color(FUZZY_SUPPORT_EXACT), 254);
+        assert_eq!(fuzzy_supports_alt_color(FUZZY_SUPPORT_ONE_BP_DIFF), 228);
+        assert_eq!(fuzzy_supports_alt_color(FUZZY_SUPPORT_TWO_BP_DIFF), 203);
+        assert_eq!(fuzzy_supports_alt_color(FUZZY_SUPPORT_OTHER_ALT), 152);
+
+        // Candidate: REF len = 1 ("A"), alts:
+        //   alt0: 1bp INS ("AT", len=2), phase 1
+        //   alt1: 2bp INS ("ATT", len=3), phase 1
+        //   alt2: 3bp INS ("ATTT", len=4), phase 1
+        //   alt3: 5bp INS ("ATTTTT", len=6), phase 1
+        let alt_lens = [2usize, 3, 4, 6];
+        let alt_phases = [1u8, 1, 1, 1];
+
+        // Image for alt0 (len 2, phase 1):
+        // 1. Exact alt0 support -> 1 (254) regardless of HP
+        assert_eq!(
+            compute_fuzzy_read_support(1, &alt_lens, &[0], &alt_phases, 2, Some(0), false),
+            FUZZY_SUPPORT_EXACT
+        );
+        // 2. alt1 (len 3, diff=1) on same phase (HP=1) -> 10 (228)
+        assert_eq!(
+            compute_fuzzy_read_support(1, &alt_lens, &[0], &alt_phases, 1, Some(1), false),
+            FUZZY_SUPPORT_ONE_BP_DIFF
+        );
+        // 3. alt1 (len 3, diff=1) on unphased read (HP=0) -> 10 (228)
+        assert_eq!(
+            compute_fuzzy_read_support(1, &alt_lens, &[0], &alt_phases, 0, Some(1), false),
+            FUZZY_SUPPORT_ONE_BP_DIFF
+        );
+        // 4. alt1 (len 3, diff=1) on OPPOSITE phase (HP=2 != alt_phase 1) -> 0 (152; upstream
+        //    `ReadSupportsAlt` discards code 2 for ordinary non-fuzzy alts and returns 0)
+        assert_eq!(
+            compute_fuzzy_read_support(1, &alt_lens, &[0], &alt_phases, 2, Some(1), false),
+            FUZZY_SUPPORT_REF_OR_NONE
+        );
+        // 5. alt2 (len 4, diff=2) on same phase (HP=1) -> 9 (203)
+        assert_eq!(
+            compute_fuzzy_read_support(1, &alt_lens, &[0], &alt_phases, 1, Some(2), false),
+            FUZZY_SUPPORT_TWO_BP_DIFF
+        );
+        // 6. alt3 (len 6, diff=4) on same phase (HP=1) -> 0 (152, non-fuzzy ordinary alt)
+        assert_eq!(
+            compute_fuzzy_read_support(1, &alt_lens, &[0], &alt_phases, 1, Some(3), false),
+            FUZZY_SUPPORT_REF_OR_NONE
+        );
+        // 7. REF read (len=1, diff=|2-1|=1) on same phase (HP=1) -> 10 (228)!
+        assert_eq!(
+            compute_fuzzy_read_support(1, &alt_lens, &[0], &alt_phases, 1, None, true),
+            FUZZY_SUPPORT_ONE_BP_DIFF
+        );
+        // 8. REF read (len=1) on opposite phase (HP=2) -> 0 (152)!
+        assert_eq!(
+            compute_fuzzy_read_support(1, &alt_lens, &[0], &alt_phases, 2, None, true),
+            FUZZY_SUPPORT_REF_OR_NONE
+        );
+        // 9. REF read against 2bp INS alt1 (len=3, diff=|3-1|=2) on same phase (HP=1) -> 9 (203)!
+        assert_eq!(
+            compute_fuzzy_read_support(1, &alt_lens, &[1], &alt_phases, 1, None, true),
+            FUZZY_SUPPORT_TWO_BP_DIFF
+        );
+        // 10. REF read against 3bp INS alt2 (len=4, diff=3) on same phase -> 0 (152)!
+        assert_eq!(
+            compute_fuzzy_read_support(1, &alt_lens, &[2], &alt_phases, 1, None, true),
+            FUZZY_SUPPORT_REF_OR_NONE
+        );
+        // 11. Unphased alt (`alt_phase = 0`) allows fuzzy match even when read has HP=2.
+        assert_eq!(
+            compute_fuzzy_read_support(1, &alt_lens, &[0], &[0, 0, 0, 0], 2, Some(1), false),
+            FUZZY_SUPPORT_ONE_BP_DIFF
+        );
+        // 12. Uncalled allele (`matched_alt = None, supports_ref = false`) -> 0 (152).
+        assert_eq!(
+            compute_fuzzy_read_support(1, &alt_lens, &[0], &alt_phases, 1, None, false),
+            FUZZY_SUPPORT_REF_OR_NONE
+        );
+    }
+
+    #[test]
+    fn ont_pileup_renders_100x199x10_with_channel25_and_direct_phasing_alt_ps() {
+        // End-to-end ONT test: 2000 bp contig with:
+        // - Two het SNPs at 400 ('G') and 1400 ('C') defining HP=1 vs HP=2 via DirectPhasing.
+        // - A 1bp insertion ('AT') at pos 900 supported by 5 reads on the HP-A haplotype,
+        //   plus 1 HP-A read mis-called as REF (fuzzy 1bp match -> 228!),
+        //   plus 2 HP-A reads with a 2bp insertion ('ATT') (fuzzy 1bp match to 1bp INS -> 228!),
+        //   plus 8 HP-B reads supporting REF (opposite phase -> 152!).
+        let refseq = vec![b'A'; 2000];
+        let mut buf = LongReadBuf::default();
+
+        // 8 reads on haplotype A (SNPs at 400='G', 1400='C'):
+        //   - 5 reads carry 1bp INS ('T') at pos 900
+        //   - 2 reads carry 2bp INS ('TT') at pos 900 (also forms candidate alt1!)
+        //   - 1 read carries REF at pos 900 (simulating homopolymer error on hap A)
+        for i in 0..8 {
+            let mut seq = vec![b'A'; 1800];
+            seq[300] = b'G'; // pos 400 (read starts at 100)
+            seq[1300] = b'C'; // pos 1400
+            let (cig, quals) = if i < 5 {
+                seq.insert(801, b'T');
+                (vec![801 << 4, (1 << 4) | 1, 999 << 4], vec![20u8; 1801])
+            } else if i < 7 {
+                seq.splice(801..801, *b"TT");
+                (vec![801 << 4, (2 << 4) | 1, 999 << 4], vec![20u8; 1802])
+            } else {
+                (vec![1800 << 4], vec![20u8; 1800])
+            };
+            push_synthetic_read(
+                &mut buf,
+                format!("hapA_{i}").as_bytes(),
+                100,
+                &seq,
+                &quals,
+                &cig,
+                60,
+                0,
+                0,
+                0,
+            );
+        }
+        // 8 reads on haplotype B (all REF at 400, 900, 1400)
+        for i in 0..8 {
+            let seq = vec![b'A'; 1800];
+            push_synthetic_read(
+                &mut buf,
+                format!("hapB_{i}").as_bytes(),
+                100,
+                &seq,
+                &[20u8; 1800],
+                &[1800 << 4],
+                60,
+                1,
+                0,
+                0,
+            );
+        }
+        finalize_long_read_buf(&mut buf);
+
+        let (sites, examples, _, _, hp_opt) = discover_longread_candidates_for_preset(
+            &buf,
+            &refseq,
+            None,
+            LongReadPreset::Ont,
+            true,
+            false,
+            true,
+        );
+        let hp_table = hp_opt.expect("DirectPhasing enabled");
+        assert_eq!(hp_table.phased_alignments, 16);
+
+        // Verify site at 900 has both 1bp INS ("AT") and 2bp INS ("ATT")
+        let s_idx = sites.iter().position(|s| s.pos == 900).expect("site@900");
+        let st = &sites[s_idx];
+        assert_eq!(st.alts.len(), 2);
+        assert_eq!(st.alts[0].vcf_alt, b"AT");
+        assert_eq!(st.alts[1].vcf_alt, b"ATT");
+
+        // Verify ALT_PS inferred from DirectPhasing:
+        // alt0 ("AT"): 5 reads on hap A, 0 on hap B -> diff = 5 > 3 -> phased to hap A!
+        // alt1 ("ATT"): 2 reads on hap A, 0 on hap B -> diff = 2 <= 3 -> phase 0!
+        let alt_ps = hp_table.alt_phases_for_site(s_idx);
+        assert_eq!(alt_ps.len(), 2);
+        let hap_a_phase = hp_table.hp_for_site_read(900, 0);
+        assert!(hap_a_phase == 1 || hap_a_phase == 2);
+        assert_eq!(alt_ps[0], hap_a_phase, "1bp INS alt0 (5 vs 0) must get hap A phase");
+        assert_eq!(alt_ps[1], 0, "2bp INS alt1 (2 vs 0 <= 3) must remain phase 0");
+
+        // Also verify direct-phased SNP at 400 got ALT_PS from DirectPhasing::phased_variants()!
+        let snp_idx = sites.iter().position(|s| s.pos == 400).expect("snp@400");
+        assert_eq!(hp_table.alt_phases_for_site(snp_idx), &[hap_a_phase]);
+
+        // Render ONT 100 x 199 x 10 pileup for alt0 ("AT", biallelic example)
+        let ex0 = &examples[st.ex_start];
+        let mut img = vec![0u8; LR_ONT_IMG_BYTES];
+        render_ont_pileup_image_with_phasing(
+            st,
+            ex0,
+            &refseq,
+            &buf,
+            Some(&hp_table),
+            alt_ps,
+            &mut img,
+        );
+        let px = |r: usize, c: usize, ch: usize| img[(r * LR_ONT_IMG_W + c) * LR_IMG_C + ch];
+
+        // Reference band rows 0..5: Channel 25 FillRefBase = SupportsAltColor(0) = 152!
+        for r in 0..LR_REF_H {
+            assert_eq!(px(r, LR_ONT_HALF, 7), 152, "ONT ref row ch7 must be 152");
+            assert_eq!(px(r, LR_ONT_HALF, 8), 50, "INDEL alt1 diff ref band");
+            assert_eq!(px(r, LR_ONT_HALF, 9), 50, "INDEL alt2 diff ref band");
+        }
+
+        // Across the 16 rendered read rows (rows 5..21):
+        // - 5 hap-A exact 1bp-INS reads -> ch4=254, ch7=254
+        // - 3 hap-A fuzzy reads (2x 2bp-INS + 1x REF on hap A!) -> ch4=152, ch7=228
+        // - 8 hap-B REF reads (opposite phase!) -> ch4=152, ch7=152
+        let mut n_exact = 0usize;
+        let mut n_fuzzy_1bp = 0usize;
+        let mut n_unsup = 0usize;
+        for r in 5..21 {
+            let c4 = px(r, LR_ONT_HALF, 4);
+            let c7 = px(r, LR_ONT_HALF, 7);
+            match (c4, c7) {
+                (254, 254) => n_exact += 1,
+                (152, 228) => n_fuzzy_1bp += 1,
+                (152, 152) => n_unsup += 1,
+                other => panic!("unexpected (ch4, ch7)={other:?} at row {r}"),
+            }
+        }
+        assert_eq!(n_exact, 5, "5 exact 1bp-INS reads");
+        assert_eq!(n_fuzzy_1bp, 3, "2x 2bp-INS + 1x same-phase REF read fuzzy-matched at 228");
+        assert_eq!(n_unsup, 8, "8 opposite-phase REF reads remain 152");
+    }
+
+    #[test]
+    fn adjacent_indels_supersede_preceding_op_without_double_counting_depth() {
+        // Upstream `AlleleCounter::AddReadAlleles` (`allelecounter.cc:489-492`) skips
+        // an observation when the immediately following observation shares its position
+        // (e.g. `202M1I103D854M` -> the trailing `D` supersedes `1I`, counting DP once).
+        let refseq = vec![b'A'; 400];
+        let mut buf = LongReadBuf::default();
+        // 10 reads total covering pos 100:
+        // - 6 REF reads (`200M` starting at pos 50)
+        // - 4 reads with `51M 1I 3D 146M` starting at pos 50:
+        //     51M ends at rp=101 (pos 100 superseded by 1I),
+        //     1I anchors at pos 100 (superseded by immediately following 3D!),
+        //     3D anchors at pos 100 (survives and counts ONCE!).
+        for i in 0..6 {
+            let seq = vec![b'A'; 200];
+            let q = vec![25u8; 200];
+            let cig = [200u32 << 4];
+            push_synthetic_read(&mut buf, format!("ref_{i}").as_bytes(), 50, &seq, &q, &cig, 60, 0, 0, 0);
+        }
+        for i in 0..4 {
+            let mut seq = vec![b'A'; 198]; // 51 + 1 + 146
+            seq[51] = b'G'; // inserted base (superseded by trailing 3D)
+            let q = vec![25u8; 198];
+            let cig = [51u32 << 4, (1u32 << 4) | 1, (3u32 << 4) | 2, 146u32 << 4];
+            push_synthetic_read(&mut buf, format!("adj_{i}").as_bytes(), 50, &seq, &q, &cig, 60, 0, 0, 0);
+        }
+        finalize_long_read_buf(&mut buf);
+
+        // 1. `classify_read_at_site` must report the surviving `Del(len=3)`, NOT `Ins(len=1)`.
+        let adj_rd = buf.reads.iter().find(|r| r.n_cig == 4).unwrap();
+        let obs = classify_read_at_site(
+            adj_rd,
+            buf.seq_slice(adj_rd),
+            buf.qual_slice(adj_rd),
+            buf.cig_slice(adj_rd),
+            &refseq,
+            100,
+        );
+        assert!(
+            matches!(obs, ReadSiteObs::Del { len: 3, .. }),
+            "expected Del(len=3) superseding 1I, got {obs:?}"
+        );
+
+        // 2. Main candidate discovery must count DP == 10 (NOT 14) and emit ONLY the 3bp deletion.
+        let (sites, _, _, _, _) = discover_longread_candidates_for_preset(
+            &buf,
+            &refseq,
+            None,
+            LongReadPreset::Ont,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].pos, 100);
+        assert_eq!(sites[0].dp, 10, "adjacent 1I3D must not double-count DP");
+        assert_eq!(sites[0].alts.len(), 1, "superseded 1I must not become a candidate alt");
+        assert_eq!(sites[0].alts[0].kind, 2);
+        assert_eq!(sites[0].alts[0].indel_len, -3);
+        assert_eq!(sites[0].alts[0].stat.cnt, 4);
+
+        // 3. Flank phasing discovery must also avoid double-counting DP and emit only the 3bp deletion.
+        let core_idx: Vec<usize> = (0..buf.reads.len()).collect();
+        let flank_sites = discover_flank_phasing_sites(
+            &core_idx,
+            &buf,
+            &refseq,
+            50,
+            250,
+            LongReadPreset::Ont,
+        );
+        assert_eq!(flank_sites.len(), 1);
+        assert_eq!(flank_sites[0].pos, 100);
+        assert_eq!(flank_sites[0].end_pos, 104);
+        assert_eq!(flank_sites[0].num_called_alleles, 1);
+        assert!(!flank_sites[0].is_pure_snp);
     }
 }

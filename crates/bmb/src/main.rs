@@ -122,7 +122,7 @@ enum Command {
     /// FASTQ pairs to VCF (nf-core/sarek germline, or somatic pair with --samplesheet) in one process.
     #[command(visible_alias = "run")]
     Germline(Box<germline::Args>),
-    /// Native GPU DeepVariant 1.10.0 long-read germline caller (PacBio HiFi BAM-in -> VCF/VCF.GZ).
+    /// Native GPU DeepVariant 1.10.0 long-read germline caller (PacBio HiFi & ONT R10.4.1 BAM-in -> VCF/VCF.GZ).
     Longread {
         /// Input coordinate-sorted long-read BAM (indexed `.bai` recommended).
         #[arg(long)]
@@ -139,7 +139,7 @@ enum Command {
         /// Optional target regions BED file.
         #[arg(long, alias = "regions")]
         targets: Option<PathBuf>,
-        /// Sequencing preset (`pacbio`).
+        /// Sequencing preset (`pacbio` or `ont`).
         #[arg(long, default_value = "pacbio")]
         preset: String,
         /// Directory containing exported DeepVariant 1.10.0 long-read model files.

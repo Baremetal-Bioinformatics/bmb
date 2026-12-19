@@ -588,7 +588,7 @@ fn parse_targets_bed_str(text: &str) -> io::Result<HashMap<String, Vec<(u32, u32
     Ok(map)
 }
 
-fn merge_intervals(ivs: &mut Vec<(u32, u32)>) {
+pub(crate) fn merge_intervals(ivs: &mut Vec<(u32, u32)>) {
     if ivs.len() <= 1 {
         return;
     }
@@ -622,14 +622,14 @@ fn intervals_find_pos(ivs: &[(u32, u32)], pos: u32) -> Option<(u32, u32)> {
 }
 
 #[inline]
-fn intervals_overlap_range(ivs: &[(u32, u32)], lo: u32, hi: u32) -> bool {
+pub(crate) fn intervals_overlap_range(ivs: &[(u32, u32)], lo: u32, hi: u32) -> bool {
     let idx = ivs.partition_point(|&(_, e)| e <= lo);
     idx < ivs.len() && ivs[idx].0 < hi
 }
 
 // ---------------- BAM header & clean-room read loader ----------------
 
-fn read_bam_header(path: &Path) -> io::Result<Header> {
+pub(crate) fn read_bam_header(path: &Path) -> io::Result<Header> {
     let mut reader = BgzfReader::new(BufReader::new(File::open(path)?));
     Header::read(&mut reader)
 }
@@ -653,7 +653,7 @@ pub fn infer_sample_name_from_header(header: &Header) -> String {
     "TUMOR".to_owned()
 }
 
-fn has_bai_index(path: &Path) -> bool {
+pub(crate) fn has_bai_index(path: &Path) -> bool {
     let mut p = path.as_os_str().to_owned();
     p.push(".bai");
     Path::new(&p).exists() || path.with_extension("bai").exists()
@@ -727,13 +727,13 @@ pub fn convert_bam_cigar(
 /// - bits `48..58`: byte length (<= 1023; BAM max QNAME length is 254)
 /// - bits `58..60`: `read_number` (1 for R1 `0x40`, 2 for R2 `0x80`, else 0)
 #[derive(Default)]
-struct ReadNameTable {
-    pool: Vec<u8>,
-    meta: Vec<u64>,
+pub(crate) struct ReadNameTable {
+    pub(crate) pool: Vec<u8>,
+    pub(crate) meta: Vec<u64>,
 }
 
 impl ReadNameTable {
-    fn push(&mut self, qname: &[u8], read_num: u8) {
+    pub(crate) fn push(&mut self, qname: &[u8], read_num: u8) {
         let off = self.pool.len() as u64;
         let len = qname.len().min(1023);
         self.pool.extend_from_slice(&qname[..len]);
@@ -744,7 +744,7 @@ impl ReadNameTable {
     }
 
     #[inline]
-    fn get_from(pool: &[u8], word: u64) -> (&[u8], u8) {
+    pub(crate) fn get_from(pool: &[u8], word: u64) -> (&[u8], u8) {
         let off = (word & ((1u64 << 48) - 1)) as usize;
         let len = ((word >> 48) & 0x3FF) as usize;
         let read_num = ((word >> 58) & 0x3) as u8;
@@ -760,7 +760,7 @@ impl ReadNameTable {
 
 /// Standard C++11 `std::mt19937_64` Mersenne Twister (matches upstream
 /// `pileup_image_native.cc::DownsampleReadIndices`).
-struct Mt19937_64 {
+pub(crate) struct Mt19937_64 {
     mt: [u64; 312],
     idx: usize,
 }
@@ -772,7 +772,7 @@ impl Mt19937_64 {
     const UM: u64 = 0xFFFF_FFFF_8000_0000;
     const LM: u64 = 0x7FFF_FFFF;
 
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         let mut mt = [0u64; Self::N];
         mt[0] = seed;
         for i in 1..Self::N {
@@ -832,7 +832,7 @@ impl Mt19937_64 {
     /// Exact port of GCC 11+/12 libstdc++ `std::shuffle` (`<bits/stl_algo.h>`):
     /// paired forward swaps via `__gen_two_uniform_ints` + `_S_nd`, matching
     /// upstream DeepVariant/DeepSomatic `DownsampleReadIndices` on Linux x86_64/arm64.
-    fn shuffle(&mut self, slice: &mut [usize]) {
+    pub(crate) fn shuffle(&mut self, slice: &mut [usize]) {
         let n = slice.len();
         if n <= 1 {
             return;

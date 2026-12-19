@@ -617,10 +617,17 @@ fn bam_to_cram(
 enum Somatic {
     /// Run the complete BAM tumour-normal chain transactionally.
     Chain(somatic_chain::Chain),
-    /// Native GPU DeepSomatic 1.10.0 paired tumor-normal variant caller (BAM-in -> VCF/VCF.GZ).
+    /// Native GPU DeepSomatic 1.10.0 somatic variant caller (paired tumor-normal or --tumor-only; BAM-in -> VCF/VCF.GZ).
     Deepsomatic {
         #[arg(long)] tumor_bam: PathBuf,
-        #[arg(long)] normal_bam: PathBuf,
+        #[arg(long, required_unless_present = "tumor_only", conflicts_with = "tumor_only")]
+        normal_bam: Option<PathBuf>,
+        /// Run DeepSomatic 1.10.0 tumor-only mode (100x221x8 with allele_frequency channel; requires --population-vcf).
+        #[arg(long, conflicts_with = "no_small_model")]
+        tumor_only: bool,
+        /// Population / Panel-of-Normals VCF(.gz) with INFO/AF for Channel 8 in --tumor-only mode.
+        #[arg(long, alias = "pon", conflicts_with = "normal_bam", required_if_eq("tumor_only", "true"))]
+        population_vcf: Option<PathBuf>,
         #[arg(long)] reference: PathBuf,
         #[arg(long)] output: PathBuf,
         #[arg(long, alias = "regions")] targets: Option<PathBuf>,
@@ -631,7 +638,7 @@ enum Somatic {
         #[arg(long, default_value_t = 64)] batch_size: usize,
         #[arg(long)] only_pass: bool,
         /// Disable the WGS Small Model MLP and run Inception-v3 on all candidates.
-        #[arg(long, conflicts_with = "wes")] no_small_model: bool,
+        #[arg(long, conflicts_with_all = ["wes", "tumor_only"])] no_small_model: bool,
     },
     /// Call tumour-normal somatic variants (experimental raw VCF port).
     Mutect2 {
@@ -1009,6 +1016,8 @@ fn main() -> ExitCode {
                 Somatic::Deepsomatic {
                     tumor_bam,
                     normal_bam,
+                    tumor_only,
+                    population_vcf,
                     reference,
                     output,
                     targets,
@@ -1022,13 +1031,15 @@ fn main() -> ExitCode {
                 } => bmb_dv::somatic::run_deepsomatic(&bmb_dv::somatic::DeepSomaticConfig {
                     tumor_bam,
                     normal_bam,
+                    population_vcf,
                     ref_fasta: reference,
                     out_vcf: output,
                     targets,
-                    preset: if wes {
-                        bmb_dv::somatic::DeepSomaticPreset::Wes
-                    } else {
-                        bmb_dv::somatic::DeepSomaticPreset::Wgs
+                    preset: match (wes, tumor_only) {
+                        (false, false) => bmb_dv::somatic::DeepSomaticPreset::Wgs,
+                        (true, false) => bmb_dv::somatic::DeepSomaticPreset::Wes,
+                        (false, true) => bmb_dv::somatic::DeepSomaticPreset::WgsTumorOnly,
+                        (true, true) => bmb_dv::somatic::DeepSomaticPreset::WesTumorOnly,
                     },
                     model_dir,
                     sample,

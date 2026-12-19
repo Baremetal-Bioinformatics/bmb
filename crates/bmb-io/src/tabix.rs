@@ -11,7 +11,13 @@ use std::path::Path;
 use crate::bgzf::{BgzfError, decode_block, read_raw_block};
 
 fn bgzf_err(e: BgzfError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}"))
+    match e {
+        BgzfError::Io(err) => err,
+        BgzfError::Truncated { .. } => {
+            io::Error::new(io::ErrorKind::UnexpectedEof, format!("{e:?}"))
+        }
+        other => io::Error::new(io::ErrorKind::InvalidData, format!("{other:?}")),
+    }
 }
 
 fn invalid(msg: &str) -> io::Error {
@@ -155,6 +161,145 @@ impl Tabix {
             }
         }
         Ok(out)
+    }
+
+    /// Sequence names present in the tabix index, in index order.
+    pub fn contig_names(&self) -> &[Vec<u8>] {
+        &self.names
+    }
+
+    /// Stream every non-comment data line belonging to `contig` in file order by
+    /// merging all non-metadata tabix chunks for `contig` and decoding BGZF blocks
+    /// incrementally. Returns `Ok(true)` if `contig` exists in the index, `Ok(false)`
+    /// otherwise.
+    pub fn for_each_contig_line<F>(&self, contig: &[u8], mut f: F) -> io::Result<bool>
+    where
+        F: FnMut(&[u8]) -> io::Result<()>,
+    {
+        const TABIX_META_BIN: u32 = 37450;
+        let Some(tid) = self.names.iter().position(|n| n == contig) else {
+            return Ok(false);
+        };
+        let mut chunks: Vec<(u64, u64)> = Vec::new();
+        for (bin, cs) in &self.refs[tid].bins {
+            if *bin >= TABIX_META_BIN {
+                continue;
+            }
+            for &(b, e) in cs {
+                if b > e {
+                    return Err(invalid("invalid TBI chunk: start virtual offset exceeds end"));
+                }
+                if b < e {
+                    chunks.push((b, e));
+                }
+            }
+        }
+        if chunks.is_empty() {
+            return Ok(true);
+        }
+        chunks.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (b, e) in chunks {
+            if let Some(last) = merged.last_mut().filter(|last| b <= last.1) {
+                last.1 = last.1.max(e);
+            } else {
+                merged.push((b, e));
+            }
+        }
+        let mut raw = Vec::new();
+        let mut block = Vec::new();
+        let mut carry = Vec::new();
+        for (beg, end) in merged {
+            carry.clear();
+            let beg_coff = beg >> 16;
+            let beg_uoff = (beg & 0xffff) as usize;
+            let end_coff = end >> 16;
+            let end_uoff = (end & 0xffff) as usize;
+            let mut coff = beg_coff;
+            let mut file = BufReader::new(At {
+                file: &self.file,
+                pos: coff,
+            });
+            loop {
+                if coff == end_coff && end_uoff == 0 {
+                    break;
+                }
+                if coff > end_coff {
+                    return Err(invalid("TBI chunk end does not align with BGZF block boundary"));
+                }
+                if !read_raw_block(&mut file, &mut raw, coff).map_err(bgzf_err)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated BGZF stream before end of TBI chunk",
+                    ));
+                }
+                block.clear();
+                decode_block(&raw, coff, &mut block).map_err(bgzf_err)?;
+                let start = if coff == beg_coff { beg_uoff } else { 0 };
+                let stop = if coff == end_coff {
+                    if end_uoff > block.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated BGZF block before end of TBI chunk",
+                        ));
+                    }
+                    end_uoff
+                } else {
+                    block.len()
+                };
+                if start > stop || start > block.len() {
+                    return Err(invalid("invalid TBI chunk virtual offset"));
+                }
+                let mut rest = &block[start..stop];
+                if !carry.is_empty() {
+                    if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                        carry.extend_from_slice(&rest[..nl]);
+                        self.emit_contig_line(&carry, contig, &mut f)?;
+                        carry.clear();
+                        rest = &rest[nl + 1..];
+                    } else {
+                        carry.extend_from_slice(rest);
+                        if coff == end_coff {
+                            break;
+                        }
+                        coff += raw.len() as u64;
+                        continue;
+                    }
+                }
+                if let Some(last_nl) = rest.iter().rposition(|&b| b == b'\n') {
+                    for line in rest[..last_nl].split(|&b| b == b'\n') {
+                        self.emit_contig_line(line, contig, &mut f)?;
+                    }
+                    carry.extend_from_slice(&rest[last_nl + 1..]);
+                } else {
+                    carry.extend_from_slice(rest);
+                }
+                if coff == end_coff {
+                    break;
+                }
+                coff += raw.len() as u64;
+            }
+            if !carry.is_empty() {
+                self.emit_contig_line(&carry, contig, &mut f)?;
+                carry.clear();
+            }
+        }
+        Ok(true)
+    }
+
+    fn emit_contig_line<F>(&self, line: &[u8], contig: &[u8], f: &mut F) -> io::Result<()>
+    where
+        F: FnMut(&[u8]) -> io::Result<()>,
+    {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || line[0] == self.meta {
+            return Ok(());
+        }
+        let seq = line.split(|&b| b == b'\t').nth(self.col_seq);
+        if seq == Some(contig) {
+            f(line)?;
+        }
+        Ok(())
     }
 
     /// Open `data` with its index at `data` + `.tbi`.
@@ -402,7 +547,140 @@ mod overlap_tests {
         );
         assert!(q.vcf_lines_overlapping(b"chr2", 1, 100).unwrap().is_empty());
         assert!(q.vcf_lines_overlapping(b"chr1", 0, 1).is_err());
+        let mut streamed = Vec::new();
+        assert!(q.for_each_contig_line(b"chr1", |line| {
+            streamed.push(line.to_vec());
+            Ok(())
+        }).unwrap());
+        assert_eq!(streamed.len(), 5);
+        assert_eq!(q.contig_names(), &[b"chr1".to_vec()]);
+        assert!(!q.for_each_contig_line(b"chr2", |_| Ok(())).unwrap());
         std::fs::remove_file(p).unwrap();
         std::fs::remove_file(tbi).unwrap();
+    }
+
+    #[test]
+    fn for_each_contig_line_handles_cross_block_overlaps_eof_invalid_and_unterminated() {
+        let dir = std::env::temp_dir().join(format!("bmb-tabix-contig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Multi-block BGZF VCF with a line spanning BGZF blocks (long INFO),
+        //    overlapping bins, two contigs, and an unterminated final line (no '\n').
+        let p = dir.join("multi.vcf.gz");
+        let mut w = crate::bgzf::BgzfWriter::new(
+            File::create(&p).unwrap(),
+            crate::bgzf::Stored,
+            crate::bgzf::Profile::HTSJDK,
+        );
+        writeln!(
+            w,
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
+        )
+        .unwrap();
+        let long_pad = "X".repeat(70_000);
+        writeln!(w, "chr1\t10\trec1\tA\tG\t.\t.\tAF=0.1;PAD={long_pad}").unwrap();
+        writeln!(w, "chr1\t100\trec2\tACGT\tA\t.\t.\tAF=0.2;END=20000").unwrap();
+        writeln!(w, "chr1\t15000\trec3\tC\tT\t.\t.\tAF=0.3").unwrap();
+        writeln!(w, "chr1\t30000\trec4\tG\tA\t.\t.\tAF=0.4").unwrap();
+        write!(w, "chr2\t50\trec5\tT\tC\t.\t.\tAF=0.5").unwrap(); // unterminated final line
+        w.finish().unwrap();
+
+        let tbi = dir.join("multi.vcf.gz.tbi");
+        crate::htsjdk_index::write_tbi_htsjdk_vcf(&p, &tbi).unwrap();
+        let mut q = Tabix::open(&p).unwrap();
+
+        let mut chr1_ids = Vec::new();
+        assert!(q
+            .for_each_contig_line(b"chr1", |line| {
+                chr1_ids.push(crate::vcf::parse_line(line)?.id.to_vec());
+                Ok(())
+            })
+            .unwrap());
+        assert_eq!(
+            chr1_ids,
+            vec![
+                b"rec1".to_vec(),
+                b"rec2".to_vec(),
+                b"rec3".to_vec(),
+                b"rec4".to_vec()
+            ]
+        );
+
+        let mut chr2_ids = Vec::new();
+        assert!(q
+            .for_each_contig_line(b"chr2", |line| {
+                chr2_ids.push(crate::vcf::parse_line(line)?.id.to_vec());
+                Ok(())
+            })
+            .unwrap());
+        assert_eq!(chr2_ids, vec![b"rec5".to_vec()]);
+
+        // 2. Overlapping chunks in multiple bins must merge without duplicating lines.
+        let orig_bins = q.refs[0].bins.clone();
+        let (first_b, first_e) = orig_bins[0].1[0];
+        q.refs[0].bins.push((0, vec![(first_b, first_e)]));
+        let mut merged_ids = Vec::new();
+        q.for_each_contig_line(b"chr1", |line| {
+            merged_ids.push(crate::vcf::parse_line(line)?.id.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(merged_ids, chr1_ids);
+        q.refs[0].bins = orig_bins.clone();
+
+        // 3. Invalid virtual range (start > end) MUST return InvalidData.
+        q.refs[0].bins = vec![(4681, vec![(first_e, first_b)])];
+        let bad_range = q.for_each_contig_line(b"chr1", |_| Ok(())).unwrap_err();
+        assert_eq!(bad_range.kind(), io::ErrorKind::InvalidData);
+        q.refs[0].bins = orig_bins;
+
+        // 4a. Truncated BGZF file on a block boundary before chunk end MUST return UnexpectedEof.
+        let trunc_p = dir.join("trunc.vcf.gz");
+        let full_bytes = std::fs::read(&p).unwrap();
+        // Keep only the first BGZF block (truncate before the second block).
+        let first_bsize = u16::from_le_bytes([full_bytes[16], full_bytes[17]]) as usize + 1;
+        std::fs::write(&trunc_p, &full_bytes[..first_bsize]).unwrap();
+        let trunc_tbi = dir.join("trunc.vcf.gz.tbi");
+        std::fs::copy(&tbi, &trunc_tbi).unwrap();
+        let q_trunc = Tabix::open(&trunc_p).unwrap();
+        let eof_err = q_trunc
+            .for_each_contig_line(b"chr1", |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(eof_err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // 4b. Truncated BGZF file mid-block (inside header and inside payload) MUST return UnexpectedEof.
+        let second_bsize =
+            u16::from_le_bytes([full_bytes[first_bsize + 16], full_bytes[first_bsize + 17]])
+                as usize
+                + 1;
+        for (name, cut) in [
+            ("trunc_mid_hdr.vcf.gz", first_bsize + 5),
+            ("trunc_mid_body.vcf.gz", first_bsize + (second_bsize / 2)),
+        ] {
+            let mid_p = dir.join(name);
+            std::fs::write(&mid_p, &full_bytes[..cut]).unwrap();
+            let mid_tbi = dir.join(format!("{name}.tbi"));
+            std::fs::copy(&tbi, &mid_tbi).unwrap();
+            let q_mid = Tabix::open(&mid_p).unwrap();
+            let mid_err = q_mid
+                .for_each_contig_line(b"chr1", |_| Ok(()))
+                .unwrap_err();
+            assert_eq!(
+                mid_err.kind(),
+                io::ErrorKind::UnexpectedEof,
+                "expected UnexpectedEof for {name}"
+            );
+        }
+
+        // 5. Chunk ending past uncompressed length of the final block MUST return UnexpectedEof.
+        let mut q_short = Tabix::open(&p).unwrap();
+        q_short.refs[0].bins = vec![(4681, vec![(first_b, (first_b & !0xffff) | 0xffff)])];
+        let short_err = q_short
+            .for_each_contig_line(b"chr1", |_| Ok(()))
+            .unwrap_err();
+        assert_eq!(short_err.kind(), io::ErrorKind::UnexpectedEof);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

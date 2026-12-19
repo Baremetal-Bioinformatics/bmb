@@ -283,6 +283,16 @@ class TestExportDvModels(unittest.TestCase):
         self.assertIsNone(exp.MODEL_PRESETS["wes"]["smallmodel_rel"])
         self.assertEqual(exp.MODEL_PRESETS["deepsomatic_wgs"]["default_shape"], (200, 221, 7))
         self.assertIn("DeepSomatic/1.10.0", exp.MODEL_PRESETS["deepsomatic_wgs"]["gcs_base"])
+        for key, inc_name, sched_name in (
+            ("deepsomatic_wgs_tumor_only", "ds110_wgs_to_inception_v3_folded.bin", "ds110_wgs_to_schedule.txt"),
+            ("deepsomatic_wes_tumor_only", "ds110_wes_to_inception_v3_folded.bin", "ds110_wes_to_schedule.txt"),
+        ):
+            preset = exp.MODEL_PRESETS[key]
+            self.assertEqual(preset["default_shape"], (100, 221, 8))
+            self.assertIsNone(preset["smallmodel_rel"])
+            self.assertEqual(preset["inc_out"], inc_name)
+            self.assertEqual(preset["sched_out"], sched_name)
+            self.assertIn("DeepSomatic/1.10.0", preset["gcs_base"])
 
 
 if __name__ == "__main__":

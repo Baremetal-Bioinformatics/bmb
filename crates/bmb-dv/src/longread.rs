@@ -22,8 +22,8 @@
 //! 5. Renders exact `100 x 147 x 10` PacBio pileup tensors (channels
 //!    `[1, 2, 3, 4, 5, 6, 7, 26, 9, 10]`: base, BQ, MQ, strand, allele support,
 //!    base differs from ref, haplotype tag, supplementary alignment, and
-//!    alt-aligned `diff_channels` for indels via banded semi-global affine-gap
-//!    alignment on trimmed reads; `mt19937_64` GCC 12 `std::shuffle`,
+//!    alt-aligned `diff_channels` for indels via full-row semi-global affine-gap
+//!    Gotoh alignment on trimmed reads; `mt19937_64` GCC 12 `std::shuffle`,
 //!    `sort_by_haplotypes = true`, `'N'`-padded contig edges) and runs
 //!    double-buffered async GPU Inception-v3 inference.
 //! 6. Applies DeepVariant 1.10.0 germline postprocessing (`MultiallelicMode::Product`,
@@ -113,8 +113,9 @@ const LR_PILE_HALO: u32 = 25;
 const LR_MIN_TRIM_OVERLAP: u32 = 15;
 /// Read overlap buffer around candidate variant (`read_overlap_buffer_bp = 5`).
 const LR_OVERLAP_BUF: i64 = 5;
-/// Padding around target BED intervals when querying BAM records.
-const TARGET_READ_PAD: u32 = 500;
+/// Padding around target BED intervals when querying BAM records (covers
+/// `LR_MAX_INDEL_LEN` left-anchored deletions plus pileup flank context).
+const TARGET_READ_PAD: u32 = 1000;
 /// Maximum BAI/TBI coordinate (`2^29`).
 const BAI_MAX_COORD: u32 = 1 << 29;
 /// BAM flags rejected by PacBio HiFi `ReadRequirements`:
@@ -610,83 +611,159 @@ fn extract_cg_long_cigar(mut aux: &[u8]) -> Option<Vec<u32>> {
     None
 }
 
-/// Infer sample name from BAM `@RG` header `SM:` tag, falling back to `"SAMPLE"`.
-pub fn infer_sample_name_from_header(header: &Header) -> String {
+/// Validate a VCF sample name: non-empty and free of ASCII whitespace or control chars.
+fn validate_sample_name(sample: &str, source: &str) -> io::Result<()> {
+    if sample.is_empty()
+        || sample
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{source} sample name '{sample}' must be non-empty and contain no whitespace or control characters"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Inspect BAM `@RG` header lines to collect distinct `SM:` values.
+/// Rejects multi-sample BAMs (> 1 distinct `SM:` tag) with `InvalidInput` and
+/// validates the inferred sample name when present (falling back to `"SAMPLE"`).
+pub fn infer_sample_name_from_header(header: &Header) -> io::Result<String> {
+    let mut samples: Vec<String> = Vec::new();
     let text = String::from_utf8_lossy(&header.text);
     for line in text.lines() {
+        let line = line.trim_end_matches('\r');
         if !line.starts_with("@RG\t") {
             continue;
         }
         for field in line.split('\t').skip(1) {
-            if let Some(sm) = field.strip_prefix("SM:") {
-                let sm = sm.trim();
-                if !sm.is_empty() {
-                    return sm.to_owned();
-                }
+            if let Some(sm) = field.strip_prefix("SM:")
+                && !samples.iter().any(|s| s == sm)
+            {
+                samples.push(sm.to_owned());
             }
         }
     }
-    "SAMPLE".to_owned()
+    if samples.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "multi-sample BAM detected ({} distinct @RG SM tags, e.g. '{}', '{}'); multi-sample long-read BAMs are not supported yet",
+                samples.len(),
+                samples[0],
+                samples[1]
+            ),
+        ));
+    }
+    match samples.pop() {
+        Some(sm) => {
+            validate_sample_name(&sm, "BAM @RG SM")?;
+            Ok(sm)
+        }
+        None => Ok("SAMPLE".to_owned()),
+    }
 }
 
 /// Filter one BAM record against DeepVariant 1.10.0 PacBio HiFi
 /// `ReadRequirements` and append into `LongReadBuf` if accepted.
+///
+/// Detects the SAMv1.tex long-CIGAR `[kS, mN]` placeholder (`k == l_seq`, `m > 0`)
+/// first and decodes the real CIGAR from the `CG:B,I` aux tag, returning
+/// `InvalidData` if a placeholder lacks a valid `CG:B,I` tag.
 fn filter_and_pack_long_read(
     rec: RecordView<'_>,
     cig_tmp: &mut Vec<u32>,
     out: &mut LongReadBuf,
     padded_targets: Option<&[(u32, u32)]>,
-) -> bool {
+) -> io::Result<bool> {
     let flag = rec.flag();
     if (flag & LR_BAM_REJECT_FLAGS) != 0 {
-        return false;
+        return Ok(false);
     }
     if rec.mapq() < LR_MIN_MAPQ {
-        return false;
+        return Ok(false);
     }
     let pos_i32 = rec.pos();
     if pos_i32 < 0 {
-        return false;
+        return Ok(false);
     }
     let pos = pos_i32 as u32;
     let l_seq = rec.len();
     if l_seq == 0 || u32::try_from(l_seq).is_err() {
-        return false;
+        return Ok(false);
     }
     let Some(quals) = rec.quals() else {
-        return false;
+        return Ok(false);
     };
     if quals.len() != l_seq || quals.iter().all(|&q| q == 0xFF) {
-        return false;
+        return Ok(false);
     }
     let packed_seq = rec.packed_seq();
     if packed_seq.len() != l_seq.div_ceil(2) {
-        return false;
+        return Ok(false);
     }
-    let parsed_cigar = if let Some((rc, qc)) = convert_bam_cigar(rec.cigar(), cig_tmp)
-        && qc == l_seq
-    {
-        Some((rc, qc))
-    } else if let Some(aux) = rec.aux()
-        && let Some(cg) = extract_cg_long_cigar(aux)
-    {
-        convert_bam_cigar(cg.into_iter(), cig_tmp)
-    } else {
-        None
+
+    // SAMv1.tex Section 4.2.2: records with > 65,535 CIGAR ops store a 2-op
+    // placeholder `[kS, mN]` where `k == l_seq` and `m > 0`, with the real
+    // CIGAR in `CG:B,I`. Detect this BEFORE `convert_bam_cigar` because
+    // `[kS, mN]` is otherwise syntactically valid!
+    let mut raw_cig = rec.cigar();
+    let is_cg_placeholder = match (raw_cig.next(), raw_cig.next(), raw_cig.next()) {
+        (Some(c0), Some(c1), None) => {
+            (c0 & 0xF) == 4 && (c0 >> 4) as usize == l_seq && (c1 & 0xF) == 3 && (c1 >> 4) > 0
+        }
+        _ => false,
     };
-    let Some((ref_consumed, q_consumed)) = parsed_cigar else {
-        return false;
+    let (ref_consumed, q_consumed) = if is_cg_placeholder {
+        let aux = rec.aux().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BAM record has long-CIGAR [kS, mN] placeholder but truncated aux block (missing CG:B,I)",
+            )
+        })?;
+        let cg = extract_cg_long_cigar(aux).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BAM record has long-CIGAR [kS, mN] placeholder without a valid CG:B,I tag",
+            )
+        })?;
+        let (rc, qc) = convert_bam_cigar(cg.into_iter(), cig_tmp).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BAM record has malformed CG:B,I long CIGAR",
+            )
+        })?;
+        if qc != l_seq || rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "BAM CG:B,I long CIGAR mismatch: query_consumed={qc} (l_seq={l_seq}), ref_consumed={rc}"
+                ),
+            ));
+        }
+        (rc, qc)
+    } else {
+        let Some((rc, qc)) = convert_bam_cigar(rec.cigar(), cig_tmp) else {
+            return Ok(false);
+        };
+        if qc != l_seq || rc == 0 {
+            return Ok(false);
+        }
+        (rc, qc)
     };
     if q_consumed != l_seq || u32::try_from(cig_tmp.len()).is_err() {
-        return false;
+        return Ok(false);
     }
     let Some(end_pos) = pos.checked_add(ref_consumed) else {
-        return false;
+        return Ok(false);
     };
     if let Some(ivs) = padded_targets
         && !intervals_overlap_range(ivs, pos, end_pos)
     {
-        return false;
+        return Ok(false);
     }
 
     let hp = rec.aux().map_or(0, extract_hp_tag_from_aux);
@@ -718,7 +795,7 @@ fn filter_and_pack_long_read(
         is_supp: u8::from((flag & 0x800) != 0),
         hp,
     });
-    true
+    Ok(true)
 }
 
 fn finalize_long_read_buf(buf: &mut LongReadBuf) {
@@ -815,10 +892,20 @@ fn load_contig_long_reads_indexed(
         if rec.ref_id() != tid_i32 {
             continue;
         }
-        filter_and_pack_long_read(rec, &mut cig_tmp, &mut out, padded_ref);
+        filter_and_pack_long_read(rec, &mut cig_tmp, &mut out, padded_ref)?;
     }
     finalize_long_read_buf(&mut out);
     Ok(out)
+}
+
+#[inline]
+fn long_read_buf_retained_bytes(buf: &LongReadBuf) -> usize {
+    buf.seq_pool.len()
+        + buf.qual_pool.len()
+        + buf.cig_pool.len() * std::mem::size_of::<u32>()
+        + buf.reads.len() * std::mem::size_of::<LongRead>()
+        + buf.names.pool.len()
+        + buf.names.meta.len() * std::mem::size_of::<u64>()
 }
 
 fn load_all_contigs_unindexed(
@@ -826,6 +913,22 @@ fn load_all_contigs_unindexed(
     active_contigs: &[(usize, String, u32)],
     targets_by_name: Option<&HashMap<String, Vec<(u32, u32)>>>,
     inflate_threads: usize,
+) -> io::Result<Vec<LongReadBuf>> {
+    load_all_contigs_unindexed_with_limit(
+        bam_path,
+        active_contigs,
+        targets_by_name,
+        inflate_threads,
+        MAX_UNINDEXED_MULTI_CONTIG_BAM_BYTES as usize,
+    )
+}
+
+fn load_all_contigs_unindexed_with_limit(
+    bam_path: &Path,
+    active_contigs: &[(usize, String, u32)],
+    targets_by_name: Option<&HashMap<String, Vec<(u32, u32)>>>,
+    inflate_threads: usize,
+    max_retained_bytes: usize,
 ) -> io::Result<Vec<LongReadBuf>> {
     if active_contigs.len() > 1 && targets_by_name.is_none() {
         let file_len = fs::metadata(bam_path)?.len();
@@ -861,18 +964,34 @@ fn load_all_contigs_unindexed(
         .map(|_| LongReadBuf::default())
         .collect();
     let mut cig_tmp = Vec::with_capacity(256);
+    let mut retained_bytes = 0usize;
     while let Some(batch) = stream.next_batch()? {
         for i in 0..batch.len() {
             let rec = RecordView::new(batch.record(i))?;
             let Some(&slot) = tid_to_slot.get(&rec.ref_id()) else {
                 continue;
             };
-            filter_and_pack_long_read(
+            let before = long_read_buf_retained_bytes(&bufs[slot]);
+            let kept = filter_and_pack_long_read(
                 rec,
                 &mut cig_tmp,
                 &mut bufs[slot],
                 padded_by_slot[slot].as_deref(),
-            );
+            )?;
+            if kept {
+                let after = long_read_buf_retained_bytes(&bufs[slot]);
+                retained_bytes += after.saturating_sub(before);
+                if retained_bytes > max_retained_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "unindexed BAM {} retained buffer exceeded {:.2} GiB limit; create a .bai index (`samtools index`) before running `bmb longread`",
+                            bam_path.display(),
+                            max_retained_bytes as f64 / (1u64 << 30) as f64
+                        ),
+                    ));
+                }
+            }
         }
     }
     for buf in &mut bufs {
@@ -1126,8 +1245,9 @@ fn lr_read_supports_allele(
     }
 }
 
-/// DeepVariant `EncodeRead` drops a read whose base at `site_pos` (or anchor
-/// base for an indel) has `BQ < 10`.
+/// DeepVariant `EncodeRead` (`pileup_channel_lib.cc:217-260`) drops a read if
+/// ANY operation drawn at `site_pos` (both a match base at `site_pos` AND any
+/// immediately following INS/DEL anchored at `site_pos`) has `BQ < 10`.
 fn lr_low_bq_at_site(
     rd_pos: u32,
     qual_slice: &[u8],
@@ -1140,8 +1260,11 @@ fn lr_low_bq_at_site(
         let len = (cw >> 4) as usize;
         match cw & 0xF {
             0 => {
-                if site_pos >= rp && site_pos < rp + len as u32 {
-                    return qual_slice[qp + (site_pos - rp) as usize] < LR_MIN_BQ;
+                if site_pos >= rp
+                    && site_pos < rp + len as u32
+                    && qual_slice[qp + (site_pos - rp) as usize] < LR_MIN_BQ
+                {
+                    return true;
                 }
                 rp += len as u32;
                 qp += len;
@@ -1150,14 +1273,14 @@ fn lr_low_bq_at_site(
                 }
             }
             1 => {
-                if rp > 0 && rp - 1 == site_pos {
-                    return qual_slice[qp] < LR_MIN_BQ;
+                if rp > 0 && rp - 1 == site_pos && qual_slice[qp] < LR_MIN_BQ {
+                    return true;
                 }
                 qp += len;
             }
             2 => {
-                if rp > 0 && rp - 1 == site_pos {
-                    return qp > 0 && qual_slice[qp - 1] < LR_MIN_BQ;
+                if rp > 0 && rp - 1 == site_pos && qp > 0 && qual_slice[qp - 1] < LR_MIN_BQ {
+                    return true;
                 }
                 rp += len as u32;
                 if rp > site_pos + 1 {
@@ -1408,7 +1531,40 @@ fn push_sm_106_features(
     }
 }
 
-type LrStripeOut = (Vec<Site>, Vec<Example>, Vec<f32>, Option<GvcfSpanCounts>);
+type LrStripeOut = (Vec<Site>, Vec<Example>, Vec<f32>, Vec<GvcfSpanCounts>);
+
+/// Intersect `[s_lo, s_hi)` with optional merged target intervals, clipped to `clen`.
+fn clipped_stripe_gvcf_ranges(
+    s_lo: u32,
+    s_hi: u32,
+    clen: u32,
+    targets: Option<&[(u32, u32)]>,
+) -> Vec<(u32, u32)> {
+    let hi = s_hi.min(clen);
+    if s_lo >= hi {
+        return Vec::new();
+    }
+    match targets {
+        None => vec![(s_lo, hi)],
+        Some(ivs) => {
+            let mut out = Vec::new();
+            let mut idx = ivs.partition_point(|&(_, e)| e <= s_lo);
+            while idx < ivs.len() {
+                let (ts, te) = ivs[idx];
+                if ts >= hi {
+                    break;
+                }
+                let lo = ts.max(s_lo);
+                let end = te.min(hi);
+                if lo < end {
+                    out.push((lo, end));
+                }
+                idx += 1;
+            }
+            out
+        }
+    }
+}
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn discover_longread_stripe(
@@ -1423,13 +1579,23 @@ fn discover_longread_stripe(
     let clen = refseq.len() as u32;
     let s_hi = s_hi.min(clen);
     if s_lo >= s_hi {
-        return (Vec::new(), Vec::new(), Vec::new(), None);
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
+    // A deletion of up to `LR_MAX_INDEL_LEN` bp anchored near the end of this
+    // stripe (`pos < s_hi`) has `site_end <= pos + 1 + LR_MAX_INDEL_LEN`, so
+    // it can overlap a target starting in the next stripe (`< s_hi + LR_MAX_INDEL_LEN`).
+    let cand_hi = s_hi.saturating_add(LR_MAX_INDEL_LEN as u32);
     if let Some(ivs) = targets
-        && !intervals_overlap_range(ivs, s_lo, s_hi)
+        && !intervals_overlap_range(ivs, s_lo, cand_hi)
     {
-        return (Vec::new(), Vec::new(), Vec::new(), None);
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
+
+    let gvcf_ranges = if emit_gvcf {
+        clipped_stripe_gvcf_ranges(s_lo, s_hi, clen, targets)
+    } else {
+        Vec::new()
+    };
 
     let h_lo = s_lo.saturating_sub(LR_PILE_HALO);
     let h_hi = (s_hi + LR_PILE_HALO).min(clen);
@@ -1437,12 +1603,15 @@ fn discover_longread_stripe(
 
     let (r_lo, r_hi) = buf.overlap_range(h_lo, h_hi.saturating_add(1));
     if r_lo >= r_hi {
-        let gvcf_span = emit_gvcf.then(|| GvcfSpanCounts {
-            start: s_lo,
-            end: s_hi,
-            counts: vec![(0, 0); (s_hi - s_lo) as usize],
-        });
-        return (Vec::new(), Vec::new(), Vec::new(), gvcf_span);
+        let gvcf_spans = gvcf_ranges
+            .into_iter()
+            .map(|(lo, hi)| GvcfSpanCounts {
+                start: lo,
+                end: hi,
+                counts: vec![(0, 0); (hi - lo) as usize],
+            })
+            .collect();
+        return (Vec::new(), Vec::new(), Vec::new(), gvcf_spans);
     }
 
     let mut pile = vec![LrPosPileup::default(); h_len];
@@ -1601,26 +1770,30 @@ fn discover_longread_stripe(
         }
     }
 
-    // Collect gVCF per-base (ref_n, total_n) counts over [s_lo, s_hi) when requested.
-    let gvcf_span = emit_gvcf.then(|| {
-        let mut counts = Vec::with_capacity((s_hi - s_lo) as usize);
-        for pos in s_lo..s_hi {
-            let idx = (pos - h_lo) as usize;
-            let pp = &pile[idx];
-            let rbi = ref2[idx];
-            let ref_n = if rbi < 4 {
-                pp.b[usize::from(rbi)].cnt
-            } else {
-                0
-            };
-            counts.push((ref_n, pp.dp_hq));
-        }
-        GvcfSpanCounts {
-            start: s_lo,
-            end: s_hi,
-            counts,
-        }
-    });
+    // Collect gVCF per-base (ref_n, total_n) counts strictly within target-clipped
+    // sub-ranges of `[s_lo, s_hi)` so targeted gVCF emits zero off-target blocks.
+    let gvcf_spans: Vec<GvcfSpanCounts> = gvcf_ranges
+        .into_iter()
+        .map(|(lo, hi)| {
+            let mut counts = Vec::with_capacity((hi - lo) as usize);
+            for pos in lo..hi {
+                let idx = (pos - h_lo) as usize;
+                let pp = &pile[idx];
+                let rbi = ref2[idx];
+                let ref_n = if rbi < 4 {
+                    pp.b[usize::from(rbi)].cnt
+                } else {
+                    0
+                };
+                counts.push((ref_n, pp.dp_hq));
+            }
+            GvcfSpanCounts {
+                start: lo,
+                end: hi,
+                counts,
+            }
+        })
+        .collect();
 
     // Filter indels by PacBio small/large indel allele fraction thresholds.
     let mut indels_at: HashMap<u32, Vec<(LrIndelKey, [BaseStat; 2])>> = HashMap::new();
@@ -1786,19 +1959,24 @@ fn discover_longread_stripe(
         let ex_start = examples.len();
         let k_alts = alts.len();
         let is_multi = k_alts > 1;
-        let ins_len = |a: &AltAllele| {
-            if a.kind == 1 {
-                i32::from(a.indel_len)
-            } else {
-                0
-            }
-        };
-        let del_len = |a: &AltAllele| {
-            if a.kind == 2 {
-                i32::from(-a.indel_len)
-            } else {
-                0
-            }
+        // Upstream `variant_utils.py` / `make_small_model_examples.py` predicates
+        // evaluated on the canonical VCF `site_ref` and included `vcf_alt` strings.
+        let canonical_preds = |included: &[&[u8]]| -> (bool, bool, bool, i32, i32) {
+            let rlen = site_ref.len();
+            let is_snp = rlen == 1 && included.iter().all(|a| a.len() == 1);
+            let is_ins = included.iter().all(|a| a.len() > rlen);
+            let is_del = included.iter().all(|a| a.len() < rlen);
+            let ins_l = included
+                .iter()
+                .map(|a| (a.len() as i32 - rlen as i32).max(0))
+                .max()
+                .unwrap_or(0);
+            let del_l = included
+                .iter()
+                .map(|a| (rlen as i32 - a.len() as i32).max(0))
+                .max()
+                .unwrap_or(0);
+            (is_snp, is_ins, is_del, ins_l, del_l)
         };
 
         for (i, al) in alts.iter().enumerate() {
@@ -1811,6 +1989,8 @@ fn discover_longread_stripe(
                 resolved_sm: false,
             });
             if extract_sm_feats {
+                let (is_snp, is_ins, is_del, ins_l, del_l) =
+                    canonical_preds(&[al.vcf_alt.as_slice()]);
                 push_sm_106_features(
                     &mut feats,
                     pos,
@@ -1824,11 +2004,11 @@ fn discover_longread_stripe(
                     &ref_hp,
                     &alt_hp[i],
                     total_nonref,
-                    al.kind == 0,
-                    al.kind == 1,
-                    al.kind == 2,
-                    ins_len(al),
-                    del_len(al),
+                    is_snp,
+                    is_ins,
+                    is_del,
+                    ins_l,
+                    del_l,
                     is_multi,
                     false,
                 );
@@ -1851,6 +2031,8 @@ fn discover_longread_stripe(
                         alt_hp[i][1].merged(&alt_hp[j][1]),
                         alt_hp[i][2].merged(&alt_hp[j][2]),
                     ];
+                    let (is_snp, is_ins, is_del, ins_l, del_l) =
+                        canonical_preds(&[a1.vcf_alt.as_slice(), a2.vcf_alt.as_slice()]);
                     push_sm_106_features(
                         &mut feats,
                         pos,
@@ -1864,11 +2046,11 @@ fn discover_longread_stripe(
                         &ref_hp,
                         &merged_hp,
                         total_nonref,
-                        a1.kind == 0 || a2.kind == 0,
-                        a1.kind == 1 || a2.kind == 1,
-                        a1.kind == 2 || a2.kind == 2,
-                        ins_len(a1).max(ins_len(a2)),
-                        del_len(a1).max(del_len(a2)),
+                        is_snp,
+                        is_ins,
+                        is_del,
+                        ins_l,
+                        del_l,
                         true,
                         true,
                     );
@@ -1888,7 +2070,7 @@ fn discover_longread_stripe(
         });
     }
 
-    (sites, examples, feats, gvcf_span)
+    (sites, examples, feats, gvcf_spans)
 }
 
 pub fn discover_longread_candidates(
@@ -1904,10 +2086,12 @@ pub fn discover_longread_candidates(
     }
     if buf.reads.is_empty() {
         let gvcf = if emit_gvcf {
-            GvcfCounts::ZeroSpans(match targets {
-                Some(ivs) => ivs.to_vec(),
-                None => vec![(0, clen)],
-            })
+            let zero_spans = clipped_stripe_gvcf_ranges(0, clen, clen, targets);
+            if zero_spans.is_empty() {
+                GvcfCounts::None
+            } else {
+                GvcfCounts::ZeroSpans(zero_spans)
+            }
         } else {
             GvcfCounts::None
         };
@@ -1924,7 +2108,7 @@ pub fn discover_longread_candidates(
     let mut all_examples = Vec::with_capacity(total_ex);
     let mut all_feats = Vec::with_capacity(total_feats);
     let mut gvcf_spans: Vec<GvcfSpanCounts> = Vec::new();
-    for (sites, examples, feats, gspan) in stripes {
+    for (sites, examples, feats, gspans) in stripes {
         let s_off = all_sites.len();
         let e_off = all_examples.len();
         for mut st in sites {
@@ -1936,11 +2120,9 @@ pub fn discover_longread_candidates(
             all_examples.push(ex);
         }
         all_feats.extend_from_slice(&feats);
-        if let Some(sp) = gspan {
-            gvcf_spans.push(sp);
-        }
+        gvcf_spans.extend(gspans);
     }
-    let gvcf_counts = if emit_gvcf {
+    let gvcf_counts = if emit_gvcf && !gvcf_spans.is_empty() {
         GvcfCounts::Spans(gvcf_spans)
     } else {
         GvcfCounts::None
@@ -2070,7 +2252,7 @@ fn trim_read_to_region(
     })
 }
 
-/// Thread-local scratch buffers for banded semi-global affine-gap Gotoh DP
+/// Thread-local scratch buffers for full-row semi-global affine-gap Gotoh DP
 /// aligning trimmed reads (~150 bp) to candidate alt haplotypes (~150–250 bp).
 #[derive(Default)]
 struct AltAlignScratch {
@@ -2192,9 +2374,9 @@ fn left_align_cigar(start: usize, seq: &[u8], hap: &[u8], cig: &mut Vec<u32>) {
     }
 }
 
-/// Semi-global affine-gap Gotoh alignment of `query` against `hap` using
-/// DeepVariant `FastPassAligner` scoring (`match=+4, mismatch=-6, gap_open=8,
-/// gap_extend=2`, free leading/trailing gaps in `hap`).
+/// Full-row semi-global affine-gap Gotoh alignment of `query` against `hap`
+/// using DeepVariant `AlignerOptions` scoring (`match=+4, mismatch=-6,
+/// gap_open=8, gap_extend=2`, free leading/trailing gaps in `hap`).
 ///
 /// Returns `Some((hap_start_offset, cigar))` where `cigar` uses `0=M, 1=I, 2=D, 3=S`.
 pub fn align_read_to_haplotype(
@@ -2208,23 +2390,14 @@ pub fn align_read_to_haplotype(
         return None;
     }
 
-    // Fast ungapped check at `expected_offset` (and `0` if different): most reads
-    // carrying the alt allele match `hap` end-to-end with <= 1 substitution.
+    // Fast exact 0-mismatch ungapped check at `expected_offset` (and `0`):
+    // optimal score `4 * qlen` cannot be beaten by any gapped or mismatched alignment.
     for cand_off in [expected_offset, 0usize] {
-        if cand_off + qlen <= hlen {
-            let mut mm = 0usize;
-            let hsub = &hap[cand_off..cand_off + qlen];
-            for (&qb, &hb) in query.iter().zip(hsub.iter()) {
-                if qb != hb {
-                    mm += 1;
-                    if mm > 1 {
-                        break;
-                    }
-                }
-            }
-            if mm <= 1 {
-                return Some((cand_off, vec![(qlen as u32) << 4]));
-            }
+        if let Some(end) = cand_off.checked_add(qlen)
+            && end <= hlen
+            && &hap[cand_off..end] == query
+        {
+            return Some((cand_off, vec![(qlen as u32) << 4]));
         }
     }
 
@@ -2807,13 +2980,105 @@ pub fn write_pl_dynamic(out: &mut String, gprobs: &[f64]) {
     }
 }
 
-#[inline]
-fn validate_finite_probs(probs: &[f32], stage: &str) -> io::Result<()> {
-    if probs.iter().any(|p| !p.is_finite()) {
+/// Validate GPU softmax 3-class probability triples before clamping or
+/// postprocessing: every element must be finite and within `[-1e-4, 1.0 + 1e-3]`,
+/// and every row sum must lie within `1e-2` of `1.0`.
+pub fn validate_gpu_probs(probs: &[f32], stage: &str) -> io::Result<()> {
+    if !probs.len().is_multiple_of(3) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("non-finite GPU probability encountered in {stage}"),
+            format!("GPU probability buffer length {} is not a multiple of 3 in {stage}", probs.len()),
         ));
+    }
+    for &[p0, p1, p2] in probs.as_chunks::<3>().0 {
+        let range_ok = [p0, p1, p2]
+            .iter()
+            .all(|&p| p.is_finite() && (-1e-4_f32..=1.001_f32).contains(&p));
+        let sum = f64::from(p0) + f64::from(p1) + f64::from(p2);
+        if !range_ok || !sum.is_finite() || (sum - 1.0).abs() > 1e-2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "invalid GPU probability distribution [{p0}, {p1}, {p2}] (sum={sum:.6}) in {stage}"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Return `true` when `a` and `b` refer to the same path, canonical target, or
+/// Unix inode `(dev, ino)` (catches symlinks and hardlinks).
+fn paths_collide(a: &Path, b: &Path) -> bool {
+    if paths_refer_to_same_file(a, b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b))
+            && ma.dev() == mb.dev()
+            && ma.ino() == mb.ino()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reject any overwrite collision between output paths (`--output`, `.tbi`,
+/// `--emit-gvcf`, `.g.vcf.gz.tbi`) and input files (`--bam`, `.bai`,
+/// `--reference`, `.fai`, `--targets`, and resolved model files).
+pub fn validate_no_output_input_collisions(
+    cfg: &LongReadConfig,
+    models: Option<&LongReadModelPaths>,
+) -> io::Result<()> {
+    let vcf_tbi = PathBuf::from(format!("{}.tbi", cfg.out_vcf.display()));
+    let mut outputs: Vec<(&str, PathBuf)> = vec![
+        ("--output", cfg.out_vcf.clone()),
+        ("--output .tbi", vcf_tbi),
+    ];
+    if let Some(gvcf) = &cfg.out_gvcf {
+        let gvcf_tbi = PathBuf::from(format!("{}.tbi", gvcf.display()));
+        outputs.push(("--emit-gvcf", gvcf.clone()));
+        outputs.push(("--emit-gvcf .tbi", gvcf_tbi));
+    }
+
+    let mut bam_bai_dot = cfg.bam.as_os_str().to_owned();
+    bam_bai_dot.push(".bai");
+    let mut ref_fai = cfg.ref_fasta.as_os_str().to_owned();
+    ref_fai.push(".fai");
+    let mut inputs: Vec<(&str, PathBuf)> = vec![
+        ("--bam", cfg.bam.clone()),
+        ("--bam .bai", PathBuf::from(bam_bai_dot)),
+        ("--bam .bai", cfg.bam.with_extension("bai")),
+        ("--reference", cfg.ref_fasta.clone()),
+        ("--reference .fai", PathBuf::from(ref_fai)),
+    ];
+    if let Some(t) = &cfg.targets {
+        inputs.push(("--targets", t.clone()));
+    }
+    if let Some(m) = models {
+        inputs.push(("Inception-v3 weights", m.inc_weights.clone()));
+        inputs.push(("Inception-v3 schedule", m.schedule.clone()));
+        if let Some(sm) = &m.sm_weights {
+            inputs.push(("Small Model weights", sm.clone()));
+        }
+    }
+
+    for (out_label, out_p) in &outputs {
+        for (in_label, in_p) in &inputs {
+            if paths_collide(out_p, in_p) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "output {out_label} ({}) collides with input {in_label} ({}); refusing to overwrite input file",
+                        out_p.display(),
+                        in_p.display()
+                    ),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -2849,25 +3114,15 @@ pub fn validate_longread_config(cfg: &LongReadConfig) -> io::Result<()> {
         ));
     }
     if let Some(sample) = &cfg.sample {
-        let trimmed = sample.trim();
-        if trimmed.is_empty()
-            || sample
-                .bytes()
-                .any(|b| b == b'\t' || b == b'\n' || b == b'\r' || b == b' ')
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("--sample '{sample}' must be non-empty and contain no whitespace"),
-            ));
-        }
+        validate_sample_name(sample, "--sample")?;
     }
     if let Some(gvcf_path) = cfg.out_gvcf.as_deref() {
         let vcf_tbi = PathBuf::from(format!("{}.tbi", cfg.out_vcf.display()));
         let gvcf_tbi = PathBuf::from(format!("{}.tbi", gvcf_path.display()));
-        if paths_refer_to_same_file(&cfg.out_vcf, gvcf_path)
-            || paths_refer_to_same_file(&cfg.out_vcf, &gvcf_tbi)
-            || paths_refer_to_same_file(gvcf_path, &vcf_tbi)
-            || paths_refer_to_same_file(&vcf_tbi, &gvcf_tbi)
+        if paths_collide(&cfg.out_vcf, gvcf_path)
+            || paths_collide(&cfg.out_vcf, &gvcf_tbi)
+            || paths_collide(gvcf_path, &vcf_tbi)
+            || paths_collide(&vcf_tbi, &gvcf_tbi)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2875,6 +3130,7 @@ pub fn validate_longread_config(cfg: &LongReadConfig) -> io::Result<()> {
             ));
         }
     }
+    validate_no_output_input_collisions(cfg, None)?;
     Ok(())
 }
 
@@ -3028,16 +3284,18 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
     check_backend()?;
     let t0 = Instant::now();
 
-    // 1. Acquire advisory output lock(s) and locate model files up front.
+    // 1. Locate model files, check output/input overwrite collisions, and
+    //    acquire advisory output lock(s) up front.
+    let use_small_model = !cfg.no_small_model;
+    let models =
+        LongReadModelPaths::resolve_paths(cfg.preset, cfg.model_dir.as_deref(), use_small_model)?;
+    validate_no_output_input_collisions(cfg, Some(&models))?;
     let _out_lock = acquire_output_lock(&cfg.out_vcf)?;
     let _gvcf_lock = cfg
         .out_gvcf
         .as_deref()
         .map(acquire_output_lock)
         .transpose()?;
-    let use_small_model = !cfg.no_small_model;
-    let models =
-        LongReadModelPaths::resolve_paths(cfg.preset, cfg.model_dir.as_deref(), use_small_model)?;
 
     // 2. Load reference FASTA + .fai and optional target BED.
     let t_ref = Instant::now();
@@ -3054,13 +3312,14 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
         t_ref.elapsed().as_secs_f64()
     );
 
-    // 3. Read BAM header, validate contig dictionary/lengths, and select active contigs.
+    // 3. Read BAM header, validate single-sample @RG SM and contig dictionary/lengths,
+    //    and select active contigs.
     let bam_hdr = read_bam_header(&cfg.bam)?;
-    let sample_name = cfg
-        .sample
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| infer_sample_name_from_header(&bam_hdr));
+    let inferred_sample = infer_sample_name_from_header(&bam_hdr)?;
+    let sample_name = match &cfg.sample {
+        Some(s) => s.clone(),
+        None => inferred_sample,
+    };
     let bam_has_bai = has_bai_index(&cfg.bam);
     let fasta_summary: Vec<(&str, u64)> = fasta
         .index
@@ -3071,14 +3330,29 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
         validate_and_select_contigs(&fasta_summary, &bam_hdr, targets_map.as_ref())?;
 
     // 4. Verify model SHA-256 digests in a single pass into a private (0o700)
-    //    staging snapshot and initialize GPU DvEngine.
+    //    staging snapshot in $TMPDIR (falling back to output dir only when
+    //    $TMPDIR is unusable, never retrying on digest mismatch or missing files)
+    //    and initialize GPU DvEngine.
     let t_eng = Instant::now();
-    let stage_parent = cfg
-        .out_vcf
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let verified_models = VerifiedLongReadModelSnapshot::create(&models, stage_parent)?;
+    let stage_parent = std::env::temp_dir();
+    let verified_models = match VerifiedLongReadModelSnapshot::create(&models, &stage_parent) {
+        Ok(snap) => snap,
+        Err(first_err)
+            if !matches!(
+                first_err.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+            ) =>
+        {
+            let fallback = cfg
+                .out_vcf
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(std::env::temp_dir);
+            VerifiedLongReadModelSnapshot::create(&models, &fallback).map_err(|_| first_err)?
+        }
+        Err(first_err) => return Err(first_err),
+    };
     let spec = cfg.preset.model_spec(use_small_model);
     let mut engine = DvEngine::load_with_spec(
         verified_models.paths.sm_weights.as_deref(),
@@ -3313,7 +3587,7 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
                 engine
                     .small_model_batch(&pc.feats, n_ex, &mut sm_probs)
                     .map_err(|e| io::Error::other(format!("GPU small model: {e}")))?;
-                validate_finite_probs(&sm_probs, "small model")?;
+                validate_gpu_probs(&sm_probs, "small model")?;
                 pc.feats.clear();
                 pc.feats.shrink_to_fit();
 
@@ -3332,6 +3606,9 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
                     } else {
                         LR_SM_INDEL_GQ_THRESHOLD
                     };
+                    // Intentional conservative native policy: route all multiallelic
+                    // candidates directly to Inception-v3 (with full alt-aligned diff
+                    // channels) for maximum multiallelic INDEL fidelity.
                     let resolved = !is_multi && gq >= thresh;
                     pc.examples[i].resolved_sm = resolved;
                     if !resolved {
@@ -3385,7 +3662,7 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
                 engine
                     .inception_sync(cur, &mut prob_slots[cur])
                     .map_err(|e| io::Error::other(format!("GPU inception sync: {e}")))?;
-                validate_finite_probs(&prob_slots[cur][..cur_b * 3], "inception-v3")?;
+                validate_gpu_probs(&prob_slots[cur][..cur_b * 3], "inception-v3")?;
                 for i in 0..cur_b {
                     hard_probs[base + i] = [
                         f64::from(prob_slots[cur][3 * i]),
@@ -3650,6 +3927,19 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
             }
 
             let infer_s = tg0.elapsed().as_secs_f64();
+            let n_reads = pc.reads.reads.len();
+            let hp_tagged = pc.reads.reads.iter().filter(|r| r.hp == 1 || r.hp == 2).count();
+            let hp_pct = if n_reads > 0 {
+                100.0 * hp_tagged as f64 / n_reads as f64
+            } else {
+                0.0
+            };
+            if n_reads > 0 && hp_tagged * 2 < n_reads {
+                eprintln!(
+                    "[bmb-lr] WARNING: {}: only {hp_tagged}/{n_reads} reads ({hp_pct:.1}%) carry BAM HP=1/2 tags; Rung 1 consumes pre-existing BAM HP tags (native DirectPhasing is planned for Rung 2), so untagged BAMs may see reduced accuracy.",
+                    pc.name
+                );
+            }
             let sm_pct = if n_ex > 0 {
                 100.0 * n_sm_resolved as f64 / n_ex as f64
             } else {
@@ -3661,9 +3951,11 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
                 0.0
             };
             eprintln!(
-                "[bmb-lr] {}: reads={} sites={} ex={} sm_resolved={} ({:.1}%) cnn={} ({:.0} img/s) PASS={} LowQual={} RefCall={} NoCall={} prep={:.2}s call={:.2}s",
+                "[bmb-lr] {}: reads={} hp_tagged={} ({:.1}%) sites={} ex={} sm_resolved={} ({:.1}%) cnn={} ({:.0} img/s) PASS={} LowQual={} RefCall={} NoCall={} prep={:.2}s call={:.2}s",
                 pc.name,
-                pc.reads.reads.len(),
+                n_reads,
+                hp_tagged,
+                hp_pct,
                 pc.sites.len(),
                 n_ex,
                 n_sm_resolved,
@@ -4383,6 +4675,14 @@ mod tests {
         assert!(ok.sm_weights.is_none());
 
         let snap_parent = dir.join("stage");
+        // Strict SHA-256 verification (allow_custom = false) rejects tampered bytes
+        // and cleans up its private staging directory.
+        let strict_err =
+            VerifiedLongReadModelSnapshot::create_with_policy(&ok, &snap_parent, false)
+                .unwrap_err();
+        assert_eq!(strict_err.kind(), io::ErrorKind::InvalidData);
+        assert!(fs::read_dir(&snap_parent).unwrap().next().is_none());
+
         let snap = VerifiedLongReadModelSnapshot::create_with_policy(&ok, &snap_parent, true)
             .unwrap();
         let snap_dir = snap.dir.clone();
@@ -4394,5 +4694,384 @@ mod tests {
         assert!(LongReadPreset::Pacbio.model_spec(true).validate(true).is_ok());
         assert!(LongReadPreset::Pacbio.model_spec(false).validate(false).is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_raw_bam_record_with_aux(
+        qname: &[u8],
+        pos: i32,
+        flag: u16,
+        mq: u8,
+        cigar: &[u32],
+        seq: &[u8],
+        quals: &[u8],
+        aux: &[u8],
+    ) -> Vec<u8> {
+        assert_eq!(seq.len(), quals.len());
+        let l_read_name = (qname.len() + 1) as u8;
+        let packed = pack_4bit(seq);
+        let mut raw = Vec::with_capacity(
+            32 + usize::from(l_read_name) + 4 * cigar.len() + packed.len() + quals.len() + aux.len(),
+        );
+        raw.extend_from_slice(&0i32.to_le_bytes()); // refID = 0
+        raw.extend_from_slice(&pos.to_le_bytes());
+        raw.push(l_read_name);
+        raw.push(mq);
+        raw.extend_from_slice(&4680u16.to_le_bytes()); // bin (ignored on read)
+        raw.extend_from_slice(&(cigar.len() as u16).to_le_bytes());
+        raw.extend_from_slice(&flag.to_le_bytes());
+        raw.extend_from_slice(&(seq.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&(-1i32).to_le_bytes()); // next_refID
+        raw.extend_from_slice(&(-1i32).to_le_bytes()); // next_pos
+        raw.extend_from_slice(&0i32.to_le_bytes()); // tlen
+        raw.extend_from_slice(qname);
+        raw.push(0);
+        for &cw in cigar {
+            raw.extend_from_slice(&cw.to_le_bytes());
+        }
+        raw.extend_from_slice(&packed);
+        raw.extend_from_slice(quals);
+        raw.extend_from_slice(aux);
+        raw
+    }
+
+    #[test]
+    fn bam_cg_long_cigar_placeholder_loads_gt_65535_ops_indexed_and_unindexed() {
+        let dir = std::env::temp_dir().join(format!("bmb_lr_cg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bam_path = dir.join("long_cigar.bam");
+        let bai_path = dir.join("long_cigar.bam.bai");
+
+        // 66,000 CIGAR ops: 33,000 pairs of (1M, 1I) -> l_seq = 66,000, ref_span = 33,000
+        const PAIRS: usize = 33_000;
+        const N_OPS: usize = PAIRS * 2;
+        const L_SEQ: usize = PAIRS * 2;
+        const REF_SPAN: u32 = PAIRS as u32;
+        let mut real_cigar = Vec::with_capacity(N_OPS);
+        for _ in 0..PAIRS {
+            real_cigar.push(1u32 << 4); // 1M
+            real_cigar.push((1u32 << 4) | 1); // 1I
+        }
+        // SAMv1.tex placeholder: [l_seq S, ref_span N] + CG:B,I,... + HP:i:2
+        let placeholder = [((L_SEQ as u32) << 4) | 4, (REF_SPAN << 4) | 3];
+        let mut aux = Vec::with_capacity(8 + 4 * N_OPS + 7);
+        aux.extend_from_slice(b"CGBI");
+        aux.extend_from_slice(&(N_OPS as u32).to_le_bytes());
+        for &cw in &real_cigar {
+            aux.extend_from_slice(&cw.to_le_bytes());
+        }
+        aux.extend_from_slice(b"HPi");
+        aux.extend_from_slice(&2i32.to_le_bytes());
+
+        let seq = vec![b'A'; L_SEQ];
+        let quals = vec![60u8; L_SEQ];
+        let header = Header {
+            text: b"@HD\tVN:1.6\tSO:coordinate\n@RG\tID:rg1\tSM:HG002\n".to_vec(),
+            refs: vec![Reference {
+                name: b"chr20".to_vec(),
+                len: 100_000,
+            }],
+        };
+        let mut w = bmb_io::bgzf::BgzfWriter::new(
+            fs::File::create(&bam_path).unwrap(),
+            bmb_io::bgzf::Stored,
+            bmb_io::bgzf::Profile::HTSJDK,
+        );
+        header.write(&mut w).unwrap();
+        let raw = make_raw_bam_record_with_aux(
+            b"ultra_long_cg",
+            1000,
+            0,
+            60,
+            &placeholder,
+            &seq,
+            &quals,
+            &aux,
+        );
+        bmb_io::bam::write_raw_record(&mut w, &raw).unwrap();
+        w.finish().unwrap();
+        bmb_io::htsjdk_index::write_bai_htsjdk(&bam_path, &bai_path).unwrap();
+
+        let idx_buf = load_contig_long_reads_indexed(&bam_path, 0, 100_000, None).unwrap();
+        let active = vec![(0usize, "chr20".to_owned(), 100_000u32)];
+        let unidx_bufs = load_all_contigs_unindexed(&bam_path, &active, None, 2).unwrap();
+
+        for buf in [&idx_buf, &unidx_bufs[0]] {
+            assert_eq!(buf.reads.len(), 1);
+            let rd = &buf.reads[0];
+            assert_eq!(rd.pos, 1000);
+            assert_eq!(rd.end_pos, 1000 + REF_SPAN);
+            assert_eq!(rd.seq_len, L_SEQ as u32);
+            assert_eq!(rd.n_cig, N_OPS as u32);
+            assert_eq!(rd.hp, 2);
+        }
+        assert_eq!(idx_buf.cig_pool, unidx_bufs[0].cig_pool);
+
+        // Unindexed retained-buffer memory guard MUST trigger even with --targets
+        let mut tmap = HashMap::new();
+        tmap.insert("chr20".to_owned(), vec![(500, 50_000)]);
+        let mem_err = load_all_contigs_unindexed_with_limit(
+            &bam_path,
+            &active,
+            Some(&tmap),
+            2,
+            1024, // far below ~360 KiB retained for this 66k read
+        )
+        .err()
+        .expect("retained byte guard must reject");
+        assert_eq!(mem_err.kind(), io::ErrorKind::InvalidInput);
+
+        // Placeholder without CG:B,I must fail with InvalidData (never silently accepted as [kS, mN])
+        let bad_raw = make_raw_bam_record_with_aux(
+            b"bad_cg",
+            1000,
+            0,
+            60,
+            &placeholder,
+            &seq,
+            &quals,
+            &[],
+        );
+        let rec = RecordView::new(&bad_raw).unwrap();
+        let mut cig_tmp = Vec::new();
+        let mut out = LongReadBuf::default();
+        let err = filter_and_pack_long_read(rec, &mut cig_tmp, &mut out, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spanning_deletion_across_stripe_boundary_is_discovered_under_targets() {
+        // Stripe 0 is [0, 250_000), Stripe 1 is [250_000, 250_500).
+        // Anchor a 20 bp deletion at pos = 249_990 (span [249_990, 250_011)) in Stripe 0,
+        // overlapping target [250_000, 250_010) in Stripe 1.
+        let clen = 250_500usize;
+        let refseq = vec![b'A'; clen];
+        let mut buf = LongReadBuf::default();
+        let rd_start = 249_800u32;
+        // 4 reads carrying 20 bp deletion at anchor 249_990 (191M 20D 189M -> ref span 400, seq len 380)
+        for i in 0..4 {
+            push_synthetic_read(
+                &mut buf,
+                format!("del_{i}").as_bytes(),
+                rd_start,
+                &[b'A'; 380],
+                &[60u8; 380],
+                &[191 << 4, (20 << 4) | 2, 189 << 4],
+                60,
+                0,
+                0,
+                1,
+            );
+        }
+        // 4 REF reads spanning [249_800, 250_200)
+        for i in 0..4 {
+            push_synthetic_read(
+                &mut buf,
+                format!("ref_{i}").as_bytes(),
+                rd_start,
+                &[b'A'; 400],
+                &[60u8; 400],
+                &[400 << 4],
+                60,
+                0,
+                0,
+                2,
+            );
+        }
+        finalize_long_read_buf(&mut buf);
+
+        let targets = [(250_000u32, 250_010u32)];
+        let (sites, _, _, _) =
+            discover_longread_candidates(&buf, &refseq, Some(&targets), false, false);
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].pos, 249_990);
+        assert_eq!(sites[0].end_pos, 250_011);
+        assert_eq!(sites[0].alts[0].kind, 2);
+        assert_eq!(sites[0].alts[0].indel_len, -20);
+    }
+
+    #[test]
+    fn targeted_gvcf_emits_only_in_target_blocks_for_covered_and_zero_cov_spans() {
+        let refseq = vec![b'C'; 5000];
+        let mut buf = LongReadBuf::default();
+        // Reads cover [500, 1500), leaving [2000, 2100) at zero coverage
+        for i in 0..6 {
+            push_synthetic_read(
+                &mut buf,
+                format!("r_{i}").as_bytes(),
+                500,
+                &vec![b'C'; 1000],
+                &vec![60u8; 1000],
+                &[1000 << 4],
+                60,
+                0,
+                0,
+                1,
+            );
+        }
+        finalize_long_read_buf(&mut buf);
+
+        let targets = [(1000u32, 1100u32), (2000u32, 2100u32)];
+        let (sites, _, _, gvcf_counts) =
+            discover_longread_candidates(&buf, &refseq, Some(&targets), false, true);
+        assert!(sites.is_empty());
+
+        let mut out = String::new();
+        write_gvcf_contig("chr20", &refseq, &gvcf_counts, &[], &mut |chunk| {
+            out.push_str(chunk);
+            Ok(())
+        })
+        .unwrap();
+
+        let mut covered_bases = 0u32;
+        let mut saw_t1 = false;
+        let mut saw_t2 = false;
+        for line in out.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let pos1: u32 = fields[1].parse().unwrap();
+            let end1: u32 = fields[7].strip_prefix("END=").unwrap().parse().unwrap();
+            let start0 = pos1 - 1;
+            let end0 = end1;
+            let in_t1 = start0 >= 1000 && end0 <= 1100;
+            let in_t2 = start0 >= 2000 && end0 <= 2100;
+            assert!(
+                in_t1 || in_t2,
+                "off-target gVCF block emitted: [{start0}, {end0}) in line: {line}"
+            );
+            if in_t1 {
+                saw_t1 = true;
+            }
+            if in_t2 {
+                saw_t2 = true;
+            }
+            covered_bases += end0 - start0;
+        }
+        assert!(saw_t1 && saw_t2);
+        assert_eq!(covered_bases, 200);
+    }
+
+    #[test]
+    fn gpu_probability_validation_rejects_out_of_range_bad_sum_and_non_finite() {
+        assert!(validate_gpu_probs(&[0.999, 0.001, 0.0], "test").is_ok());
+        assert!(validate_gpu_probs(&[0.3333, 0.3333, 0.3334, 0.0, 1.0, 0.0], "test").is_ok());
+        // Out of range even though sum == 1.0
+        assert_eq!(
+            validate_gpu_probs(&[1.2, -0.2, 0.0], "test").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Row sum far from 1.0 even though each element in [0, 1]
+        assert_eq!(
+            validate_gpu_probs(&[0.9999, 0.9999, 0.0], "test").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Non-finite
+        assert_eq!(
+            validate_gpu_probs(&[f32::NAN, 0.5, 0.5], "test").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            validate_gpu_probs(&[f32::INFINITY, 0.0, 0.0], "test").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Non-multiple of 3
+        assert_eq!(
+            validate_gpu_probs(&[0.5, 0.5], "test").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn output_input_collision_rejects_direct_hardlink_and_symlink_overwrites() {
+        let dir = std::env::temp_dir().join(format!("bmb_lr_collide_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bam = dir.join("in.bam");
+        let ref_fa = dir.join("ref.fa");
+        let hardlink = dir.join("hardlink.vcf.gz");
+        let symlink = dir.join("symlink.vcf.gz");
+        fs::write(&bam, b"bam").unwrap();
+        fs::write(&ref_fa, b">chr1\nACGT\n").unwrap();
+        fs::hard_link(&bam, &hardlink).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&bam, &symlink).unwrap();
+
+        let mk_cfg = |out: PathBuf| LongReadConfig {
+            bam: bam.clone(),
+            ref_fasta: ref_fa.clone(),
+            out_vcf: out,
+            out_gvcf: None,
+            targets: None,
+            preset: LongReadPreset::Pacbio,
+            model_dir: None,
+            sample: Some("HG002".to_owned()),
+            threads: 4,
+            batch_size: 64,
+            no_small_model: false,
+            only_pass: false,
+        };
+
+        assert_eq!(
+            validate_longread_config(&mk_cfg(bam.clone())).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            validate_longread_config(&mk_cfg(hardlink)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            validate_longread_config(&mk_cfg(symlink)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(validate_longread_config(&mk_cfg(dir.join("safe.vcf.gz"))).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_header_validation_rejects_multisample_and_invalid_inferred_names() {
+        let mk_hdr = |text: &[u8]| Header {
+            text: text.to_vec(),
+            refs: Vec::new(),
+        };
+        // Two @RG lines with same SM -> OK
+        let same_sm = mk_hdr(b"@RG\tID:1\tSM:HG002\n@RG\tID:2\tSM:HG002\n");
+        assert_eq!(infer_sample_name_from_header(&same_sm).unwrap(), "HG002");
+
+        // No @RG -> fallback "SAMPLE"
+        assert_eq!(infer_sample_name_from_header(&mk_hdr(b"@HD\tVN:1.6\n")).unwrap(), "SAMPLE");
+
+        // Multi-sample BAM -> InvalidInput
+        let multi = mk_hdr(b"@RG\tID:1\tSM:HG002\n@RG\tID:2\tSM:HG003\n");
+        let err = infer_sample_name_from_header(&multi).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("multi-sample"));
+
+        // Invalid whitespace / control char in inferred SM -> InvalidInput
+        let bad_space = mk_hdr(b"@RG\tID:1\tSM:HG 002\n");
+        assert_eq!(
+            infer_sample_name_from_header(&bad_space).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let bad_ctrl = mk_hdr(b"@RG\tID:1\tSM:HG\x07002\n");
+        assert_eq!(
+            infer_sample_name_from_header(&bad_ctrl).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn low_bq_at_site_checks_insertion_following_high_bq_match_anchor() {
+        // 50M 1I 50M starting at pos 100 -> anchor at pos 149 (match idx 49), insertion at qual[50]
+        let cig = [50u32 << 4, (1u32 << 4) | 1, 50u32 << 4];
+        let mut quals = vec![40u8; 101];
+        quals[50] = 5; // Q40 at match anchor (idx 49), Q5 at inserted base (idx 50)
+        assert!(lr_low_bq_at_site(100, &quals, &cig, 149));
+
+        quals[50] = 40;
+        assert!(!lr_low_bq_at_site(100, &quals, &cig, 149));
     }
 }

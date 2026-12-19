@@ -42,7 +42,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -554,6 +554,7 @@ pub struct DeepSomaticConfig {
     pub tumor_bam: PathBuf,
     pub normal_bam: Option<PathBuf>,
     pub population_vcf: Option<PathBuf>,
+    pub pon_filter: Option<PathBuf>,
     pub ref_fasta: PathBuf,
     pub out_vcf: PathBuf,
     pub targets: Option<PathBuf>,
@@ -572,6 +573,7 @@ pub struct DeepSomaticReport {
     pub total_examples: usize,
     pub total_sm_resolved: usize,
     pub somatic_pass: usize,
+    pub pon_filtered: usize,
     pub somatic_lowqual: usize,
     pub germline: usize,
     pub ref_calls: usize,
@@ -1538,13 +1540,17 @@ fn has_tbi_index(path: &Path) -> bool {
 }
 
 fn file_is_gzip(path: &Path) -> io::Result<bool> {
+    file_is_gzip_labeled(path, "population VCF")
+}
+
+fn file_is_gzip_labeled(path: &Path, label: &str) -> io::Result<bool> {
     let mut f = File::open(path)?;
     let mut magic = [0u8; 2];
     let n = f.read(&mut magic)?;
     if n == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("population VCF {} is empty", path.display()),
+            format!("{label} {} is empty", path.display()),
         ));
     }
     Ok(n == 2 && magic == [0x1f, 0x8b])
@@ -1662,11 +1668,11 @@ fn parse_vcf_contig_header(line: &[u8]) -> io::Result<Option<(String, Option<u64
     Ok(id.map(|name| (name, len)))
 }
 
-/// Validate that a population/PON VCF file is readable, non-empty, declares
-/// `##INFO=<ID=AF,...>`, and contains a valid 8-column `#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO`
-/// header line; also extracts all `##contig=<ID=...,length=...>` declarations.
-fn parse_population_vcf_header(path: &Path) -> io::Result<PonVcfHeader> {
-    let is_gz = file_is_gzip(path)?;
+/// Validate that a VCF file is readable, non-empty, contains a valid 8-column
+/// `#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO` header line, optionally declares
+/// `##INFO=<ID=AF,...>`, and extract all `##contig=<ID=...,length=...>` declarations.
+fn parse_vcf_header_labeled(path: &Path, label: &str, require_af: bool) -> io::Result<PonVcfHeader> {
+    let is_gz = file_is_gzip_labeled(path, label)?;
     let mut reader: Box<dyn BufRead> = if is_gz {
         Box::new(BufReader::new(GzReader::open(path)?))
     } else {
@@ -1708,16 +1714,16 @@ fn parse_population_vcf_header(path: &Path) -> io::Result<PonVcfHeader> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "population VCF {} is missing a valid '#CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO' header line",
+                "{label} {} is missing a valid '#CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO' header line",
                 path.display()
             ),
         ));
     }
-    if !hdr.has_af_info {
+    if require_af && !hdr.has_af_info {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "population VCF {} header does not declare '##INFO=<ID=AF,...>' (required for Channel 8 allele_frequency)",
+                "{label} {} header does not declare '##INFO=<ID=AF,...>' (required for Channel 8 allele_frequency)",
                 path.display()
             ),
         ));
@@ -1725,11 +1731,26 @@ fn parse_population_vcf_header(path: &Path) -> io::Result<PonVcfHeader> {
     Ok(hdr)
 }
 
-/// Validate declared PON `##contig` lengths against the reference FASTA and ensure
-/// the PON contig dictionary (tabix sequence names when indexed, or header `##contig`
+/// Validate that a population/PON VCF file is readable, non-empty, declares
+/// `##INFO=<ID=AF,...>`, and contains a valid 8-column `#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO`
+/// header line; also extracts all `##contig=<ID=...,length=...>` declarations.
+fn parse_population_vcf_header(path: &Path) -> io::Result<PonVcfHeader> {
+    parse_vcf_header_labeled(path, "population VCF", true)
+}
+
+/// Validate that a post-calling PON filter VCF file is readable, non-empty, and
+/// contains a valid 8-column `#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO` header
+/// (does NOT require `##INFO=<ID=AF,...>`).
+fn parse_pon_filter_vcf_header(path: &Path) -> io::Result<PonVcfHeader> {
+    parse_vcf_header_labeled(path, "PON filter VCF", false)
+}
+
+/// Validate declared VCF `##contig` lengths against the reference FASTA and ensure
+/// the VCF contig dictionary (tabix sequence names when indexed, or header `##contig`
 /// declarations when unindexed) overlaps at least one active contig.
-fn validate_pon_header_against_contigs(
+fn validate_vcf_header_against_contigs(
     path: &Path,
+    label: &str,
     pon_hdr: &PonVcfHeader,
     fasta_contigs: &[(&str, u64)],
     active_contigs: &[(usize, String, u32)],
@@ -1743,7 +1764,7 @@ fn validate_pon_header_against_contigs(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "population VCF {} contig '{name}' length ({pon_len}) mismatches reference FASTA ({fasta_len}); check genome build (e.g. GRCh37 vs GRCh38)",
+                    "{label} {} contig '{name}' length ({pon_len}) mismatches reference FASTA ({fasta_len}); check genome build (e.g. GRCh37 vs GRCh38)",
                     path.display()
                 ),
             ));
@@ -1759,7 +1780,7 @@ fn validate_pon_header_against_contigs(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "population VCF {} tabix index shares no contigs with active contigs (e.g. '{}'); check contig naming (e.g. 'chr1' vs '1')",
+                    "{label} {} tabix index shares no contigs with active contigs (e.g. '{}'); check contig naming (e.g. 'chr1' vs '1')",
                     path.display(),
                     active_contigs.first().map_or("", |(_, n, _)| n.as_str())
                 ),
@@ -1774,7 +1795,7 @@ fn validate_pon_header_against_contigs(
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "population VCF {} declared ##contig headers share no contigs with active contigs (e.g. '{}'); check contig naming (e.g. 'chr1' vs '1')",
+                    "{label} {} declared ##contig headers share no contigs with active contigs (e.g. '{}'); check contig naming (e.g. 'chr1' vs '1')",
                     path.display(),
                     active_contigs.first().map_or("", |(_, n, _)| n.as_str())
                 ),
@@ -1782,6 +1803,23 @@ fn validate_pon_header_against_contigs(
         }
     }
     Ok(())
+}
+
+fn validate_pon_header_against_contigs(
+    path: &Path,
+    pon_hdr: &PonVcfHeader,
+    fasta_contigs: &[(&str, u64)],
+    active_contigs: &[(usize, String, u32)],
+    tbi_contigs: Option<&[Vec<u8>]>,
+) -> io::Result<()> {
+    validate_vcf_header_against_contigs(
+        path,
+        "population VCF",
+        pon_hdr,
+        fasta_contigs,
+        active_contigs,
+        tbi_contigs,
+    )
 }
 
 /// Load all PON/population VCF records for a single contig via a `.tbi` tabix index.
@@ -1900,6 +1938,365 @@ pub fn load_all_contigs_pon_unindexed(
         out.insert(name, idx);
     }
     Ok(out)
+}
+
+// ---------------- Post-calling Panel of Normals (PON) filter ----------------
+//
+// Matches DeepSomatic 1.10.0 `postprocess_variants.py::add_pon_filter` +
+// `should_filter` + `variant_utils.variant_key(variant, sort_alleles=True)`:
+// inspect ONLY `FILTER=PASS` calls, match exact `(chrom, pos1, REF, sorted(ALT))`,
+// and rewrite matching calls' `FILTER` from `"PASS"` to `"PON"`.
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PonFilterKey {
+    pos1: u64,
+    ref_allele: Vec<u8>,
+    sorted_alts: Vec<Vec<u8>>,
+}
+
+fn pon_filter_key_from_alleles(
+    pos1: u64,
+    ref_allele: &[u8],
+    alt_alleles: &[Vec<u8>],
+) -> PonFilterKey {
+    let mut sorted_alts = alt_alleles.to_vec();
+    sorted_alts.sort();
+    PonFilterKey {
+        pos1,
+        ref_allele: ref_allele.to_vec(),
+        sorted_alts,
+    }
+}
+
+struct PonFilterRecord<'a> {
+    chrom: &'a [u8],
+    pos1: u64,
+    ref_allele: &'a [u8],
+    alt_raw: &'a [u8],
+}
+
+/// Validate one PON filter VCF data line without heap allocations and return
+/// its borrowed `(chrom, pos1, ref_allele, alt_raw)`.
+fn validate_pon_filter_record(line: &[u8]) -> io::Result<PonFilterRecord<'_>> {
+    let rec = parse_vcf_line(line)?;
+    if rec.chrom.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PON filter VCF record has empty CHROM",
+        ));
+    }
+    if rec.pos == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PON filter VCF record has invalid 1-based POS=0",
+        ));
+    }
+    if rec.ref_allele.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "PON filter VCF record {}:{} has empty REF allele",
+                String::from_utf8_lossy(rec.chrom),
+                rec.pos
+            ),
+        ));
+    }
+    if rec.alt.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "PON filter VCF record {}:{} has empty ALT field",
+                String::from_utf8_lossy(rec.chrom),
+                rec.pos
+            ),
+        ));
+    }
+    if rec.alt != b"." && rec.alt.split(|&b| b == b',').any(|tok| tok.is_empty()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "PON filter VCF record {}:{} has empty ALT allele",
+                String::from_utf8_lossy(rec.chrom),
+                rec.pos
+            ),
+        ));
+    }
+    Ok(PonFilterRecord {
+        chrom: rec.chrom,
+        pos1: rec.pos,
+        ref_allele: rec.ref_allele,
+        alt_raw: rec.alt,
+    })
+}
+
+fn pon_filter_key_from_raw(pos1: u64, ref_allele: &[u8], alt_raw: &[u8]) -> Option<PonFilterKey> {
+    if ref_allele == b"." || alt_raw == b"." {
+        return None;
+    }
+    let mut sorted_alts: Vec<Vec<u8>> = alt_raw.split(|&b| b == b',').map(<[u8]>::to_vec).collect();
+    sorted_alts.sort();
+    Some(PonFilterKey {
+        pos1,
+        ref_allele: ref_allele.to_vec(),
+        sorted_alts,
+    })
+}
+
+/// Apply post-calling PON filtering on a single contig using an indexed `.vcf.gz` + `.tbi`.
+/// Only `FILTER == "PASS"` calls are queried and potentially rewritten to `"PON"`.
+fn apply_pon_filter_contig_indexed(
+    tabix: &Tabix,
+    contig: &str,
+    positions0: &[u32],
+    calls: &mut [SomaticSiteCall],
+) -> io::Result<usize> {
+    debug_assert_eq!(positions0.len(), calls.len());
+    let mut pass_positions: Vec<u64> = Vec::new();
+    let mut pass_keys: HashSet<PonFilterKey> = HashSet::new();
+    for (&pos0, call) in positions0.iter().zip(calls.iter()) {
+        if call.filter == "PASS" {
+            let pos1 = u64::from(pos0) + 1;
+            pass_positions.push(pos1);
+            pass_keys.insert(pon_filter_key_from_alleles(
+                pos1,
+                &call.ref_allele,
+                &call.alt_alleles,
+            ));
+        }
+    }
+    if pass_positions.is_empty() {
+        return Ok(0);
+    }
+    pass_positions.sort_unstable();
+    pass_positions.dedup();
+
+    let mut matched: HashSet<PonFilterKey> = HashSet::new();
+    tabix.for_each_line_at_sorted_positions(contig.as_bytes(), &pass_positions, |line| {
+        let rec = validate_pon_filter_record(line)?;
+        if let Some(key) = pon_filter_key_from_raw(rec.pos1, rec.ref_allele, rec.alt_raw)
+            && pass_keys.contains(&key)
+        {
+            matched.insert(key);
+        }
+        Ok(())
+    })?;
+    Ok(apply_pon_filter_matches_to_calls(
+        positions0, calls, &matched,
+    ))
+}
+
+fn apply_pon_filter_matches_to_calls(
+    positions0: &[u32],
+    calls: &mut [SomaticSiteCall],
+    matched: &HashSet<PonFilterKey>,
+) -> usize {
+    if matched.is_empty() {
+        return 0;
+    }
+    let mut filtered = 0usize;
+    for (&pos0, call) in positions0.iter().zip(calls.iter_mut()) {
+        if call.filter == "PASS" {
+            let key = pon_filter_key_from_alleles(
+                u64::from(pos0) + 1,
+                &call.ref_allele,
+                &call.alt_alleles,
+            );
+            if matched.contains(&key) {
+                call.filter = "PON";
+                filtered += 1;
+            }
+        }
+    }
+    filtered
+}
+
+/// Stream an unindexed PON filter VCF (plain `.vcf` or `.vcf.gz` without `.tbi`) once,
+/// validating header, contig overlap, and every data line, while retaining O(PASS calls)
+/// memory by only constructing keys at positions present in `wanted_keys`.
+fn match_pon_filter_unindexed(
+    path: &Path,
+    active_contigs: &[(usize, String, u32)],
+    wanted_keys: &HashMap<String, HashSet<PonFilterKey>>,
+) -> io::Result<HashMap<String, HashSet<PonFilterKey>>> {
+    let is_gz = file_is_gzip_labeled(path, "PON filter VCF")?;
+    let mut reader: Box<dyn BufRead> = if is_gz {
+        Box::new(BufReader::new(GzReader::open(path)?))
+    } else {
+        Box::new(BufReader::new(File::open(path)?))
+    };
+
+    let active_set: HashSet<&[u8]> = active_contigs
+        .iter()
+        .map(|(_, name, _)| name.as_bytes())
+        .collect();
+    let mut wanted_pos_by_chrom: HashMap<&[u8], (&str, HashSet<u64>)> =
+        HashMap::with_capacity(wanted_keys.len());
+    for (chrom, keys) in wanted_keys {
+        if !keys.is_empty() {
+            let mut pos_set = HashSet::with_capacity(keys.len());
+            for k in keys {
+                pos_set.insert(k.pos1);
+            }
+            wanted_pos_by_chrom.insert(chrom.as_bytes(), (chrom.as_str(), pos_set));
+        }
+    }
+
+    let mut matched: HashMap<String, HashSet<PonFilterKey>> = HashMap::new();
+    let mut line = Vec::with_capacity(256);
+    let mut saw_chrom_hdr = false;
+    let mut pon_hdr = PonVcfHeader::default();
+    let mut saw_any_record = false;
+    let mut saw_active_record = false;
+
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed[0] == b'#' {
+            if trimmed.starts_with(b"##") {
+                if let Some((cid, clen)) = parse_vcf_contig_header(trimmed)? {
+                    pon_hdr.declared_contigs.insert(cid, clen);
+                }
+            } else if trimmed.starts_with(b"#CHROM") && is_valid_vcf_chrom_header(trimmed) {
+                saw_chrom_hdr = true;
+            }
+            continue;
+        }
+        let rec = validate_pon_filter_record(trimmed)?;
+        saw_any_record = true;
+        if active_set.contains(rec.chrom) {
+            saw_active_record = true;
+        }
+        if let Some(&(chrom_str, ref pos_set)) = wanted_pos_by_chrom.get(rec.chrom)
+            && pos_set.contains(&rec.pos1)
+            && let Some(key) = pon_filter_key_from_raw(rec.pos1, rec.ref_allele, rec.alt_raw)
+            && wanted_keys
+                .get(chrom_str)
+                .is_some_and(|ks| ks.contains(&key))
+        {
+            matched.entry(chrom_str.to_owned()).or_default().insert(key);
+        }
+    }
+
+    if !saw_chrom_hdr {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "PON filter VCF {} is missing a valid '#CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO' header line",
+                path.display()
+            ),
+        ));
+    }
+    let declared_overlaps = pon_hdr
+        .declared_contigs
+        .keys()
+        .any(|n| active_set.contains(n.as_bytes()));
+    if (!pon_hdr.declared_contigs.is_empty() && !declared_overlaps)
+        || (pon_hdr.declared_contigs.is_empty() && (!saw_any_record || !saw_active_record))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "PON filter VCF {} shares no contigs with active contigs (e.g. '{}'); check contig naming (e.g. 'chr1' vs '1')",
+                path.display(),
+                active_contigs.first().map_or("", |(_, n, _)| n.as_str())
+            ),
+        ));
+    }
+    Ok(matched)
+}
+
+/// Stream staged pre-PON VCF body records, rewriting matching `FILTER=PASS`
+/// records to `FILTER=PON` (or dropping them when `only_pass` is true).
+/// Returns the total number of `PASS` records rewritten to `PON`.
+fn rewrite_pre_pon_vcf_stream<R: BufRead, F: FnMut(&[u8]) -> io::Result<()>>(
+    mut reader: R,
+    mut emit: F,
+    matched: &HashMap<String, HashSet<PonFilterKey>>,
+    only_pass: bool,
+) -> io::Result<usize> {
+    let mut line = Vec::with_capacity(512);
+    let mut out_buf = Vec::with_capacity(4 << 20);
+    let mut pon_filtered = 0usize;
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        let body = line.strip_suffix(b"\n").unwrap_or(&line);
+        let body = body.strip_suffix(b"\r").unwrap_or(body);
+        if body.is_empty() {
+            continue;
+        }
+        // Locate column 6 (FILTER) byte range in `body`.
+        let mut tab_idx = [0usize; 7];
+        let mut found = 0usize;
+        for (i, &b) in body.iter().enumerate() {
+            if b == b'\t' {
+                tab_idx[found] = i;
+                found += 1;
+                if found == 7 {
+                    break;
+                }
+            }
+        }
+        if found == 7 {
+            let filter_start = tab_idx[5] + 1;
+            let filter_end = tab_idx[6];
+            if &body[filter_start..filter_end] == b"PASS" {
+                let chrom = std::str::from_utf8(&body[..tab_idx[0]]).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 CHROM in staged VCF")
+                })?;
+                if let Some(chrom_matched) = matched.get(chrom) {
+                    let pos1: u64 = std::str::from_utf8(&body[tab_idx[0] + 1..tab_idx[1]])
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid POS in staged VCF",
+                            )
+                        })?;
+                    let ref_allele = &body[tab_idx[2] + 1..tab_idx[3]];
+                    let alt_raw = &body[tab_idx[3] + 1..tab_idx[4]];
+                    if let Some(key) = pon_filter_key_from_raw(pos1, ref_allele, alt_raw)
+                        && chrom_matched.contains(&key)
+                    {
+                        pon_filtered += 1;
+                        if !only_pass {
+                            out_buf.extend_from_slice(&body[..filter_start]);
+                            out_buf.extend_from_slice(b"PON");
+                            out_buf.extend_from_slice(&body[filter_end..]);
+                            out_buf.push(b'\n');
+                        }
+                        if out_buf.len() >= 4 << 20 {
+                            emit(&out_buf)?;
+                            out_buf.clear();
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        out_buf.extend_from_slice(body);
+        out_buf.push(b'\n');
+        if out_buf.len() >= 4 << 20 {
+            emit(&out_buf)?;
+            out_buf.clear();
+        }
+    }
+    if !out_buf.is_empty() {
+        emit(&out_buf)?;
+    }
+    Ok(pon_filtered)
 }
 
 // ---------------- Joint tumor + normal & tumor-only local realignment ----------------
@@ -3930,6 +4327,7 @@ fn format_somatic_vcf_header(
     contigs: &[(&str, u64)],
     sample_name: &str,
     include_normal_fields: bool,
+    include_pon_filter: bool,
 ) -> String {
     let mut hdr = String::with_capacity(4096);
     hdr.push_str("##fileformat=VCFv4.2\n");
@@ -3949,6 +4347,9 @@ fn format_somatic_vcf_header(
     hdr.push_str(
         "##FILTER=<ID=NoCall,Description=\"Site has depth=0 or low reference genotype quality resulting in no call.\">\n",
     );
+    if include_pon_filter {
+        hdr.push_str("##FILTER=<ID=PON,Description=\"Filtered by Panel of Normals (PON)\">\n");
+    }
     for &(name, len) in contigs {
         hdr.push_str(&format!("##contig=<ID={name},length={len}>\n"));
     }
@@ -4296,6 +4697,13 @@ pub fn validate_deepsomatic_config(cfg: &DeepSomaticConfig) -> io::Result<()> {
             PathBuf::from(format!("{}.tbi", pop_vcf.display())),
         ));
     }
+    if let Some(pf_vcf) = &cfg.pon_filter {
+        protected_inputs.push(("--pon-filter", pf_vcf.clone()));
+        protected_inputs.push((
+            "PON filter VCF .tbi",
+            PathBuf::from(format!("{}.tbi", pf_vcf.display())),
+        ));
+    }
     if let Some(t) = &cfg.targets {
         protected_inputs.push(("--targets", t.clone()));
     }
@@ -4593,6 +5001,26 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
         None
     };
 
+    let pon_filter_tabix: Option<Tabix> = if let Some(pf_path) = &cfg.pon_filter {
+        let pf_hdr = parse_pon_filter_vcf_header(pf_path)?;
+        let tbx = if has_tbi_index(pf_path) {
+            Some(Tabix::open(pf_path)?)
+        } else {
+            None
+        };
+        validate_vcf_header_against_contigs(
+            pf_path,
+            "PON filter VCF",
+            &pf_hdr,
+            &fasta_summary,
+            &active_contigs,
+            tbx.as_ref().map(Tabix::contig_names),
+        )?;
+        tbx
+    } else {
+        None
+    };
+
     // 4. Single-pass SHA-256 verification + snapshot of model bytes in local
     //    temp dir (falling back to output dir only when temp dir is unusable,
     //    never retrying on digest mismatch or missing model files).
@@ -4711,6 +5139,7 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
             &fasta_summary,
             &sample_name,
             include_normal_fields,
+            cfg.pon_filter.is_some(),
         );
         vcf.write_all(hdr.as_bytes())?;
     }
@@ -4772,11 +5201,24 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
     let mut total_examples = 0usize;
     let mut total_sm_resolved = 0usize;
     let mut somatic_pass = 0usize;
+    let mut pon_filtered = 0usize;
     let mut somatic_lowqual = 0usize;
     let mut germline = 0usize;
     let mut ref_calls = 0usize;
     let mut no_calls = 0usize;
     let mut inference_wall_s = 0.0f64;
+    let mut pon_wall_s = 0.0f64;
+
+    let deferred_unidx_pon =
+        cfg.pon_filter.is_some() && pon_filter_tabix.is_none() && active_contigs.len() > 1;
+    let pre_pon_path = _stage_dir.dir.join("pre_pon.vcf");
+    let mut pre_pon_writer: Option<BufWriter<File>> = if deferred_unidx_pon {
+        Some(BufWriter::with_capacity(4 << 20, File::create(&pre_pon_path)?))
+    } else {
+        None
+    };
+    let mut unidx_wanted_keys: HashMap<String, HashSet<PonFilterKey>> = HashMap::new();
+    let mut unidx_pon_streamed = false;
 
     let fasta_ref = &fasta;
     let targets_ref = targets_map.as_ref();
@@ -5173,41 +5615,139 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
 
             let mut out_buf = String::with_capacity(4 << 20);
             let mut c_pass = 0usize;
+            let mut c_pon = 0usize;
             let mut c_germ = 0usize;
-            for (si, st) in pc.sites.iter().enumerate() {
-                let site_exs = &pc.examples[st.ex_start..st.ex_start + st.ex_count];
-                let call =
-                    postprocess_somatic_site(st, &pc.normals[si], site_exs, DS_QUAL_FILTER);
-                match call.filter {
-                    "PASS" => {
-                        somatic_pass += 1;
-                        c_pass += 1;
-                    }
-                    "LowQual" => somatic_lowqual += 1,
-                    "GERMLINE" => {
-                        germline += 1;
-                        c_germ += 1;
-                    }
-                    "RefCall" => ref_calls += 1,
-                    _ => no_calls += 1,
+            let mut c_pon_s = 0.0f64;
+
+            if let Some(pf_path) = cfg.pon_filter.as_deref()
+                && !deferred_unidx_pon
+            {
+                let mut positions0 = Vec::with_capacity(pc.sites.len());
+                let mut calls = Vec::with_capacity(pc.sites.len());
+                for (si, st) in pc.sites.iter().enumerate() {
+                    let site_exs = &pc.examples[st.ex_start..st.ex_start + st.ex_count];
+                    positions0.push(st.pos);
+                    calls.push(postprocess_somatic_site(
+                        st,
+                        &pc.normals[si],
+                        site_exs,
+                        DS_QUAL_FILTER,
+                    ));
                 }
-                if cfg.only_pass && call.filter != "PASS" {
-                    continue;
+                let t_pon = Instant::now();
+                if let Some(tbx) = pon_filter_tabix.as_ref() {
+                    c_pon = apply_pon_filter_contig_indexed(tbx, &pc.name, &positions0, &mut calls)?;
+                } else {
+                    let mut wanted: HashMap<String, HashSet<PonFilterKey>> = HashMap::new();
+                    let entry = wanted.entry(pc.name.clone()).or_default();
+                    for (&pos0, call) in positions0.iter().zip(calls.iter()) {
+                        if call.filter == "PASS" {
+                            entry.insert(pon_filter_key_from_alleles(
+                                u64::from(pos0) + 1,
+                                &call.ref_allele,
+                                &call.alt_alleles,
+                            ));
+                        }
+                    }
+                    let matched = match_pon_filter_unindexed(pf_path, active_ref, &wanted)?;
+                    unidx_pon_streamed = true;
+                    if let Some(contig_matched) = matched.get(&pc.name) {
+                        c_pon = apply_pon_filter_matches_to_calls(
+                            &positions0,
+                            &mut calls,
+                            contig_matched,
+                        );
+                    }
                 }
-                write_somatic_vcf_record(
-                    &mut out_buf,
-                    &pc.name,
-                    st.pos,
-                    &call,
-                    include_normal_fields,
-                );
-                if out_buf.len() >= 4 << 20 {
+                c_pon_s = t_pon.elapsed().as_secs_f64();
+                pon_wall_s += c_pon_s;
+                for (pos0, call) in positions0.into_iter().zip(calls) {
+                    match call.filter {
+                        "PASS" => {
+                            somatic_pass += 1;
+                            c_pass += 1;
+                        }
+                        "PON" => pon_filtered += 1,
+                        "LowQual" => somatic_lowqual += 1,
+                        "GERMLINE" => {
+                            germline += 1;
+                            c_germ += 1;
+                        }
+                        "RefCall" => ref_calls += 1,
+                        _ => no_calls += 1,
+                    }
+                    if cfg.only_pass && call.filter != "PASS" {
+                        continue;
+                    }
+                    write_somatic_vcf_record(
+                        &mut out_buf,
+                        &pc.name,
+                        pos0,
+                        &call,
+                        include_normal_fields,
+                    );
+                    if out_buf.len() >= 4 << 20 {
+                        vcf.write_all(out_buf.as_bytes())?;
+                        out_buf.clear();
+                    }
+                }
+                if !out_buf.is_empty() {
                     vcf.write_all(out_buf.as_bytes())?;
-                    out_buf.clear();
                 }
-            }
-            if !out_buf.is_empty() {
-                vcf.write_all(out_buf.as_bytes())?;
+            } else {
+                for (si, st) in pc.sites.iter().enumerate() {
+                    let site_exs = &pc.examples[st.ex_start..st.ex_start + st.ex_count];
+                    let call =
+                        postprocess_somatic_site(st, &pc.normals[si], site_exs, DS_QUAL_FILTER);
+                    match call.filter {
+                        "PASS" => {
+                            somatic_pass += 1;
+                            c_pass += 1;
+                            if deferred_unidx_pon {
+                                unidx_wanted_keys
+                                    .entry(pc.name.clone())
+                                    .or_default()
+                                    .insert(pon_filter_key_from_alleles(
+                                        u64::from(st.pos) + 1,
+                                        &call.ref_allele,
+                                        &call.alt_alleles,
+                                    ));
+                            }
+                        }
+                        "LowQual" => somatic_lowqual += 1,
+                        "GERMLINE" => {
+                            germline += 1;
+                            c_germ += 1;
+                        }
+                        "RefCall" => ref_calls += 1,
+                        _ => no_calls += 1,
+                    }
+                    if cfg.only_pass && call.filter != "PASS" {
+                        continue;
+                    }
+                    write_somatic_vcf_record(
+                        &mut out_buf,
+                        &pc.name,
+                        st.pos,
+                        &call,
+                        include_normal_fields,
+                    );
+                    if out_buf.len() >= 4 << 20 {
+                        if let Some(pw) = pre_pon_writer.as_mut() {
+                            pw.write_all(out_buf.as_bytes())?;
+                        } else {
+                            vcf.write_all(out_buf.as_bytes())?;
+                        }
+                        out_buf.clear();
+                    }
+                }
+                if !out_buf.is_empty() {
+                    if let Some(pw) = pre_pon_writer.as_mut() {
+                        pw.write_all(out_buf.as_bytes())?;
+                    } else {
+                        vcf.write_all(out_buf.as_bytes())?;
+                    }
+                }
             }
 
             let gs = tg0.elapsed().as_secs_f64();
@@ -5216,9 +5756,14 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
             total_sm_resolved += n_sm_resolved;
             inference_wall_s += gs;
             let sm_pct = 100.0 * (n_sm_resolved as f64) / (n_ex.max(1) as f64);
+            let pon_tag = if cfg.pon_filter.is_some() && !deferred_unidx_pon {
+                format!(" PON={c_pon:5} ({c_pon_s:.2}s)")
+            } else {
+                String::new()
+            };
             if is_tumor_only {
                 eprintln!(
-                    "[bmb-ds] [{:>5}] t_reads={:8} pon={:7} | realign={}/{}/{} | sites={:6} ex={:6} | PASS={:5} GERMLINE={:6} | prep={:.1}s call={:.1}s ({:.0} ex/s)",
+                    "[bmb-ds] [{:>5}] t_reads={:8} pon={:7} | realign={}/{}/{} | sites={:6} ex={:6} | PASS={:5}{pon_tag} GERMLINE={:6} | prep={:.1}s call={:.1}s ({:.0} ex/s)",
                     pc.name,
                     pc.tumor_reads.len(),
                     pc.pon_entries,
@@ -5235,7 +5780,7 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
                 );
             } else {
                 eprintln!(
-                    "[bmb-ds] [{:>5}] t_reads={:8} n_reads={:8} | realign={}/{}/{} | sites={:6} ex={:6} sm={:.1}% hard={:6} | PASS={:5} GERMLINE={:6} | prep={:.1}s call={:.1}s ({:.0} ex/s)",
+                    "[bmb-ds] [{:>5}] t_reads={:8} n_reads={:8} | realign={}/{}/{} | sites={:6} ex={:6} sm={:.1}% hard={:6} | PASS={:5}{pon_tag} GERMLINE={:6} | prep={:.1}s call={:.1}s ({:.0} ex/s)",
                     pc.name,
                     pc.tumor_reads.len(),
                     pc.normal_reads.len(),
@@ -5261,6 +5806,32 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
         Ok(())
     })?;
 
+    if let Some(pf_path) = cfg.pon_filter.as_deref()
+        && pon_filter_tabix.is_none()
+    {
+        if let Some(mut pw) = pre_pon_writer.take() {
+            pw.flush()?;
+            drop(pw);
+            let t_pon = Instant::now();
+            let matched = match_pon_filter_unindexed(pf_path, &active_contigs, &unidx_wanted_keys)?;
+            let pre_reader = BufReader::with_capacity(4 << 20, File::open(&pre_pon_path)?);
+            let n_filt =
+                rewrite_pre_pon_vcf_stream(pre_reader, |b| vcf.write_all(b), &matched, cfg.only_pass)?;
+            pon_filtered += n_filt;
+            somatic_pass = somatic_pass.saturating_sub(n_filt);
+            pon_wall_s += t_pon.elapsed().as_secs_f64();
+            let _ = fs::remove_file(&pre_pon_path);
+            eprintln!(
+                "[bmb-ds] PON filter (unindexed): filtered {n_filt} PASS call(s) in {pon_wall_s:.2} s"
+            );
+        } else if !unidx_pon_streamed {
+            // Single-contig run with 0 candidate sites: still stream & validate unindexed PON VCF.
+            let t_pon = Instant::now();
+            let _ = match_pon_filter_unindexed(pf_path, &active_contigs, &HashMap::new())?;
+            pon_wall_s += t_pon.elapsed().as_secs_f64();
+        }
+    }
+
     vcf.finish()?;
     if is_bgzf {
         write_tbi_htsjdk_vcf(&stage_vcf, &stage_tbi)?;
@@ -5272,19 +5843,30 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
 
     let total_wall_s = t0.elapsed().as_secs_f64();
     let total_sm_pct = 100.0 * (total_sm_resolved as f64) / (total_examples.max(1) as f64);
-    eprintln!(
-        "[bmb-ds] COMPLETE ({}, {}): PASS={somatic_pass} LowQual={somatic_lowqual} GERMLINE={germline} RefCall={ref_calls} NoCall={no_calls} ({total_sites} sites, {total_examples} examples, sm={total_sm_resolved} [{total_sm_pct:.1}%]) in {total_wall_s:.2} s (call={inference_wall_s:.2} s, {:.0} ex/s) -> {}",
-        cfg.preset.label(),
-        backend_label,
-        total_examples as f64 / inference_wall_s.max(0.01),
-        cfg.out_vcf.display()
-    );
+    if cfg.pon_filter.is_some() {
+        eprintln!(
+            "[bmb-ds] COMPLETE ({}, {}): PASS={somatic_pass} PON={pon_filtered} LowQual={somatic_lowqual} GERMLINE={germline} RefCall={ref_calls} NoCall={no_calls} ({total_sites} sites, {total_examples} examples, sm={total_sm_resolved} [{total_sm_pct:.1}%], pon={pon_wall_s:.2}s) in {total_wall_s:.2} s (call={inference_wall_s:.2} s, {:.0} ex/s) -> {}",
+            cfg.preset.label(),
+            backend_label,
+            total_examples as f64 / inference_wall_s.max(0.01),
+            cfg.out_vcf.display()
+        );
+    } else {
+        eprintln!(
+            "[bmb-ds] COMPLETE ({}, {}): PASS={somatic_pass} LowQual={somatic_lowqual} GERMLINE={germline} RefCall={ref_calls} NoCall={no_calls} ({total_sites} sites, {total_examples} examples, sm={total_sm_resolved} [{total_sm_pct:.1}%]) in {total_wall_s:.2} s (call={inference_wall_s:.2} s, {:.0} ex/s) -> {}",
+            cfg.preset.label(),
+            backend_label,
+            total_examples as f64 / inference_wall_s.max(0.01),
+            cfg.out_vcf.display()
+        );
+    }
 
     Ok(DeepSomaticReport {
         total_sites,
         total_examples,
         total_sm_resolved,
         somatic_pass,
+        pon_filtered,
         somatic_lowqual,
         germline,
         ref_calls,
@@ -6321,6 +6903,7 @@ mod tests {
             tumor_bam: PathBuf::from("/tmp/sample_t.bam"),
             normal_bam: Some(PathBuf::from("/tmp/sample_n.bam")),
             population_vcf: None,
+            pon_filter: None,
             ref_fasta: PathBuf::from("/tmp/ref.fa"),
             out_vcf: PathBuf::from("/tmp/safe.vcf.gz"),
             targets: None,
@@ -6717,6 +7300,7 @@ mod tests {
             tumor_bam: PathBuf::from("/tmp/t.bam"),
             normal_bam: Some(PathBuf::from("/tmp/n.bam")),
             population_vcf: None,
+            pon_filter: None,
             ref_fasta: PathBuf::from("/tmp/ref.fa"),
             out_vcf: PathBuf::from("/tmp/out.vcf.gz"),
             targets: None,
@@ -6808,6 +7392,7 @@ mod tests {
                 tumor_bam: t_file,
                 normal_bam: Some(n_link),
                 population_vcf: None,
+                pon_filter: None,
                 ref_fasta: PathBuf::from("/tmp/ref.fa"),
                 out_vcf: PathBuf::from("/tmp/out.vcf.gz"),
                 targets: None,
@@ -7347,6 +7932,7 @@ mod tests {
             tumor_bam: PathBuf::from("/tmp/to_tumor.bam"),
             normal_bam: None,
             population_vcf: Some(PathBuf::from("/tmp/pon.vcf.gz")),
+            pon_filter: None,
             ref_fasta: PathBuf::from("/tmp/ref.fa"),
             out_vcf: PathBuf::from("/tmp/to_out.vcf.gz"),
             targets: None,
@@ -7435,11 +8021,13 @@ mod tests {
             &fasta,
             "HCC1395_T",
             false,
+            false,
         );
         assert!(to_hdr.contains("WGS_TUMOR_ONLY"));
         assert!(!to_hdr.contains("##FORMAT=<ID=NDP"));
         assert!(!to_hdr.contains("##FORMAT=<ID=NAD"));
         assert!(!to_hdr.contains("##FORMAT=<ID=NAF"));
+        assert!(!to_hdr.contains("##FILTER=<ID=PON"));
 
         let paired_hdr = format_somatic_vcf_header(
             DeepSomaticPreset::Wgs,
@@ -7447,10 +8035,12 @@ mod tests {
             &fasta,
             "HCC1395_T",
             true,
+            false,
         );
         assert!(paired_hdr.contains("##FORMAT=<ID=NDP"));
         assert!(paired_hdr.contains("##FORMAT=<ID=NAD"));
         assert!(paired_hdr.contains("##FORMAT=<ID=NAF"));
+        assert!(!paired_hdr.contains("##FILTER=<ID=PON"));
 
         let call = SomaticSiteCall {
             ref_allele: b"A".to_vec(),
@@ -7623,5 +8213,429 @@ mod tests {
         );
         assert!(to_indel_7.is_empty());
         assert_eq!(to_indel_8.len(), 1);
+    }
+
+    #[test]
+    fn pon_filter_variant_key_matching_header_only_pass_and_indexed_unindexed_parity() {
+        use std::io::Write as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("bmb_ds_pon_filter_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Notice: valid PON filter VCF does NOT declare ##INFO=<ID=AF,...>.
+        let vcf_text = concat!(
+            "##fileformat=VCFv4.1\n",
+            "##contig=<ID=chr1,length=50000>\n",
+            "##contig=<ID=chr2,length=50000>\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+            "chr1\t100\t.\tA\tG\t.\t.\t.\n",
+            "chr1\t200\t.\tAC\tA\t.\t.\t.\n",
+            "chr1\t300\t.\tT\tC,A\t.\t.\t.\n",
+            "chr1\t400\t.\tG\tT\t.\t.\t.\n",
+            "chr1\t500\t.\tC\tG\t.\t.\t.\n",
+            "chr1\t600\t.\tA\t.\t.\t.\t.\n",
+            "chr1\t20000\t.\tC\tT\t.\t.\t.\n",
+            "chr2\t100\t.\tA\tG\t.\t.\t.\n",
+        );
+
+        let plain_path = dir.join("pon_filter.vcf");
+        fs::write(&plain_path, vcf_text).unwrap();
+
+        let bgzf_unidx_path = dir.join("pon_filter_unidx.vcf.gz");
+        {
+            let mut w = bmb_io::bgzf::BgzfWriter::new(
+                File::create(&bgzf_unidx_path).unwrap(),
+                bmb_io::bgzf::Stored,
+                bmb_io::bgzf::Profile::HTSJDK,
+            );
+            w.write_all(vcf_text.as_bytes()).unwrap();
+            w.finish().unwrap();
+        }
+
+        let bgzf_idx_path = dir.join("pon_filter_idx.vcf.gz");
+        fs::copy(&bgzf_unidx_path, &bgzf_idx_path).unwrap();
+        let tbi_path = dir.join("pon_filter_idx.vcf.gz.tbi");
+        write_tbi_htsjdk_vcf(&bgzf_idx_path, &tbi_path).unwrap();
+
+        // Header validation succeeds WITHOUT INFO/AF (whereas population_vcf rejects it).
+        let pf_hdr = parse_pon_filter_vcf_header(&plain_path).unwrap();
+        assert!(!pf_hdr.has_af_info);
+        assert_eq!(pf_hdr.declared_contigs.get("chr1"), Some(&Some(50000)));
+        assert_eq!(
+            parse_population_vcf_header(&plain_path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // VCF header emits ##FILTER=<ID=PON,...> iff include_pon_filter is true.
+        let fasta = vec![("chr1", 50000u64), ("chr2", 50000u64)];
+        let hdr_without = format_somatic_vcf_header(
+            DeepSomaticPreset::WgsTumorOnly,
+            "Metal-FP16",
+            &fasta,
+            "S1",
+            false,
+            false,
+        );
+        let hdr_with = format_somatic_vcf_header(
+            DeepSomaticPreset::WgsTumorOnly,
+            "Metal-FP16",
+            &fasta,
+            "S1",
+            false,
+            true,
+        );
+        assert!(!hdr_without.contains("##FILTER=<ID=PON,"));
+        assert!(hdr_with.contains(
+            "##FILTER=<ID=PON,Description=\"Filtered by Panel of Normals (PON)\">\n"
+        ));
+
+        let make_call = |ref_a: &[u8], alts: &[&[u8]], filter: &'static str| SomaticSiteCall {
+            ref_allele: ref_a.to_vec(),
+            alt_alleles: alts.iter().map(|a| a.to_vec()).collect(),
+            qual: 30.0,
+            filter,
+            gt: if filter == "PASS" { "1/1" } else { "0/0" },
+            gq: 30,
+            dp: 50,
+            ref_cnt: 25,
+            alt_cnts: vec![25; alts.len()],
+            norm_dp: 0,
+            norm_ref_cnt: 0,
+            norm_alt_cnts: Vec::new(),
+            gprobs: vec![0.001, 0.001, 0.998],
+        };
+
+        // 0-based positions corresponding to 1-based:
+        // 100: PASS biallelic SNP A->G (matches PON) -> PON
+        // 100: PASS SNP A->T (different ALT) -> PASS
+        // 200: PASS deletion AC->A (matches PON) -> PON
+        // 200: PASS deletion ACG->A (different REF) -> PASS
+        // 300: PASS multiallelic T->A,C (matches PON T->C,A via sorted ALT) -> PON
+        // 300: PASS biallelic T->A (subset of PON T->C,A; exact variant_key must NOT match!) -> PASS
+        // 400: GERMLINE G->T (in PON, but non-PASS must stay GERMLINE!) -> GERMLINE
+        // 400: LowQual G->T (in PON, must stay LowQual!) -> LowQual
+        // 400: RefCall G->T (in PON, must stay RefCall!) -> RefCall
+        // 400: NoCall G->T (in PON, must stay NoCall!) -> NoCall
+        // 501: PASS C->G (wrong POS; PON is at 500) -> PASS
+        // 600: PASS A->C (PON has ALT=. at 600; must NOT match) -> PASS
+        // 20000: PASS C->T (matches PON in second 16kb window) -> PON
+        let positions0 = vec![99u32, 99, 199, 199, 299, 299, 399, 399, 399, 399, 500, 599, 19999];
+        let base_calls = vec![
+            make_call(b"A", &[b"G"], "PASS"),
+            make_call(b"A", &[b"T"], "PASS"),
+            make_call(b"AC", &[b"A"], "PASS"),
+            make_call(b"ACG", &[b"A"], "PASS"),
+            make_call(b"T", &[b"A", b"C"], "PASS"),
+            make_call(b"T", &[b"A"], "PASS"),
+            make_call(b"G", &[b"T"], "GERMLINE"),
+            make_call(b"G", &[b"T"], "LowQual"),
+            make_call(b"G", &[b"T"], "RefCall"),
+            make_call(b"G", &[b"T"], "NoCall"),
+            make_call(b"C", &[b"G"], "PASS"),
+            make_call(b"A", &[b"C"], "PASS"),
+            make_call(b"C", &[b"T"], "PASS"),
+        ];
+        let expected_filters = vec![
+            "PON", "PASS", "PON", "PASS", "PON", "PASS", "GERMLINE", "LowQual", "RefCall",
+            "NoCall", "PASS", "PASS", "PON",
+        ];
+
+        // 1. Indexed (.vcf.gz + .tbi)
+        let tbx = Tabix::open(&bgzf_idx_path).unwrap();
+        let mut idx_calls = base_calls.clone();
+        let idx_n =
+            apply_pon_filter_contig_indexed(&tbx, "chr1", &positions0, &mut idx_calls).unwrap();
+        assert_eq!(idx_n, 4);
+        let idx_filters: Vec<&str> = idx_calls.iter().map(|c| c.filter).collect();
+        assert_eq!(idx_filters, expected_filters);
+
+        // 2. Unindexed plain .vcf & unindexed .vcf.gz MUST produce 100% identical results
+        let active = vec![(0usize, "chr1".to_owned(), 50000u32)];
+        let mut wanted: HashMap<String, HashSet<PonFilterKey>> = HashMap::new();
+        for (&pos0, c) in positions0.iter().zip(base_calls.iter()) {
+            if c.filter == "PASS" {
+                wanted
+                    .entry("chr1".to_owned())
+                    .or_default()
+                    .insert(pon_filter_key_from_alleles(
+                        u64::from(pos0) + 1,
+                        &c.ref_allele,
+                        &c.alt_alleles,
+                    ));
+            }
+        }
+        for path in [&plain_path, &bgzf_unidx_path] {
+            let matched = match_pon_filter_unindexed(path, &active, &wanted).unwrap();
+            let mut unidx_calls = base_calls.clone();
+            let unidx_n = apply_pon_filter_matches_to_calls(
+                &positions0,
+                &mut unidx_calls,
+                matched.get("chr1").unwrap(),
+            );
+            assert_eq!(unidx_n, idx_n);
+            let unidx_filters: Vec<&str> = unidx_calls.iter().map(|c| c.filter).collect();
+            assert_eq!(unidx_filters, expected_filters);
+        }
+
+        // 3. Deferred multi-contig stream rewriter + --only-pass behavior
+        let mut staged = String::new();
+        for (&pos0, c) in positions0.iter().zip(base_calls.iter()) {
+            write_somatic_vcf_record(&mut staged, "chr1", pos0, c, false);
+        }
+        let matched = match_pon_filter_unindexed(&plain_path, &active, &wanted).unwrap();
+        let mut rewritten_all = Vec::new();
+        let n_all = rewrite_pre_pon_vcf_stream(
+            staged.as_bytes(),
+            |b| {
+                rewritten_all.extend_from_slice(b);
+                Ok(())
+            },
+            &matched,
+            false,
+        )
+        .unwrap();
+        assert_eq!(n_all, 4);
+        let rewritten_all_str = String::from_utf8(rewritten_all).unwrap();
+        let rewritten_filters: Vec<&str> = rewritten_all_str
+            .lines()
+            .map(|l| l.split('\t').nth(6).unwrap())
+            .collect();
+        assert_eq!(rewritten_filters, expected_filters);
+
+        // With --only-pass: PON-filtered records MUST be dropped, keeping only unflagged PASS calls!
+        let mut staged_pass_only = String::new();
+        for (&pos0, c) in positions0.iter().zip(base_calls.iter()) {
+            if c.filter == "PASS" {
+                write_somatic_vcf_record(&mut staged_pass_only, "chr1", pos0, c, false);
+            }
+        }
+        let mut rewritten_pass = Vec::new();
+        let n_pass_filt = rewrite_pre_pon_vcf_stream(
+            staged_pass_only.as_bytes(),
+            |b| {
+                rewritten_pass.extend_from_slice(b);
+                Ok(())
+            },
+            &matched,
+            true,
+        )
+        .unwrap();
+        assert_eq!(n_pass_filt, 4);
+        let rewritten_pass_str = String::from_utf8(rewritten_pass).unwrap();
+        let kept_lines: Vec<&str> = rewritten_pass_str.lines().collect();
+        assert_eq!(kept_lines.len(), 5); // 9 original PASS - 4 PON = 5 kept PASS
+        for l in &kept_lines {
+            assert_eq!(l.split('\t').nth(6), Some("PASS"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pon_filter_validation_rejects_bad_headers_contigs_malformed_lines_and_collisions() {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bmb_ds_pon_filter_val_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let valid_pon = dir.join("valid_pon.vcf.gz");
+        {
+            let mut w = bmb_io::bgzf::BgzfWriter::new(
+                File::create(&valid_pon).unwrap(),
+                bmb_io::bgzf::Stored,
+                bmb_io::bgzf::Profile::HTSJDK,
+            );
+            w.write_all(concat!(
+                "##fileformat=VCFv4.2\n",
+                "##contig=<ID=chr1,length=1000>\n",
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+                "chr1\t10\t.\tA\tG\t.\t.\t.\n",
+            ).as_bytes())
+            .unwrap();
+            w.finish().unwrap();
+        }
+        let valid_tbi = dir.join("valid_pon.vcf.gz.tbi");
+        write_tbi_htsjdk_vcf(&valid_pon, &valid_tbi).unwrap();
+
+        // Allowed in BOTH paired and tumor-only modes, and allowed to equal --population-vcf!
+        let to_cfg = DeepSomaticConfig {
+            tumor_bam: dir.join("t.bam"),
+            normal_bam: None,
+            population_vcf: Some(valid_pon.clone()),
+            pon_filter: Some(valid_pon.clone()),
+            ref_fasta: dir.join("ref.fa"),
+            out_vcf: dir.join("out.vcf.gz"),
+            targets: None,
+            preset: DeepSomaticPreset::WgsTumorOnly,
+            model_dir: None,
+            sample: None,
+            threads: 4,
+            batch_size: 64,
+            only_pass: false,
+            use_small_model: true,
+        };
+        assert!(validate_deepsomatic_config(&to_cfg).is_ok());
+
+        let paired_cfg = DeepSomaticConfig {
+            tumor_bam: dir.join("t.bam"),
+            normal_bam: Some(dir.join("n.bam")),
+            population_vcf: None,
+            pon_filter: Some(valid_pon.clone()),
+            ref_fasta: dir.join("ref.fa"),
+            out_vcf: dir.join("out.vcf.gz"),
+            targets: None,
+            preset: DeepSomaticPreset::Wgs,
+            model_dir: None,
+            sample: None,
+            threads: 4,
+            batch_size: 64,
+            only_pass: false,
+            use_small_model: true,
+        };
+        assert!(validate_deepsomatic_config(&paired_cfg).is_ok());
+
+        // Direct, symlink, and hardlink output-vs-PON & .tbi collisions MUST be rejected!
+        for bad_out in [valid_pon.clone(), valid_tbi.clone()] {
+            let mut c = paired_cfg.clone();
+            c.out_vcf = bad_out;
+            assert_eq!(
+                validate_deepsomatic_config(&c).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        #[cfg(unix)]
+        {
+            let sym_pon = dir.join("sym_pon.vcf.gz");
+            std::os::unix::fs::symlink(&valid_pon, &sym_pon).unwrap();
+            let mut c_sym = paired_cfg.clone();
+            c_sym.out_vcf = sym_pon;
+            assert_eq!(
+                validate_deepsomatic_config(&c_sym).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+
+            let hl_tbi = dir.join("hl_pon.vcf.gz.tbi");
+            fs::hard_link(&valid_tbi, &hl_tbi).unwrap();
+            let mut c_hl = paired_cfg.clone();
+            c_hl.out_vcf = hl_tbi;
+            assert_eq!(
+                validate_deepsomatic_config(&c_hl).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+
+        // Missing, empty, bad-header PON filter VCFs fail pre-GPU validation.
+        assert_eq!(
+            parse_pon_filter_vcf_header(&dir.join("missing.vcf"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        for (name, bytes) in [
+            ("empty.vcf", &b""[..]),
+            ("no_hdr.vcf", &b"chr1\t10\t.\tA\tG\t.\t.\t.\n"[..]),
+            ("short_hdr.vcf", &b"#CHROM\tPOS\tID\tREF\tALT\n"[..]),
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, bytes).unwrap();
+            assert_eq!(
+                parse_pon_filter_vcf_header(&p).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "expected InvalidData for {name}"
+            );
+        }
+
+        // Contig length mismatch & disjoint contig naming (1 vs chr1) MUST fail!
+        let pf_hdr = parse_pon_filter_vcf_header(&valid_pon).unwrap();
+        let tbx = Tabix::open(&valid_pon).unwrap();
+        let active_chr1 = vec![(0usize, "chr1".to_owned(), 1000u32)];
+        let active_1 = vec![(0usize, "1".to_owned(), 1000u32)];
+        assert_eq!(
+            validate_vcf_header_against_contigs(
+                &valid_pon,
+                "PON filter VCF",
+                &pf_hdr,
+                &[("chr1", 999u64)],
+                &active_chr1,
+                Some(tbx.contig_names()),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            validate_vcf_header_against_contigs(
+                &valid_pon,
+                "PON filter VCF",
+                &pf_hdr,
+                &[("1", 1000u64)],
+                &active_1,
+                Some(tbx.contig_names()),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            validate_vcf_header_against_contigs(
+                &valid_pon,
+                "PON filter VCF",
+                &pf_hdr,
+                &[("1", 1000u64)],
+                &active_1,
+                None,
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Unindexed PON with NO ##contig headers and records only on `1` fails on `chr1`.
+        let disjoint_unidx = dir.join("disjoint_unidx.vcf");
+        fs::write(
+            &disjoint_unidx,
+            "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n1\t10\t.\tA\tG\t.\t.\t.\n",
+        )
+        .unwrap();
+        assert_eq!(
+            match_pon_filter_unindexed(&disjoint_unidx, &active_chr1, &HashMap::new())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Malformed data lines (short columns, POS=0, bad POS, empty REF, empty ALT, empty ALT token).
+        for (name, bad_line) in [
+            ("short4", "chr1\t10\t.\tA"),
+            ("pos0", "chr1\t0\t.\tA\tG\t.\t.\t."),
+            ("badpos", "chr1\tabc\t.\tA\tG\t.\t.\t."),
+            ("empty_ref", "chr1\t10\t.\t\tG\t.\t.\t."),
+            ("empty_alt", "chr1\t10\t.\tA\t\t.\t.\t."),
+            ("empty_alt_tok", "chr1\t10\t.\tA\tG,\t.\t.\t."),
+        ] {
+            let p = dir.join(format!("bad_{name}.vcf"));
+            fs::write(
+                &p,
+                format!(
+                    "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n{bad_line}\n"
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                match_pon_filter_unindexed(&p, &active_chr1, &HashMap::new())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+                "expected InvalidData for malformed line {name}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

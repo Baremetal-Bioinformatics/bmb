@@ -698,27 +698,59 @@ impl Mt19937_64 {
         x
     }
 
-    /// Unbiased uniform integer in `0..=hi` (rejection sampling matching
-    /// `std::uniform_int_distribution<size_t>(0, hi)`).
+    /// Lemire's nearly-divisionless 128-bit uniform reduction (`_S_nd` in GCC 11+
+    /// libstdc++ `<bits/uniform_int_dist.h>`) returning a uniform integer in `0..range`.
     #[inline]
-    fn gen_range_inclusive(&mut self, hi: usize) -> usize {
-        if hi == 0 {
+    fn gen_uniform_below(&mut self, range: u64) -> u64 {
+        if range <= 1 {
             return 0;
         }
-        let range = (hi as u64) + 1;
-        let zone = u64::MAX - (u64::MAX % range);
-        loop {
-            let r = self.next_u64();
-            if r < zone {
-                return (r % range) as usize;
+        let r128 = u128::from(range);
+        let mut prod = u128::from(self.next_u64()) * r128;
+        let mut low = prod as u64;
+        if low < range {
+            let threshold = range.wrapping_neg() % range;
+            while low < threshold {
+                prod = u128::from(self.next_u64()) * r128;
+                low = prod as u64;
             }
         }
+        (prod >> 64) as u64
     }
 
+    /// Exact port of GCC 11+/12 libstdc++ `std::shuffle` (`<bits/stl_algo.h>`):
+    /// paired forward swaps via `__gen_two_uniform_ints` + `_S_nd`, matching
+    /// upstream DeepVariant/DeepSomatic `DownsampleReadIndices` on Linux x86_64/arm64.
     fn shuffle(&mut self, slice: &mut [usize]) {
-        for i in (1..slice.len()).rev() {
-            let j = self.gen_range_inclusive(i);
-            slice.swap(i, j);
+        let n = slice.len();
+        if n <= 1 {
+            return;
+        }
+        let urange = n as u64;
+        if u64::MAX / urange >= urange {
+            let mut i = 1usize;
+            if urange.is_multiple_of(2) {
+                let j = self.gen_uniform_below(2) as usize;
+                slice.swap(i, j);
+                i += 1;
+            }
+            while i < n {
+                let swap_range = (i as u64) + 1;
+                let b0 = swap_range;
+                let b1 = swap_range + 1;
+                let x = self.gen_uniform_below(b0 * b1);
+                let p0 = (x / b1) as usize;
+                let p1 = (x % b1) as usize;
+                slice.swap(i, p0);
+                i += 1;
+                slice.swap(i, p1);
+                i += 1;
+            }
+        } else {
+            for i in 1..n {
+                let j = self.gen_uniform_below((i as u64) + 1) as usize;
+                slice.swap(i, j);
+            }
         }
     }
 }
@@ -2105,8 +2137,8 @@ fn classify_single_alt(
 }
 
 /// Postprocess one candidate site with upstream `r1.10` DeepSomatic semantics:
-/// 1. Prune alt alleles with singleton `QUAL < 1.0` (retaining all if all fail,
-///    matching `postprocess_variants.py::get_alt_alleles_to_remove`).
+/// 1. Prune alt alleles with singleton `QUAL < 1.0` (retaining only the single
+///    highest-QUAL alt if all fail).
 /// 2. For multiallelic sites with >= 2 surviving alts, fuse surviving
 ///    combinations via overlap-count product fusion.
 /// 3. Apply `vcf_writer.cc::WriteSomatic` classification literally:
@@ -2366,6 +2398,24 @@ pub fn validate_deepsomatic_config(cfg: &DeepSomaticConfig) -> io::Result<()> {
             ),
         ));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(tm), Ok(nm)) = (fs::metadata(&cfg.tumor_bam), fs::metadata(&cfg.normal_bam))
+            && tm.dev() == nm.dev()
+            && tm.ino() == nm.ino()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--tumor-bam ({}) and --normal-bam ({}) refer to the same underlying file (inode {})",
+                    cfg.tumor_bam.display(),
+                    cfg.normal_bam.display(),
+                    tm.ino()
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2382,8 +2432,6 @@ fn validate_and_select_contigs(
     tumor_hdr: &Header,
     normal_hdr: &Header,
     targets_map: Option<&HashMap<String, Vec<(u32, u32)>>>,
-    tumor_has_bai: bool,
-    normal_has_bai: bool,
 ) -> io::Result<SelectedContigs> {
     let mut fasta_seen: HashSet<&str> = HashSet::with_capacity(fasta_contigs.len());
     for &(name, _) in fasta_contigs {
@@ -2483,11 +2531,11 @@ fn validate_and_select_contigs(
                         ),
                     ));
                 }
-                if (tumor_has_bai || normal_has_bai) && clen > BAI_MAX_COORD {
+                if clen > BAI_MAX_COORD {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "contig '{name}' length {clen} exceeds BAI coordinate limit ({BAI_MAX_COORD})"
+                            "contig '{name}' length {clen} exceeds BAI/TBI coordinate limit ({BAI_MAX_COORD})"
                         ),
                     ));
                 }
@@ -2559,8 +2607,6 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
         &tumor_hdr,
         &normal_hdr,
         targets_map.as_ref(),
-        tumor_has_bai,
-        normal_has_bai,
     )?;
 
     if let Some(tmap) = &targets_map {
@@ -2580,18 +2626,28 @@ pub fn run_deepsomatic(cfg: &DeepSomaticConfig) -> io::Result<DeepSomaticReport>
     }
 
     // 4. Single-pass SHA-256 verification + snapshot of model bytes in local
-    //    temp dir (falling back to output dir), then initialize DvEngine.
+    //    temp dir (falling back to output dir only when temp dir is unusable,
+    //    never retrying on digest mismatch or missing model files).
     let t_eng = Instant::now();
     let stage_parent = std::env::temp_dir();
-    let snapshot = VerifiedSomaticModelSnapshot::create(&models, &stage_parent).or_else(|_| {
-        let fallback = cfg
-            .out_vcf
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir);
-        VerifiedSomaticModelSnapshot::create(&models, &fallback)
-    })?;
+    let snapshot = match VerifiedSomaticModelSnapshot::create(&models, &stage_parent) {
+        Ok(snap) => snap,
+        Err(first_err)
+            if !matches!(
+                first_err.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+            ) =>
+        {
+            let fallback = cfg
+                .out_vcf
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(std::env::temp_dir);
+            VerifiedSomaticModelSnapshot::create(&models, &fallback).map_err(|_| first_err)?
+        }
+        Err(first_err) => return Err(first_err),
+    };
     let mut engine = DvEngine::load_with_spec(
         None,
         &snapshot.paths.inc_weights,
@@ -3754,13 +3810,29 @@ mod tests {
     }
 
     #[test]
-    fn mt19937_64_matches_cpp11_standard_vector() {
+    fn mt19937_64_matches_cpp11_standard_vector_and_gcc12_shuffle() {
         let mut rng = Mt19937_64::new(5489);
         let mut last = 0u64;
         for _ in 0..10_000 {
             last = rng.next_u64();
         }
         assert_eq!(last, 9_981_545_732_273_789_042u64);
+
+        // GCC 12 libstdc++ `std::shuffle` on `0..96` with upstream DeepVariant/DeepSomatic
+        // seed `2101079370` places index 56 in the 96th slot (the single excluded read when
+        // downsampling 96 reads to MAX_READS = 95).
+        let mut idx96: Vec<usize> = (0..96).collect();
+        Mt19937_64::new(2_101_079_370u64).shuffle(&mut idx96);
+        assert_eq!(idx96[95], 56, "GCC 12 std::shuffle(0..96, 2101079370) must exclude read 56");
+
+        // Verify permutation integrity for odd and even high-depth sizes (120, 300)
+        for n in [96usize, 120, 300] {
+            let mut a: Vec<usize> = (0..n).collect();
+            Mt19937_64::new(2_101_079_370u64).shuffle(&mut a);
+            let mut sorted = a.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..n).collect::<Vec<_>>());
+        }
     }
 
     #[test]
@@ -4042,7 +4114,7 @@ mod tests {
         };
         let n_missing = Header { text: Vec::new(), refs: Vec::new() };
         let err_missing =
-            validate_and_select_contigs(&fasta, &t_hdr, &n_missing, None, true, true).unwrap_err();
+            validate_and_select_contigs(&fasta, &t_hdr, &n_missing, None).unwrap_err();
         assert!(err_missing.to_string().contains("missing from normal BAM"));
 
         // Mismatched contig length MUST fail
@@ -4051,7 +4123,7 @@ mod tests {
             refs: vec![bmb_io::bam::Reference { name: b"chr1".to_vec(), len: 999 }],
         };
         let err_len =
-            validate_and_select_contigs(&fasta, &t_hdr, &n_bad_len, None, true, true).unwrap_err();
+            validate_and_select_contigs(&fasta, &t_hdr, &n_bad_len, None).unwrap_err();
         assert!(err_len.to_string().contains("length mismatch"));
 
         // Duplicate contig in BAM header MUST fail
@@ -4062,19 +4134,48 @@ mod tests {
                 bmb_io::bam::Reference { name: b"chr1".to_vec(), len: 1000 },
             ],
         };
-        assert!(validate_and_select_contigs(&fasta, &t_dup, &t_hdr, None, true, true).is_err());
+        assert!(validate_and_select_contigs(&fasta, &t_dup, &t_hdr, None).is_err());
 
         // Empty target intersection MUST fail
         let bad_bed = parse_targets_bed_str("chr2\t0\t100\n").unwrap();
-        assert!(validate_and_select_contigs(&fasta, &t_hdr, &t_hdr, Some(&bad_bed), true, true).is_err());
+        assert!(validate_and_select_contigs(&fasta, &t_hdr, &t_hdr, Some(&bad_bed)).is_err());
 
-        // Contig exceeding BAI_MAX_COORD with BAI index MUST fail
+        // Contig exceeding BAI_MAX_COORD MUST fail unconditionally (BAI and TBI limit)
         let huge_fasta = vec![("chr1", u64::from(BAI_MAX_COORD) + 1)];
         let huge_hdr = Header {
             text: Vec::new(),
             refs: vec![bmb_io::bam::Reference { name: b"chr1".to_vec(), len: BAI_MAX_COORD + 1 }],
         };
-        assert!(validate_and_select_contigs(&huge_fasta, &huge_hdr, &huge_hdr, None, true, true).is_err());
+        assert!(validate_and_select_contigs(&huge_fasta, &huge_hdr, &huge_hdr, None).is_err());
+
+        // Hard-linked tumor and normal BAMs MUST be rejected on Unix via (dev, ino)
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!("bmb_ds_hl_test_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let t_file = dir.join("tumor.bam");
+            let n_link = dir.join("normal_hardlink.bam");
+            fs::write(&t_file, b"bam").unwrap();
+            fs::hard_link(&t_file, &n_link).unwrap();
+            let hl_cfg = DeepSomaticConfig {
+                tumor_bam: t_file,
+                normal_bam: n_link,
+                ref_fasta: PathBuf::from("/tmp/ref.fa"),
+                out_vcf: PathBuf::from("/tmp/out.vcf.gz"),
+                targets: None,
+                preset: DeepSomaticPreset::Wgs,
+                model_dir: None,
+                sample: None,
+                threads: 4,
+                batch_size: 64,
+                only_pass: false,
+            };
+            let hl_err = validate_deepsomatic_config(&hl_cfg).unwrap_err();
+            assert_eq!(hl_err.kind(), io::ErrorKind::InvalidInput);
+            assert!(hl_err.to_string().contains("inode"));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

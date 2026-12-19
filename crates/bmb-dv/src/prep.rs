@@ -2770,8 +2770,7 @@ fn realign_windows(
     (updates, assembled.len())
 }
 
-/// Run VARIANT_READS window detection, De Bruijn haplotype assembly, and
-/// read-to-haplotype realignment on coordinate-sorted `reads`, applying CIGAR
+/// Apply de-duplicated local realignment updates to `reads` and `cig_pool` in place.
 fn apply_realign_updates(
     updates: Vec<RealignUpdate>,
     reads: &mut [CompactRead],
@@ -2799,6 +2798,8 @@ fn apply_realign_updates(
     n_updated
 }
 
+/// Run VARIANT_READS window detection, De Bruijn haplotype assembly, and
+/// read-to-haplotype realignment on coordinate-sorted `reads`, applying CIGAR
 /// updates in place (caller re-sorts if needed). Returns `(n_windows, n_assembled, n_updated)`.
 pub(crate) fn realign_sorted_reads_in_place(
     reads: &mut [CompactRead],

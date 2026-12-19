@@ -280,6 +280,7 @@ pub(crate) fn deepvariant(
 ) -> Result<Option<ExitCode>, Error> {
     use crate::run_summary::readable_file;
     run.inputs(cfg.fastq1.iter().chain(&cfg.fastq2).chain([&cfg.ref_fasta]));
+    run.inputs(cfg.targets.iter());
     run.inputs(cfg.index_cache.iter().filter(|path| path.exists()));
     crate::pipeline::check_identifier("--sample", &cfg.sample).map_err(Error::input)?;
     crate::pipeline::check_identifier("--prefix", prefix).map_err(Error::input)?;
@@ -289,13 +290,57 @@ pub(crate) fn deepvariant(
     for path in cfg.fastq1.iter().chain(&cfg.fastq2).chain([&cfg.ref_fasta]) {
         readable_file(path).map_err(Error::input)?;
     }
+    let target_bed = if let Some(targets_path) = &cfg.targets {
+        readable_file(targets_path).map_err(Error::input)?;
+        Some(bmb_dv::bed::TargetBed::from_file(targets_path).map_err(Error::input)?)
+    } else {
+        None
+    };
     check_output_path(outdir)?;
+    if cfg.out_gvcf.is_none() {
+        let stale_candidates = [
+            outdir.join(format!("{prefix}.deepvariant.g.vcf.gz")),
+            outdir.join(format!("{prefix}.deepvariant.g.vcf.gz.tbi")),
+        ];
+        let stale: Vec<&PathBuf> = stale_candidates.iter().filter(|p| p.exists()).collect();
+        if !stale.is_empty() {
+            return Err(Error::input(format!(
+                "{} holds an earlier run's outputs that this run would not replace: {}. Use another --outdir, or remove them first",
+                outdir.display(),
+                stale
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
     let fai = with_suffix(&cfg.ref_fasta, ".fai");
     run.inputs([&fai]);
     let contents = std::fs::read_to_string(&fai)
         .map_err(|e| Error::input(format!("{}: {e}", fai.display())))?;
     let summary = bmb_dv::index::classify_fai(&contents)
         .map_err(|e| Error::input(format!("{}: {e}", fai.display())))?;
+    if let Some(bed) = &target_bed {
+        let called_set: std::collections::HashSet<&str> =
+            summary.called.names.iter().map(String::as_str).collect();
+        let called_contigs: Vec<(&str, u32)> = contents
+            .lines()
+            .filter_map(|line| {
+                let mut cols = line.split('\t');
+                let name = cols.next()?;
+                let len: u32 = cols.next()?.parse().ok()?;
+                called_set.contains(name).then_some((name, len))
+            })
+            .collect();
+        if !bed.intersects_any_contig(&called_contigs) {
+            return Err(Error::input(format!(
+                "{}: target BED has no intervals intersecting any called contig in {} (check contig naming, e.g. 'chr1' vs '1')",
+                cfg.targets.as_ref().unwrap().display(),
+                fai.display()
+            )));
+        }
+    }
     if options.plan && !options.json {
         for (label, group) in [
             ("Called", &summary.called),
@@ -320,10 +365,15 @@ pub(crate) fn deepvariant(
             )
         })?;
     run.execution.planned = Some(device.backend);
-    let models =
-        bmb_dv::ModelPaths::resolve(cfg.model_dir.as_deref()).map_err(Error::environment)?;
-    let model_files = [&models.sm_weights, &models.inc_weights, &models.schedule];
-    run.inputs(model_files);
+    let models = bmb_dv::ModelPaths::resolve_for_mode(cfg.model_dir.as_deref(), cfg.wes)
+        .map_err(Error::environment)?;
+    let mut model_files: Vec<&PathBuf> = Vec::with_capacity(3);
+    if let Some(sm) = &models.sm_weights {
+        model_files.push(sm);
+    }
+    model_files.push(&models.inc_weights);
+    model_files.push(&models.schedule);
+    run.inputs(model_files.iter().copied());
     for path in model_files {
         readable_file(path).map_err(Error::environment)?;
     }
@@ -331,6 +381,12 @@ pub(crate) fn deepvariant(
         let mut tbi = cfg.out_vcf.as_os_str().to_owned();
         tbi.push(".tbi");
         let mut outputs = vec![cfg.out_vcf.clone(), tbi.into()];
+        if let Some(gvcf) = &cfg.out_gvcf {
+            let mut gvcf_tbi = gvcf.as_os_str().to_owned();
+            gvcf_tbi.push(".tbi");
+            outputs.push(gvcf.clone());
+            outputs.push(gvcf_tbi.into());
+        }
         if cfg.keep_spill {
             outputs.push(cfg.spill_dir.clone());
         }

@@ -20,6 +20,8 @@ use bmb_mem::read_file_pagebuf;
 use rayon::prelude::*;
 
 use crate::align::{CigOp, ContigManifest, MAX_READ_LEN, PACKED_HDR_BYTES};
+use crate::bed::{overlaps_intervals, pad_and_merge_intervals};
+use crate::gvcf::{GvcfCounts, GvcfSpanCounts};
 use crate::index::{base_to_2bit, bit2_to_ascii, mix64};
 
 /// Longest INS/DEL (bp) tallied as an allele (was 60). Shared by the pileup tally, the
@@ -166,6 +168,7 @@ pub struct PreparedContig {
     pub sites: Vec<Site>,
     pub examples: Vec<Example>,
     pub feats: Vec<f32>,
+    pub gvcf_counts: GvcfCounts,
     pub prep_s: f64,
 }
 
@@ -2909,6 +2912,7 @@ fn merge_stripes(stripes: Vec<StripeOut>) -> StripeOut {
 
 /// One stripe of the pileup: DeepVariant `AlleleCounter` tallies over `[s_lo, s_hi)` plus a
 /// 25 bp halo, candidate selection, and 70-feature Small Model rows.
+#[cfg_attr(not(test), allow(dead_code))]
 fn pileup_stripe(
     reads: &[CompactRead],
     packed_pool: &[u8],
@@ -2916,6 +2920,20 @@ fn pileup_stripe(
     refseq: &[u8],
     s_lo: u32,
     s_hi: u32,
+) -> StripeOut {
+    pileup_stripe_targeted(reads, packed_pool, cig_pool, refseq, s_lo, s_hi, None, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pileup_stripe_targeted(
+    reads: &[CompactRead],
+    packed_pool: &[u8],
+    cig_pool: &[u32],
+    refseq: &[u8],
+    s_lo: u32,
+    s_hi: u32,
+    target_intervals: Option<&[(u32, u32)]>,
+    extract_sm_feats: bool,
 ) -> StripeOut {
     const HALO: u32 = PILE_HALO;
     let clen = refseq.len() as u32;
@@ -2932,18 +2950,20 @@ fn pileup_stripe(
     ) else {
         return (Vec::new(), Vec::new(), Vec::new());
     };
-    pileup_stripe_in(
+    pileup_stripe_in_targeted(
         reads,
         packed_pool,
         cig_pool,
         refseq,
         s_lo.max(f_lo.saturating_sub(1) / PARTITION_BP * PARTITION_BP),
         s_hi.min((f_hi + 1).div_ceil(PARTITION_BP) * PARTITION_BP),
+        target_intervals,
+        extract_sm_feats,
     )
 }
 
 /// `pileup_stripe` over exactly `[s_lo, s_hi)`.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 fn pileup_stripe_in(
     reads: &[CompactRead],
     packed_pool: &[u8],
@@ -2951,6 +2971,21 @@ fn pileup_stripe_in(
     refseq: &[u8],
     s_lo: u32,
     s_hi: u32,
+) -> StripeOut {
+    pileup_stripe_in_targeted(reads, packed_pool, cig_pool, refseq, s_lo, s_hi, None, true)
+}
+
+/// `pileup_stripe` over exactly `[s_lo, s_hi)`, optionally filtering emitted sites to `target_intervals`.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn pileup_stripe_in_targeted(
+    reads: &[CompactRead],
+    packed_pool: &[u8],
+    cig_pool: &[u32],
+    refseq: &[u8],
+    s_lo: u32,
+    s_hi: u32,
+    target_intervals: Option<&[(u32, u32)]>,
+    extract_sm_feats: bool,
 ) -> StripeOut {
     const HALO: u32 = PILE_HALO;
     let clen = refseq.len() as u32;
@@ -3286,6 +3321,12 @@ fn pileup_stripe_in(
         if (pos as usize) + 1 + max_del > clen as usize {
             continue;
         }
+        let site_end = pos + 1 + max_del as u32;
+        if let Some(t_ivs) = target_intervals
+            && !overlaps_intervals(pos, site_end, t_ivs)
+        {
+            continue;
+        }
         let site_ref = refseq[pos as usize..pos as usize + 1 + max_del].to_vec();
         let suffix = &site_ref[1..];
         for al in &mut alts {
@@ -3339,20 +3380,22 @@ fn pileup_stripe_in(
                 p: [0.0; 3],
                 resolved_sm: false,
             });
-            push_feat(
-                &mut feats,
-                pos,
-                &ref_all,
-                &al.stat_all,
-                total_nonref,
-                al.kind == 0,
-                al.kind == 1,
-                al.kind == 2,
-                ins_len(al),
-                del_len(al),
-                is_multi,
-                false,
-            );
+            if extract_sm_feats {
+                push_feat(
+                    &mut feats,
+                    pos,
+                    &ref_all,
+                    &al.stat_all,
+                    total_nonref,
+                    al.kind == 0,
+                    al.kind == 1,
+                    al.kind == 2,
+                    ins_len(al),
+                    del_len(al),
+                    is_multi,
+                    false,
+                );
+            }
         }
         for i in 0..k_alts {
             for j in i + 1..k_alts {
@@ -3365,20 +3408,22 @@ fn pileup_stripe_in(
                     p: [0.0; 3],
                     resolved_sm: false,
                 });
-                push_feat(
-                    &mut feats,
-                    pos,
-                    &ref_all,
-                    &a1.stat_all.merged(&a2.stat_all),
-                    total_nonref,
-                    a1.kind == 0 || a2.kind == 0,
-                    a1.kind == 1 || a2.kind == 1,
-                    a1.kind == 2 || a2.kind == 2,
-                    ins_len(a1).max(ins_len(a2)),
-                    del_len(a1).max(del_len(a2)),
-                    true,
-                    true,
-                );
+                if extract_sm_feats {
+                    push_feat(
+                        &mut feats,
+                        pos,
+                        &ref_all,
+                        &a1.stat_all.merged(&a2.stat_all),
+                        total_nonref,
+                        a1.kind == 0 || a2.kind == 0,
+                        a1.kind == 1 || a2.kind == 1,
+                        a1.kind == 2 || a2.kind == 2,
+                        ins_len(a1).max(ins_len(a2)),
+                        del_len(a1).max(del_len(a2)),
+                        true,
+                        true,
+                    );
+                }
             }
         }
         let ex_count = examples.len() - ex_start;
@@ -3399,6 +3444,186 @@ fn pileup_stripe_in(
     (sites, examples, feats)
 }
 
+/// Accumulate per-base `(ref_n, total_n)` counts over `[span_start, span_end)` using
+/// DeepVariant `AlleleCounter` (`allelecounter.cc:423-501`) semantics — identical to
+/// `pileup_stripe_in`:
+/// - `M` match bases immediately preceding an INS/DEL/soft-clip anchor are superseded
+///   via `match_end_superseded` (not counted as ref/SNP).
+/// - `I` insertions and `S` soft-clips count as non-ref support at their anchor
+///   (`rpos - 1`) when mean BQ >= 10 and `indel_allele_anchor` succeeds.
+/// - `D` deletions count as non-ref support ONLY at their anchor (`rpos - 1`), NOT
+///   across the deleted bases.
+fn accumulate_gvcf_span(
+    reads: &[CompactRead],
+    packed_pool: &[u8],
+    cig_pool: &[u32],
+    refseq: &[u8],
+    span_start: u32,
+    span_end: u32,
+    counts: &mut [(u16, u16)],
+) {
+    if span_start >= span_end || reads.is_empty() {
+        return;
+    }
+    let q_lo = span_start.saturating_sub(READ_LOOKBACK);
+    let r_lo = reads.partition_point(|r| r.pos < q_lo);
+    let r_hi = r_lo + reads[r_lo..].partition_point(|r| r.pos <= span_end);
+    for rd in &reads[r_lo..r_hi] {
+        if rd.end_pos <= span_start || rd.mq < 5 {
+            continue;
+        }
+        let slen = rd.seq_len as usize;
+        let pslice = &packed_pool[rd.seq_off as usize..rd.seq_off as usize + slen];
+        let cig = &cig_pool[rd.cig_off as usize..rd.cig_off as usize + rd.n_cig as usize];
+        let mut rpos = rd.pos;
+        let mut qpos = 0usize;
+        for (ci, &cw) in cig.iter().enumerate() {
+            let len = (cw >> 4) as usize;
+            let op = cw & 0xF;
+            match op {
+                0 => {
+                    let superseded = len > 0
+                        && match_end_superseded(
+                            pslice,
+                            cig,
+                            ci + 1,
+                            qpos + len,
+                            rpos + len as u32,
+                            refseq,
+                        );
+                    let m_end = if superseded { len - 1 } else { len };
+                    let i0 = span_start.saturating_sub(rpos) as usize;
+                    let i1 = (span_end.saturating_sub(rpos) as usize).min(m_end);
+                    for i in i0..i1 {
+                        let v = pslice[qpos + i];
+                        if v == 0x3F || (v & 0x3F) < 10 {
+                            continue;
+                        }
+                        let gp = rpos as usize + i;
+                        let rb = bit2_to_ascii(v >> 6);
+                        let ref_b = refseq[gp];
+                        let dst = &mut counts[gp - span_start as usize];
+                        if matches!(ref_b, b'A' | b'C' | b'G' | b'T') && rb == ref_b {
+                            dst.0 = dst.0.saturating_add(1);
+                            dst.1 = dst.1.saturating_add(1);
+                        } else {
+                            dst.1 = dst.1.saturating_add(1);
+                        }
+                    }
+                    rpos += len as u32;
+                    qpos += len;
+                }
+                1 => {
+                    if indel_allele_anchor(pslice, qpos, rpos, cw, refseq).is_some() {
+                        let anchor = rpos - 1;
+                        if anchor >= span_start && anchor < span_end {
+                            let s = &pslice[qpos..qpos + len];
+                            let bsum: u32 = s.iter().map(|&v| u32::from(unpack_bq(v))).sum();
+                            if bsum / (len as u32) >= 10 {
+                                let dst = &mut counts[(anchor - span_start) as usize];
+                                dst.1 = dst.1.saturating_add(1);
+                            }
+                        }
+                    }
+                    qpos += len;
+                }
+                2 => {
+                    if indel_allele_anchor(pslice, qpos, rpos, cw, refseq).is_some() {
+                        let anchor = rpos - 1;
+                        if anchor >= span_start && anchor < span_end {
+                            let dst = &mut counts[(anchor - span_start) as usize];
+                            dst.1 = dst.1.saturating_add(1);
+                        }
+                    }
+                    rpos += len as u32;
+                }
+                3 => {
+                    if indel_allele_anchor(pslice, qpos, rpos, cw, refseq).is_some() {
+                        let anchor = rpos - 1;
+                        if anchor >= span_start && anchor < span_end {
+                            let s = &pslice[qpos..qpos + len];
+                            let bsum: u32 = s.iter().map(|&v| u32::from(unpack_bq(v))).sum();
+                            if bsum / (len as u32) >= 10 {
+                                let dst = &mut counts[(anchor - span_start) as usize];
+                                dst.1 = dst.1.saturating_add(1);
+                            }
+                        }
+                    }
+                    qpos += len;
+                }
+                4 => rpos += len as u32,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn compute_gvcf_counts(
+    reads: &[CompactRead],
+    packed_pool: &[u8],
+    cig_pool: &[u32],
+    refseq: &[u8],
+    clen: u32,
+    target_intervals: Option<&[(u32, u32)]>,
+) -> GvcfCounts {
+    const GVCF_STRIPE: usize = 1 << 20;
+    let raw_spans: Vec<(u32, u32)> = match target_intervals {
+        Some(ivs) => ivs
+            .iter()
+            .filter_map(|&(s, e)| {
+                let ce = e.min(clen);
+                (s < ce).then_some((s, ce))
+            })
+            .collect(),
+        None => {
+            if clen == 0 {
+                Vec::new()
+            } else {
+                vec![(0, clen)]
+            }
+        }
+    };
+    if raw_spans.is_empty() {
+        return GvcfCounts::None;
+    }
+    if reads.is_empty() {
+        return GvcfCounts::ZeroSpans(raw_spans);
+    }
+    let spans: Vec<GvcfSpanCounts> = raw_spans
+        .into_par_iter()
+        .map(|(start, end)| {
+            let len = (end - start) as usize;
+            let mut counts = vec![(0u16, 0u16); len];
+            if len > GVCF_STRIPE {
+                counts
+                    .par_chunks_mut(GVCF_STRIPE)
+                    .enumerate()
+                    .for_each(|(si, chunk)| {
+                        let s_lo = start + (si * GVCF_STRIPE) as u32;
+                        let s_hi = s_lo + chunk.len() as u32;
+                        accumulate_gvcf_span(
+                            reads,
+                            packed_pool,
+                            cig_pool,
+                            refseq,
+                            s_lo,
+                            s_hi,
+                            chunk,
+                        );
+                    });
+            } else {
+                accumulate_gvcf_span(reads, packed_pool, cig_pool, refseq, start, end, &mut counts);
+            }
+            GvcfSpanCounts { start, end, counts }
+        })
+        .collect();
+    GvcfCounts::Spans(spans)
+}
+
+/// Padding (bp) applied on each side of `--targets` intervals when retaining reads so local
+/// assembly and realignment at interval boundaries have full read support.
+const TARGET_READ_PAD: u32 = 200;
+
 /// Prepare one contig: sequential pagebuf read -> 16-way dedup -> compact 1B/base pack ->
 /// sort -> local realigner -> cache-hot striped pileup + Small Model feature extraction.
 pub fn prepare_contig(
@@ -3406,6 +3631,9 @@ pub fn prepare_contig(
     refseq: &[u8],
     spill_dir: &Path,
     keep_spill: bool,
+    target_intervals: Option<&[(u32, u32)]>,
+    emit_gvcf: bool,
+    extract_sm_feats: bool,
 ) -> io::Result<PreparedContig> {
     let tp0 = Instant::now();
     let clen = meta.len;
@@ -3419,6 +3647,11 @@ pub fn prepare_contig(
         sites: Vec::new(),
         examples: Vec::new(),
         feats: Vec::new(),
+        gvcf_counts: if emit_gvcf {
+            compute_gvcf_counts(&[], &[], &[], refseq, clen, target_intervals)
+        } else {
+            GvcfCounts::None
+        },
         prep_s: tp0.elapsed().as_secs_f64(),
     };
 
@@ -3607,6 +3840,8 @@ pub fn prepare_contig(
 
     let dt_dedup = t_s2.elapsed().as_secs_f64();
     let t_s3 = Instant::now();
+    let padded_targets = target_intervals.map(|ivs| pad_and_merge_intervals(ivs, TARGET_READ_PAD, clen));
+    let padded_ref = padded_targets.as_deref();
     // 3. Parallel count + safe `split_at_mut` parallel unpack directly into
     //    `reads`, `packed_pool` (1B/base), and `cig_pool` (zero `unsafe`).
     let block_totals: Vec<(usize, usize, usize)> = block_offs
@@ -3619,6 +3854,13 @@ pub fn prepare_contig(
             for (rel, &ro) in offs.iter().enumerate() {
                 if is_dup[blk.rec_base + rel] != 0 {
                     continue;
+                }
+                if let Some(p_ivs) = padded_ref {
+                    let r_pos = read_u32_le(raw, ro);
+                    let r_end = read_u32_le(raw, ro + 4);
+                    if !overlaps_intervals(r_pos, r_end, p_ivs) {
+                        continue;
+                    }
                 }
                 kcnt += 1;
                 sbytes += raw[ro + 38] as usize;
@@ -3637,6 +3879,14 @@ pub fn prepare_contig(
         total_kept += kcnt;
         total_seq += sbytes;
         total_cig += cwords;
+    }
+
+    if total_kept == 0 {
+        drop(is_dup);
+        drop(block_offs);
+        drop(blocks);
+        drop(raw_buf);
+        return Ok(empty());
     }
 
     let mut reads = vec![CompactRead::default(); total_kept];
@@ -3666,13 +3916,20 @@ pub fn prepare_contig(
                 if is_dup[rec_base + rel] != 0 {
                     continue;
                 }
+                let r_pos = read_u32_le(raw, ro);
+                let r_end = read_u32_le(raw, ro + 4);
+                if let Some(p_ivs) = padded_ref
+                    && !overlaps_intervals(r_pos, r_end, p_ivs)
+                {
+                    continue;
+                }
                 let ncig = raw[ro + 36] as usize;
                 let slen = raw[ro + 38] as usize;
                 r_dst[ri] = CompactRead {
                     seq_off: s_base,
                     cig_off: c_base,
-                    pos: read_u32_le(raw, ro),
-                    end_pos: read_u32_le(raw, ro + 4),
+                    pos: r_pos,
+                    end_pos: r_end,
                     seq_len: slen as u16,
                     n_cig: ncig as u16,
                     abs_tlen: read_u16_le(raw, ro + 32),
@@ -3725,11 +3982,26 @@ pub fn prepare_contig(
     let dt_sort2 = t_s7.elapsed().as_secs_f64();
     let t_s8 = Instant::now();
 
-    // 5. Cache-hot striped lock-free pileup (±25 bp halo) + candidate & 70-feature extraction
+    // 5. Cache-hot striped lock-free pileup (±25 bp halo) + candidate & optional 70-feature extraction
     let (all_sites, all_examples, all_feats) =
         merge_stripes(map_stripes(clen, stripe_width(&reads), |s_lo, s_hi| {
-            pileup_stripe(&reads, &packed_pool, &cig_pool, refseq, s_lo, s_hi)
+            pileup_stripe_targeted(
+                &reads,
+                &packed_pool,
+                &cig_pool,
+                refseq,
+                s_lo,
+                s_hi,
+                target_intervals,
+                extract_sm_feats,
+            )
         }));
+
+    let gvcf_counts = if emit_gvcf {
+        compute_gvcf_counts(&reads, &packed_pool, &cig_pool, refseq, clen, target_intervals)
+    } else {
+        GvcfCounts::None
+    };
 
     let dt_pile = t_s8.elapsed().as_secs_f64();
     if std::env::var_os("BMB_DV_PROFILE").is_some() {
@@ -3761,6 +4033,7 @@ pub fn prepare_contig(
         sites: all_sites,
         examples: all_examples,
         feats: all_feats,
+        gvcf_counts,
         prep_s: tp0.elapsed().as_secs_f64(),
     })
 }
@@ -4653,5 +4926,105 @@ mod tests {
         p.sort();
         let hot = variant_reads_hot_positions(&p.reads, &p.packed, &p.cigs, &refseq, 0, 3000);
         assert!(hot.contains(&1500));
+    }
+
+    #[test]
+    fn gvcf_counts_match_allelecounter_for_indels_softclips_mq_bq_and_targets() {
+        let mut refseq = b"ACGTACGTACGT".to_vec();
+        refseq[9] = b'N';
+        let mut p = Pools::new();
+        // Read 1: MQ=60, full match 12M, BQ=30 -> ref+total at ACGT, total-only at pos 9 ('N')
+        p.push(0, b"ACGTACGTACGT", &[30], 60, 0, &[(12, 0)]);
+        // Read 2: MQ=4 (below MQ >= 5) -> completely ignored
+        p.push(0, b"ACGTACGTACGT", &[30], 4, 0, &[(12, 0)]);
+        // Read 3: MQ=20, pos 2 mismatch (G->A), pos 3 BQ=5 (skipped), 2D anchored at pos 4 over pos 5..7
+        //         Upstream AlleleCounter: pos 4 anchor is superseded (counts as non-ref at pos 4),
+        //         deleted bases pos 5..7 are NOT counted!
+        let seq3 = b"ACATATACG";
+        let bq3 = [30, 30, 30, 5, 30, 30, 30, 30, 30];
+        p.push(0, seq3, &bq3, 20, 0, &[(5, 0), (2, 2), (4, 0)]);
+        // Read 4: MQ=30, 2bp insertion "GG" anchored at pos 1 (2M 2I 10M) -> pos 1 superseded (non-ref!)
+        let seq4 = b"ACGGGTACGTACGT";
+        p.push(0, seq4, &[30], 30, 0, &[(2, 0), (2, 1), (10, 0)]);
+        // Read 5: MQ=30, trailing 3S soft-clip anchored at pos 7 (8M 3S) -> pos 7 superseded (non-ref!)
+        let seq5 = b"ACGTACGTAAA";
+        p.push(0, seq5, &[30], 30, 0, &[(8, 0), (3, 3)]);
+        p.sort();
+
+        let counts = compute_gvcf_counts(&p.reads, &p.packed, &p.cigs, &refseq, 12, None);
+        let GvcfCounts::Spans(spans) = counts else {
+            panic!("expected Spans");
+        };
+        assert_eq!(spans.len(), 1);
+        let c = &spans[0].counts;
+        assert_eq!(c[0], (4, 4)); // Reads 1, 3, 4, 5 all match A
+        assert_eq!(c[1], (3, 4)); // Reads 1, 3, 5 match C; Read 4 insertion supersedes pos 1 -> non-ref!
+        assert_eq!(c[2], (3, 4)); // Reads 1, 4, 5 match G; Read 3 mismatches A
+        assert_eq!(c[3], (3, 3)); // Read 3 has BQ=5 -> ignored; Reads 1, 4, 5 match T
+        assert_eq!(c[4], (3, 4)); // Reads 1, 4, 5 match A; Read 3 2D supersedes anchor pos 4 -> non-ref!
+        assert_eq!(c[5], (3, 3)); // Deleted pos 5: Read 3 NOT counted! Reads 1, 4, 5 match C
+        assert_eq!(c[6], (3, 3)); // Deleted pos 6: Read 3 NOT counted! Reads 1, 4, 5 match G
+        assert_eq!(c[7], (3, 4)); // Reads 1, 3, 4 match T; Read 5 trailing 3S supersedes pos 7 -> non-ref!
+        assert_eq!(c[9], (0, 3)); // Non-ACGT ref base 'N': Reads 1, 3, 4 -> total=3, ref=0
+
+        // Target interval subset [2, 8)
+        let sub = compute_gvcf_counts(&p.reads, &p.packed, &p.cigs, &refseq, 12, Some(&[(2, 8)]));
+        let GvcfCounts::Spans(sub_spans) = sub else {
+            panic!("expected targeted Spans");
+        };
+        assert_eq!(sub_spans.len(), 1);
+        assert_eq!((sub_spans[0].start, sub_spans[0].end), (2, 8));
+        assert_eq!(sub_spans[0].counts, c[2..8]);
+    }
+
+    #[test]
+    fn pileup_target_filtering_keeps_overlapping_sites_only() {
+        let refseq = rand_seq(3000, 99);
+        let mut p = Pools::new();
+        // Place two homozygous SNPs at pos 500 and pos 1500
+        let alt500 = if refseq[500] == b'A' { b'G' } else { b'A' };
+        let alt1500 = if refseq[1500] == b'C' { b'T' } else { b'C' };
+        for _ in 0..10 {
+            let mut s1 = refseq[450..550].to_vec();
+            s1[50] = alt500;
+            p.push(450, &s1, &[30], 60, 0, &[(100, 0)]);
+            let mut s2 = refseq[1450..1550].to_vec();
+            s2[50] = alt1500;
+            p.push(1450, &s2, &[30], 60, 0, &[(100, 0)]);
+        }
+        p.sort();
+        let (all_sites, _, _) =
+            pileup_stripe_targeted(&p.reads, &p.packed, &p.cigs, &refseq, 0, 3000, None, true);
+        assert_eq!(all_sites.iter().map(|s| s.pos).collect::<Vec<_>>(), vec![500, 1500]);
+
+        let (filt_sites, filt_ex, filt_feats) = pileup_stripe_targeted(
+            &p.reads,
+            &p.packed,
+            &p.cigs,
+            &refseq,
+            0,
+            3000,
+            Some(&[(1490, 1510)]),
+            true,
+        );
+        assert_eq!(filt_sites.iter().map(|s| s.pos).collect::<Vec<_>>(), vec![1500]);
+        assert_eq!(filt_ex.len(), 1);
+        assert_eq!(filt_ex[0].site_idx, 0);
+        assert_eq!(filt_feats.len(), 70);
+
+        // WES / no-Small-Model mode skips building the 70 Small Model features
+        let (wes_sites, wes_ex, wes_feats) = pileup_stripe_targeted(
+            &p.reads,
+            &p.packed,
+            &p.cigs,
+            &refseq,
+            0,
+            3000,
+            Some(&[(1490, 1510)]),
+            false,
+        );
+        assert_eq!(wes_sites.len(), 1);
+        assert_eq!(wes_ex.len(), 1);
+        assert!(wes_feats.is_empty());
     }
 }

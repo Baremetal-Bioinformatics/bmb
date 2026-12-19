@@ -19,8 +19,10 @@ pub(crate) struct Args {
     #[arg(long, value_enum, default_value_t = GermlineCaller::Gatk, conflicts_with = "samplesheet")]
     caller: GermlineCaller,
     /// Directory containing DeepVariant 1.10.0 model files (`small_model_wgs_1.10.0.bin`,
-    /// `dv110_inception_v3_folded.bin`, `dv110_schedule.txt`); defaults to
-    /// `$BMB_DV_MODEL_DIR` or `~/.cache/bmb/models/dv110/` (unsupported outside `--caller deepvariant`).
+    /// `dv110_inception_v3_folded.bin`, `dv110_schedule.txt` for WGS, or
+    /// `dv110_wes_inception_v3_folded.bin`, `dv110_wes_schedule.txt` with `--wes`);
+    /// defaults to `$BMB_DV_MODEL_DIR` or `~/.cache/bmb/models/{dv110,dv110_wes}/`
+    /// (unsupported outside `--caller deepvariant`).
     #[arg(long)]
     model_dir: Option<PathBuf>,
     /// Optional cached minimizer index path for `--caller deepvariant` (defaults to `$XDG_CACHE_HOME/bmb/index/` or `~/.cache/bmb/index/dv_min21_51_m512_<16-hex-sha256-prefix>.bin`; unsupported outside `--caller deepvariant`).
@@ -69,7 +71,7 @@ pub(crate) struct Args {
     /// the iGenomes `BWAIndex` for a directory; unsupported with `--caller deepvariant`).
     #[arg(long)]
     bwa_index: Option<PathBuf>,
-    /// Target intervals (BED), as passed to sarek with `--wes --intervals` (required for `--caller gatk`; unsupported with `--caller deepvariant`).
+    /// Target intervals (BED), as passed to sarek with `--wes --intervals` (required for `--caller gatk`; optional interval filter for `--caller deepvariant`).
     #[arg(long, required_if_eq("caller", "gatk"))]
     targets: Option<PathBuf>,
     #[arg(long)]
@@ -155,7 +157,9 @@ pub(crate) struct Args {
     /// Same as `--resume-from hc`.
     #[arg(long)]
     hc_only: bool,
-    /// Emit GATK reference-confidence blocks for subsequent joint genotyping.
+    /// Emit reference-confidence gVCF blocks (`<prefix>.haplotypecaller.g.vcf.gz` for GATK,
+    /// `<prefix>.deepvariant.g.vcf.gz` alongside `<prefix>.deepvariant.vcf.gz` for DeepVariant)
+    /// for subsequent joint genotyping.
     #[arg(long)]
     emit_gvcf: bool,
     /// Also write sarek's default QC reports under <outdir>/reports, in sarek's
@@ -165,8 +169,9 @@ pub(crate) struct Args {
     /// needs a whole run (not --resume-from).
     #[arg(long)]
     reports: bool,
-    /// sarek's `--wes`: with --reports, mosdepth reports coverage over the target
-    /// BED and per base, as sarek does for exomes, instead of in 500 bp windows.
+    /// Whole-exome mode: for `--caller gatk` with `--reports`, mosdepth reports coverage over
+    /// the target BED and per base as sarek does; for `--caller deepvariant`, selects the
+    /// DeepVariant 1.10.0 WES model (`~/.cache/bmb/models/dv110_wes/`, `multiallelic_mode = min`).
     #[arg(long)]
     wes: bool,
     /// With --reports: the architecture sarek ran on, x86_64 or aarch64 (default: this
@@ -269,17 +274,13 @@ impl Args {
                     "--dv-pcr-filter requires --caller deepvariant",
                 ));
             }
+            if dv_pcr_filter && wes {
+                return Err(CliError::input(
+                    "--dv-pcr-filter is WGS-only and cannot be combined with --wes",
+                ));
+            }
             if caller == GermlineCaller::Deepvariant {
                 let mut unsupported: Vec<&str> = Vec::new();
-                if targets.is_some() {
-                    unsupported.push("--targets");
-                }
-                if wes {
-                    unsupported.push("--wes");
-                }
-                if emit_gvcf {
-                    unsupported.push("--emit-gvcf");
-                }
                 if matches!(
                     alignments,
                     Some(pipeline::Alignments::Bam | pipeline::Alignments::Cram)
@@ -362,6 +363,10 @@ impl Args {
                     index_cache: dv_index_cache,
                     model_dir,
                     out_vcf: outdir.join(format!("{file_prefix}.deepvariant.vcf.gz")),
+                    out_gvcf: emit_gvcf
+                        .then(|| outdir.join(format!("{file_prefix}.deepvariant.g.vcf.gz"))),
+                    targets,
+                    wes,
                     spill_dir: outdir.join(format!(
                         ".bmb_dv_spill.{file_prefix}.{}",
                         std::process::id()

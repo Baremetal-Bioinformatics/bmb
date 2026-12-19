@@ -669,3 +669,235 @@ fn pcr_filter_rejects_reference_parity_plans() {
         "{output:?}"
     );
 }
+
+#[test]
+fn deepvariant_plan_supports_wes_targets_and_emit_gvcf() {
+    let scratch = Scratch::new();
+    let r1 = scratch.0.join("r1.fastq.gz");
+    let r2 = scratch.0.join("r2.fastq.gz");
+    let fasta = scratch.0.join("ref.fasta");
+    let fai = scratch.0.join("ref.fasta.fai");
+    let good_bed = scratch.0.join("targets.bed");
+    let bad_bed = scratch.0.join("bad.bed");
+    let empty_bed = scratch.0.join("empty.bed");
+    let mismatch_bed = scratch.0.join("mismatch.bed");
+    let wes_models = scratch.0.join("wes_models");
+    let out_dir = scratch.0.join("out");
+
+    fs::write(&r1, b"").unwrap();
+    fs::write(&r2, b"").unwrap();
+    fs::write(&fasta, b">chr1\nACGTACGTACGT\n").unwrap();
+    fs::write(&fai, b"chr1\t12\t6\t12\t13\n").unwrap();
+    fs::write(&good_bed, b"# header\nchr1\t2\t10\texon1\n").unwrap();
+    fs::write(&bad_bed, b"chr1\t10\t5\n").unwrap();
+    fs::write(&empty_bed, b"# comments only\ntrack name=empty\n").unwrap();
+    fs::write(&mismatch_bed, b"1\t2\t10\n").unwrap();
+    fs::create_dir_all(&wes_models).unwrap();
+    fs::write(wes_models.join(bmb_dv::WES_INC_WEIGHTS_FILE), b"dummy").unwrap();
+    fs::write(wes_models.join(bmb_dv::WES_SCHEDULE_FILE), b"CONV 1 0 0 2 2 0\n").unwrap();
+
+    let base_cmd = || {
+        let mut c = bmb();
+        c.args(["germline", "--caller", "deepvariant"])
+            .arg("--fastq1")
+            .arg(&r1)
+            .arg("--fastq2")
+            .arg(&r2)
+            .arg("--reference")
+            .arg(&fasta)
+            .arg("--outdir")
+            .arg(&out_dir)
+            .args(["--sample", "HG002", "--prefix", "HG002"])
+            .arg("--model-dir")
+            .arg(&wes_models)
+            .env("BMB_DV_ALLOW_CUSTOM_MODELS", "1");
+        c
+    };
+
+    // 1. Malformed BED fails with input exit code 3 before device/model checks.
+    let bad = base_cmd()
+        .arg("--targets")
+        .arg(&bad_bed)
+        .args(["--wes", "--emit-gvcf", "--plan", "--json"])
+        .output()
+        .unwrap();
+    expect_code(&bad, 3);
+    let bad_json: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert!(
+        bad_json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("invalid BED interval")),
+        "{bad_json}"
+    );
+
+    // 2. Unsupported flags (e.g. --reports) remain strictly rejected.
+    let unsup = base_cmd()
+        .arg("--targets")
+        .arg(&good_bed)
+        .args(["--wes", "--emit-gvcf", "--reports", "--plan", "--json"])
+        .output()
+        .unwrap();
+    expect_code(&unsup, 3);
+    let unsup_json: Value = serde_json::from_slice(&unsup.stdout).unwrap();
+    assert!(
+        unsup_json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("--reports")),
+        "{unsup_json}"
+    );
+
+    // 2b. Comments-only BED and non-overlapping chromosome naming BED fail with exit code 3 before device checks.
+    for (bed_path, needle) in [
+        (&empty_bed, "no callable intervals"),
+        (&mismatch_bed, "no intervals intersecting"),
+    ] {
+        let res = base_cmd()
+            .arg("--targets")
+            .arg(bed_path)
+            .args(["--wes", "--emit-gvcf", "--plan", "--json"])
+            .output()
+            .unwrap();
+        expect_code(&res, 3);
+        let j: Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert!(
+            j["error"].as_str().is_some_and(|e| e.contains(needle)),
+            "expected {needle:?} in {j}"
+        );
+    }
+
+    // 2c. WGS-only --dv-pcr-filter is rejected in --wes mode with exit code 3.
+    let pcr_wes = base_cmd()
+        .arg("--targets")
+        .arg(&good_bed)
+        .args(["--wes", "--dv-pcr-filter", "--plan", "--json"])
+        .output()
+        .unwrap();
+    expect_code(&pcr_wes, 3);
+    let pcr_json: Value = serde_json::from_slice(&pcr_wes.stdout).unwrap();
+    assert!(
+        pcr_json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("--dv-pcr-filter") && e.contains("--wes")),
+        "{pcr_json}"
+    );
+
+    // 2d. --emit-gvcf without --targets is accepted cleanly (WGS gVCF mode).
+    let wgs_models = scratch.0.join("wgs_models");
+    fs::create_dir_all(&wgs_models).unwrap();
+    fs::write(wgs_models.join(bmb_dv::SM_WEIGHTS_FILE), b"dummy").unwrap();
+    fs::write(wgs_models.join(bmb_dv::INC_WEIGHTS_FILE), b"dummy").unwrap();
+    fs::write(wgs_models.join(bmb_dv::SCHEDULE_FILE), b"CONV 1 0 0 2 2 0\n").unwrap();
+    let mut wgs_gvcf_cmd = bmb();
+    let wgs_gvcf = wgs_gvcf_cmd
+        .args(["germline", "--caller", "deepvariant", "--emit-gvcf", "--plan", "--json"])
+        .arg("--fastq1")
+        .arg(&r1)
+        .arg("--fastq2")
+        .arg(&r2)
+        .arg("--reference")
+        .arg(&fasta)
+        .arg("--outdir")
+        .arg(&out_dir)
+        .args(["--sample", "HG002", "--prefix", "HG002"])
+        .arg("--model-dir")
+        .arg(&wgs_models)
+        .env("BMB_DV_ALLOW_CUSTOM_MODELS", "1")
+        .output()
+        .unwrap();
+    let wgs_code = wgs_gvcf.status.code().unwrap_or(-1);
+    assert!(
+        wgs_code == 0 || wgs_code == 4,
+        "WGS --emit-gvcf without --targets must succeed (0) or report gpu-unavailable (4), got {wgs_code}: {}",
+        String::from_utf8_lossy(&wgs_gvcf.stdout)
+    );
+
+    // 2e. Reusing an --outdir holding a prior gVCF without --emit-gvcf fails with exit code 3
+    //     before device checks (preserving the output-directory reuse guarantee).
+    let stale_out = scratch.0.join("stale_gvcf_out");
+    fs::create_dir_all(&stale_out).unwrap();
+    fs::write(stale_out.join("HG002.deepvariant.g.vcf.gz"), b"old_gvcf").unwrap();
+    fs::write(stale_out.join("HG002.deepvariant.g.vcf.gz.tbi"), b"old_tbi").unwrap();
+    let stale_res = bmb()
+        .args(["germline", "--caller", "deepvariant", "--wes", "--plan", "--json"])
+        .arg("--targets")
+        .arg(&good_bed)
+        .arg("--fastq1")
+        .arg(&r1)
+        .arg("--fastq2")
+        .arg(&r2)
+        .arg("--reference")
+        .arg(&fasta)
+        .arg("--outdir")
+        .arg(&stale_out)
+        .args(["--sample", "HG002", "--prefix", "HG002"])
+        .arg("--model-dir")
+        .arg(&wes_models)
+        .env("BMB_DV_ALLOW_CUSTOM_MODELS", "1")
+        .output()
+        .unwrap();
+    expect_code(&stale_res, 3);
+    let stale_json: Value = serde_json::from_slice(&stale_res.stdout).unwrap();
+    assert!(
+        stale_json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("HG002.deepvariant.g.vcf.gz") && e.contains("would not replace")),
+        "{stale_json}"
+    );
+
+    // 3. Valid --wes --targets --emit-gvcf --plan --json succeeds on GPU builds (0)
+    //    listing both VCF and gVCF + TBI outputs, or reports gpu-unavailable on CPU builds (4).
+    let ok = base_cmd()
+        .arg("--targets")
+        .arg(&good_bed)
+        .args(["--wes", "--emit-gvcf", "--plan", "--json"])
+        .output()
+        .unwrap();
+    let code = ok.status.code().unwrap_or(-1);
+    let plan_json: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    if code == 0 {
+        assert_eq!(plan_json["status"], "ready");
+        assert_eq!(plan_json["caller"], "deepvariant");
+        let outputs: Vec<&str> = plan_json["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for suffix in [
+            "HG002.deepvariant.vcf.gz",
+            "HG002.deepvariant.vcf.gz.tbi",
+            "HG002.deepvariant.g.vcf.gz",
+            "HG002.deepvariant.g.vcf.gz.tbi",
+        ] {
+            assert!(
+                outputs.iter().any(|p| p.ends_with(suffix)),
+                "missing planned output {suffix} in {outputs:?}"
+            );
+        }
+    } else {
+        assert_eq!(code, 4, "expected exit 0 or 4, got {code}: {plan_json}");
+        assert_eq!(plan_json["fallback_reason"], "gpu-unavailable");
+        // Without --plan, CPU-only build writes run.json recording targets.bed in inputs.
+        let run_out = base_cmd()
+            .arg("--targets")
+            .arg(&good_bed)
+            .args(["--wes", "--emit-gvcf"])
+            .output()
+            .unwrap();
+        expect_code(&run_out, 4);
+        let summary: Value =
+            serde_json::from_slice(&fs::read(out_dir.join("run.json")).unwrap()).unwrap();
+        let inputs: Vec<&str> = summary["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["path"].as_str())
+            .collect();
+        assert!(
+            inputs.iter().any(|p| p.ends_with("targets.bed")),
+            "expected targets.bed in run.json inputs: {inputs:?}"
+        );
+        return;
+    }
+    assert!(!out_dir.exists(), "--plan must not create outdir");
+}

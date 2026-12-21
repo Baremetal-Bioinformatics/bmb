@@ -193,10 +193,11 @@ if [ -n "$GOLD_DIGEST" ]; then
   # Whole-genome BAMs do not fit in memory for gate-bam: compare streaming
   # digests (same normalizations) against the golden run's manifest.
   "$BIN/bmb" dev digest --run-dir "$OUT" --prefix $P --output "$OUT/digests.tsv" --no-cache > "$OUT/digest.log" 2>&1
-  # digest-compare exits 1 on any FAIL; the verdict line in gates.txt is the result.
-  "$BIN/bmb" dev digest-compare --ours "$OUT/digests.tsv" --golden "$GOLD_DIGEST" > "$G" 2>&1 || true
+  # digest-compare exits 1 on any FAIL; print output before propagating its exit code.
+  rc=0
+  "$BIN/bmb" dev digest-compare --ours "$OUT/digests.tsv" --golden "$GOLD_DIGEST" > "$G" 2>&1 || rc=$?
   echo "== $OUT"; column -t "$OUT/stages.tsv"; cat "$G"
-  exit 0
+  exit "$rc"
 fi
 . "$REPO/scripts/preprocessing_gates.sh"
 preprocessing_gates
@@ -208,3 +209,4 @@ else
 fi
 
 echo "== $OUT"; column -t "$OUT/stages.tsv"; cat "$G"
+[ "$gate_fail" -eq 0 ] || exit 1

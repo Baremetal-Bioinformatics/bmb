@@ -13,10 +13,11 @@
 #   scripts/qc_reads_gate.sh [RUNS_DIR ...]     BMB=path/to/bmb to pick the binary
 set -uo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/fixture_policy.sh"
+source "$(cd "$(dirname "$0")" && pwd)/gate_cmp.sh"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 bin=${BMB:-$REPO/target/release/bmb}
 roots=("$@"); (( ${#roots[@]} )) || roots=("$HOME/omics/runs")
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/qc-reads-gate.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/qc-reads-gate.XXXXXX") || exit 1; trap 'rm -rf "${tmp:?}"' EXIT
 pass=0 fail=0 skip=0 exact=0 exempt=0
 
 # Blank the fields the gate exempts, and nothing else.
@@ -58,7 +59,7 @@ while IFS= read -r sheet; do
         for e in json html log; do
           [[ -f $g.$e ]] || continue
           if cmp -s "$out/fp/$p.fastp.$e" "$g.$e"; then exact=$((exact + 1)); notes+=("$e exact")
-          elif cmp -s <(norm "$e" "$out/fp/$p.fastp.$e") <(norm "$e" "$g.$e"); then exempt=$((exempt + 1)); notes+=("$e exempt-fields")
+          elif same_transformed "$out/fp/$p.fastp.$e" "$g.$e" norm "$e"; then exempt=$((exempt + 1)); notes+=("$e exempt-fields")
           else problems+=("fastp $e differs outside the exempt fields"); fi
         done
         r1=$(sed -n 's/.*"rate": *\([-+.0-9eE]*\).*/\1/p' "$out/fp/$p.fastp.json" | head -n 1)

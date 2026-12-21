@@ -1161,31 +1161,52 @@ mod report_tests {
     }
 }
 
+fn is_fastq_chunk_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().ends_with(b".fastp.fastq.gz")
+}
+
+fn list_fastq_chunks(dir: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if is_fastq_chunk_name(&name) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// Compare fastp-style chunk files (`NNNN.<prefix>_R{1,2}.fastp.fastq.gz`) by
 /// decompressed content. Returns one line per file, and whether all matched.
+/// Flags both missing golden files and unexpected extra `.fastp.fastq.gz` files in `ours`.
 pub fn compare_fastq_chunks(ours: &Path, golden: &Path) -> io::Result<(Vec<String>, bool)> {
+    use std::collections::BTreeSet;
+    use std::ffi::OsStr;
     use std::io::Read;
-    let mut names: Vec<String> = std::fs::read_dir(golden)?
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".fastp.fastq.gz"))
+    let names = list_fastq_chunks(golden)?;
+    let golden_set: BTreeSet<&OsStr> = names.iter().map(|n| n.as_os_str()).collect();
+    let extra: Vec<_> = list_fastq_chunks(ours)?
+        .into_iter()
+        .filter(|n| !golden_set.contains(n.as_os_str()))
         .collect();
-    names.sort();
     let mut lines = Vec::new();
     let mut all = !names.is_empty();
-    for name in names {
+    for name in &names {
+        let label = name.to_string_lossy();
         let read = |p: PathBuf| -> io::Result<Vec<u8>> {
             let mut v = Vec::new();
             GzReader::open(&p)?.read_to_end(&mut v)?;
             Ok(v)
         };
-        let g = read(golden.join(&name))?;
-        let line = match read(ours.join(&name)) {
+        let g = read(golden.join(name))?;
+        let line = match read(ours.join(name)) {
             Err(e) => {
                 all = false;
-                format!("{name}: missing in ours ({e})")
+                format!("{label}: missing in ours ({e})")
             }
             Ok(o) if o == g => format!(
-                "{name}: IDENTICAL ({} records)",
+                "{label}: IDENTICAL ({} records)",
                 g.iter().filter(|&&c| c == b'\n').count() / 4
             ),
             Ok(o) => {
@@ -1197,7 +1218,7 @@ pub fn compare_fastq_chunks(ours: &Path, golden: &Path) -> io::Result<(Vec<Strin
                     .unwrap_or(o.len().min(g.len()));
                 let line_no = g[..at.min(g.len())].iter().filter(|&&c| c == b'\n').count() + 1;
                 format!(
-                    "{name}: DIFFERS at byte {at} (golden line {line_no}); sizes ours {} golden {}",
+                    "{label}: DIFFERS at byte {at} (golden line {line_no}); sizes ours {} golden {}",
                     o.len(),
                     g.len()
                 )
@@ -1205,7 +1226,68 @@ pub fn compare_fastq_chunks(ours: &Path, golden: &Path) -> io::Result<(Vec<Strin
         };
         lines.push(line);
     }
+    for name in extra {
+        all = false;
+        lines.push(format!("{}: EXTRA in ours (not in golden)", name.to_string_lossy()));
+    }
     Ok((lines, all))
+}
+
+#[cfg(test)]
+mod fastq_chunk_tests {
+    use super::*;
+    use std::io::Write;
+    use bmb_io::bgzf::{BgzfWriter, Profile};
+    use bmb_io::deflate::FastDeflater;
+
+    fn write_gz(path: &Path, content: &[u8]) {
+        let mut w = BgzfWriter::new(File::create(path).unwrap(), FastDeflater::new(), Profile::HTSJDK);
+        w.write_all(content).unwrap();
+        w.finish().unwrap();
+    }
+
+    #[test]
+    fn compare_fastq_chunks_flags_extra_files_in_ours() {
+        let base = std::env::temp_dir().join(format!(
+            "bmb-gate-fastq-chunks-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let golden = base.join("golden");
+        let ours = base.join("ours");
+        std::fs::create_dir_all(&golden).unwrap();
+        std::fs::create_dir_all(&ours).unwrap();
+
+        let fq = b"@r1\nACGT\n+\nIIII\n";
+        write_gz(&golden.join("0001.S-L1_R1.fastp.fastq.gz"), fq);
+        write_gz(&ours.join("0001.S-L1_R1.fastp.fastq.gz"), fq);
+        // Unrelated non-chunk files in ours are ignored.
+        std::fs::write(ours.join("report.json"), b"{}").unwrap();
+
+        let (lines, ok) = compare_fastq_chunks(&ours, &golden).unwrap();
+        assert!(ok, "matching chunks should pass: {lines:?}");
+        assert_eq!(lines.len(), 1);
+
+        // An unexpected extra .fastp.fastq.gz in ours must fail the gate.
+        write_gz(&ours.join("0002.S-L1_R1.fastp.fastq.gz"), fq);
+        let (lines, ok) = compare_fastq_chunks(&ours, &golden).unwrap();
+        assert!(!ok, "extra chunk in ours must fail: {lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("0002.S-L1_R1.fastp.fastq.gz") && l.contains("EXTRA")),
+            "expected EXTRA diagnostic line, got: {lines:?}"
+        );
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_fastq_chunk_names_are_recognized() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        assert!(is_fastq_chunk_name(OsStr::from_bytes(b"0002.\xff.fastp.fastq.gz")));
+        assert!(!is_fastq_chunk_name(OsStr::from_bytes(b"0002.\xff.json")));
+    }
 }
 
 /// Digests of files that have not changed since they were last digested.

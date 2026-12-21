@@ -25,6 +25,10 @@
 //! For gating or offline indexing of an existing BAM file, use
 //! [`build_from_bam`] / [`build_from_bam_threads`] / [`write_from_bam`].
 
+#[cfg(test)]
+#[path = "../../../test-support/fixtures.rs"]
+mod fixture;
+
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
@@ -1171,13 +1175,11 @@ mod tests {
 
     #[test]
     fn matches_samtools_index_byte_for_byte_when_available() {
-        let Ok(ver) = std::process::Command::new("samtools")
+        let samtools_ok = std::process::Command::new("samtools")
             .arg("--version")
             .output()
-        else {
-            return;
-        };
-        if !ver.status.success() {
+            .is_ok_and(|ver| ver.status.success());
+        if !fixture::check(samtools_ok, "samtools binary on PATH for BAI oracle check") {
             return;
         }
         // Build a BAM with multiple contigs (including empty middle contig),
@@ -1275,12 +1277,17 @@ mod tests {
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 if stderr.contains("No such file or directory") {
-                    eprintln!(
-                        "skipping samtools index comparison: samtools cannot access temp path ({})",
-                        stderr.trim()
-                    );
                     let _ = std::fs::remove_dir_all(&dir);
-                    return;
+                    if !fixture::check(
+                        false,
+                        format!(
+                            "samtools access to temp path {}: {}",
+                            bam_path.display(),
+                            stderr.trim()
+                        ),
+                    ) {
+                        return;
+                    }
                 }
                 panic!("samtools index failed for {label}: {stderr}");
             }

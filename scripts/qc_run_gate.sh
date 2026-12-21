@@ -17,18 +17,18 @@
 #
 #   scripts/qc_run_gate.sh GOLDEN_RUN OUR_OUTDIR     BMB=path/to/bmb, ARCH=aarch64|x86_64
 set -uo pipefail
+source "$(cd "$(dirname "$0")" && pwd)/gate_cmp.sh"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 bin=${BMB:-$REPO/target/release/bmb}
 G=${1:?usage: qc_run_gate.sh GOLDEN_RUN OUR_OUTDIR}/results/reports; O=${2:?usage: qc_run_gate.sh GOLDEN_RUN OUR_OUTDIR}/reports
 [[ -d $G ]] || { echo "no $G"; exit 2; }
 [[ -d $O ]] || { echo "no $O"; exit 2; }
 arch=${ARCH:-aarch64}; [[ $1 == *x86* ]] && arch=${ARCH:-x86_64}
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/qc-run-gate.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/qc-run-gate.XXXXXX") || exit 1; trap 'rm -rf "${tmp:?}"' EXIT
 pass=0 fail=0 missing=0 scope=0 extra=0
 ok() { pass=$((pass + 1)); echo "PASS     $1${2:+  ($2)}"; }
 bad() { fail=$((fail + 1)); echo "FAIL     $1  ($2)"; }
 norm() { python3 -I "$REPO/scripts/fastp_norm.py" "$1" "$2"; }
-same_gz() { cmp -s <(gzip -dc "$1") <(gzip -dc "$2"); }
 
 while IFS= read -r g; do
   rel=${g#"$G"/}; o=$O/$rel
@@ -49,10 +49,10 @@ while IFS= read -r g; do
     fastp/*.fastp.json|fastp/*.fastp.html|fastp/*.fastp.log)
       e=${rel##*.}
       if cmp -s "$o" "$g"; then ok "$rel"
-      elif cmp -s <(norm "$e" "$o") <(norm "$e" "$g"); then ok "$rel" "outside the exempt fields"
+      elif same_transformed "$o" "$g" norm "$e"; then ok "$rel" "outside the exempt fields"
       else bad "$rel" "differs outside the exempt fields"; fi ;;
     markduplicates/*.metrics)
-      cmp -s <(sed '2d;4d' "$o") <(sed '2d;4d' "$g") && ok "$rel" "but lines 2 and 4" || bad "$rel" "differs outside lines 2 and 4" ;;
+      same_md_metrics "$o" "$g" && ok "$rel" "but lines 2 and 4" || bad "$rel" "differs outside lines 2 and 4" ;;
     mosdepth/*.bed.gz)
       same_gz "$o" "$g" && ok "$rel" "decompressed" || bad "$rel" "decompressed bytes differ" ;;
     mosdepth/*.csi)
@@ -66,9 +66,11 @@ while IFS= read -r g; do
         # the run wrote, and must pass against the golden under the rule.
         vt=$(dirname "$g"); sub=${vt#"$G"/vcftools/}; base=$(basename "$g" .TsTv.qual)
         vcf=$(dirname "$O")/$base.vcf.gz
-        out=$("$bin" qc vcf-gate --vcf "$vcf" --vcftools "$vt" --bcftools "$G/bcftools/$sub" --reference-arch "$arch" 2>&1)
-        "$bin" qc vcf-stats --vcf "$vcf" --outdir "$tmp/vs" --reference-arch "$arch" 2> /dev/null
-        if [[ $out == *"verdict: PASS"* ]] && cmp -s "$tmp/vs/$base.TsTv.qual" "$o"; then ok "$rel" "exempt fields only"
+        rm -rf "${tmp:?}/vs"
+        if out=$("$bin" qc vcf-gate --vcf "$vcf" --vcftools "$vt" --bcftools "$G/bcftools/$sub" --reference-arch "$arch" 2>&1) \
+           && [[ $out == *"verdict: PASS"* ]] \
+           && "$bin" qc vcf-stats --vcf "$vcf" --outdir "$tmp/vs" --reference-arch "$arch" 2> /dev/null \
+           && cmp -s "$tmp/vs/$base.TsTv.qual" "$o"; then ok "$rel" "exempt fields only"
         else bad "$rel" "differs outside the exempt fields"; fi
       fi ;;
     *) cmp -s "$o" "$g" && ok "$rel" || bad "$rel" "bytes differ" ;;

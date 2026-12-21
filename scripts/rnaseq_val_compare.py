@@ -49,6 +49,46 @@ DUPLICATION_MODULE = b"Sequence Duplication Levels"
 DUPLICATION_HEADER = re.compile(rb"^>>" + DUPLICATION_MODULE + rb"\t[^\n]*\n", re.MULTILINE)
 FASTQC_MARKER = re.compile(rb"^>>[^\n]*(?:\n|\Z)", re.MULTILINE)
 
+# Required per-sample Salmon outputs take precedence over optional-module directory
+# exemptions so a sample named e.g. `stringtie`, `deseq2_qc`, `qualimap`, or `preseq`
+# cannot silently lose required quantification outputs.
+REQUIRED_SALMON_PATTERNS = (
+    re.compile(r"^star_salmon/[^/]+/(?:quant\.sf|quant\.genes\.sf|lib_format_counts\.json)$"),
+    re.compile(
+        r"^star_salmon/[^/]+/aux_info/(?:ambig_info\.tsv|fld\.gz|expected_bias\.gz|observed_bias\.gz|observed_bias_3p\.gz)$"
+    ),
+)
+
+# Golden nf-core/rnaseq files that bmb rnaseq intentionally does not produce.
+# Under --accepted-residuals, missing golden files fail unless matched here.
+INTENTIONALLY_OMITTED_PATTERNS = (
+    # MultiQC report, data tables, and plots
+    re.compile(r"^multiqc/"),
+    # Nextflow execution trace, report, timeline, DAG, params, and versions
+    re.compile(r"^pipeline_info/"),
+    # Rendered FastQC HTML pages (text members of *_fastqc.zip are gated)
+    re.compile(r"^fastqc/(?:raw|trim)/[^/]+_fastqc\.html$"),
+    # Trimmed FASTQs stay in memory during fused `bmb rnaseq`
+    re.compile(r"^trimgalore/[^/]+\.(?:fq|fastq)\.gz$"),
+    # Optional/unported nf-core modules (StringTie, DESeq2 QC, Qualimap, Preseq)
+    re.compile(r"^star_salmon/(?:stringtie|deseq2_qc|qualimap|preseq)/"),
+    re.compile(r"^qualimap/"),
+    # STAR verbose/progress logs (Log.final.out and SJ.out.tab are gated)
+    re.compile(r"^star_salmon/log/[^/]+\.(?:Log\.out|Log\.progress\.out)$"),
+    # Optional Salmon outputs bmb-quant does not write. Its reports, logs and the two
+    # SummarizedExperiment objects are written, so they are required (NEW_SALMON_OUTPUTS)
+    re.compile(r"^star_salmon/[^/]+/aux_info/eq_classes\.txt(?:\.gz)?$"),
+    re.compile(r"^star_salmon/[^/]+/aux_info/bootstrap/"),
+    # Rendered PDF plots from RSeQC and dupRadar (gene_data and intercepts_slope are gated)
+    re.compile(r"^star_salmon/(?:rseqc|dupradar)/.*\.pdf$"),
+)
+
+
+def is_intentionally_omitted(rel):
+    if any(pattern.search(rel) for pattern in REQUIRED_SALMON_PATTERNS):
+        return False
+    return any(pattern.search(rel) for pattern in INTENTIONALLY_OMITTED_PATTERNS)
+
 
 def read(path):
     with open(path, "rb") as f:
@@ -309,7 +349,7 @@ def fastqc_zip(rel, g, ours_root, pins=None):
     if not ours:
         return None
     if set(members) != set(FASTQC_MEMBERS) or ours.keys() != members.keys():
-        return "DIFF", "expected fastqc_data.txt and summary.txt"
+        raise ValueError("expected fastqc_data.txt and summary.txt")
     if members["summary.txt"] != ours["summary.txt"]:
         return "DIFF", "summary.txt: " + first_diff(members["summary.txt"], ours["summary.txt"])
     if pins:
@@ -442,11 +482,20 @@ def main():
         if a.accepted_residuals:
             # Repeated-reference instability is report-only. All trimmed FastQC bytes,
             # listed pins, and the RSeQC endpoint remain gated regardless of repeats.
+            # Missing required outputs fail the gate; only explicitly allowlisted
+            # nf-core artifacts may be absent.
             stable = st == "SAME" if a.r1r2 else True
             new_salmon = rel.startswith("star_salmon/") and rel.endswith(NEW_SALMON_OUTPUTS)
-            must_match = stable or pins or rel.startswith("fastqc/trim/") or new_salmon
-            gated += int(bool(must_match) and v != "MISSING")
-            failed |= bool(must_match) and v == "DIFF" or bool(pins or new_salmon) and v == "MISSING"
+            must_match = stable or bool(pins) or rel.startswith("fastqc/trim/") or new_salmon
+            allowed_missing = is_intentionally_omitted(rel) and not pins
+            gated += int(must_match and v != "MISSING")
+            failed |= must_match and v == "DIFF"
+            if v == "MISSING":
+                if allowed_missing:
+                    d = "intentionally omitted"
+                else:
+                    d = "required output missing"
+                    failed = True
         counts[v] = counts.get(v, 0) + 1
         print(f"{v}\t{st}\t{rel}\t{d}")
     for orel in sorted(ours - used):

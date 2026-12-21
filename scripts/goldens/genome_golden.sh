@@ -122,25 +122,27 @@ bmb_gate() {  # bmb_gate r1|r2
   if grep -qx 'verdict: PASS' "$saved" 2>/dev/null; then log "bmb against $r passed earlier"; cp "$saved" "$art/gates_$r.txt"; return; fi
   rm -rf "$out"
   log "bmb run, gated against $r"
+  local rc=0
   MATRIX_FQ1=$FQ1 MATRIX_FQ2=$FQ2 MATRIX_PREFIX=$P MATRIX_SAMPLE=$SM \
   MATRIX_SCATTER_ORDER=$RUNS/$id-$r.scatter-order.txt MATRIX_DIGEST=$RUNS/$id-$r.digest.tsv \
   BMB_BIN_DIR=$target/release BMB_RUN_EXTRA="${BMB_RUN_EXTRA:-} --spill-prep" \
-    "$REPO/scripts/full_exome.sh" matrixwgs "$out" > "$art/bmb_$r.log" 2>&1 \
-    || { rc=$?
-         # 143 = SIGTERM and 137 = SIGKILL from outside the run (an OOM daemon, a timeout, a kill).
-         echo "::error::bmb run failed with exit $rc at $(date -u +%H:%M:%SZ) (kept $out)"
-         free -g | sed 's/^/  /'
-         tail -n 60 "$art/bmb_$r.log"; tail -n 60 "$out/run.log" 2>/dev/null; exit 1; }
+    "$REPO/scripts/full_exome.sh" matrixwgs "$out" > "$art/bmb_$r.log" 2>&1 || rc=$?
+  if (( rc != 0 )) && [[ ! -s $out/gates.txt ]]; then
+    # 143 = SIGTERM and 137 = SIGKILL from outside the run (an OOM daemon, a timeout, a kill).
+    echo "::error::bmb run failed with exit $rc at $(date -u +%H:%M:%SZ) (kept $out)"
+    free -g | sed 's/^/  /'
+    tail -n 60 "$art/bmb_$r.log"; tail -n 60 "$out/run.log" 2>/dev/null || true; exit 1
+  fi
   cp "$out/gates.txt" "$saved"; cp "$out/gates.txt" "$art/gates_$r.txt"
   cp "$out/stages.tsv" "$art/stages_$r.tsv" 2>/dev/null || true
   grep -v '^PASS' "$out/gates.txt" | sed 's/^/  /' || true
   log "disk: bmb output $(du -sh "$out" | cut -f1), $(free_gb "$OMICS") GB free"
-  if grep -qx 'verdict: PASS' "$saved"; then
+  if (( rc == 0 )) && grep -qx 'verdict: PASS' "$saved"; then
     rm -rf "$out"
   else
     # Keep our side of a failed gate for debugging, without its chunk FASTQs; stop here.
     rm -rf "$out/prep"
-    echo "::error::bmb differs from sarek $r (see gates_$r.txt; kept $out without its chunk FASTQs)"
+    echo "::error::bmb differs from sarek $r (exit $rc; see gates_$r.txt; kept $out without its chunk FASTQs)"
     exit 1
   fi
 }

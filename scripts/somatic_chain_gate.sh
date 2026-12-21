@@ -21,7 +21,7 @@ set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 bin=${BMB:-$REPO/target/release/bmb}
 R=${1:-$HOME/omics/runs/somatic/S1-r1}; G=$R/golden
-O=${2:-$(mktemp -d "${TMPDIR:-/tmp}/somatic-chain.XXXXXX")}; mkdir -p "$O"
+O=${2:-$(mktemp -d "${TMPDIR:-/tmp}/somatic-chain.XXXXXX")}; [[ -n $O ]] || exit 1; mkdir -p "$O" || exit 1
 REF=${REF:-$HOME/omics/ref/GATK.GRCh38}; FA=$REF/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta
 tumour=${TUMOUR_SAMPLE:-HCC1395_WES}; normal=${NORMAL_SAMPLE:-HCC1395BL_WES}; X=${tumour}_vs_${normal}; P=$X.mutect2
 # Publication labels and BAM locations are independent of the BAM @RG SM tags.
@@ -36,13 +36,38 @@ ok() { pass=$((pass+1)); echo "  identical: $1"; }
 bad() { fail=$((fail+1)); echo "  DIFFERS: $1"; }
 chk() { if cmp -s "$1" "$2"; then ok "$3"; else bad "$3"; fi; }
 # A VCF's records, and its header without the command lines.
-recs() { gzip -dc "$1" | grep -v '^#'; }
-head_() { gzip -dc "$1" | grep '^#' | grep -v '^##GATKCommandLine='; }
+recs() { gzip -dc "$1" | awk '!/^#/'; }
 vcf_chk() {
-  if ! gzip -t "$1" || ! gzip -t "$2"; then bad "$3 missing/corrupt VCF"; return; fi
-  if cmp -s <(recs "$1") <(recs "$2"); then ok "$3 records ($(recs "$1" | wc -l | tr -d ' '))"
-  else bad "$3 records ($(comm -12 <(recs "$1" | sort) <(recs "$2" | sort) | wc -l | tr -d ' ') of $(recs "$2" | wc -l | tr -d ' ') lines in common)"; fi
-  if cmp -s <(head_ "$1") <(head_ "$2"); then ok "$3 header"; else bad "$3 header"; fi
+  local td n_ours n_gold n_common
+  if [[ ! -s $1 || ! -s $2 ]]; then bad "$3 missing/corrupt VCF"; return; fi
+  td=$(mktemp -d "${TMPDIR:-/tmp}/vcf-chk.XXXXXX") || { bad "$3 mktemp failed"; return; }
+  if ! gzip -dc "$1" > "$td/a.vcf" || ! gzip -dc "$2" > "$td/b.vcf" || [[ ! -s $td/a.vcf || ! -s $td/b.vcf ]]; then
+    bad "$3 missing/corrupt VCF"
+    rm -rf "${td:?}"
+    return
+  fi
+  if ! awk '!/^#/' "$td/a.vcf" > "$td/a.recs" || ! awk '!/^#/' "$td/b.vcf" > "$td/b.recs"; then
+    bad "$3 record extraction failed"
+  elif cmp -s "$td/a.recs" "$td/b.recs"; then
+    n_ours=$(wc -l < "$td/a.recs" | tr -d ' ')
+    ok "$3 records ($n_ours)"
+  else
+    sort "$td/a.recs" > "$td/a.sorted" && sort "$td/b.recs" > "$td/b.sorted" \
+      && n_common=$(comm -12 "$td/a.sorted" "$td/b.sorted" | wc -l | tr -d ' ') \
+      || n_common=?
+    n_gold=$(wc -l < "$td/b.recs" | tr -d ' ')
+    bad "$3 records ($n_common of $n_gold lines in common)"
+  fi
+  if ! awk '/^#/ && !/^##GATKCommandLine=/' "$td/a.vcf" > "$td/a.hdr" \
+     || ! awk '/^#/ && !/^##GATKCommandLine=/' "$td/b.vcf" > "$td/b.hdr" \
+     || [[ ! -s $td/a.hdr || ! -s $td/b.hdr ]]; then
+    bad "$3 header extraction failed"
+  elif cmp -s "$td/a.hdr" "$td/b.hdr"; then
+    ok "$3 header"
+  else
+    bad "$3 header"
+  fi
+  rm -rf "${td:?}"
 }
 # The inputs of a golden task, in the order its command gave them.
 order() { grep -o -- "$2 [^ ]*" "$G/$1/.command.sh" | sed "s/^$2 //"; }

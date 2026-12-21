@@ -1,18 +1,27 @@
 //! Run the no-download smoke benchmark and validate its sealed evidence.
 
+#[path = "../../../test-support/fixtures.rs"]
+mod fixture;
+
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 
 #[test]
 fn quick_bench_writes_v2_evidence_that_passes_the_checker() {
-    match Command::new("python3").arg("--version").output() {
-        Ok(out) => assert!(out.status.success(), "python3 --version failed"),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            eprintln!("skipping evidence checker integration test: python3 is unavailable");
-            return;
+    let has_python3 = match Command::new("python3").arg("--version").output() {
+        Ok(out) => {
+            assert!(out.status.success(), "python3 --version failed");
+            true
         }
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
         Err(err) => panic!("running python3: {err}"),
+    };
+    if !fixture::check(
+        has_python3,
+        "python3 on PATH for scripts/check_evidence.py integration test",
+    ) {
+        return;
     }
 
     let dir = std::env::temp_dir().join(format!("bmb-bench-cli-{}", std::process::id()));

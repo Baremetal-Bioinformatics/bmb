@@ -12,7 +12,7 @@ set -uo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 bin=${BMB:-$REPO/target/release/bmb}
 R=${1:-$HOME/omics/runs/somatic/S1-r1}; G=$R/golden
-O=${2:-$(mktemp -d "${TMPDIR:-/tmp}/somatic-boundary1.XXXXXX")}; mkdir -p "$O"
+O=${2:-$(mktemp -d "${TMPDIR:-/tmp}/somatic-boundary1.XXXXXX")}; [[ -n $O ]] || exit 1; mkdir -p "$O" || exit 1
 REF=${REF:-$HOME/omics/ref/GATK.GRCh38}
 tumour=${TUMOUR_SAMPLE:-HCC1395_WES}; normal=${NORMAL_SAMPLE:-HCC1395BL_WES}; P=${tumour}_vs_${normal}.mutect2
 # Publication labels and BAM locations are independent of the BAM @RG SM tags.
@@ -37,8 +37,10 @@ for p in "TUMOR $tumour" "NORMAL $normal"; do set -- $p
       --intervals "$bed" --output "$t" 2> "$O/$2.$g.log" || echo "  get-pileup-summaries FAILED: $(tail -n 1 "$O/$2.$g.log")"
     echo "$2 $g: $(( $(date +%s) - s )) s; $(tail -n 1 "$O/$2.$g.log")"
     chk "$t" "$golden" "$2 $g per-group table"
-    if diff <(grep "filtered by" "$O/$2.$g.log" | sed 's/ *$//') \
-            <(grep "filtered by" "$(dirname "$golden")/.command.log" | sed 's/^.*INFO  GetPileupSummaries - //; s/ *$//') > /dev/null
+    if grep "filtered by" "$O/$2.$g.log" | sed 's/ *$//' > "$O/$2.$g.filters.ours" \
+       && grep "filtered by" "$(dirname "$golden")/.command.log" | sed 's/^.*INFO  GetPileupSummaries - //; s/ *$//' > "$O/$2.$g.filters.golden" \
+       && [[ -s $O/$2.$g.filters.ours && -s $O/$2.$g.filters.golden ]] \
+       && cmp -s "$O/$2.$g.filters.ours" "$O/$2.$g.filters.golden"
     then pass=$((pass+1)); echo "  identical: $2 $g read-filter counts and GATK's log"
     else fail=$((fail+1)); echo "  DIFFERS: $2 $g read-filter counts and GATK's log"; fi
     tables+=(-I "$t")
@@ -65,9 +67,14 @@ while IFS= read -r f; do inputs+=(--input "$(command ls "$G"/MUTECT2_PAIRED-*/"$
 "$bin" somatic learn-read-orientation-model "${inputs[@]}" --output "$O/$P.artifactprior.tar.gz" 2> /dev/null
 mkdir -p "$O/ours" "$O/golden"
 tar xzf "$O/$P.artifactprior.tar.gz" -C "$O/ours"; tar xzf "$L/$P.artifactprior.tar.gz" -C "$O/golden"
-diff <(tar tzf "$O/$P.artifactprior.tar.gz") <(tar tzf "$L/$P.artifactprior.tar.gz") > /dev/null \
-  && { pass=$((pass+1)); echo "  identical: orientation archive member names, in order"; } \
-  || { fail=$((fail+1)); echo "  DIFFERS: orientation archive member names"; }
+if tar tzf "$O/$P.artifactprior.tar.gz" > "$O/ours.tar.list" \
+   && tar tzf "$L/$P.artifactprior.tar.gz" > "$O/golden.tar.list" \
+   && [[ -s $O/ours.tar.list && -s $O/golden.tar.list ]] \
+   && cmp -s "$O/ours.tar.list" "$O/golden.tar.list"; then
+  pass=$((pass+1)); echo "  identical: orientation archive member names, in order"
+else
+  fail=$((fail+1)); echo "  DIFFERS: orientation archive member names"
+fi
 for m in "$O"/golden/*; do chk "$O/ours/$(basename "$m")" "$m" "orientation member $(basename "$m")"; done
 
 echo "somatic boundary 1 gate: $pass identical, $fail differ (outputs in $O)"

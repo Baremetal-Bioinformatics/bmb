@@ -2,6 +2,7 @@
 import gzip
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -119,6 +120,176 @@ class ResidualGateTests(unittest.TestCase):
         self.assertNotEqual(expected, saturation_endpoint(plot.replace(b"plot()", b"plot(1)")))
         with self.assertRaises(ValueError):
             saturation_endpoint(plot.replace(b"1,1,2)", b"1,2)"))
+
+    def test_missing_required_outputs_fail_while_omitted_outputs_pass(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            golden = root / "golden"
+            ours = root / "ours"
+            required = [
+                Path("star_salmon/S/quant.sf"),
+                Path("star_salmon/bigwig/S.bigWig"),
+                Path("star_salmon/salmon.merged.gene_counts.tsv"),
+                Path("star_salmon/featurecounts/S.featureCounts.tsv"),
+                Path("star_salmon/S.markdup.sorted.bam"),
+            ]
+            omitted = [
+                Path("multiqc/star_salmon/multiqc_report.html"),
+                Path("pipeline_info/execution_trace.txt"),
+                Path("fastqc/raw/S_1_fastqc.html"),
+                Path("fastqc/trim/S_1_fastqc.html"),
+                Path("trimgalore/S_val_1.fq.gz"),
+                Path("star_salmon/stringtie/S.transcripts.gtf"),
+                Path("star_salmon/log/S.Log.out"),
+                Path("star_salmon/rseqc/junction_saturation/pdf/S.junctionSaturation_plot.pdf"),
+                Path("star_salmon/dupradar/scatter_plot/S_duprateExpDens.pdf"),
+            ]
+            for rel in required:
+                for base in (golden, ours):
+                    path = base / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"ok\n")
+            for rel in omitted:
+                path = golden / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"nfcore-only\n")
+
+            # Use a non-BAM required file list for the baseline pass (BAM invokes samtools).
+            (golden / "star_salmon/S.markdup.sorted.bam").unlink()
+            (ours / "star_salmon/S.markdup.sorted.bam").unlink()
+            required_non_bam = [p for p in required if p.suffix != ".bam"]
+
+            stable = root / "stable.txt"
+            stable.write_text(
+                "".join(f"SAME ./{rel}\n" for rel in required_non_bam + omitted)
+            )
+            pins = root / "pins.tsv"
+            pins.write_text("# empty\n")
+
+            command = [
+                sys.executable,
+                str(Path(__file__).with_name("rnaseq_val_compare.py")),
+                str(golden),
+                str(ours),
+                "--r1r2",
+                str(stable),
+                "--accepted-residuals",
+                str(pins),
+            ]
+            baseline = subprocess.run(command, capture_output=True, check=False)
+            self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
+            self.assertIn(b"intentionally omitted", baseline.stdout)
+
+            # Removing any required output must fail the gate.
+            for rel in required_non_bam:
+                saved = (ours / rel).read_bytes()
+                (ours / rel).unlink()
+                res = subprocess.run(command, capture_output=True, check=False)
+                self.assertEqual(res.returncode, 1, f"missing {rel} unexpectedly passed: {res.stdout}")
+                self.assertIn(b"required output missing", res.stdout)
+                (ours / rel).write_bytes(saved)
+
+            # Missing BAM must also fail even when marked DIFF in r1_vs_r2.
+            bam_rel = Path("star_salmon/S.markdup.sorted.bam")
+            (golden / bam_rel).write_bytes(b"fake-bam")
+            stable.write_text(
+                "".join(f"SAME ./{rel}\n" for rel in required_non_bam + omitted)
+                + f"DIFF ./{bam_rel}\n"
+            )
+            res = subprocess.run(command, capture_output=True, check=False)
+            self.assertEqual(res.returncode, 1, f"missing BAM unexpectedly passed: {res.stdout}")
+            self.assertIn(b"required output missing", res.stdout)
+
+    def test_every_new_salmon_output_is_required(self):
+        gate = runpy.run_path(str(Path(__file__).with_name("rnaseq_val_compare.py")))
+        for suffix in gate["NEW_SALMON_OUTPUTS"]:
+            for prefix in ("star_salmon/S", "star_salmon/salmon.merged.gene"):
+                rel = prefix + suffix if suffix.startswith((".", "/")) else f"{prefix}/{suffix}"
+                self.assertFalse(gate["is_intentionally_omitted"](rel), rel)
+
+    def test_sample_named_stringtie_missing_quant_sf_fails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            golden = root / "golden"
+            ours = root / "ours"
+            keep = Path("star_salmon/salmon.merged.gene_counts.tsv")
+            stringtie_quant = Path("star_salmon/stringtie/quant.sf")
+            stringtie_gtf = Path("star_salmon/stringtie/stringtie.transcripts.gtf")
+            for rel in (keep, stringtie_quant, stringtie_gtf):
+                path = golden / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"data\n")
+            # Ours has the merged table, omits stringtie GTF (allowed), and omits stringtie/quant.sf (must fail!).
+            (ours / keep.parent).mkdir(parents=True, exist_ok=True)
+            (ours / keep).write_bytes(b"data\n")
+
+            stable = root / "stable.txt"
+            stable.write_text(f"SAME ./{keep}\nSAME ./{stringtie_quant}\nSAME ./{stringtie_gtf}\n")
+            pins = root / "pins.tsv"
+            pins.write_text("# empty\n")
+
+            command = [
+                sys.executable,
+                str(Path(__file__).with_name("rnaseq_val_compare.py")),
+                str(golden),
+                str(ours),
+                "--r1r2",
+                str(stable),
+                "--accepted-residuals",
+                str(pins),
+            ]
+            res = subprocess.run(command, capture_output=True, check=False)
+            self.assertEqual(res.returncode, 1, f"missing stringtie/quant.sf passed: {res.stdout}")
+            self.assertIn(b"star_salmon/stringtie/quant.sf\trequired output missing", res.stdout)
+
+            # Once stringtie/quant.sf is present, omitting stringtie.transcripts.gtf passes.
+            (ours / stringtie_quant.parent).mkdir(parents=True, exist_ok=True)
+            (ours / stringtie_quant).write_bytes(b"data\n")
+            ok = subprocess.run(command, capture_output=True, check=False)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+    def test_fastqc_missing_summary_fails_even_when_r1r2_marks_diff(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            golden = root / "golden"
+            ours = root / "ours"
+            keep = Path("star_salmon/S/quant.sf")
+            raw_zip = Path("fastqc/raw/S_1_fastqc.zip")
+            for base in (golden, ours):
+                (base / keep.parent).mkdir(parents=True, exist_ok=True)
+                (base / keep).write_bytes(b"ok\n")
+            (golden / raw_zip.parent).mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(golden / raw_zip, "w") as archive:
+                archive.writestr("S_1_fastqc/fastqc_data.txt", b"data\n")
+                archive.writestr("S_1_fastqc/summary.txt", b"PASS\n")
+            # Ours writes fastqc_data.txt but omits summary.txt.
+            extracted = ours / raw_zip.with_suffix("")
+            extracted.mkdir(parents=True, exist_ok=True)
+            (extracted / "fastqc_data.txt").write_bytes(b"data\n")
+
+            stable = root / "stable.txt"
+            stable.write_text(f"SAME ./{keep}\nDIFF ./{raw_zip}\n")
+            pins = root / "pins.tsv"
+            pins.write_text("# empty\n")
+
+            command = [
+                sys.executable,
+                str(Path(__file__).with_name("rnaseq_val_compare.py")),
+                str(golden),
+                str(ours),
+                "--r1r2",
+                str(stable),
+                "--accepted-residuals",
+                str(pins),
+            ]
+            res = subprocess.run(command, capture_output=True, check=False)
+            self.assertEqual(res.returncode, 1, f"partial FastQC missing summary.txt passed: {res.stdout}")
+            self.assertIn(b"expected fastqc_data.txt and summary.txt", res.stdout)
+
+            # Writing summary.txt makes the gate pass.
+            (extracted / "summary.txt").write_bytes(b"PASS\n")
+            ok = subprocess.run(command, capture_output=True, check=False)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
 
 if __name__ == "__main__":

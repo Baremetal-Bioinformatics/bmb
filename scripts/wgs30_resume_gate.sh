@@ -51,5 +51,13 @@ esac
   --sample HG002_HG002_WGS30 --prefix $P --threads ${BMB_THREADS:-20} \
   ${ALIGN_DEFAULT[@]+"${ALIGN_DEFAULT[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} > "$OUT/run.log" 2>&1
 "$BIN" dev digest --run-dir "$OUT" --prefix $P --output "$OUT/digests.tsv" > "$OUT/digest.log" 2>&1
-"$BIN" dev digest-compare --ours "$OUT/digests.tsv" --golden "$REPO/reference/wgs30-x86-r1.digest.tsv" > "$OUT/gates.txt" 2>&1 || true
-echo "== $OUT"; column -t "$OUT/stages.tsv"; grep -c "^PASS" "$OUT/gates.txt" || true; grep -E "^FAIL|verdict" "$OUT/gates.txt"
+GOLDEN=$REPO/reference/wgs30-x86-r1.digest.tsv
+if ! compgen -G "$OUT/prep/*.fastp.fastq.gz" > /dev/null; then
+  # Resume runs whose source directory omitted prep chunks do not emit chunk/* digests.
+  GOLDEN=$OUT/golden.digest.tsv
+  awk -F '\t' 'NR == 1 || $1 !~ /^chunk\//' "$REPO/reference/wgs30-x86-r1.digest.tsv" > "$GOLDEN"
+fi
+rc=0
+"$BIN" dev digest-compare --ours "$OUT/digests.tsv" --golden "$GOLDEN" > "$OUT/gates.txt" 2>&1 || rc=$?
+echo "== $OUT"; column -t "$OUT/stages.tsv"; grep -c "^PASS" "$OUT/gates.txt" || true; grep -E "^FAIL|verdict" "$OUT/gates.txt" || true
+exit "$rc"

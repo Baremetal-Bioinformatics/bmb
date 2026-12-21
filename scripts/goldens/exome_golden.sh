@@ -178,9 +178,16 @@ log "bmb run + gates"
 fq_gz=$(( $(stat -c %s "$FQ1") + $(stat -c %s "$FQ2") ))
 extra=${BMB_RUN_EXTRA:-}
 if (( fq_gz > 8000000000 )); then extra="$extra --spill-prep"; log "FASTQs $((fq_gz / 1000000000)) GB gzipped: streaming (--spill-prep)"; fi
+bmb_rc=0
 BMB_RUN_EXTRA=$extra MATRIX_FQ1=$FQ1 MATRIX_FQ2=$FQ2 MATRIX_GOLD=$RUNS/$id-r1 MATRIX_BED=$BED MATRIX_PREFIX=$sample \
 MATRIX_SAMPLE=${patient}_${sample} MATRIX_SCATTER_ORDER=$scatter BMB_BIN_DIR=$target/release \
-  "$REPO/scripts/full_exome.sh" matrix "$out" > "$art/bmb.log" 2>&1 || { echo "::error::bmb run failed"; tail -n 60 "$art/bmb.log"; tail -n 60 "$out/run.log" 2>/dev/null; exit 1; }
+  "$REPO/scripts/full_exome.sh" matrix "$out" > "$art/bmb.log" 2>&1 || bmb_rc=$?
+if (( bmb_rc != 0 )) && [[ ! -s $out/gates.txt ]]; then
+  echo "::error::bmb run failed (exit $bmb_rc)"
+  tail -n 60 "$art/bmb.log"
+  tail -n 60 "$out/run.log" 2>/dev/null || true
+  exit 1
+fi
 cp "$out/gates.txt" "$out/stages.tsv" "$art/" 2>/dev/null || true
 log "disk: bmb output $(du -sh "$out" | cut -f1), $(df -BG --output=avail "$OMICS" | tail -n 1 | tr -d ' ') free"
 grep -q '^FAIL' "$out/gates.txt" 2>/dev/null && cp "$out"/gate_*.log "$art/" 2>/dev/null || true
@@ -190,7 +197,7 @@ for g in $(awk '/^FAIL/ {print $2}' "$out/gates.txt" 2>/dev/null); do
 done
 n_pass=$(grep -c '^PASS' "$out/gates.txt" || true); n_all=$(grep -c . "$out/gates.txt" || true)
 records=$(zcat "$out/$sample.haplotypecaller.vcf.gz" 2>/dev/null | grep -vc '^#' || true)
-gates=FAIL; [[ $n_all -gt 0 && $n_pass == "$n_all" ]] && gates=PASS
+gates=FAIL; [[ $bmb_rc -eq 0 && $n_all -gt 0 && $n_pass == "$n_all" ]] && gates=PASS
 # A VCF gate over a nearly empty VCF proves nothing about HaplotypeCaller: nine of the first
 # fuzz goldens passed 18/18 with 0 records (2026-11-10). Fewer than the minimum fails the golden.
 min_records=${BMB_MIN_VCF_RECORDS:-100}

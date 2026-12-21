@@ -47,8 +47,11 @@ done
 
 for tier in tier1 wgs20; do
   say "full_exome $tier fused"
-  BMB_GPU_EXTEND=fused "$REPO/scripts/full_exome.sh" "$tier" "$OUT/$tier-fused" > "$OUT/$tier-fused.log" 2>&1
-  say "$tier fused rc=$?: $(grep -cE '^PASS|PASS ' "$OUT/$tier-fused.log") PASS, $(grep -cE 'FAIL' "$OUT/$tier-fused.log") FAIL; $(grep -iE 'total|wall' "$OUT/$tier-fused.log" | tail -1)"
+  BMB_GPU_EXTEND=fused "$REPO/scripts/full_exome.sh" "$tier" "$OUT/$tier-fused" > "$OUT/$tier-fused.log" 2>&1; rc=$?
+  npass=$(grep -cE '^PASS|PASS ' "$OUT/$tier-fused.log" 2>/dev/null || true)
+  nfail=$(grep -cE '^FAIL|FAIL ' "$OUT/$tier-fused.log" 2>/dev/null || true)
+  [ "$rc" -eq 0 ] && [ "${nfail:-0}" -eq 0 ] && [ "${npass:-0}" -gt 0 ] || fail=1
+  say "$tier fused rc=$rc: $npass PASS, $nfail FAIL; $(grep -iE 'total|wall' "$OUT/$tier-fused.log" | tail -1)"
 done
 
 # 30x chunk 1 four ways; nvidia-smi at 1 s alongside each.
@@ -67,7 +70,14 @@ for mode in cpu twopass fused fused-timing; do
   t1=$(date +%s.%N)
   kill $smi 2>/dev/null
   gpu=$(awk -F', ' '{gsub(/ %/,"",$2); s+=$2; n++} END {if (n) printf "%.0f%%", s/n}' "$OUT/smi-$mode.csv")
-  say "wgs30 chunk1 $mode rc=$rc wall $(echo "$t1 - $t0" | bc) s, mean GPU $gpu; $(grep -c PASS "$d/gates.txt" 2>/dev/null) PASS $(grep -c FAIL "$d/gates.txt" 2>/dev/null) FAIL; $(grep -iE 'align-only|huge' "$d/run.log" | tail -2 | tr '\n' ' ')"
+  npass=$(grep -c '^PASS' "$d/gates.txt" 2>/dev/null || true)
+  nfail=$(grep -c '^FAIL' "$d/gates.txt" 2>/dev/null || true)
+  [ "$rc" -eq 0 ] && [ "${nfail:-0}" -eq 0 ] && [ "${npass:-0}" -gt 0 ] || fail=1
+  say "wgs30 chunk1 $mode rc=$rc wall $(echo "$t1 - $t0" | bc) s, mean GPU $gpu; $npass PASS $nfail FAIL; $(grep -iE 'align-only|huge' "$d/run.log" | tail -2 | tr '\n' ' ')"
   [ "$mode" = fused-timing ] && grep -E '\[timing\] gpu extend|extension per' "$d/run.log" | tail -3 >> "$S"
 done
+if [ "$fail" -ne 0 ]; then
+  say "FAILED"
+  exit 1
+fi
 say "done"

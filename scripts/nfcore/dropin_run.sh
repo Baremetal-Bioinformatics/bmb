@@ -14,6 +14,7 @@
 set -uo pipefail
 tier=${1:?usage: dropin_run.sh tier0|tier1 [RUN_DIR]}
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
+source "$REPO/scripts/gate_cmp.sh"
 case $tier in
   tier0) SHEET=$REPO/reference/samplesheet.tier0.csv; GOLD=$HOME/omics/runs/tier0-wes-20261008-r1 ;;
   tier1) SHEET=$REPO/reference/samplesheet.tier1.csv; GOLD=$HOME/omics/runs/tier1-wes-20261008-r1 ;;
@@ -90,26 +91,37 @@ PY
 
 norm() { python3 -I "$REPO/scripts/fastp_norm.py" "$1" "$2"; }
 rp=0 rf=0
-while IFS= read -r g; do
-  rel=${g#"$GOLD"/results/reports/}; o=$RUN/results/reports/$rel
-  [[ -f $o ]] || { rf=$((rf + 1)); echo "FAIL reports/$rel (missing)"; continue; }
-  case $rel in
-    fastp/*.fastp.json|fastp/*.fastp.html|fastp/*.fastp.log) e=${rel##*.}; cmp -s <(norm "$e" "$o") <(norm "$e" "$g") ;;
-    markduplicates/*.metrics) cmp -s <(sed '2d;4d' "$o") <(sed '2d;4d' "$g") ;;
-    fastqc/*.zip) cmp -s <(unzip -p "$o" '*/fastqc_data.txt' '*/summary.txt') <(unzip -p "$g" '*/fastqc_data.txt' '*/summary.txt') ;;
-    fastqc/*.html) true ;;   # rendered by the real FastQC in both runs; carries no gate
-    mosdepth/*.gz|mosdepth/*.csi) cmp -s <(gzip -dc "$o") <(gzip -dc "$g") ;;
-    vcftools/*.TsTv.qual)
-      # vcftools leaves stray values in some fields, different in every reference run (docs/GATES.md):
-      # identical, or both sides pass bmb' exempt-field comparison against the run's own VCF.
-      cmp -s "$o" "$g" || {
-        vt=$(dirname "$o"); sub=${vt#"$RUN"/results/reports/vcftools/}; base=$(basename "$o" .TsTv.qual)
-        [[ $("$BMB_SHIM_BIN/bmb" qc vcf-gate --vcf "$RUN/results/variant_calling/$sub/$base.vcf.gz" --vcftools "$vt" --bcftools "$RUN/results/reports/bcftools/$sub" 2>&1) == *"verdict: PASS"* ]]
-      } ;;
-    *) cmp -s "$o" "$g" ;;
-  esac && rp=$((rp + 1)) || { rf=$((rf + 1)); echo "FAIL reports/$rel"; }
-done < <(find -L "$GOLD/results/reports" -type f | sort)
+reports_tmp=$(mktemp -d "${TMPDIR:-/tmp}/dropin-reports.XXXXXX") || exit 1
+trap 'rm -rf "${reports_tmp:?}"' EXIT
+if ! find -L "$GOLD/results/reports" -type f | sort > "$reports_tmp/files.txt"; then
+  echo "FAIL reports gate: failed to enumerate $GOLD/results/reports"
+  rf=1
+elif [[ ! -s $reports_tmp/files.txt ]]; then
+  echo "FAIL reports gate: no golden reports found under $GOLD/results/reports"
+  rf=1
+else
+  while IFS= read -r g; do
+    rel=${g#"$GOLD"/results/reports/}; o=$RUN/results/reports/$rel
+    [[ -f $o ]] || { rf=$((rf + 1)); echo "FAIL reports/$rel (missing)"; continue; }
+    case $rel in
+      fastp/*.fastp.json|fastp/*.fastp.html|fastp/*.fastp.log) e=${rel##*.}; same_transformed "$o" "$g" norm "$e" ;;
+      markduplicates/*.metrics) same_md_metrics "$o" "$g" ;;
+      fastqc/*.zip) same_fastqc_zip "$o" "$g" ;;
+      fastqc/*.html) true ;;   # rendered by the real FastQC in both runs; carries no gate
+      mosdepth/*.gz|mosdepth/*.csi) same_gz "$o" "$g" ;;
+      vcftools/*.TsTv.qual)
+        # vcftools leaves stray values in some fields, different in every reference run (docs/GATES.md):
+        # identical, or both sides pass bmb' exempt-field comparison against the run's own VCF.
+        cmp -s "$o" "$g" || {
+          vt=$(dirname "$o"); sub=${vt#"$RUN"/results/reports/vcftools/}; base=$(basename "$o" .TsTv.qual)
+          out=$("$BMB_SHIM_BIN/bmb" qc vcf-gate --vcf "$RUN/results/variant_calling/$sub/$base.vcf.gz" --vcftools "$vt" --bcftools "$RUN/results/reports/bcftools/$sub" 2>&1) \
+            && [[ $out == *"verdict: PASS"* ]]
+        } ;;
+      *) cmp -s "$o" "$g" ;;
+    esac && rp=$((rp + 1)) || { rf=$((rf + 1)); echo "FAIL reports/$rel"; }
+  done < "$reports_tmp/files.txt"
+fi
 echo "reports gate: $rp pass, $rf fail"
-(( rf == 0 )) || fail=1
+(( rf == 0 && rp > 0 )) || fail=1
 echo "DROPIN_DONE $tier fail=$fail  ($RUN)"
 exit $fail

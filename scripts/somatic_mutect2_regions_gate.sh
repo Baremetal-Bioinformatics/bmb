@@ -13,7 +13,7 @@ bin=${BMB:-$REPO/target/release/bmb}
 root=${M2_GOLDENS:-$HOME/omics/runs/somatic}
 ref=${REF:-$HOME/omics/ref/GATK.GRCh38}/Sequence/WholeGenomeFasta/Homo_sapiens_assembly38.fasta
 contigs=("$@"); (( ${#contigs[@]} )) || contigs=(chr21 chr22 chr19 chr20 chr13 chr16 chr12)
-T=$(mktemp -d "${TMPDIR:-/tmp}/m2-regions-gate.XXXXXX"); trap 'rm -rf "$T"' EXIT
+T=$(mktemp -d "${TMPDIR:-/tmp}/m2-regions-gate.XXXXXX") || exit 1; trap 'rm -rf "${T:?}"' EXIT
 pass=0 fail=0 skip=0
 for c in "${contigs[@]}"; do
   D=$root/m2-$c; X=HCC1395_WES_vs_HCC1395BL_WES.mutect2.$c
@@ -28,8 +28,12 @@ for c in "${contigs[@]}"; do
   problems=()
   cmp -s "$T/regions.igv" "$D/oracle/regions.igv" || problems+=("regions differ")
   cmp -s "$T/stats" "$D/oracle/$X.vcf.gz.stats" || problems+=("stats differ")
-  diff <(grep -E "filtered by|filtered out of" "$D/oracle/gatk.log" | sed -E 's/^.*INFO  Mutect2 - //; s/ *$//') \
-       <(grep -E "filtered by|filtered out of" "$T/filters" | sed 's/ *$//') > /dev/null || problems+=("read-filter summary differs")
+  if ! grep -E "filtered by|filtered out of" "$D/oracle/gatk.log" | sed -E 's/^.*INFO  Mutect2 - //; s/ *$//' > "$T/filters.golden" \
+     || ! grep -E "filtered by|filtered out of" "$T/filters" | sed 's/ *$//' > "$T/filters.ours" \
+     || [[ ! -s $T/filters.golden || ! -s $T/filters.ours ]] \
+     || ! cmp -s "$T/filters.golden" "$T/filters.ours"; then
+    problems+=("read-filter summary differs")
+  fi
   if (( ${#problems[@]} )); then fail=$((fail + 1)); echo "FAIL $c  (${problems[*]})"
   else
     pass=$((pass + 1))

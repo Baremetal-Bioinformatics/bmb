@@ -14,13 +14,13 @@
 #   scripts/qc_bam_gate.sh [RUNS_DIR ...]      BMB=path/to/bmb to pick the binary
 set -uo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/fixture_policy.sh"
+source "$(cd "$(dirname "$0")" && pwd)/gate_cmp.sh"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 bin=${BMB:-$REPO/target/release/bmb}
 roots=("$@"); (( ${#roots[@]} )) || roots=("$HOME/omics/runs")
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/qc-bam-gate.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/qc-bam-gate.XXXXXX") || exit 1; trap 'rm -rf "${tmp:?}"' EXIT
 pass=0 fail=0 skip=0
 same() { cmp -s "$1" "$2"; }
-same_gz() { cmp -s <(gzip -dc "$1") <(gzip -dc "$2"); }
 
 while IFS= read -r bam; do
   dir=$(dirname "$bam"); sample=$(basename "$dir"); name=$(basename "$bam" .bam)   # <sample>.md | <sample>.recal

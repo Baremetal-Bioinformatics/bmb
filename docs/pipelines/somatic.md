@@ -13,6 +13,9 @@ archives, the orientation-priors archive, pileup, contamination and segmentation
 filtered VCF with its filtering statistics. In pair mode, each sample must also match sarek at its
 17 preprocessing boundaries.
 
+This page is about the Mutect2 chain. `bmb` also has a native GPU caller that does not aim to match
+sarek: see [DeepSomatic](#deepsomatic) at the end.
+
 Commands below assume `bmb` is on your `PATH`, for example `target/release/bmb` from
 [Getting started](../GETTING-STARTED.md).
 
@@ -123,7 +126,7 @@ BEDs in `intervals/`, and `stages.tsv`. Neither mode writes `.tbi` indexes for t
 
 ## Limits and known residuals
 
-- **One tumour, one matched normal.** No tumour-only mode, no other Mutect2 modes, GRCh38 iGenomes
+- **One tumour, one matched normal.** No tumour-only Mutect2, no other Mutect2 modes, GRCh38 iGenomes
   bundle only.
 - **Orientation order.** sarek feeds the F1R2 archives to LearnReadOrientationModel in the order its
   tasks finished. Without `--orientation-order`, `bmb` uses the interval-group order, and the
@@ -147,3 +150,50 @@ On one DGX Spark at 20 threads:
 
 [RESULTS.md](../../RESULTS.md) covers the other products. Status of every product:
 [STATUS.md](../STATUS.md).
+
+## DeepSomatic
+
+`bmb somatic deepsomatic` runs Google's DeepSomatic 1.10.0 models on aligned Illumina BAMs. It is a
+separate Track 2 caller ([ADR-0001](../adr/0001-two-gate-native-pipelines.md)): it is scored
+against truth sets, not matched to sarek. Status: **experimental**.
+
+It needs a GPU build of `bmb`, coordinate-sorted and indexed BAMs, a FASTA with its `.fai`, and the
+exported models. Export each model once:
+
+```bash
+uv run --python 3.12 --with tensorflow --with h5py --with numpy \
+  python3 scripts/export_dv110_models.py --model-type deepsomatic_wgs --download \
+  --outdir ~/.cache/bmb/models/ds110_wgs
+```
+
+| Data | `--model-type` | Folder under `~/.cache/bmb/models/` |
+|---|---|---|
+| Whole genome, tumour and normal | `deepsomatic_wgs` | `ds110_wgs` |
+| Exome, tumour and normal | `deepsomatic_wes` | `ds110_wes` |
+| Whole genome, tumour only | `deepsomatic_wgs_tumor_only` | `ds110_wgs_tumor_only` |
+| Exome, tumour only | `deepsomatic_wes_tumor_only` | `ds110_wes_tumor_only` |
+
+```bash
+# Tumour and matched normal
+bmb somatic deepsomatic \
+  --tumor-bam /path/to/tumour.bam --normal-bam /path/to/normal.bam \
+  --reference /path/to/GRCh38.fasta --output /path/to/somatic.vcf.gz
+
+# Tumour only: needs population allele frequencies; the panel-of-normals filter is optional
+bmb somatic deepsomatic --tumor-only \
+  --tumor-bam /path/to/tumour.bam --population-vcf /path/to/population.vcf.gz \
+  --pon-filter /path/to/pon.vcf.gz \
+  --reference /path/to/GRCh38.fasta --output /path/to/somatic.vcf.gz
+```
+
+Add `--wes` for exomes and `--targets` to limit calling to a BED file.
+
+Limits:
+
+- **Little tested.** One cell line (HCC1395), `chr1`, Metal. The CUDA path has not been run.
+- **Tumour-only is much less accurate.** Whole-genome F1 is 0.7224 with a panel-of-normals filter,
+  against 0.9733 with a matched normal. Without the filter, precision falls to about 0.31.
+- **Illumina BAM input only.** There is no FASTQ input and no long-read somatic calling.
+
+Scores, and a comparison with Google's own DeepSomatic, are in
+[RESULTS.md](../../RESULTS.md#native-somatic-calling-bmb-somatic-deepsomatic).

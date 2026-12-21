@@ -464,9 +464,10 @@ weights exported and SHA-256-verified via `scripts/export_dv110_models.py`.
     0.0003 of the full set. The 30× HG003 run took 5 min 4 s and peaked at 73.8 GB.
   - **PCR-amplified libraries:** at 20×, HG003's non-SNP F1 is 0.9888 from a PCR-free library and 0.9245
     from a PCR-plus one. Most of the loss is false one-base indels in homopolymers of eight bases
-    or more. HG004, which is in the training set, drops the same way. Upstream DeepVariant has not
-    been run on the same reads, so we can't say how much of the loss comes from `bmb`.
-    Use PCR-free libraries with `--caller deepvariant` if indels matter.
+    or more. HG004, which is in the training set, drops the same way. Google's own DeepVariant
+    scores the same on these reads on `chr20` ([comparison](#upstream-comparison)), so the loss
+    there comes from the model, not from `bmb`. Use PCR-free libraries with `--caller deepvariant`
+    if indels matter.
   - **HG001 depth:** HG001 was evaluated at 20× depth (`32.3%` fewer reads than 30× HG002), where
     sensitivity is naturally lower (`0.9925` vs. `0.9940`).
   - **Wall-meter energy:** An earlier `578 s` DGX Spark `BMBDVIX3` run (`0.9945` F1) drew `25.2 Wh`
@@ -481,3 +482,87 @@ java -Xmx16g -jar RTG.jar vcfeval \
   -e HG002_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed \
   -c <calls.vcf.gz> --output-mode=split -T 16 -o <eval_dir>
 ```
+
+### <a id="upstream-comparison"></a>Compared with Google's DeepVariant and DeepSomatic 1.10.0
+
+On 2026-12-21 we ran Google's release containers on three datasets where `bmb` makes many indel
+errors, plus one tumour-normal pair, and scored both sets of calls with the same script. **Overall F1
+matches to within 0.0005 on all four.** The low Nanopore and PCR-plus indel scores are therefore
+the model's, not something `bmb` adds. The largest gap is somatic indels, where Google finds three
+more of the 133 true indels.
+
+| Test | Caller | F1 all | F1 SNP | F1 indel | TP / FP / FN, all | TP / FP / FN, indel |
+|---|---|---:|---:|---:|---:|---:|
+| Nanopore R10.4.1, HG003 40×, `chr20` | `bmb` | 0.9764 | 0.9982 | 0.8301 | 78,955 / 1,975 / 1,839 | 8,890 / 1,901 / 1,738 |
+| | Google | 0.9764 | 0.9982 | 0.8301 | 78,951 / 1,968 / 1,843 | 8,885 / 1,894 / 1,743 |
+| Nanopore R10.4.1, HG002 50×, `chr20` | `bmb` | 0.9805 | 0.9990 | 0.8603 | 81,079 / 1,718 / 1,510 | 9,778 / 1,697 / 1,478 |
+| | Google | 0.9805 | 0.9990 | 0.8606 | 81,068 / 1,697 / 1,521 | 9,768 / 1,677 / 1,488 |
+| Illumina PCR-plus, HG003 20×, `chr20` | `bmb` | 0.9853 | 0.9949 | 0.9198 | 79,713 / 1,295 / 1,081 | 9,972 / 1,084 / 656 |
+| | Google | 0.9853 | 0.9947 | 0.9200 | 79,660 / 1,251 / 1,134 | 9,966 / 1,072 / 662 |
+| HCC1395 tumour-normal WGS, `chr1` | `bmb` | 0.9733 | 0.9760 | 0.9071 | 3,433 / 48 / 140 | 122 / 14 / 11 |
+| | Google | 0.9738 | 0.9761 | 0.9158 | 3,436 / 48 / 137 | 125 / 15 / 8 |
+
+**What this does not show.** It covers one chromosome per dataset, not `chr1–22`. PacBio HiFi and
+tumour-only calling were not compared. The scores match; the call sets are not identical, and we
+do not claim they are. HG002 is in the Nanopore model's training data; HG003 is held out. HCC1395
+`chr1` is held out, but the cell line is in the DeepSomatic training data.
+
+**Method.**
+
+- **Google:** `google/deepvariant@sha256:962e5a83b1d76aae6990625d47102785f791603f2138aa1fa9aa4fb6a2eecbe6`
+  and `google/deepsomatic@sha256:6cd98c41781cdc1a2916d8029bedef70a57b87d41f933bd4cf259c80f291e27b`,
+  default settings, on a 32-vCPU cloud machine (AWS m7i.8xlarge), with the GRCh38 no-alt analysis
+  set as reference. `--model_type` was `ONT_R104`, `WGS` and, for DeepSomatic, `WGS`.
+- **`bmb`:** commit `97c0b9a` on an M5 Ultra (Metal) for Nanopore and HCC1395. The PCR-plus calls
+  are the saved 2026-12-11 whole-genome calls that score 0.9838 in the
+  [table above](#training-overlap), restricted to `chr20`. They were not rerun on `97c0b9a`.
+- **Input:** the Nanopore and HCC1395 BAMs are Google's case-study files, byte-identical for both
+  callers. For PCR-plus, Google's caller read Google's BWA alignment of the reads, while `bmb`
+  aligned the same reads itself, so that row compares the two pipelines from alignment onward.
+- **Scoring:** `rtg vcfeval` 3.12.1, all PASS calls. Truth is GIAB v4.2.1 for HG002 and HG003, and
+  SEQC2 v1.2.1 in its high-confidence regions for HCC1395, scored with `--squash-ploidy`. A
+  variant counts as a SNP when REF and every ALT are one base long, and as an indel otherwise.
+- **Speed is not compared.** Google's containers took 459 s, 383 s, 226 s and 1,642 s in table
+  order, but on a CPU-only cloud machine. `bmb` ran on a different computer with a GPU.
+
+```bash
+# Google, with <reads>, <model_type> and <region> per row
+run_deepvariant --model_type=<model_type> --ref=GRCh38_no_alt.fa --reads=<reads.bam> \
+  --regions=<region> --output_vcf=out.vcf.gz --num_shards=32
+run_deepsomatic --model_type=WGS --ref=GRCh38_no_alt.fa --reads_tumor=<tumor.bam> \
+  --reads_normal=<normal.bam> --regions=chr1 --output_vcf=out.vcf.gz --num_shards=32
+```
+
+## Native long-read calling (`bmb longread`)
+
+`bmb longread` runs DeepVariant 1.10.0's PacBio HiFi and Nanopore R10.4.1 models on an aligned BAM,
+phasing the reads itself. Results are for GIAB v4.2.1 `chr20` on one M5 Ultra (Metal), scored with
+`rtg vcfeval` 3.12.1.
+
+| Reads | F1 all | F1 SNP | F1 indel | Wall time |
+|---|---:|---:|---:|---:|
+| PacBio HiFi, HG003 (held out) | 0.9987 | 0.9996 | 0.9922 | 57 s |
+| PacBio HiFi, HG002 | 0.9991 | 0.9997 | 0.9949 | 59–60 s |
+| Nanopore R10.4.1, HG003 40× (held out) | 0.9764 | 0.9982 | 0.8301 | about 95 s |
+| Nanopore R10.4.1, HG002 50× | 0.9805 | 0.9990 | 0.8603 | 126–130 s |
+
+PacBio figures are from [PR #66](https://github.com/Baremetal-Bioinformatics/bmb/pull/66) and Nanopore from
+[PR #69](https://github.com/Baremetal-Bioinformatics/bmb/pull/69); repeat runs gave identical records.
+Google's caller gets the [same Nanopore scores](#upstream-comparison) and has not been run on the PacBio reads.
+Other chromosomes and CUDA have not been tested. [Usage and limits](docs/pipelines/longread.md).
+
+## Native somatic calling (`bmb somatic deepsomatic`)
+
+`bmb somatic deepsomatic` runs DeepSomatic 1.10.0's models on aligned Illumina BAMs. Results are for
+HCC1395 `chr1` against SEQC2 v1.2.1 truth, on one M5 Ultra (Metal).
+
+| Mode | F1 all | F1 SNV | F1 indel | Source |
+|---|---:|---:|---:|---|
+| Whole genome, tumour and normal | 0.9733 | 0.9760 | 0.9071 | [comparison above](#upstream-comparison) |
+| Whole genome, tumour only, `--pon-filter` | 0.7224 | 0.7479 | 0.3448 | [PR #68](https://github.com/Baremetal-Bioinformatics/bmb/pull/68) |
+| Exome, tumour and normal | 0.9589 | 0.9606 | 0.9231 | [PR #63](https://github.com/Baremetal-Bioinformatics/bmb/pull/63) |
+
+The exome row rests on 152 true variants, seven of them indels. For tumour-only whole genome, Google
+publishes F1 0.7480 for SNVs and 0.3741 for indels, scored with a different tool (`som.py`); we have
+not rerun it. Other chromosomes, other tumours and CUDA have not been tested.
+[Usage and limits](docs/pipelines/somatic.md#deepsomatic).

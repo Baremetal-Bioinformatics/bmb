@@ -9,8 +9,9 @@ machine, a zero-download smoke test, and your first germline VCF.
 |---|---|
 | [GETTING-STARTED.md](GETTING-STARTED.md) | Build, `doctor`, `bench --tier quick`, reference download, first run, troubleshooting |
 | [pipelines/germline.md](pipelines/germline.md) | `bmb germline`: exact sarek germline (Track 1) and GIAB-gated native DeepVariant (Track 2) |
+| [pipelines/longread.md](pipelines/longread.md) | `bmb longread`: DeepVariant models for PacBio HiFi and Nanopore BAMs (experimental, Track 2) |
 | [pipelines/rnaseq.md](pipelines/rnaseq.md) | `bmb rnaseq`: nf-core/rnaseq 3.27.0 `star_salmon` (gated, documented residuals) |
-| [pipelines/somatic.md](pipelines/somatic.md) | `bmb somatic`: sarek's Mutect2 tumour-normal chain (BAM chain exact; FASTQ pair mode experimental) |
+| [pipelines/somatic.md](pipelines/somatic.md) | `bmb somatic`: sarek's Mutect2 tumour-normal chain (BAM chain exact; FASTQ pair mode experimental), and native DeepSomatic (experimental, Track 2) |
 | [pipelines/scrnaseq.md](pipelines/scrnaseq.md) | `bmb scrnaseq`: nf-core/scrnaseq 4.2.0 STARsolo (exact on one dataset) |
 | [pipelines/rnavar.md](pipelines/rnavar.md) | `bmb rnavar` and `bmb split-n-cigar`: RNA variant calling (gated against a hand-run GATK chain) |
 | [RUNNING.md](RUNNING.md) | Germline output modes, hardware profiles, tuning and smaller machines |

@@ -251,6 +251,7 @@ mod tests {
             ("rnavar", Some("rnavar")),
             ("scrnaseq", Some("scrnaseq")),
             ("somatic", None),
+            ("longread", Some("longread")),
         ] {
             docs.push((format!("docs/pipelines/{file}.md"), cmd));
         }

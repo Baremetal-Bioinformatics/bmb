@@ -67,7 +67,7 @@ use std::time::Instant;
 
 use bmb_gpu::dv::{DvEngine, DvModelSpec, dv_is_available};
 use bmb_io::bam::{Header, RecordView, aux_value_len};
-use bmb_io::bam_query::BamQuery;
+use bmb_io::bam_query::ParallelBamQuery;
 use bmb_io::bamstream::BamStream;
 use bmb_io::fasta::Fasta;
 use bmb_io::htsjdk_index::write_tbi_htsjdk_vcf;
@@ -1067,6 +1067,7 @@ fn load_contig_long_reads_indexed(
     tid: usize,
     clen: u32,
     targets: Option<&[(u32, u32)]>,
+    inflate_threads: usize,
     parse_bam_hp: bool,
     preset: LongReadPreset,
 ) -> io::Result<LongReadBuf> {
@@ -1091,13 +1092,12 @@ fn load_contig_long_reads_indexed(
     if query_ivs.is_empty() {
         return Ok(out);
     }
-    let mut q = BamQuery::open(bam_path, &query_ivs)?;
-    let mut raw = Vec::with_capacity(64 * 1024);
+    let mut q = ParallelBamQuery::open(bam_path, &query_ivs, inflate_threads)?;
     let mut cig_tmp = Vec::with_capacity(256);
     let tid_i32 = tid as i32;
     let padded_ref = padded_owned.as_deref();
-    while q.next_record(&mut raw)? {
-        let rec = RecordView::new(&raw)?;
+    while let Some(raw) = q.next_record()? {
+        let rec = RecordView::new(raw)?;
         if rec.ref_id() != tid_i32 {
             continue;
         }
@@ -4934,13 +4934,14 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
     let sm_snp_gq_thresh = preset.sm_snp_gq_threshold();
     let sm_indel_gq_thresh = preset.sm_indel_gq_threshold();
 
+    let inflate_threads = cfg.threads.min(8);
     let mut unindexed_bufs: Option<Vec<LongReadBuf>> = if !bam_has_bai {
         let t_u = Instant::now();
         let bufs = load_all_contigs_unindexed(
             &cfg.bam,
             &active_contigs,
             targets_map.as_ref(),
-            cfg.threads.min(8),
+            inflate_threads,
             parse_bam_hp,
             preset,
         )?;
@@ -4994,6 +4995,7 @@ pub fn run_longread_dv(cfg: &LongReadConfig) -> io::Result<LongReadReport> {
                         tid,
                         *clen,
                         contig_targets.as_deref(),
+                        inflate_threads,
                         parse_bam_hp,
                         preset,
                     )
@@ -6354,6 +6356,7 @@ mod tests {
             0,
             100_000,
             None,
+            4,
             true,
             LongReadPreset::Pacbio,
         )
@@ -6386,6 +6389,7 @@ mod tests {
             0,
             100_000,
             None,
+            4,
             false,
             LongReadPreset::Pacbio,
         )
@@ -7153,6 +7157,7 @@ mod tests {
             0,
             CLEN,
             None,
+            4,
             false,
             LongReadPreset::Pacbio,
         )
@@ -7162,6 +7167,7 @@ mod tests {
             0,
             CLEN,
             Some(&targets),
+            4,
             false,
             LongReadPreset::Pacbio,
         )

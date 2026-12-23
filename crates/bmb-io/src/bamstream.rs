@@ -25,12 +25,17 @@ pub struct SliceBamReader<R> {
 impl<R: BufRead> SliceBamReader<R> {
     pub fn new(mut input: R) -> io::Result<Self> {
         let header = Header::read(&mut input)?;
-        Ok(Self {
+        Ok(Self::with_header(header, input))
+    }
+
+    /// `input` starts at a record; its header was read elsewhere.
+    pub(crate) fn with_header(header: Header, input: R) -> Self {
+        Self {
             header,
             input,
             consumed: 0,
             seam: Vec::new(),
-        })
+        }
     }
 
     pub fn next_record(&mut self) -> io::Result<Option<&[u8]>> {

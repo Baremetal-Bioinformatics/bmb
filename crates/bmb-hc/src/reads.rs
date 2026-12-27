@@ -60,7 +60,7 @@ impl Intervals {
         let mut raw: Vec<Vec<Interval>> = vec![Vec::new(); contigs.len()];
         for (n, line) in std::fs::read_to_string(path)?.lines().enumerate() {
             let f: Vec<&str> = line.split('\t').collect();
-            if f.len() < 3
+            if line.trim().is_empty()
                 || line.starts_with('#')
                 || line.starts_with("track")
                 || line.starts_with("browser")
@@ -73,6 +73,9 @@ impl Intervals {
                     format!("{}:{}: {msg}: {line}", path.display(), n + 1),
                 )
             };
+            if f.len() < 3 {
+                return Err(bad("expected at least three tab-separated BED fields".into()));
+            }
             let c = *index
                 .get(f[0].as_bytes())
                 .ok_or_else(|| bad(format!("BED contig {} not in BAM header", f[0])))?;
@@ -547,6 +550,14 @@ mod tests {
         assert_eq!(iv.unpadded[0], vec![Interval { start: 1, end: 20 }]);
         assert_eq!(iv.padded[0], vec![Interval { start: 1, end: 120 }]);
         assert_eq!(iv.padded[1], vec![Interval { start: 351, end: 500 }]);
+    }
+
+    #[test]
+    fn malformed_bed_data_is_not_silently_skipped() {
+        refused("spaces", "# header\nchr1 0 10\n", "tab-separated BED fields");
+        refused("short", "chr1\t0\t10\nchr1\t10\n", "tab-separated BED fields");
+        let iv = load("headers", "track name=regions\nbrowser position chr1\n \nchr1\t0\t10\n").unwrap();
+        assert_eq!(iv.unpadded[0], vec![Interval { start: 1, end: 10 }]);
     }
 
     #[test]

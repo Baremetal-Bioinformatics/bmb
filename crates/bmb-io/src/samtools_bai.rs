@@ -83,7 +83,9 @@ pub fn reg2bin(beg: i64, end: i64) -> u32 {
 }
 
 /// Extract reference span of a BAM record's CIGAR, promoting a `CG:B:I` long
-/// CIGAR array when present (SAMv1 §4.2.2, `htslib sam.c:bam_read1`).
+/// CIGAR array when present (SAMv1 §4.2.2, `htslib sam.c:bam_tag2cigar`). As in
+/// htslib, `CG:B:i` counts too, and an array with fewer operations than the
+/// two inline ones does not.
 fn cigar_reference_length(v: &RecordView<'_>) -> u32 {
     let mut cigar = v.cigar();
     if let (Some(c0), Some(c1), None) = (cigar.next(), cigar.next(), cigar.next())
@@ -103,10 +105,13 @@ fn cg_tag_reference_length(v: &RecordView<'_>) -> Option<u32> {
         let body = &aux[3..];
         let len = aux_value_len(ty, body)?;
         if t == *b"CG" {
-            if ty != b'B' || *body.first()? != b'I' {
+            if ty != b'B' || !matches!(*body.first()?, b'I' | b'i') {
                 return None;
             }
             let n = u32::from_le_bytes(body.get(1..5)?.try_into().unwrap()) as usize;
+            if n < 2 {
+                return None;
+            }
             let bytes = body.get(5..5 + n * 4)?;
             let mut rlen = 0u32;
             for &op_bytes in bytes.as_chunks::<4>().0 {

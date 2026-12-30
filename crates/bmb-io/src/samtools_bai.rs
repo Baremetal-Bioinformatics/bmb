@@ -83,7 +83,9 @@ pub fn reg2bin(beg: i64, end: i64) -> u32 {
 }
 
 /// Extract reference span of a BAM record's CIGAR, promoting a `CG:B:I` long
-/// CIGAR array when present (SAMv1 §4.2.2, `htslib sam.c:bam_read1`).
+/// CIGAR array when present (SAMv1 §4.2.2, `htslib sam.c:bam_tag2cigar`). As in
+/// htslib, `CG:B:i` counts too, and an array with fewer operations than the
+/// two inline ones does not.
 fn cigar_reference_length(v: &RecordView<'_>) -> u32 {
     let mut cigar = v.cigar();
     if let (Some(c0), Some(c1), None) = (cigar.next(), cigar.next(), cigar.next())
@@ -103,10 +105,13 @@ fn cg_tag_reference_length(v: &RecordView<'_>) -> Option<u32> {
         let body = &aux[3..];
         let len = aux_value_len(ty, body)?;
         if t == *b"CG" {
-            if ty != b'B' || *body.first()? != b'I' {
+            if ty != b'B' || !matches!(*body.first()?, b'I' | b'i') {
                 return None;
             }
             let n = u32::from_le_bytes(body.get(1..5)?.try_into().unwrap()) as usize;
+            if n < 2 {
+                return None;
+            }
             let bytes = body.get(5..5 + n * 4)?;
             let mut rlen = 0u32;
             for &op_bytes in bytes.as_chunks::<4>().0 {
@@ -1305,5 +1310,152 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One mapped read at chr1:101 with the inline placeholder `4S2N` and the
+    /// given aux bytes. The placeholder's reference length (2) deliberately
+    /// disagrees with [`CG_REAL`], so the index shows which CIGAR was used.
+    fn cg_bam(aux: &[u8]) -> Vec<u8> {
+        let header = Header {
+            text: b"@SQ\tSN:chr1\tLN:1000000\n".to_vec(),
+            refs: vec![Reference {
+                name: b"chr1".to_vec(),
+                len: 1_000_000,
+            }],
+        };
+        let mut rec = make_record(0, 100, 0, 0);
+        rec.cigar = vec![(4 << 4) | 4, (2 << 4) | 3];
+        let mut raw = Vec::new();
+        rec.encode(BinRule::Sam, &mut raw).unwrap();
+        raw.extend_from_slice(aux);
+        // Small blocks, so the threaded path has several to put back in order.
+        let mut writer = BgzfWriter::new(Vec::new(), Stored, Profile { block_payload: 53 });
+        header.write(&mut writer).unwrap();
+        crate::bam::write_raw_record(&mut writer, &raw).unwrap();
+        writer.finish_with_eof_offset().unwrap().0
+    }
+
+    /// `1M40000N3M`: covers chr1:40102, two linear-index windows after the start.
+    const CG_REAL: [u32; 3] = [1 << 4, (40_000 << 4) | 3, 3 << 4];
+
+    fn cg_tag(subtype: u8, ops: &[u32]) -> Vec<u8> {
+        let mut tag = vec![b'C', b'G', b'B', subtype];
+        tag.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+        tag.extend(ops.iter().flat_map(|op| op.to_le_bytes()));
+        tag
+    }
+
+    /// Well-formed aux data and whether htslib 1.24 `bam_tag2cigar` replaces
+    /// the two inline operations with the `CG` array.
+    fn cg_cases() -> Vec<(&'static str, Vec<u8>, bool)> {
+        let long = &CG_REAL[..];
+        let equal = &[4 << 4, (40_000 << 4) | 3][..];
+        let short = &[(40_000 << 4) | 3][..];
+        vec![
+            ("unsigned", cg_tag(b'I', long), true),
+            ("signed", cg_tag(b'i', long), true),
+            ("unsigned, as many operations as inline", cg_tag(b'I', equal), true),
+            ("signed, as many operations as inline", cg_tag(b'i', equal), true),
+            ("signed, after another tag", [b"XXZab\0", &cg_tag(b'i', long)[..]].concat(), true),
+            ("unsigned, fewer operations than inline", cg_tag(b'I', short), false),
+            ("signed, fewer operations than inline", cg_tag(b'i', short), false),
+            ("unsigned, empty", cg_tag(b'I', &[]), false),
+            ("signed, empty", cg_tag(b'i', &[]), false),
+            ("float array", cg_tag(b'f', long), false),
+            ("string", b"CGZabc\0".to_vec(), false),
+            ("string before an array", [b"CGZabc\0", &cg_tag(b'i', long)[..]].concat(), false),
+            ("no CG", b"XXC\x01".to_vec(), false),
+        ]
+    }
+
+    /// Write `bam` to a file of its own and index it on 1, 2 and 4 threads.
+    /// The results, or their errors, must agree.
+    fn index_on_each_thread_path(dir: &Path, bam: &[u8]) -> io::Result<Vec<u8>> {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("cg.bam");
+        std::fs::write(&path, bam).unwrap();
+        let serial = build_from_bam_threads(&path, 1);
+        for threads in [2, 4] {
+            let threaded = build_from_bam_threads(&path, threads);
+            assert_eq!(threaded.as_ref().ok(), serial.as_ref().ok(), "threads={threads}");
+        }
+        serial
+    }
+
+    /// Linear-index windows covered: 3 for the `CG` array, 1 for the placeholder.
+    fn windows(bai: &[u8]) -> usize {
+        parse_bai(bai).contigs[0].linear.len()
+    }
+
+    #[test]
+    fn cg_tag_replaces_the_placeholder_as_in_htslib() {
+        let dir = std::env::temp_dir().join(format!("bmb-bai-cg-{}", std::process::id()));
+        let mut wrong = Vec::new();
+        for (label, aux, promoted) in cg_cases() {
+            let bai = index_on_each_thread_path(&dir, &cg_bam(&aux)).unwrap();
+            let (found, expected) = (windows(&bai), if promoted { 3 } else { 1 });
+            if found != expected {
+                wrong.push(format!("{label}: {found} windows, expected {expected}"));
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn malformed_cg_is_never_promoted() {
+        // samtools refuses to index these. The indexer may refuse too, but if it
+        // does not, it must not use a partly read array.
+        let dir = std::env::temp_dir().join(format!("bmb-bai-badcg-{}", std::process::id()));
+        for subtype in [b'I', b'i'] {
+            let whole = cg_tag(subtype, &CG_REAL);
+            let mut huge = whole.clone();
+            huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+            for (label, aux) in [
+                ("count cut short", &whole[..6]),
+                ("operations cut short", &whole[..whole.len() - 5]),
+                ("count past the record", &huge[..]),
+                ("after an unknown type", &[b"XX?\x01", &whole[..]].concat()[..]),
+            ] {
+                if let Ok(bai) = index_on_each_thread_path(&dir, &cg_bam(aux)) {
+                    assert_eq!(windows(&bai), 1, "{label}, subtype {}", subtype as char);
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cg_index_and_region_query_match_samtools_when_available() {
+        let samtools = |args: &[&str]| std::process::Command::new("samtools").args(args).output();
+        let present = samtools(&["--version"]).is_ok_and(|out| out.status.success());
+        if !fixture::check(present, "samtools binary on PATH for the CG region query") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("bmb-bai-cgquery-{}", std::process::id()));
+        let mut wrong = Vec::new();
+        for (label, aux, promoted) in cg_cases() {
+            let bai = index_on_each_thread_path(&dir, &cg_bam(&aux)).unwrap();
+            let file = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+            let (bam, ours, theirs) = (file("cg.bam"), file("ours.bai"), file("theirs.bai"));
+            std::fs::write(&ours, &bai).unwrap();
+            let made = samtools(&["index", "-b", "-o", &theirs, &bam]).unwrap();
+            assert!(made.status.success(), "{label}: {}", String::from_utf8_lossy(&made.stderr));
+            if std::fs::read(&theirs).unwrap() != bai {
+                wrong.push(format!("{label}: BAI bytes differ"));
+            }
+            for index in [&ours, &theirs] {
+                let query = ["view", "-c", "-X", &bam, index, "chr1:40102-40102"];
+                let out = samtools(&query).unwrap();
+                assert!(out.status.success(), "{label}: {}", String::from_utf8_lossy(&out.stderr));
+                let found = String::from_utf8(out.stdout).unwrap();
+                if found.trim() != if promoted { "1" } else { "0" } {
+                    let index = if *index == ours { "our" } else { "samtools'" };
+                    wrong.push(format!("{label}: {} reads found with {index} index", found.trim()));
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
